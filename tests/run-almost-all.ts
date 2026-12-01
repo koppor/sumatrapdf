@@ -601,6 +601,7 @@ import { testit as ctxMenuScroll } from "./ctx-menu-scroll.ts";
 
 import { testit as issue6587 } from "./issue-6587.ts";
 import { testit as issue6588 } from "./issue-6588.ts";
+import { testit as jabrefStaleMarkers } from "./jabref-stale-markers.ts";
 import { testit as issue6593 } from "./issue-6593.ts";
 import { testit as issue6596 } from "./issue-6596.ts";
 import { testit as issue6597 } from "./issue-6597.ts";
@@ -1298,6 +1299,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["ctx-menu-scroll", ctxMenuScroll],
   ["issue-6587", issue6587],
   ["issue-6588", issue6588],
+  ["jabref-stale-markers", jabrefStaleMarkers],
 ]);
 
 export async function testit(opts?: SuiteOptions): Promise<void> {
