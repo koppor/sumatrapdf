@@ -12,6 +12,7 @@
 #include <mshtmhst.h>
 #include <exdispid.h>
 
+#include "gui/BrowserView.h"
 #include "gui/win/HtmlWindow.h"
 
 // An important (to Sumatra) use case is displaying CHM documents. First we used
@@ -1095,7 +1096,7 @@ void HtmlWindow::UnsubclassHwnd() {
     subclassId = 0;
 }
 
-HtmlWindow::HtmlWindow(HWND parent, HtmlWindowCallback* cb) {
+HtmlWindow::HtmlWindow(HWND parent, BrowserViewCallback* cb) {
     ReportIf(!parent);
     hwndParent = parent;
     htmlWinCb = cb;
@@ -1109,10 +1110,6 @@ bool HtmlWindow::CreateBrowser() {
     HRESULT hr;
     AutoReleaseComPtr<IUnknown> p;
     if (!p.Create(CLSID_WebBrowser)) {
-        return false;
-    }
-    hr = p->QueryInterface(&viewObject);
-    if (FAILED(hr)) {
         return false;
     }
     hr = p->QueryInterface(&oleObject);
@@ -1215,7 +1212,7 @@ static bool IsUrlmonUsable() {
     return cached == 1;
 }
 
-HtmlWindow* HtmlWindow::Create(HWND hwndParent, HtmlWindowCallback* cb) {
+HtmlWindow* HtmlWindow::Create(HWND hwndParent, BrowserViewCallback* cb) {
     if (!IsUrlmonUsable()) {
         return nullptr;
     }
@@ -1232,12 +1229,10 @@ HtmlWindow::~HtmlWindow() {
     auto* inPlaceObj = oleInPlaceObject;
     auto* cp = connectionPoint;
     auto* obj = oleObject;
-    auto* view = viewObject;
     auto* browser = webBrowser;
     oleInPlaceObject = nullptr;
     connectionPoint = nullptr;
     oleObject = nullptr;
-    viewObject = nullptr;
     webBrowser = nullptr;
 
     if (inPlaceObj) {
@@ -1258,9 +1253,6 @@ HtmlWindow::~HtmlWindow() {
         obj->Release();
     }
 
-    if (view) {
-        view->Release();
-    }
     if (browser) {
         browser->Release();
     }
@@ -1311,7 +1303,7 @@ void HtmlWindow::SetVisible(bool visible) {
     }
 }
 
-// Use for urls for which data will be provided by HtmlWindowCallback::GetHtmlForUrl()
+// Use for URLs served by BrowserViewCallback::GetDataForUrl().
 // (will be called from OnBeforeNavigate())
 void HtmlWindow::NavigateToDataUrl(Str url) {
     TempStr fullUrl = fmt("its://%d/%s", windowId, url);
@@ -1531,49 +1523,6 @@ void HtmlWindow::SetScrollPos(Point pos) {
     if (SUCCEEDED(hr) && window) {
         window->scrollTo(pos.x, pos.y);
     }
-}
-
-// Take a screenshot of a given <area> inside an html window and resize
-// it to <finalSize>. It's up to the caller to make sure <area> fits
-// within window (we don't check that's the case)
-HBITMAP HtmlWindow::TakeScreenshot(Rect area, Size finalSize) {
-    AutoReleaseComPtr<IDispatch> docDispatch;
-    HRESULT hr = webBrowser->get_Document(&docDispatch);
-    if (FAILED(hr) || !docDispatch) {
-        return nullptr;
-    }
-    AutoReleaseComQIPtr<IViewObject2> view(docDispatch);
-    if (!view) {
-        return nullptr;
-    }
-
-    // capture the whole window (including scrollbars)
-    // to image and create imageRes containing the area
-    // user asked for
-    Rect winRc = HwndWindowRect(hwndParent);
-    Gdiplus::Bitmap image(winRc.dx, winRc.dy, PixelFormat24bppRGB);
-    Gdiplus::Graphics g(&image);
-
-    HDC dc = g.GetHDC();
-    RECTL rc = {0, 0, winRc.dx, winRc.dy};
-    hr = view->Draw(DVASPECT_CONTENT, -1, nullptr, nullptr, dc, dc, &rc, nullptr, nullptr, 0);
-    g.ReleaseHDC(dc);
-    if (FAILED(hr)) {
-        return nullptr;
-    }
-
-    Gdiplus::Bitmap imageRes(finalSize.dx, finalSize.dy, PixelFormat24bppRGB);
-    Gdiplus::Graphics g2(&imageRes);
-    g2.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-    g2.DrawImage(&image, Gdiplus::Rect(0, 0, finalSize.dx, finalSize.dy), area.x, area.y, area.dx, area.dy,
-                 Gdiplus::UnitPixel);
-
-    HBITMAP hbmp;
-    Gdiplus::Status ok = imageRes.GetHBITMAP((Gdiplus::ARGB)Gdiplus::Color::White, &hbmp);
-    if (ok != Gdiplus::Ok) {
-        return nullptr;
-    }
-    return hbmp;
 }
 
 // called before an url is shown. If returns false, will cancel

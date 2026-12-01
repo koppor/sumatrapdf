@@ -20,6 +20,16 @@
 
 // All registry manipulation needed for installer / uninstaller
 
+bool gTestNoRegTransactions = false;
+
+static LSTATUS CreateKeyTransacted(HKEY root, const WCHAR* path, HANDLE transaction, HKEY* hkey) {
+    if (gTestNoRegTransactions) {
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+    return RegCreateKeyTransactedW(root, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, hkey, nullptr, transaction,
+                                   nullptr);
+}
+
 struct InstallRegWriter {
     HKEY root;
     HANDLE transaction = nullptr;
@@ -46,11 +56,20 @@ void InstallRegWriter::Set(Str key, Str name, DWORD type, const void* data, DWOR
     if (transaction && !ok) {
         return;
     }
-    HKEY hkey;
+    HKEY hkey = nullptr;
     WCHAR* path = CWStrTemp(key);
-    LSTATUS status = transaction ? RegCreateKeyTransactedW(root, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hkey,
-                                                           nullptr, transaction, nullptr)
-                                 : RegCreateKeyExW(root, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hkey, nullptr);
+    LSTATUS status = ERROR_CALL_NOT_IMPLEMENTED;
+    if (transaction) {
+        status = CreateKeyTransacted(root, path, transaction, &hkey);
+        if (status == ERROR_CALL_NOT_IMPLEMENTED) {
+            // Wine. Fails on the first write, so there is nothing to roll back.
+            log(StrL("Installer registry: no transactions, writing without one\n"));
+            transaction = nullptr;
+        }
+    }
+    if (!transaction) {
+        status = RegCreateKeyExW(root, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hkey, nullptr);
+    }
     if (status == ERROR_SUCCESS) {
         status = RegSetValueExW(hkey, CWStrTemp(name), 0, type, (const BYTE*)data, size);
         RegCloseKey(hkey);
@@ -286,8 +305,16 @@ static void RegisterForOpenWith(InstallRegWriter& reg, Str installedExePath) {
             reg.String(key, {}, cmdPrintTo);
         }
 
+        // OpenWithProgids belongs to the extension and is shared with other apps.
+        // It can be locked down (access denied): only lose Open With for that
+        // extension instead of failing the install.
         key = str::JoinTemp(StrL("Software\\Classes\\"), ext, StrL("\\OpenWithProgids"));
+        bool wasOk = reg.ok;
         reg.None(key, progIDName);
+        if (wasOk && !reg.ok) {
+            logf("RegisterForOpenWith: ignoring failed write of '%s'\n", key);
+            reg.ok = true;
+        }
     }
 }
 
@@ -324,12 +351,31 @@ InstallRegResult InstallRegistryInfo(HKEY root, Str installDir, DesktopShortcut 
     if (!reg.ok) {
         return InstallRegResult::AssociationsFailed;
     }
-    if (!CommitTransaction(transaction)) {
+    if (reg.transaction && !CommitTransaction(reg.transaction)) {
         LogLastError();
         return InstallRegResult::CommitFailed;
     }
 
     return InstallRegResult::Complete;
+}
+
+// Checks access without changing anything. A process can say it's elevated and
+// still not be an administrator (e.g. a standard user with UAC turned off).
+bool CanWriteInstallRegistry(HKEY root) {
+    TempStr key = GetRegPathUninstTemp(StrL(kAppName));
+    HKEY hkey;
+    LSTATUS status = RegOpenKeyExW(root, CWStrTemp(key), 0, KEY_SET_VALUE, &hkey);
+    if (status == ERROR_FILE_NOT_FOUND) {
+        // no previous install: will have to create the key
+        status = RegOpenKeyExW(root, CWStrTemp(path::GetDirTemp(key)), 0, KEY_CREATE_SUB_KEY, &hkey);
+    }
+    if (status == ERROR_SUCCESS) {
+        RegCloseKey(hkey);
+    }
+    logf("CanWriteInstallRegistry: %s => %d, elevated: %d, admin: %d\n", RegKeyNameTemp(root), (int)status,
+         (int)IsProcessRunningElevated(), (int)IsProcessAdmin());
+    // other errors are for InstallRegistryInfo() to report
+    return status != ERROR_ACCESS_DENIED;
 }
 
 Str InstallRegError(InstallRegResult result) {

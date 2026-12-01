@@ -7,6 +7,7 @@
 #if IS_DEBUG
 
 #include <ktmw32.h>
+#include <sddl.h>
 
 #include "base/AutoWin.h"
 
@@ -56,7 +57,9 @@
 #include "HomePageCommon.h"
 #include "UpdateCheck.h"
 #include "UpdateCheckCommon.h"
+#include "ExplorerQuickLook.h"
 #include "shared/PdfToolsCommon.h"
+#include "SumatraLog.h"
 
 // must be last to over-write assert()
 #include "base/tests/UtAssert.h"
@@ -83,6 +86,7 @@ void SumatraPDFWebTest();
 void HttpTransferTest();
 void OpenDdeCmdTest();
 void UpdateCheckDecisionTest();
+bool TouchpadGesture_UnitTest();
 
 // in src/base/tests/
 void ArchiveTest();
@@ -141,6 +145,11 @@ bool MarkdownModel_UnitTestBrowserNavigationUrl();
 bool MarkdownToc_UnitTestHtmlLinks();
 bool MarkdownToc_UnitTestHtmlHeadings();
 bool MarkdownToc_UnitTestMermaid();
+bool MarkdownToc_UnitTestMath();
+bool MarkdownToc_UnitTestConcurrentParse();
+bool PdfSync_UnitTestNumberLocale();
+bool AppTools_UnitTestCaptionVisible();
+bool RenderCache_UnitTestStandIn();
 bool MarkdownToc_UnitTestHighlightWikilinks();
 bool MarkdownToc_TestLineBreaks();
 bool EbookDoc_UnitTestNormalizeURL();
@@ -157,6 +166,7 @@ bool EngineMupdf_UnitTestFormatUnixTime();
 bool EngineMupdf_UnitTestEbookFontFamilyCss();
 bool EngineMupdf_UnitTestEbookMarginCss();
 bool EngineMupdf_UnitTestMergeEBookUI();
+bool EngineMupdf_UnitTestHtmlDrawAbort();
 bool EngineMupdf_UnitTestPageLabels();
 bool EngineBase_UnitTestTextOutlivesInvalidate();
 bool EngineMupdf_UnitTestDoi();
@@ -514,6 +524,38 @@ static void AIChatReadUntilExitTest() {
     utassert(str::Contains(ToStr(out2), StrL("hi")));
 }
 
+static void QuickLookRunValueTest(HKEY root) {
+    Str key = StrL("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    Str value = StrL("SumatraPDF-QuickLook");
+    Str command = StrL("SumatraPDF.exe -quicklook-agent");
+    utassert(CreateRegKey(root, key));
+
+    bool previousLogging = gLogRegistryCalls;
+    gLogRegistryCalls = true;
+    defer {
+        gLogRegistryCalls = previousLogging;
+    };
+
+    SyncQuickLookRunValue(root, {});
+    utassert(!gLogBuf || !str::Contains(*gLogBuf, StrL("DeleteRegValue(RegKeyName: unknown key")));
+
+    utassert(WriteRegStr(root, key, value, command));
+    SyncQuickLookRunValue(root, command);
+    utassert(!gLogBuf || !str::Contains(*gLogBuf, StrL("WriteRegStr(RegKeyName: unknown key")));
+
+    utassert(WriteRegStr(root, key, value, StrL("old-path.exe -quicklook-agent")));
+    SyncQuickLookRunValue(root, command);
+    utassert(str::Eq(ReadRegStrTemp(root, key, value), command));
+
+    utassert(WriteRegDWORD(root, key, value, 1));
+    SyncQuickLookRunValue(root, {});
+    DWORD stale;
+    utassert(!ReadRegDWORD(root, key, value, stale));
+
+    SyncQuickLookRunValue(root, command);
+    utassert(str::Eq(ReadRegStrTemp(root, key, value), command));
+}
+
 static void InstallRegistryRollbackTest() {
     TempStr testPath = fmt("Software\\SumatraPDF-unit-test-%u-%llu", (uint)GetCurrentProcessId(), GetTickCount64());
     HKEY root;
@@ -533,6 +575,8 @@ static void InstallRegistryRollbackTest() {
     defer {
         RegDeleteTreeW(HKEY_CURRENT_USER, CWStrTemp(testPath));
     };
+
+    QuickLookRunValueTest(root);
 
     TempStr uninstallKey = GetRegPathUninstTemp(StrL(kAppName));
     TempStr pdfProgId = str::JoinTemp(StrL("Software\\Classes\\"), StrL(kAppName), StrL(".pdf"));
@@ -575,6 +619,142 @@ static void InstallRegistryRollbackTest() {
     utassert(ReadRegDWORD(root, uninstallKey, StrL(kRegDesktopShortcut), shortcut) && shortcut == 0);
     utassert(RegKeyExists(root, str::JoinTemp(pdfProgId, StrL("\\shell\\open\\command"))));
     utassert(str::Eq(ReadRegStrTemp(root, mimeKey, StrL("Extension")), StrL(".pdf")));
+
+    // Wine doesn't implement registry transactions: install without one
+    utassert(WriteRegStr(root, uninstallKey, valueName, previousDir));
+    utassert(WriteRegStr(root, mimeKey, StrL("Extension"), previousExt));
+    gTestNoRegTransactions = true;
+    auto noTxResult = InstallRegistryInfo(root, installDir, DesktopShortcut::Create);
+    gTestNoRegTransactions = false;
+    utassert(noTxResult == InstallRegResult::Complete);
+    utassert(str::Eq(ReadRegStrTemp(root, uninstallKey, valueName), installDir));
+    utassert(ReadRegDWORD(root, uninstallKey, StrL(kRegDesktopShortcut), shortcut) && shortcut == 1);
+    utassert(str::Eq(ReadRegStrTemp(root, mimeKey, StrL("Extension")), StrL(".pdf")));
+
+    // the pre-install check must see a denied uninstall key, with and without
+    // a previous install, and must not create anything
+    {
+        TempStr uninstallParent = path::GetDirTemp(uninstallKey);
+        utassert(CanWriteInstallRegistry(root));
+        auto setDacl = [root](Str keyName, const WCHAR* sddl) {
+            HKEY hkey;
+            LSTATUS res = RegOpenKeyExW(root, CWStrTemp(keyName), 0, WRITE_DAC, &hkey);
+            utassert(res == ERROR_SUCCESS);
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (res != ERROR_SUCCESS) {
+                return;
+            }
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+                utassert(RegSetKeySecurity(hkey, DACL_SECURITY_INFORMATION, sd) == ERROR_SUCCESS);
+                LocalFree(sd);
+            }
+            RegCloseKey(hkey);
+        };
+        setDacl(uninstallKey, L"D:P(A;;KR;;;WD)");
+        utassert(!CanWriteInstallRegistry(root));
+        setDacl(uninstallKey, L"D:P(A;;KA;;;WD)");
+        utassert(CanWriteInstallRegistry(root));
+
+        utassert(RegDeleteTreeW(root, CWStrTemp(uninstallKey)) == ERROR_SUCCESS);
+        utassert(CanWriteInstallRegistry(root));
+        setDacl(uninstallParent, L"D:P(A;;KR;;;WD)");
+        utassert(!CanWriteInstallRegistry(root));
+        setDacl(uninstallParent, L"D:P(A;;KA;;;WD)");
+        utassert(CanWriteInstallRegistry(root));
+        utassert(!RegKeyExists(root, uninstallKey));
+    }
+
+    // OpenWithProgids of an extension is shared with other apps and can be
+    // locked down: a failed write there must not fail the install
+    HKEY avif;
+    status = RegOpenKeyExW(root, L"Software\\Classes\\.avif\\OpenWithProgids", 0, WRITE_DAC, &avif);
+    utassert(status == ERROR_SUCCESS);
+    if (status != ERROR_SUCCESS) {
+        return;
+    }
+    auto setAvifDacl = [avif](const WCHAR* sddl) {
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        BOOL ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr);
+        utassert(ok);
+        if (ok) {
+            utassert(RegSetKeySecurity(avif, DACL_SECURITY_INFORMATION, sd) == ERROR_SUCCESS);
+            LocalFree(sd);
+        }
+    };
+    defer {
+        // the owner can always change the DACL back, so the tree can be deleted
+        setAvifDacl(L"D:(A;;KA;;;WD)");
+        RegCloseKey(avif);
+    };
+    setAvifDacl(L"D:P(A;;KR;;;WD)");
+    utassert(InstallRegistryInfo(root, installDir, DesktopShortcut::Omit) == InstallRegResult::Complete);
+    utassert(RegKeyExists(root, str::JoinTemp(pdfProgId, StrL("\\shell\\open\\command"))));
+}
+
+struct ComCreateOnThread {
+    CLSID clsid;
+    DWORD coinit;
+    HRESULT hr = E_FAIL;
+};
+
+static DWORD WINAPI ComCreateThreadProc(void* arg) {
+    auto* d = (ComCreateOnThread*)arg;
+    HRESULT hrInit = CoInitializeEx(nullptr, d->coinit);
+    IUnknown* unk = nullptr;
+    d->hr = CoCreateInstance(d->clsid, nullptr, CLSCTX_INPROC_SERVER, IID_IUnknown, (void**)&unk);
+    if (unk) {
+        unk->Release();
+    }
+    if (SUCCEEDED(hrInit)) {
+        CoUninitialize();
+    }
+    return 0;
+}
+
+static HRESULT ComCreateOnNewThread(const CLSID& clsid, DWORD coinit) {
+    ComCreateOnThread d{clsid, coinit};
+    HANDLE h = CreateThread(nullptr, 0, ComCreateThreadProc, &d, 0, nullptr);
+    utassert(h != nullptr);
+    if (!h) {
+        return E_FAIL;
+    }
+    WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+    return d.hr;
+}
+
+// a crashing third-party shell extension (property handler loaded by the file
+// dialogs on a shell thread) must be blocked in every apartment
+static void BlockComClassTest() {
+    CLSID clsid;
+    utassert(SUCCEEDED(CoCreateGuid(&clsid)));
+    WCHAR clsidStr[64];
+    StringFromGUID2(clsid, clsidStr, dimof(clsidStr));
+    TempStr clsidKey = str::JoinTemp(StrL("Software\\Classes\\CLSID\\"), ToUtf8Temp(WStr(clsidStr)));
+    TempStr serverKey = str::JoinTemp(clsidKey, StrL("\\InprocServer32"));
+    utassert(WriteRegStr(HKEY_CURRENT_USER, serverKey, {}, StrL("C:\\sumatra-unit-test-missing\\blocked.dll")));
+    utassert(WriteRegStr(HKEY_CURRENT_USER, serverKey, StrL("ThreadingModel"), StrL("Both")));
+    defer {
+        RegDeleteTreeW(HKEY_CURRENT_USER, CWStrTemp(clsidKey));
+    };
+
+    IUnknown* unk = nullptr;
+    HRESULT hr = CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_IUnknown, (void**)&unk);
+    // the dll doesn't exist: tried to load it
+    utassert(hr == HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND));
+    utassert(ComCreateOnNewThread(clsid, COINIT_APARTMENTTHREADED) == HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND));
+
+    utassert(BlockComClass(clsid));
+    utassert(BlockComClass(clsid));
+    hr = CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_IUnknown, (void**)&unk);
+    utassert(hr == E_ACCESSDENIED);
+    utassert(ComCreateOnNewThread(clsid, COINIT_APARTMENTTHREADED) == E_ACCESSDENIED);
+    utassert(ComCreateOnNewThread(clsid, COINIT_MULTITHREADED) == E_ACCESSDENIED);
+    // other classes still load
+    utassert(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IUnknown, (void**)&unk)));
+    if (unk) {
+        unk->Release();
+    }
 }
 
 static void SumatraPDF_UnitTests() {
@@ -589,8 +769,10 @@ static void SumatraPDF_UnitTests() {
     HttpTransferTest();
     OpenDdeCmdTest();
     InstallRegistryRollbackTest();
+    BlockComClassTest();
     utassert(PlatformTextCache_UnitTest());
     UpdateCheckDecisionTest();
+    utassert(TouchpadGesture_UnitTest());
     CachedObjects_UnitTests();
     CommandPaletteModel_UnitTests();
     PaletteRowColorTest();
@@ -994,6 +1176,11 @@ int RunAppUnitTests(bool forAi) {
     utassert(MarkdownToc_UnitTestHtmlLinks());
     utassert(MarkdownToc_UnitTestHtmlHeadings());
     utassert(MarkdownToc_UnitTestMermaid());
+    utassert(MarkdownToc_UnitTestMath());
+    utassert(MarkdownToc_UnitTestConcurrentParse());
+    utassert(PdfSync_UnitTestNumberLocale());
+    utassert(AppTools_UnitTestCaptionVisible());
+    utassert(RenderCache_UnitTestStandIn());
     utassert(MarkdownToc_UnitTestHighlightWikilinks());
     utassert(MarkdownToc_TestLineBreaks());
     utassert(EbookDoc_UnitTestNormalizeURL());
@@ -1010,6 +1197,7 @@ int RunAppUnitTests(bool forAi) {
     utassert(EngineMupdf_UnitTestEbookFontFamilyCss());
     utassert(EngineMupdf_UnitTestEbookMarginCss());
     utassert(EngineMupdf_UnitTestMergeEBookUI());
+    utassert(EngineMupdf_UnitTestHtmlDrawAbort());
     utassert(EngineMupdf_UnitTestPageLabels());
     utassert(EngineBase_UnitTestTextOutlivesInvalidate());
     utassert(EngineMupdf_UnitTestDoi());

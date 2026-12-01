@@ -1731,6 +1731,18 @@ bool IsProcessRunningElevated() {
     return elevation.TokenIsElevated != 0;
 }
 
+// Unlike IsProcessRunningElevated(), which can be true for a standard user
+// when UAC is turned off, checks for an enabled Administrators group.
+bool IsProcessAdmin() {
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(sid);
+    BOOL isMember = FALSE;
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &size)) {
+        return false;
+    }
+    return CheckTokenMembership(nullptr, sid, &isMember) && isMember;
+}
+
 // We assume that if OpenProcess() works, we are at the same or greater
 // elevation level
 // I tried to run IsProcessRunningElevated() on 2 processes but this didn't
@@ -1931,16 +1943,6 @@ TempStr CpuFeaturesTemp() {
 }
 
 //--- environment / errors / paths
-
-Str GetLastErrorAsStr(Arena* arena) {
-    DWORD err = GetLastError();
-    if (!err) {
-        return str::Dup(arena, StrL("no error"));
-    }
-    TempStr msg = GetLastErrorStrTemp(err);
-    str::TrimSuffixWhitespace(msg);
-    return str::Dup(arena, fmt("0x%08lX '%s'", err, msg));
-}
 
 // empty if not set
 TempStr GetEnvVariableTemp(Str name) {
@@ -2700,34 +2702,10 @@ bool ReadRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD& value) {
     return ERROR_SUCCESS == res && sizeof(DWORD) == size;
 }
 
-static LSTATUS WriteRegDWORDStatus(HKEY keySub, Str keyName, Str valName, DWORD value) {
+bool WriteRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD value) {
     WCHAR* keyNameW = CWStrTemp(keyName);
     WCHAR* valNameW = CWStrTemp(valName);
-    return SHSetValueW(keySub, keyNameW, valNameW, REG_DWORD, (const void*)&value, sizeof(DWORD));
-}
-
-bool WriteRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD value) {
-    return ERROR_SUCCESS == WriteRegDWORDStatus(keySub, keyName, valName, value);
-}
-
-static LSTATUS WriteRegNoneStatus(HKEY hkey, Str key, Str valName) {
-    WCHAR* keyW = CWStrTemp(key);
-    WCHAR* valNameW = CWStrTemp(valName);
-    return SHSetValueW(hkey, keyW, valNameW, REG_NONE, nullptr, 0);
-}
-
-bool LoggedWriteRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD value) {
-    LSTATUS res = WriteRegDWORDStatus(keySub, keyName, valName, value);
-    bool ok = ERROR_SUCCESS == res;
-    LogRegCall(ok, res, fmt("WriteRegDWORD(%s, %s, %s, %d)", RegKeyNameTemp(keySub), keyName, valName, (int)value));
-    return ok;
-}
-
-bool LoggedWriteRegNone(HKEY hkey, Str key, Str valName) {
-    LSTATUS res = WriteRegNoneStatus(hkey, key, valName);
-    bool ok = ERROR_SUCCESS == res;
-    LogRegCall(ok, res, fmt("WriteRegNone(%s, %s, %s)", RegKeyNameTemp(hkey), key, valName));
-    return ok;
+    return ERROR_SUCCESS == SHSetValueW(keySub, keyNameW, valNameW, REG_DWORD, &value, sizeof(value));
 }
 
 bool CreateRegKey(HKEY keySub, Str keyName) {
@@ -2908,6 +2886,79 @@ void VariantInitBstr(VARIANT& urlVar, WStr s) {
     VariantInit(&urlVar);
     urlVar.vt = VT_BSTR;
     urlVar.bstrVal = SysAllocStringLen(s.s, s.len);
+}
+
+// Process-wide COM activation filter (Windows 8+) that fails the creation of
+// blocked classes. Used to keep crashing third-party shell extensions, which
+// the file dialogs load into our process on threads of their own, out of it.
+// A class object registered with CoRegisterClassObject doesn't do it: that
+// only applies in the apartment that registered it.
+static CLSID gBlockedComClasses[16];
+static AtomicInt gBlockedComClassesCount = 0;
+
+class BlockingActivationFilter : public IActivationFilter {
+  public:
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) {
+            return E_POINTER;
+        }
+        *ppv = nullptr;
+        if (riid == IID_IUnknown || riid == __uuidof(IActivationFilter)) {
+            *ppv = static_cast<IActivationFilter*>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    // lives until the process exits
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+
+    STDMETHODIMP HandleActivation(DWORD, REFCLSID clsid, CLSID* replacementClsid) override {
+        *replacementClsid = clsid;
+        int n = AtomicIntGet(&gBlockedComClassesCount);
+        for (int i = 0; i < n; i++) {
+            if (IsEqualCLSID(clsid, gBlockedComClasses[i])) {
+                return E_ACCESSDENIED;
+            }
+        }
+        return S_OK;
+    }
+};
+
+typedef HRESULT(WINAPI* CoRegisterActivationFilterProc)(IActivationFilter*);
+
+// must be called on the ui thread
+bool BlockComClass(const CLSID& clsid) {
+    static BlockingActivationFilter gFilter;
+    static bool gFilterRegistered = false;
+    if (!gFilterRegistered) {
+        HMODULE dll = GetModuleHandleW(L"ole32.dll");
+        auto proc = dll ? (CoRegisterActivationFilterProc)GetProcAddress(dll, "CoRegisterActivationFilter") : nullptr;
+        if (!proc) {
+            // Windows 7
+            log(StrL("BlockComClass: no CoRegisterActivationFilter\n"));
+            return false;
+        }
+        HRESULT hr = proc(&gFilter);
+        if (FAILED(hr)) {
+            logf("BlockComClass: CoRegisterActivationFilter failed with 0x%08x\n", (uint)hr);
+            return false;
+        }
+        gFilterRegistered = true;
+    }
+    int n = AtomicIntGet(&gBlockedComClassesCount);
+    for (int i = 0; i < n; i++) {
+        if (IsEqualCLSID(clsid, gBlockedComClasses[i])) {
+            return true;
+        }
+    }
+    if (n >= dimofi(gBlockedComClasses)) {
+        return false;
+    }
+    // written before the count that makes it visible to the filter
+    gBlockedComClasses[n] = clsid;
+    AtomicIntSet(&gBlockedComClassesCount, n + 1);
+    return true;
 }
 
 static HDDEDATA CALLBACK DdeCallback(UINT /*type*/, UINT /*fmt*/, HCONV /*hconv*/, HSZ /*hsz1*/, HSZ /*hsz2*/,

@@ -181,22 +181,6 @@ static void DestroyOwnedTocTree(TocTree* tree) {
     ArenaDelete(a);
 }
 
-class MarkdownHtmlWindowHandler : public BrowserViewCallback {
-    MarkdownModel* mm;
-
-  public:
-    explicit MarkdownHtmlWindowHandler(MarkdownModel* mm) : mm(mm) {}
-    ~MarkdownHtmlWindowHandler() override = default;
-
-    bool OnBeforeNavigate(Str url, bool newWindow) override { return mm->OnBeforeNavigate(url, newWindow); }
-    void OnDocumentComplete(Str url) override { mm->OnDocumentComplete(url); }
-    void OnLButtonDown() override { mm->OnLButtonDown(); }
-    Str GetDataForUrl(Str url) override { return mm->GetDataForUrl(url); }
-    void DownloadData(Str url, Str data) override { mm->DownloadData(url, data); }
-    void OnFindResult(int gen, int current, int total) override { mm->OnFindResult(gen, current, total); }
-    void OnFindAllResult(Str payload) override { mm->OnFindAllResult(payload); }
-};
-
 MarkdownModel::MarkdownModel(DocControllerCallback* cb) : BrowserDocController(cb) {
     poolAlloc = ArenaNew();
 }
@@ -435,10 +419,6 @@ MarkdownModel* MarkdownModel::AsMarkdown() {
     return this;
 }
 
-BrowserViewCallback* MarkdownModel::CreateBrowserCallback() {
-    return new MarkdownHtmlWindowHandler(this);
-}
-
 Str MarkdownModel::BrowserVirtualHost() const {
     return Str(kMdVirtualHost);
 }
@@ -552,9 +532,11 @@ static bool IsPageScriptUrl(Str url, Str name) {
 }
 
 // scripts the page MarkdownToHtmlPage makes loads: pele for ```mermaid
-// fences, microlighter and code-run.js for code blocks
+// fences, microlighter and code-run.js for code blocks, temml and math-run.js
+// for math
 static Str PageScriptData(Str url) {
-    Str embedded[] = {StrL(SUMATRA_MARKDOWN_PELE), StrL(SUMATRA_MARKDOWN_HIGHLIGHT)};
+    Str embedded[] = {StrL(SUMATRA_MARKDOWN_PELE), StrL(SUMATRA_MARKDOWN_HIGHLIGHT), StrL(SUMATRA_MARKDOWN_TEMML),
+                      StrL(SUMATRA_MARKDOWN_TEMML_CSS)};
     for (Str name : embedded) {
         if (!IsPageScriptUrl(url, name)) {
             continue;
@@ -570,6 +552,9 @@ static Str PageScriptData(Str url) {
     }
     if (IsPageScriptUrl(url, StrL(SUMATRA_MARKDOWN_CODE))) {
         return str::Dup(CodeRunJs());
+    }
+    if (IsPageScriptUrl(url, StrL(SUMATRA_MARKDOWN_MATH))) {
+        return str::Dup(MathRunJs());
     }
     return {};
 }
@@ -624,8 +609,6 @@ IPageDestination* MarkdownModel::GetNamedDest(Str name) {
 TocTree* MarkdownModel::GetToc() {
     return tocTree;
 }
-
-void MarkdownModel::CreateThumbnail(Size /*size*/, const OnBitmapRendered* /*saveThumbnail*/) {}
 
 bool MarkdownModel::IsSupportedFileType(FileType kind) {
     return kind == FileType::Markdown || kind == FileType::HTML;

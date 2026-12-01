@@ -303,10 +303,13 @@ bool IsProcess32();
 bool IsArmBuild();
 bool IsRunningInWow64();
 bool IsProcessAndOsArchSame();
+// Windows 11 is 10.0.22000 and up
+constexpr DWORD kWin11Build = 22000;
 bool GetOsVersion(OSVERSIONINFOEX& ver);
 TempStr OsNameFromVerTemp(const OSVERSIONINFOEX& ver);
 TempStr GetWindowsVerTemp();
 bool IsProcessRunningElevated();
+bool IsProcessAdmin();
 bool CanTalkToProcess(DWORD procId);
 void DisableDataExecution();
 void MaskFpExceptions();
@@ -333,7 +336,6 @@ TempStr CpuFeaturesTemp();
 
 TempStr GetLastErrorStrTemp(DWORD& err);
 void LogLastError(DWORD err = 0);
-Str GetLastErrorAsStr(Arena* arena);
 TempStr GetSpecialFolderTemp(int csidl, bool createIfMissing = false);
 // initialCch is only a starting guess; tests pass a tiny value to force the retry
 TempStr GetTempDirTemp(int initialCch = MAX_PATH);
@@ -384,8 +386,6 @@ bool WriteRegStr(HKEY keySub, Str keyName, Str valName, Str value);
 bool LoggedWriteRegStr(HKEY keySub, Str keyName, Str valName, Str value);
 bool ReadRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD& value);
 bool WriteRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD value);
-bool LoggedWriteRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD value);
-bool LoggedWriteRegNone(HKEY hkey, Str key, Str valName);
 bool CreateRegKey(HKEY keySub, Str keyName);
 bool DeleteRegKey(HKEY keySub, Str keyName, bool resetACLFirst = false);
 bool LoggedDeleteRegKey(HKEY keySub, Str keyName, bool resetACLFirst = false);
@@ -403,6 +403,8 @@ uint GuessTextCodepage(Str data, uint defVal = CP_ACP);
 TempStr NormalizeString(Str str, int /* NORM_FORM */ form);
 void VariantInitBstr(VARIANT& urlVar, WStr s);
 bool DDEExecute(WStr server, WStr topic, WStr command);
+// makes creating clsid fail in this process, on every thread (Windows 8+)
+bool BlockComClass(const CLSID& clsid);
 
 //--- resources / instance / common controls
 

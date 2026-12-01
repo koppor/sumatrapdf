@@ -667,6 +667,14 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestFrameTopEdge: {
+            Str action = StringArg(req, 0);
+            int exitCode = 0;
+            Str res = FrameTopEdgeResultTemp(action, &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestSidebarThumbnails: {
             int exitCode = 0;
             Str res = SidebarThumbnailsResultTemp(&exitCode);
@@ -694,14 +702,17 @@ static void ExecuteControlRequest(ControlRequest* req) {
         }
 
         case ControlCmd::TestRefHover: {
-            // optional: "show", x, y (canvas point of a link)
+            // optional: "show", x, y (canvas point of a link), or
+            // "showat", x, y, pageNo (page point of a link on a visible page)
             Str action = StringArg(req, 0);
             i32 x = 0;
             i32 y = 0;
+            i32 pageNo = 0;
             IntArg(req, 1, x);
             IntArg(req, 2, y);
+            IntArg(req, 3, pageNo);
             int exitCode = 0;
-            Str res = RefHoverResultTemp(action, x, y, &exitCode);
+            Str res = RefHoverResultTemp(action, x, y, pageNo, &exitCode);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -1740,8 +1751,10 @@ static void ExecuteControlRequest(ControlRequest* req) {
             if (tab->loadCopyBytesCopied >= 0) {
                 res = fmt("%s copied=%d/%d", res, tab->loadCopyBytesCopied, tab->loadCopyBytesTotal);
             }
-            if (tab->loadState == WindowTab::LoadState::Loading) {
-                res = fmt("%s msg=%s", res, LoadingMessageTemp(tab));
+            TempStr loadingMsg = tab->loadState == WindowTab::LoadState::Loading ? LoadingMessageTemp(tab)
+                                                                                 : FolderLoadingMessageTemp(tab);
+            if (loadingMsg) {
+                res = fmt("%s msg=%s", res, loadingMsg);
             }
             AppendTestResult(req, 0, res);
             break;
@@ -2119,6 +2132,20 @@ static void ExecuteControlRequest(ControlRequest* req) {
         }
 
         case ControlCmd::TestScrollState: {
+            if (str::Eq(StringArg(req, 0), StrL("touchpad"))) {
+                i32 dx = 0, dy = 0;
+                MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+                DisplayModel* dm = win ? win->AsFixed() : nullptr;
+                if (!dm || !IntArg(req, 1, dx) || !IntArg(req, 2, dy)) {
+                    AppendError(req, StrL("touchpad expects a fixed-page document and two pixel deltas"));
+                    break;
+                }
+                Rect before = dm->GetViewPort();
+                ScrollCanvasFromTouchpad(win, Point(dx, dy));
+                Rect after = dm->GetViewPort();
+                AppendTestResult(req, 0, fmt("OK dx=%d dy=%d", after.x - before.x, after.y - before.y));
+                break;
+            }
             int exitCode = 0;
             Str res = ScrollStateResultTemp(&exitCode);
             AppendTestResult(req, exitCode, res);

@@ -198,6 +198,9 @@ class EngineMupdf : public EngineBase {
     // reflowPagesVary: laid-out chapters measured to different sizes.
     RectF reflowMediabox;
     bool reflowPagesVary = false;
+    // HTML, FB2, MOBI, Markdown, text: mupdf's html-doc, which resolves its
+    // outline at layout (not EPUB, which resolves an entry when asked)
+    bool isHtmlDoc = false;
     Vec<u8> chapterBoxMeasured; // 1 once that chapter's box came from fz_bound_page
     fz_outline* outline = nullptr;
     fz_outline* attachments = nullptr;
@@ -268,6 +271,9 @@ class EngineMupdf : public EngineBase {
     // change can restyle without reopening the file
     Str ebookUserCss;
     int ebookPublisherCss = 1;
+    // the page background of the theme overlay a reflowable document is styled
+    // with, white for other documents; written and read under renderLock
+    Color ebookPageBg = kColWhite;
     float ebookLayoutW = 0;
     float ebookLayoutH = 0;
     float ebookLayoutEm = 0;

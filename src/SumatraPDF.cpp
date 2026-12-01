@@ -270,7 +270,12 @@ static void LogRedraw(Str what, HWND hwnd, const RECT* rc = nullptr) {
 
 static int gNextPrevDirScanGen = 0;
 
-static void CloseDocumentInCurrentTab(MainWindow* /*win*/, bool keepUIEnabled, bool deleteModel);
+enum class CanvasClear {
+    Yes,
+    No
+};
+static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool deleteModel,
+                                      CanvasClear clear = CanvasClear::Yes);
 static void SetFrameTitleForTab(WindowTab* tab, bool needRefresh);
 static void OnSidebarSplitterMove(VirtSplitter::MoveEvent* /*ev*/);
 static void OnPanelsSplitterMove(VirtSplitter::MoveEvent* /*ev*/);
@@ -297,6 +302,16 @@ LoadArgs::LoadArgs(Str origPath, MainWindow* win) {
 }
 
 LoadArgs::~LoadArgs() {
+    if (deferLoadingUi) {
+        MainWindow* owner = FindMainWindowByTab(targetTab);
+        if (owner && targetTab->pendingFolderLoad == this) {
+            targetTab->ClearPendingFolderLoad();
+            if (IsCurrentTab(owner, targetTab)) {
+                HwndInvalidate(owner->hwndCanvas);
+            }
+        }
+    }
+    NotifyFinished(LoadResult::Canceled);
     if (ownsTabState) {
         DeleteTabState(tabState);
     }
@@ -306,6 +321,12 @@ LoadArgs::~LoadArgs() {
     delete fileArgs;
     str::Free(fileName);
     str::Free(displayName);
+}
+
+void LoadArgs::NotifyFinished(LoadResult result) {
+    auto fn = onFinished;
+    onFinished = {};
+    fn.Call(result);
 }
 
 Str LoadArgs::FilePath() const {
@@ -324,7 +345,8 @@ void LoadArgs::SetDisplayName(Str name) {
     str::ReplaceWithCopy(&displayName, name);
 }
 
-LoadArgs* LoadArgs::Clone() {
+// The async copy owns the completion callback from here on.
+LoadArgs* LoadArgs::CloneForAsync() {
     LoadArgs* res = new LoadArgs(fileName, win);
     res->SetDisplayName(displayName);
     if (tabState) {
@@ -341,7 +363,9 @@ LoadArgs* LoadArgs::Clone() {
     res->lazyLoad = this->lazyLoad;
     res->activateExistingInWindow = this->activateExistingInWindow;
     res->noSavePrefs = this->noSavePrefs;
-    res->onFinished = this->onFinished;
+    res->onFinished = onFinished;
+    onFinished = {};
+    res->deferLoadingUi = deferLoadingUi;
     res->hwndPwdParent = this->hwndPwdParent;
     res->engine = this->engine;
     res->initialDisplayMode = this->initialDisplayMode;
@@ -1027,7 +1051,6 @@ struct ControllerCallbackHandler : DocControllerCallback {
     void RequestRendering(DisplayModel* dm, int pageNo) override;
     void RequestPredictiveRendering(DisplayModel* dm, int originPageNo, const int* pages, int nPages) override;
     void CleanUp(DisplayModel* dm) override;
-    void RenderThumbnail(DisplayModel* dm, Size size, const OnBitmapRendered* /*saveThumbnail*/) override;
     void GotoLink(IPageDestination* dest) override { win->linkHandler->GotoLink(dest); }
     void FocusFrame(bool always) override;
     void SaveDownload(Str url, Str /*data*/) override;
@@ -1078,45 +1101,6 @@ void ControllerCallbackHandler::PagesRenumbered(DisplayModel* dm) {
 
 DocControllerCallback* CreateControllerCallbackHandler(MainWindow* win) {
     return new ControllerCallbackHandler(win);
-}
-
-struct ThumbnailRenderData {
-    const OnBitmapRendered* saveThumbnail = nullptr;
-};
-
-static void ThumbnailRenderFinished(ThumbnailRenderData* d, PageRenderRequest* req) {
-    // extract bitmap from request and pass to original callback
-    // the callback takes ownership of the bitmap (the present-layer handle)
-    RenderedBitmap* bmp = RenderedBitmapFromPixmap(req->bmp);
-    req->bmp = nullptr; // prevent double-free
-    d->saveThumbnail->Call(bmp);
-    delete d->saveThumbnail;
-    delete d;
-}
-
-void ControllerCallbackHandler::RenderThumbnail(DisplayModel* dm, Size size, const OnBitmapRendered* saveThumbnail) {
-    auto* engine = dm->GetEngine();
-    RectF pageRect = engine->PageMediabox(1);
-    if (pageRect.IsEmpty()) {
-        // saveThumbnail must always be called for clean-up code
-        saveThumbnail->Call(nullptr);
-        return;
-    }
-
-    pageRect = engine->Transform(pageRect, 1, 1.0f, 0);
-    float zoom = (float)size.dx / pageRect.dx;
-    pageRect.dy = std::min(pageRect.dy, (float)size.dy / zoom);
-    pageRect = engine->Transform(pageRect, 1, 1.0f, 0, true);
-
-    // always render thumbnails with anti-aliasing for quality
-    bool savedAntiAlias = engine->disableAntiAlias;
-    engine->disableAntiAlias = false;
-
-    auto* td = new ThumbnailRenderData();
-    td->saveThumbnail = saveThumbnail;
-    auto cb = MkFunc1(ThumbnailRenderFinished, td);
-    gRenderCache->Render(dm, 1, 0, zoom, pageRect, cb);
-    engine->disableAntiAlias = savedAntiAlias;
 }
 
 EngineBase* CreateEngineForThumbnail(Str path) {
@@ -2311,8 +2295,9 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
     if (shouldPlace) {
         bool fixedWindowPos = gCli && !gCli->windowPos.IsEmpty();
         if (!fixedWindowPos && args->isNewWindow && fs && !fs->windowPos.IsEmpty() && showType == SW_NORMAL) {
-            // Make sure it doesn't have a position like outside of the screen etc.
-            Rect rect = ShiftRectToWorkArea(fs->windowPos);
+            // Make sure it fits the monitor and its title bar is on screen
+            Rect rect = fs->windowPos;
+            EnsureFrameVisibility(rect);
             // This shouldn't happen until !win.IsAboutWindow(), so that we don't
             // accidentally update gGlobalState with this window's dimensions
             HwndMoveWindow(win->hwndFrame, &rect);
@@ -2519,6 +2504,10 @@ static void FinishReloadDocument(MainWindow* win, WindowTab* tab, DocController*
     LoadArgs args(tab->filePath, win);
     args.showWin = true;
     args.placeWindow = false;
+    // the old engine is deleted below. A background reload leaves the document
+    // usable while it loads, so a form-field edit can have started since
+    // ReloadDocumentImpl committed the previous one
+    CommitFormFieldEdit(false);
     // Canvas and compact toolbar keep non-owning Annotation* from the engine.
     // Clear those pointers before a replacement controller is opened (or a
     // manual reload is about to replace the document with an error page).
@@ -2564,7 +2553,8 @@ static void FinishReloadDocument(MainWindow* win, WindowTab* tab, DocController*
     DeleteFileState(fs);
 }
 
-void ReloadDocument(MainWindow* win, bool autoRefresh, bool canAskForPassword) {
+// inBackground: create the engine on a background thread (see AutoReloadDocument)
+static void ReloadDocumentImpl(MainWindow* win, bool autoRefresh, bool canAskForPassword, bool inBackground) {
     WindowTab* tab = win->CurrentTab();
 
     if (!tab) {
@@ -2622,7 +2612,7 @@ void ReloadDocument(MainWindow* win, bool autoRefresh, bool canAskForPassword) {
     FileType kind = GuessFileTypeFromName(path);
     bool uiThreadOnly =
         ShouldUseBrowserView(kind) || (!gSettings->chmUI.useFixedPageUI && ChmModel::IsSupportedFileType(kind));
-    if (autoRefresh && !uiThreadOnly) {
+    if (inBackground && !uiThreadOnly) {
         if (!tab->autoReloadInFlight) {
             StartReloadDocumentAsync(win, tab, canAskForPassword);
         }
@@ -2639,6 +2629,19 @@ void ReloadDocument(MainWindow* win, bool autoRefresh, bool canAskForPassword) {
     DocController* ctrl = CreateControllerForEngineOrFile(nullptr, path, &pwdUI, win);
     logf("ReloadDocument: %s reloaded in %.1f ms\n", path, TimeSinceInMs(timeStart));
     FinishReloadDocument(win, tab, ctrl, autoRefresh);
+}
+
+// Synchronous: callers like DDE [Open(..., forceRefresh)] followed by
+// [ForwardSearch] or the post-save reload act on the new document right after.
+void ReloadDocument(MainWindow* win, bool autoRefresh, bool canAskForPassword) {
+    ReloadDocumentImpl(win, autoRefresh, canAskForPassword, false);
+}
+
+// A reload of a file that changed on disk (file watcher timer, tab focus):
+// nothing acts on the document right after, so the old one stays visible and
+// usable while the new one loads in the background.
+void AutoReloadDocument(MainWindow* win, bool canAskForPassword) {
+    ReloadDocumentImpl(win, true, canAskForPassword, true);
 }
 
 constexpr int kSplitterDy = 4;
@@ -3194,8 +3197,12 @@ MainWindow* CreateAndShowMainWindow(SessionData* data, bool showWin) {
 
     if (data) {
         windowState = data->windowState;
-        Rect rect = ShiftRectToWorkArea(data->windowPos);
-        HwndMoveWindow(win->hwndFrame, &rect);
+        // the saved monitor may be gone or smaller; an empty position keeps the default
+        if (!data->windowPos.IsEmpty()) {
+            Rect rect = data->windowPos;
+            EnsureFrameVisibility(rect);
+            HwndMoveWindow(win->hwndFrame, &rect);
+        }
         // TODO: also restore data->sidebarDx
     }
 
@@ -3283,13 +3290,7 @@ void ReloadSettingsUpdateWindows(bool showToolbarBefore) {
     }
 }
 
-void ReloadTab(WindowTab* tab) {
-    // tab might have been closed, so first ensure it's still valid
-    // https://github.com/sumatrapdfreader/sumatrapdf/issues/1958
-    MainWindow* win = FindMainWindowByTab(tab);
-    if (win == nullptr) {
-        return;
-    }
+void ReloadTab(MainWindow* win, WindowTab* tab) {
     tab->reloadOnFocus = true;
     if (IsCurrentTab(win, tab)) {
         // delay the reload slightly, in case we get another request immediately after this one
@@ -3522,10 +3523,40 @@ static void DeleteOrphanedController(MainWindow* win, DocController*& ctrl) {
     ctrl = nullptr;
 }
 
+static bool IsLoadTargetValid(LoadArgs* args);
+
+static bool PrepareFolderReplacement(LoadArgs* args) {
+    MainWindow* win = args->win;
+    WindowTab* tab = args->targetTab;
+    bool canReplace = tab->pendingFolderLoad == args && MaybeSaveAnnotations(tab);
+    if (!IsLoadTargetValid(args) || tab->pendingFolderLoad != args) {
+        return false;
+    }
+    tab->ClearPendingFolderLoad();
+    if (!canReplace || !IsCurrentTab(win, tab)) {
+        HwndInvalidate(win->hwndCanvas);
+        return false;
+    }
+    UpdateTabFileDisplayStateForTab(tab);
+    DeleteOldSelectionInfo(win, true);
+    // Keep the current pixels until the new page's render can replace them.
+    CloseDocumentInCurrentTab(win, true, true, CanvasClear::No);
+    if (!IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab)) {
+        return false;
+    }
+    tab->skipHistory = args->skipHistory;
+    return true;
+}
+
 MainWindow* LoadDocumentFinish(LoadArgs* args) {
     MainWindow* win = args->win;
     Str fullPath = args->FilePath();
     WindowTab* targetTab = args->targetTab;
+
+    if (args->deferLoadingUi && !PrepareFolderReplacement(args)) {
+        DeleteOrphanedController(win, args->ctrl);
+        return nullptr;
+    }
 
     // it loaded, so it's no longer one of the files next/prev skips
     MarkFileOpenedOk(fullPath);
@@ -3547,6 +3578,7 @@ MainWindow* LoadDocumentFinish(LoadArgs* args) {
             DeleteOrphanedController(win, args->ctrl);
             return nullptr;
         }
+        targetTab->ClearPendingFolderLoad();
         targetTab->loadState = WindowTab::LoadState::None;
         targetTab->loadCopyBytesCopied = -1;
         targetTab->loadCopyBytesTotal = 0;
@@ -3557,6 +3589,9 @@ MainWindow* LoadDocumentFinish(LoadArgs* args) {
         // there's no tab to reuse at this point
         args->forceReuse = false;
     } else {
+        if (args->forceReuse && win->CurrentTab()) {
+            win->CurrentTab()->ClearPendingFolderLoad();
+        }
         if (openNewTab) {
             SaveCurrentWindowTab(args->win);
         }
@@ -3648,13 +3683,7 @@ MainWindow* LoadDocumentFinish(LoadArgs* args) {
 
     // a lazy tab gets these when it's selected and loads
     if (gSettings->reloadModifiedDocuments && !transient && !lazyLoad) {
-        auto fn = MkFunc0(ScheduleReloadTab, currTab);
-        // was gSettings->enableTeXEnhancements because people complained
-        // about network traffic. but then people complained it stopped working
-        // we'll now recommend ReloadModifiedDocuments = false for those
-        // who complain
-        bool enableManualCheck = true;
-        currTab->watcher = FileWatcherSubscribe(path, fn, enableManualCheck);
+        currTab->watcher = WatchTabChanges(currTab, path);
     }
 
     if (SettingsRememberOpenedFiles() && !skipHistory) {
@@ -3753,6 +3782,18 @@ static int gMaxLoadThreads = 0;
 static Vec<LoadDocumentAsyncData*> gLoadQueue;
 static bool gLoadQueueDispatchPosted = false;
 static UINT_PTR gLoadingMessageTimer = 0;
+constexpr u64 kFolderLoadFeedbackMs = 2000;
+
+static bool ShowFolderLoadFeedback(WindowTab* tab, u64 now) {
+    return tab->pendingFolderLoad && tab->loadStartedAt && now - tab->loadStartedAt >= kFolderLoadFeedbackMs;
+}
+
+TempStr FolderLoadingMessageTemp(WindowTab* tab) {
+    if (!tab || !ShowFolderLoadFeedback(tab, GetTickCount64())) {
+        return {};
+    }
+    return LoadingMessageTemp(tab, tab->pendingFolderLoad->FilePath());
+}
 
 bool AreLoadThreadsActive() {
     return gLoadThreadsActive > 0 || AreThumbnailThreadsActive();
@@ -3779,11 +3820,13 @@ static void CALLBACK LoadingMessageTimerProc(HWND /*hwnd*/, UINT /*msg*/, UINT_P
     u64 now = GetTickCount64();
     for (MainWindow* win : gWindows) {
         for (WindowTab* tab : win->Tabs()) {
-            if (tab->loadState != WindowTab::LoadState::Loading) {
+            bool loading = tab->loadState == WindowTab::LoadState::Loading;
+            if (!loading && !tab->pendingFolderLoad) {
                 continue;
             }
             hasLoadingTabs = true;
-            if (IsCurrentTab(win, tab) && tab->loadStartedAt != 0 && now - tab->loadStartedAt >= 1000) {
+            bool showElapsed = loading && tab->loadStartedAt && now - tab->loadStartedAt >= 1000;
+            if (IsCurrentTab(win, tab) && (showElapsed || ShowFolderLoadFeedback(tab, now))) {
                 HwndInvalidate(win->hwndCanvas);
             }
         }
@@ -3814,6 +3857,7 @@ static bool IsLoadTargetValid(LoadArgs* args) {
 }
 
 static void DispatchQueuedDocumentLoads();
+static bool IsLoadStillWanted(LoadArgs* args);
 
 static void StartLoadDocumentThread(LoadDocumentAsyncData* data) {
     // loading status is painted on the tab canvas (StartLoadingMessageTimer);
@@ -3864,9 +3908,8 @@ static void DispatchQueuedDocumentLoads() {
             }
         }
         LoadDocumentAsyncData* next = VecPopAt(gLoadQueue, idx);
-        if (!IsLoadTargetValid(next->args)) {
+        if (!IsLoadTargetValid(next->args) || (next->args->deferLoadingUi && !IsLoadStillWanted(next->args))) {
             EndDocumentLoad(next->args->FilePath());
-            next->args->onFinished.Call(false);
             delete next;
             continue;
         }
@@ -3890,6 +3933,9 @@ static void OnLoadDocumentThreadFinished() {
 static bool IsLoadStillWanted(LoadArgs* args) {
     if (!args || !args->targetTab) {
         return true;
+    }
+    if (args->deferLoadingUi) {
+        return args->targetTab->pendingFolderLoad == args;
     }
     Str want = args->targetTab->filePath;
     Str got = args->FilePath();
@@ -3921,14 +3967,12 @@ static void LoadDocumentAsyncFinish(LoadDocumentAsyncData* d) {
     MainWindow* win = args->win;
     if (!IsLoadTargetValid(args)) {
         DiscardFailedAsyncLoad(args);
-        args->onFinished.Call(false);
         return;
     }
     // forceReuse next/prev can start a newer load into the same tab while this
     // one is still finishing; drop the stale result instead of swapping docs
     if (!IsLoadStillWanted(args)) {
         DiscardFailedAsyncLoad(args);
-        args->onFinished.Call(false);
         return;
     }
 
@@ -3947,12 +3991,20 @@ static void LoadDocumentAsyncFinish(LoadDocumentAsyncData* d) {
         args->targetTab->loadCopyBytesTotal = 0;
     }
     if (!args->ctrl) {
+        if (args->deferLoadingUi) {
+            args->targetTab->ClearPendingFolderLoad();
+            if (IsCurrentTab(win, args->targetTab)) {
+                HwndInvalidate(win->hwndCanvas);
+            }
+            args->NotifyFinished(LoadResult::Failed);
+            return;
+        }
         ShowLoadErrorInTab(win, args, path);
         // re-sync win->ctrl with current tab after ShowErrorLoadingNotification
         // which can pump messages and change tab selection
         WindowTab* currTab = win->CurrentTab();
         win->ctrl = currTab ? currTab->ctrl : nullptr;
-        args->onFinished.Call(false);
+        args->NotifyFinished(LoadResult::Failed);
         return;
     }
     if (args->targetTab && !IsCurrentTab(win, args->targetTab)) {
@@ -3964,12 +4016,15 @@ static void LoadDocumentAsyncFinish(LoadDocumentAsyncData* d) {
         tab->DropPendingLoad();
         tab->pendingLoadArgs = args;
         d->args = nullptr;
-        args->onFinished.Call(true);
+        if (!args->deferLoadingUi) {
+            args->NotifyFinished(LoadResult::Loaded);
+        }
         return;
     }
     args->activateExisting = false;
-    LoadDocumentFinish(args);
-    args->onFinished.Call(true);
+    if (LoadDocumentFinish(args)) {
+        args->NotifyFinished(LoadResult::Loaded);
+    }
 }
 
 // Network-drive cbx cache copy progress. Stored on the loading tab and
@@ -3978,6 +4033,7 @@ static void LoadDocumentAsyncFinish(LoadDocumentAsyncData* d) {
 // copy message.
 struct CopyProgressUITask {
     WindowTab* targetTab = nullptr;
+    LoadArgs* folderLoad = nullptr;
     i64 bytesCopied = 0;
     i64 bytesTotal = 0;
 };
@@ -3986,19 +4042,20 @@ static void UpdateCopyProgressUI(CopyProgressUITask* task) {
     AutoDelete delTask(task);
     WindowTab* tab = task->targetTab;
     MainWindow* win = FindMainWindowByTab(tab);
-    if (!win) {
+    if (!win || (task->folderLoad && tab->pendingFolderLoad != task->folderLoad)) {
         return;
     }
     ReportIf(tab->win != win);
     tab->loadCopyBytesCopied = task->bytesCopied;
     tab->loadCopyBytesTotal = task->bytesTotal;
-    if (IsCurrentTab(win, tab)) {
+    if (IsCurrentTab(win, tab) && (!task->folderLoad || ShowFolderLoadFeedback(tab, GetTickCount64()))) {
         HwndInvalidate(tab->win->hwndCanvas);
     }
 }
 
 struct CopyProgressState {
     WindowTab* targetTab = nullptr;
+    LoadArgs* folderLoad = nullptr;
 };
 
 static void OnFileCopyProgress(CopyProgressState* s, file::CopyProgress* p) {
@@ -4007,6 +4064,7 @@ static void OnFileCopyProgress(CopyProgressState* s, file::CopyProgress* p) {
     }
     auto* task = new CopyProgressUITask;
     task->targetTab = s->targetTab;
+    task->folderLoad = s->folderLoad;
     task->bytesCopied = p->bytesCopied;
     task->bytesTotal = p->bytesTotal;
     auto fn = MkFunc0<CopyProgressUITask>(UpdateCopyProgressUI, task);
@@ -4037,6 +4095,7 @@ static void LoadDocumentAsync(LoadDocumentAsyncData* d) {
     // targetTab is only used to post UI tasks; FindMainWindowByTab rejects dead tabs.
     CopyProgressState copyState;
     copyState.targetTab = args->targetTab;
+    copyState.folderLoad = args->deferLoadingUi ? args : nullptr;
     file::CopyProgressCb copyProgress;
     if (args->targetTab) {
         copyProgress = MkFunc1<CopyProgressState, file::CopyProgress*>(OnFileCopyProgress, &copyState);
@@ -4070,16 +4129,24 @@ struct ReloadAsyncData {
     u64 winLifetimeId = 0;
     WindowTab* tab = nullptr;
     u64 tabLifetimeId = 0;
-    // the controller the tab had when the reload started: a different one at
-    // finish means the tab shows another document now, so the result is stale
-    DocController* oldCtrl = nullptr;
+    // lifetimeId of the controller the tab had when the reload started: a
+    // different one at finish means the tab shows another document now (or the
+    // same file loaded again), so the result is stale
+    int oldCtrlLifetimeId = 0;
     Str path;
     float ebookAspect = 0.f;
+    // read on the UI thread: the load thread can't walk the file history (#4600)
+    // or read gSettings, which a settings reload can free
+    FileEBookUI* fileEBookUI = nullptr;
+    bool chmInFixedUI = false;
     HWND hwndPwdParent = nullptr;
     EngineBase* engine = nullptr;
     u64 startMs = 0;
 
-    ~ReloadAsyncData() { str::Free(path); }
+    ~ReloadAsyncData() {
+        str::Free(path);
+        DeleteFileEBookUI(fileEBookUI);
+    }
 };
 
 static void ReloadDocumentAsyncFinish(ReloadAsyncData* d) {
@@ -4090,7 +4157,8 @@ static void ReloadDocumentAsyncFinish(ReloadAsyncData* d) {
     if (tabAlive) {
         tab->autoReloadInFlight = false;
     }
-    bool sameDoc = tabAlive && tab->ctrl == d->oldCtrl && tab->IsDocLoaded() && path::IsSame(tab->filePath, d->path);
+    bool sameDoc = tabAlive && tab->ctrl && tab->ctrl->lifetimeId == d->oldCtrlLifetimeId && tab->IsDocLoaded() &&
+                   path::IsSame(tab->filePath, d->path);
     if (!sameDoc) {
         SafeEngineRelease(&d->engine);
         delete d;
@@ -4110,22 +4178,37 @@ static void ReloadDocumentAsyncFinish(ReloadAsyncData* d) {
         d->engine = nullptr;
         ctrl = CreateControllerForEngineOrFile(eng, d->path, nullptr, win);
     }
+    // StartReloadDocumentAsync cleared reloadOnFocus: set again, the file
+    // changed while it was loading and what we loaded can be out of date
+    bool changedWhileLoading = tab->reloadOnFocus;
     FinishReloadDocument(win, tab, ctrl, true);
-    logf("ReloadDocumentAsyncFinish: %s reloaded in %d ms\n", d->path, (int)(GetTickCount64() - d->startMs));
+    if (changedWhileLoading || !ctrl) {
+        // a failed load (e.g. file still being written) is retried on the
+        // next change or focus, like the synchronous reload
+        tab->reloadOnFocus = true;
+    }
+    if (changedWhileLoading) {
+        SetTimer(win->hwndCanvas, kAutoReloadTimerID, kAutoReloadDelayInMs, nullptr);
+    }
+    logf("ReloadDocumentAsyncFinish: %s reloaded in %d ms, changed while loading: %d\n", d->path,
+         (int)(GetTickCount64() - d->startMs), (int)changedWhileLoading);
     delete d;
 }
 
 static void ReloadDocumentAsyncLoad(ReloadAsyncData* d) {
     AtomicIntInc(&gDangerousThreadCount);
+    // load threads are reused, so this has to be cleared before we return
+    SetLoadThreadFileEBookUI(d->fileEBookUI);
     float previousAspect = EngineMupdfSetEbookLayoutAspect(d->ebookAspect);
     HwndPasswordUI pwdUI(d->hwndPwdParent);
     MaybeTestLoadDelay();
-    EngineBase* engine = CreateEngineFromFile(d->path, &pwdUI, gSettings->chmUI.useFixedPageUI, {});
+    EngineBase* engine = CreateEngineFromFile(d->path, &pwdUI, d->chmInFixedUI, {});
     if (engine && engine->pageCount <= 0) {
         SafeEngineRelease(&engine);
     }
     d->engine = engine;
     EngineMupdfSetEbookLayoutAspect(previousAspect);
+    SetLoadThreadFileEBookUI(nullptr);
     auto fn = MkFunc0<ReloadAsyncData>(ReloadDocumentAsyncFinish, d);
     uitask::Post(fn, "ReloadDocumentAsyncFinish");
     AtomicIntDec(&gDangerousThreadCount);
@@ -4137,12 +4220,16 @@ static void StartReloadDocumentAsync(MainWindow* win, WindowTab* tab, bool canAs
     d->winLifetimeId = win->lifetimeId;
     d->tab = tab;
     d->tabLifetimeId = tab->lifetimeId;
-    d->oldCtrl = tab->ctrl;
+    d->oldCtrlLifetimeId = tab->ctrl->lifetimeId;
     d->path = str::Dup(tab->filePath);
     d->ebookAspect = EbookLayoutAspectForView(win, d->path, tab->ctrl->GetDisplayMode(), tab->ctrl->GetZoomVirtual());
+    d->fileEBookUI = CopyFileEBookUIForPath(d->path);
+    d->chmInFixedUI = gSettings->chmUI.useFixedPageUI;
     d->hwndPwdParent = canAskForPassword ? win->hwndFrame : nullptr;
     d->startMs = GetTickCount64();
     tab->autoReloadInFlight = true;
+    // set again by a change while loading (ReloadTab); see ReloadDocumentAsyncFinish
+    tab->reloadOnFocus = false;
     auto fn = MkFunc0<ReloadAsyncData>(ReloadDocumentAsyncLoad, d);
     RunAsync(fn, StrL("ReloadDocumentAsync"));
 }
@@ -4235,6 +4322,11 @@ static float EbookLayoutAspectForLoad(LoadArgs* args, MainWindow* win) {
 
 static void MaybeDetachEphemeralHostFile(LoadArgs* args);
 
+static bool RequiresUiThreadForLoad(Str path) {
+    FileType kind = GuessFileTypeFromName(path);
+    return (!gSettings->chmUI.useFixedPageUI && ChmModel::IsSupportedFileType(kind)) || ShouldUseBrowserView(kind);
+}
+
 void StartLoadDocument(LoadArgs* argsIn) {
     if (gCrashOnOpen) {
         log(StrL("LoadDocumentAsync: about to call CrashMe()\n"));
@@ -4245,8 +4337,10 @@ void StartLoadDocument(LoadArgs* argsIn) {
     bool failEarly = AdjustPathForMaybeMovedFile(argsIn);
     Str path = argsIn->FilePath();
     if (failEarly) {
-        ShowFileNotFound(win, path, argsIn->noSavePrefs, argsIn->showWin);
-        argsIn->onFinished.Call(false);
+        if (!argsIn->deferLoadingUi) {
+            ShowFileNotFound(win, path, argsIn->noSavePrefs, argsIn->showWin);
+        }
+        argsIn->NotifyFinished(LoadResult::Failed);
         return;
     }
 
@@ -4255,31 +4349,38 @@ void StartLoadDocument(LoadArgs* argsIn) {
         MainWindow* existing = FindMainWindowToActivate(path, limitWin);
         if (existing) {
             existing->Focus();
-            argsIn->onFinished.Call(true);
+            argsIn->NotifyFinished(LoadResult::Loaded);
             return;
         }
         // Tab is created only after load finishes; without this, a second open of
         // the same path while a password dialog is up creates a duplicate tab.
         if (IndexOfLoadingFile(path) >= 0) {
             logf("StartLoadDocument: skipping in-flight load of '%s'\n", path);
-            argsIn->onFinished.Call(true);
+            argsIn->NotifyFinished(LoadResult::Loaded);
             return;
         }
     }
 
     win = MaybeCreateWindowForFileLoad(argsIn);
     if (!win) {
-        argsIn->onFinished.Call(false);
+        argsIn->NotifyFinished(LoadResult::Failed);
         return;
     }
 
     MaybeDetachEphemeralHostFile(argsIn);
     path = argsIn->FilePath();
+    bool loadOnUiThread = RequiresUiThreadForLoad(path);
+    if (loadOnUiThread) {
+        argsIn->deferLoadingUi = false;
+    }
     // overlap folder listing with the document load so next/prev and the
     // last-page hint are ready without a UI-thread scan
     EnsureNextPrevDirScan(path);
 
-    if (argsIn->targetTab) {
+    if (argsIn->deferLoadingUi) {
+        argsIn->targetTab = win->CurrentTab();
+    } else if (argsIn->targetTab) {
+        argsIn->targetTab->ClearPendingFolderLoad();
         argsIn->targetTab->skipHistory = argsIn->skipHistory;
         argsIn->targetTab->loadState = WindowTab::LoadState::Loading;
         if (IsCurrentTab(win, argsIn->targetTab)) {
@@ -4303,10 +4404,9 @@ void StartLoadDocument(LoadArgs* argsIn) {
             TabsOnChangedDoc(win);
         }
     } else if (argsIn->forceReuse && win->CurrentTab() && !win->IsCurrentTabAbout()) {
-        // Reuse current tab (next/prev in folder, navigate dialog, etc.): drop the
-        // old document immediately so the canvas paints the standard "Loading ..."
-        // message while the engine loads on a background thread.
+        // This tab shows the standard loading screen while the engine loads.
         WindowTab* tab = win->CurrentTab();
+        tab->ClearPendingFolderLoad();
         DeleteOldSelectionInfo(win, true);
         if (tab->ctrl || win->ctrl) {
             CloseDocumentInCurrentTab(win, true, true);
@@ -4329,6 +4429,7 @@ void StartLoadDocument(LoadArgs* argsIn) {
         UpdateWindow(win->hwndCanvas);
     } else if (SettingsUseTabs() && win->CurrentTab()) {
         argsIn->targetTab = win->CurrentTab();
+        argsIn->targetTab->ClearPendingFolderLoad();
         argsIn->targetTab->skipHistory = argsIn->skipHistory;
         argsIn->targetTab->loadState = WindowTab::LoadState::Loading;
         HwndInvalidate(win->hwndCanvas);
@@ -4340,7 +4441,16 @@ void StartLoadDocument(LoadArgs* argsIn) {
     // Compute this here because the load thread must not touch MainWindow.
     argsIn->ebookLayoutAspect = EbookLayoutAspectForLoad(argsIn, win);
 
-    LoadArgs* args = argsIn->Clone();
+    LoadArgs* args = argsIn->CloneForAsync();
+    if (args->deferLoadingUi) {
+        WindowTab* tab = args->targetTab;
+        bool hadFeedback = ShowFolderLoadFeedback(tab, GetTickCount64());
+        tab->ClearPendingFolderLoad();
+        tab->pendingFolderLoad = args;
+        if (hadFeedback) {
+            HwndInvalidate(win->hwndCanvas);
+        }
+    }
     BeginDocumentLoad(path);
 
     // when using mshtml to display CHM files, we can't load in a thread
@@ -4348,10 +4458,7 @@ void StartLoadDocument(LoadArgs* argsIn) {
     // violates threading rules and that happens as part of CreateControllerForEngineOrFile()
     // we could probably delay creating web control but that's more complicated
     {
-        FileType kind = GuessFileTypeFromName(path);
-        bool isChm = !gSettings->chmUI.useFixedPageUI && ChmModel::IsSupportedFileType(kind);
-        bool isMd = ShouldUseBrowserView(kind);
-        if (isChm || isMd) {
+        if (loadOnUiThread) {
             // TODO: repeating the code below
             HwndPasswordUI pwdUI(win->hwndFrame ? win->hwndFrame : nullptr);
             EngineBase* engine = args->engine;
@@ -4366,7 +4473,6 @@ void StartLoadDocument(LoadArgs* argsIn) {
             // CreateController can pump messages (WebView2 / COM / password UI)
             if (!IsLoadTargetValid(args)) {
                 DiscardFailedAsyncLoad(args);
-                args->onFinished.Call(false);
                 delete args;
                 return;
             }
@@ -4376,7 +4482,7 @@ void StartLoadDocument(LoadArgs* argsIn) {
                 // which can pump messages and change tab selection
                 WindowTab* currTab = win->CurrentTab();
                 win->ctrl = currTab ? currTab->ctrl : nullptr;
-                args->onFinished.Call(false);
+                args->NotifyFinished(LoadResult::Failed);
                 delete args;
                 return;
             }
@@ -4390,12 +4496,13 @@ void StartLoadDocument(LoadArgs* argsIn) {
                 tab->loadState = WindowTab::LoadState::LoadedPending;
                 tab->DropPendingLoad();
                 tab->pendingLoadArgs = args;
-                args->onFinished.Call(true);
+                args->NotifyFinished(LoadResult::Loaded);
                 return;
             }
             args->activateExisting = false;
-            LoadDocumentFinish(args);
-            args->onFinished.Call(true);
+            if (LoadDocumentFinish(args)) {
+                args->NotifyFinished(LoadResult::Loaded);
+            }
             delete args;
             return;
         }
@@ -4657,10 +4764,18 @@ void LoadModelIntoTab(WindowTab* tab) {
     if (tab->loadState == WindowTab::LoadState::LoadedPending) {
         LoadArgs* args = tab->pendingLoadArgs;
         tab->pendingLoadArgs = nullptr;
-        win->ctrl = nullptr;
-        LoadDocumentFinish(args);
+        tab->loadState = WindowTab::LoadState::None;
+        if (!args->deferLoadingUi) {
+            win->ctrl = nullptr;
+        }
+        bool attached = LoadDocumentFinish(args) != nullptr;
+        if (attached) {
+            args->NotifyFinished(LoadResult::Loaded);
+        }
         delete args;
-        return;
+        if (attached || !IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab)) {
+            return;
+        }
     }
 
     // Favorites tab: no document, no viewport — full-area tree via RelayoutFrame
@@ -4775,7 +4890,7 @@ void LoadModelIntoTab(WindowTab* tab) {
         if (gSettings->lazyLoading && !tab->ctrl && tab->loadState == WindowTab::LoadState::None) {
             StartLazyTabLoad(win);
         } else if (DecideAutoReload(tab, AutoReloadTrigger::TabFocus) == AutoReloadAction::Reload) {
-            ReloadDocument(win, true);
+            AutoReloadDocument(win, true);
         }
     }
     HwndInvalidate(win->hwndCanvas);
@@ -5046,7 +5161,7 @@ void PostAppExit() {
 // about window (set keepUIEnabled if a new document will be loaded
 // into the tab right afterwards and ReplaceDocumentInCurrentTab would revert
 // the UI disabling afterwards anyway)
-static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool deleteModel) {
+static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool deleteModel, CanvasClear clear) {
     // tear down any in-place form-field edit before the model/engine goes away,
     // so the overlay's widget pointer can't dangle (cancel: don't write/re-render
     // a document that's being closed or reloaded)
@@ -5063,7 +5178,7 @@ static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool 
     bool wasntFixed = !win->AsFixed();
     // the canvas HWND is shared across tabs; wipe leftover page pixels so a
     // following markdown/CHM tab cannot flash this document on resize
-    if (!wasntFixed) {
+    if (!wasntFixed && clear == CanvasClear::Yes) {
         FillCanvasThemeBackground(win->hwndCanvas);
     }
     if (win->AsBrowser()) {
@@ -6894,6 +7009,8 @@ void OnDocumentVerticalScrollIntent(MainWindow* win, bool down) {
 
 struct NextPrevFileInFolderData {
     MainWindow* win = nullptr;
+    WindowTab* tab = nullptr;
+    u64 tabId = 0;
     bool forward = true;
     Str path;         // the file we tried to load; owned
     Str pathToDelete; // deleted only after another document loads; owned
@@ -6903,28 +7020,57 @@ struct NextPrevFileInFolderData {
     }
 };
 
-static void OnNextPrevFileInFolderLoaded(NextPrevFileInFolderData* d, bool ok) {
+static void OpenNextPrevFrom(MainWindow* win, bool forward, Str pathToDelete, Str fromPath);
+
+static void OnNextPrevFileInFolderLoaded(NextPrevFileInFolderData* d, LoadResult result) {
     AutoDelete delData(d);
+    if (result == LoadResult::Canceled) {
+        return;
+    }
+    if (result == LoadResult::Failed) {
+        MarkFileFailedToOpen(d->path);
+    }
     MainWindow* win = d->win;
     if (!IsMainWindowValidAndNotClosing(win)) {
         return;
     }
-    // superseded: user advanced next/prev again (or navigated elsewhere) while loading
     WindowTab* tab = win->CurrentTab();
-    if (tab && tab->filePath && d->path && !str::EqI(tab->filePath, d->path) && !path::IsSame(tab->filePath, d->path)) {
+    if (!tab || tab != d->tab || tab->lifetimeId != d->tabId) {
         return;
     }
-    if (ok) {
+    if (result == LoadResult::Loaded) {
         if (d->pathToDelete) {
             DeleteFileFromDiskAndHistory(d->pathToDelete);
         }
         HwndRepaintNow(win->tabsCtrl->hwnd);
         return;
     }
-    // remember the failure so GetNextPrevFilesReady skips this file, then
-    // advance to the one after it in the same direction
-    MarkFileFailedToOpen(d->path);
-    OpenNextPrevFileInFolder(win, d->forward, d->pathToDelete);
+    OpenNextPrevFrom(win, d->forward, d->pathToDelete, d->path);
+}
+
+static void ShowFolderLoadError(WindowTab* tab, Str path) {
+    MainWindow* win = tab->win;
+    LoadArgs args(path, win);
+    u64 tabId = tab->lifetimeId;
+    if (!MaybeSaveAnnotations(tab) || !IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab) ||
+        tab->lifetimeId != tabId || tab->pendingFolderLoad) {
+        return;
+    }
+    UpdateTabFileDisplayStateForTab(tab);
+    DeleteOldSelectionInfo(win, true);
+    CloseDocumentInCurrentTab(win, true, true);
+    if (!IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab) || tab->lifetimeId != tabId) {
+        return;
+    }
+    tab->skipHistory = false;
+    tab->SetFilePath(args.FilePath());
+    tab->SetDisplayName({});
+    args.targetTab = tab;
+    ShowLoadErrorInTab(win, &args, args.FilePath());
+    if (IsMainWindowValidAndNotClosing(win) && IsCurrentTab(win, tab)) {
+        UpdateUiForCurrentTab(win);
+        TabsOnChangedDoc(win);
+    }
 }
 
 // .md / .html open in a browser view whose "pages" are the sibling files in the
@@ -6948,6 +7094,10 @@ static bool GoToFileInBrowserView(MainWindow* win, Str path) {
 }
 
 void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete) {
+    OpenNextPrevFrom(win, forward, pathToDelete, {});
+}
+
+static void OpenNextPrevFrom(MainWindow* win, bool forward, Str pathToDelete, Str fromPath) {
     ReportIf(win->IsCurrentTabAbout());
     if (win->IsCurrentTabAbout()) {
         return;
@@ -6961,7 +7111,10 @@ void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete) {
     DismissNextFileScrollHint(win);
 
     WindowTab* tab = win->CurrentTab();
-    Str path = tab->filePath;
+    Str path = fromPath;
+    if (len(path) == 0) {
+        path = tab->pendingFolderLoad ? tab->pendingFolderLoad->FilePath() : tab->filePath;
+    }
     StrVec* files = GetNextPrevFilesReady(path);
     if (!files) {
         DeferNextPrevNav(win, tab, forward, pathToDelete);
@@ -6969,22 +7122,13 @@ void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete) {
              (int)uitask::IsMainUIThread());
         return;
     }
-    if (len(*files) < 2) {
-        ShowNoFileToOpenNotif(win, forward);
-        return;
-    }
-
     int nFiles = len(*files);
     int idx = files->Find(path);
-    if (idx < 0) {
-        ShowNoFileToOpenNotif(win, forward);
-        return;
-    }
     // do not wrap around at the ends of the folder; skip files that vanished
     int step = forward ? 1 : -1;
     int next = idx + step;
     Str chosen = {};
-    while (next >= 0 && next < nFiles) {
+    while (idx >= 0 && next >= 0 && next < nFiles) {
         Str cand = files->At(next);
         if (file::Exists(cand)) {
             chosen = cand;
@@ -6993,10 +7137,24 @@ void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete) {
         next += step;
     }
     if (len(chosen) == 0) {
+        // Keep an error page for the last failed file so the user can act on it.
+        if (fromPath && tab->AsFixed() && !path::IsSame(tab->filePath, fromPath)) {
+            ShowFolderLoadError(tab, fromPath);
+        }
+        if (!IsMainWindowValidAndNotClosing(win)) {
+            return;
+        }
         ShowNoFileToOpenNotif(win, forward);
         return;
     }
     path = chosen;
+
+    if (tab->pendingFolderLoad && path::IsSame(path, tab->filePath)) {
+        tab->ClearPendingFolderLoad();
+        tab->askedToSaveAnnotations = false;
+        HwndInvalidate(win->hwndCanvas);
+        return;
+    }
 
     // with pathToDelete the caller wants the old file deleted once the new one
     // loaded, which only the load path does
@@ -7004,24 +7162,31 @@ void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete) {
         return;
     }
 
+    LoadArgs args(path, win);
+    u64 tabId = tab->lifetimeId;
     if (!MaybeSaveAnnotations(tab)) {
         return;
     }
-    if (!IsMainWindowValidAndNotClosing(win)) {
+    if (!IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab) || tab->lifetimeId != tabId) {
         return;
     }
-    tab->askedToSaveAnnotations = false;
-    UpdateTabFileDisplayStateForTab(tab);
+    args.forceReuse = true;
+    args.deferLoadingUi = len(pathToDelete) == 0 && !tab->askedToSaveAnnotations && tab->AsFixed() &&
+                          tab->loadState == WindowTab::LoadState::None && !RequiresUiThreadForLoad(args.FilePath());
+    if (!args.deferLoadingUi) {
+        tab->askedToSaveAnnotations = false;
+        UpdateTabFileDisplayStateForTab(tab);
+    }
     // load on a background thread; if the file fails to load, the
     // callback marks it as failed and advances to the next/prev file
     auto* d = new NextPrevFileInFolderData;
     d->win = win;
+    d->tab = tab;
+    d->tabId = tabId;
     d->forward = forward;
-    d->path = str::Dup(path);
+    d->path = str::Dup(args.FilePath());
     d->pathToDelete = str::Dup(pathToDelete);
-    LoadArgs args(path, win);
-    args.forceReuse = true;
-    args.onFinished = MkFunc1<NextPrevFileInFolderData, bool>(OnNextPrevFileInFolderLoaded, d);
+    args.onFinished = MkFunc1<NextPrevFileInFolderData, LoadResult>(OnNextPrevFileInFolderLoaded, d);
     StartLoadDocument(&args);
 }
 
@@ -7983,8 +8148,7 @@ static void ScheduleDpiChromeRefresh(MainWindow* win) {
         return;
     }
     win->dpiChromeRefreshPosted = true;
-    // Post, not PostOptimized: we are already on the UI thread inside
-    // WM_DPICHANGED; running now would re-enter on this stack.
+    // Defer the refresh so it does not re-enter WM_DPICHANGED.
     PostForWindow(win, RunPostedDpiChromeRefresh, "DpiChromeRefresh");
 }
 
@@ -13745,6 +13909,93 @@ static void DrawCaptionButton(MainWindow* win, HDC hdc, ButtonInfo* bi) {
     }
 }
 
+// DWM draws the frame border in the non-client area we keep on the sides and
+// at the bottom. Windows 10 has none along the top, where any non-client area
+// makes it draw a whole native caption (#6608), so we paint that edge in the
+// client row RelayoutFrame leaves free. Windows 11 draws its border by itself.
+// The colors are those of Windows 10's DWM, as worked out by Chromium.
+constexpr Color kDwmBorderNeutral = MkGray(0xd9);
+constexpr Color kDwmBorderActive = MkGray(0x26);
+constexpr u8 kDwmBorderActiveAlpha = 0xa8;
+constexpr Color kDwmBorderInactive = MkGray(0x55);
+constexpr u8 kDwmBorderInactiveAlpha = 0x80;
+constexpr DWORD kDwmColorBalanceMax = 100;
+constexpr DWORD kDwmColorBalanceDefault = 80;
+
+// tests paint the edge on any Windows
+static bool gForceFrameTopEdge = false;
+
+static bool FrameDrawsTopEdge(MainWindow* win) {
+    if (!win->tabsInTitlebar || IsZoomed(win->hwndFrame) || win->IsFullScreenOrPresentation()) {
+        return false;
+    }
+    if (gForceFrameTopEdge) {
+        return true;
+    }
+    OSVERSIONINFOEX ver{};
+    return GetOsVersion(ver) && ver.dwMajorVersion == 10 && ver.dwBuildNumber < kWin11Build;
+}
+
+static Color FrameTopEdgeColor(MainWindow* win) {
+    Color bg = ThemeControlBackgroundColor();
+    if (win->captionBtn[CB_CLOSE].inactive) {
+        return BlendOver(kDwmBorderInactive, bg, kDwmBorderInactiveAlpha);
+    }
+
+    // "Show accent color on title bars and window borders"
+    HKEY root = HKEY_CURRENT_USER;
+    Str key = StrL("SOFTWARE\\Microsoft\\Windows\\DWM");
+    DWORD prevalence = 0;
+    DWORD accent = 0;
+    DWORD balance = 0;
+    bool useAccent = ReadRegDWORD(root, key, StrL("ColorPrevalence"), prevalence) && prevalence == 1;
+    useAccent = useAccent && ReadRegDWORD(root, key, StrL("ColorizationColor"), accent);
+    useAccent = useAccent && ReadRegDWORD(root, key, StrL("ColorizationColorBalance"), balance);
+    if (!useAccent) {
+        return BlendOver(kDwmBorderActive, bg, kDwmBorderActiveAlpha);
+    }
+
+    // some builds store a balance that is not a percentage
+    if (balance > kDwmColorBalanceMax) {
+        balance = kDwmColorBalanceDefault;
+    }
+    // ColorizationColor is 0xXXRRGGBB and its high byte is not an alpha
+    Color col = MkRgb((u8)(accent >> 16), (u8)(accent >> 8), (u8)accent);
+    return BlendOver(col, kDwmBorderNeutral, (u8)(balance * 255 / kDwmColorBalanceMax));
+}
+
+// The top frame edge we paint, in client coordinates. False if DWM draws it or there is none.
+bool GetFrameTopEdge(MainWindow* win, Rect& rc, Color& col) {
+    if (!FrameDrawsTopEdge(win)) {
+        return false;
+    }
+    rc = {0, 0, HwndClientRect(win->hwndFrame).dx, kFrameBorderSize};
+    col = FrameTopEdgeColor(win);
+    return true;
+}
+
+static void PaintFrameTopEdge(MainWindow* win, HDC hdc) {
+    Rect rc;
+    Color col = 0;
+    if (GetFrameTopEdge(win, rc, col)) {
+        HdcFillRect(hdc, rc, col);
+    }
+}
+
+static void InvalidateFrameTopEdge(MainWindow* win) {
+    Rect rc;
+    Color col = 0;
+    if (GetFrameTopEdge(win, rc, col)) {
+        HwndInvalidateRect(win->hwndFrame, rc, false);
+    }
+}
+
+void ForceFrameTopEdge(MainWindow* win) {
+    gForceFrameTopEdge = true;
+    InvalidateFrameTopEdge(win);
+    UpdateWindow(win->hwndFrame);
+}
+
 static WCHAR gMenuAccelPressed = 0;
 
 static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, bool* callDef, MainWindow* win) {
@@ -13753,6 +14004,8 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             if (wp == SPI_SETNONCLIENTMETRICS) {
                 RelayoutCaption(win);
             }
+            // turning the accent color of window borders on or off arrives here
+            InvalidateFrameTopEdge(win);
             break;
 
         case WM_NCPAINT: {
@@ -13792,6 +14045,7 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             for (int i = CB_BTN_FIRST; i < CB_BTN_COUNT; i++) {
                 DrawCaptionButton(win, memDC, &win->captionBtn[i]);
             }
+            PaintFrameTopEdge(win, memDC);
             if (isRtl) {
                 SetLayout(hdc, 0);
             }
@@ -13805,6 +14059,8 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 HBRUSH brBorder = CreateSolidBrush(ThemeControlBackgroundColor());
                 HdcFillRect(hdc, ToRect(ps.rcPaint), brBorder);
                 DeleteObject(brBorder);
+                // a hidden caption leaves the edge's row out of the buffer above
+                PaintFrameTopEdge(win, hdc);
             }
             // the splitters are virtual controls of this window
             if (win->frameRoot) {
@@ -13833,11 +14089,17 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             if (IsCurrentThemeDefault()) {
                 rc.bottom += kNonClientBand;
             }
+            // the edge above the caption changes color with the activation
+            InvalidateFrameTopEdge(win);
             uint flags = RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW;
             RedrawWindow(hwnd, &rc, nullptr, flags);
             *callDef = false;
             return result;
         }
+
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            InvalidateFrameTopEdge(win);
+            break;
 
         case WM_TIMER:
             if (wp == kDoNotReopenMenuTimerID) {
@@ -13880,10 +14142,11 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                     r->bottom -= frameY;
                 }
             } else if (!isFullScreen) {
-                // Keep the native resize borders and reserve one pixel for the top frame edge.
+                // Keep the native resize borders. The top stays free of non-client area,
+                // for which Windows 10 draws a whole native caption above ours (#6608).
                 int top = r->top;
                 DefWindowProcW(hwnd, msg, wp, lp);
-                r->top = top + kNonClientBand;
+                r->top = top;
             }
             *callDef = false;
             return 0;
@@ -14189,6 +14452,8 @@ static LRESULT CALLBACK CaptionOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
         for (int i = CB_BTN_FIRST; i < CB_BTN_COUNT; i++) {
             DrawCaptionButton(win, memDC, &win->captionBtn[i]);
         }
+        // the overlay covers the frame's top row
+        PaintFrameTopEdge(win, memDC);
         buffer.Flush(hdc);
         EndPaint(hwnd, &ps);
         return 0;
@@ -15328,7 +15593,9 @@ static void RestoreTabOnStartup(MainWindow* win, TabState* state, bool lazyLoad,
     // a lazy tab touches its file only when selected: checking every file here
     // woke each sleeping drive of the session
     bool lazyTab = lazyLoad && SettingsUseTabs();
-    if (!lazyTab && !DocumentPathExists(state->filePath)) {
+    // except for a temporary file: one that's gone loses its tab (#6618)
+    bool missing = lazyTab ? IsMissingTemporaryFile(state->filePath) : !DocumentPathExists(state->filePath);
+    if (missing) {
         RestoreMissingTabOnStartup(win, state, deferTabUpdate);
         return;
     }
@@ -15955,6 +16222,44 @@ static void LogLibsumatrapdfFileStateAfterLoadFail(Str path, DWORD err) {
 // embedded/installer copy). Skips mismatched leftover DLLs from other builds.
 // useLoadLibraryEx: LoadLibraryExW with LOAD_WITH_ALTERED_SEARCH_PATH (helps
 // when AV hooks plain LoadLibrary, and for dependency search next to the DLL).
+// Third-party shell property handlers that crash inside our process. The file
+// dialogs load them on a shell thread for the files of the folder they show.
+static const struct {
+    const char* ext;
+    const char* dllName;
+} gCrashingPropertyHandlers[] = {
+    // Cuminas DjVu Shell Extension Pack (2017): heap corruption (crash 2026-11-26-19-15-b1fd)
+    {".djvu", "djvupropstr.dll"},
+    {".djv", "djvupropstr.dll"},
+};
+
+static void BlockCrashingShellExtensions() {
+    for (auto& h : gCrashingPropertyHandlers) {
+        TempStr key = str::JoinTemp(
+            StrL("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PropertySystem\\PropertyHandlers\\"), Str(h.ext));
+        TempStr clsidStr = ReadRegStrTemp(HKEY_LOCAL_MACHINE, key, {});
+        if (len(clsidStr) == 0) {
+            continue;
+        }
+        key = str::JoinTemp(StrL("CLSID\\"), clsidStr, StrL("\\InprocServer32"));
+        TempStr dll = ReadRegStrTemp(HKEY_CLASSES_ROOT, key, {});
+        // the path can be quoted
+        if (str::EndsWith(dll, StrL("\""))) {
+            dll.len--;
+        }
+        TempStr suffix = str::JoinTemp(StrL("\\"), Str(h.dllName));
+        if (!str::EqI(dll, Str(h.dllName)) && !str::EndsWithI(dll, suffix)) {
+            continue;
+        }
+        CLSID clsid;
+        if (FAILED(CLSIDFromString(CWStrTemp(clsidStr), &clsid))) {
+            continue;
+        }
+        bool ok = BlockComClass(clsid);
+        logf("BlockCrashingShellExtensions: '%s' for %s, blocked: %d\n", dll, Str(h.ext), (int)ok);
+    }
+}
+
 static bool LoadLibsumatrapdfFromFile(Str path, i64 expectedSize, bool useLoadLibraryEx = false) {
     i64 realSize = file::GetSize(path);
     if (realSize != expectedSize) {
@@ -16081,9 +16386,16 @@ static bool ExtractAndLoadLibsumatrapdfRobust(Str dir, bool extract) {
         }
         if (!ExtractLibsumatrapdfToDir(dir)) {
             logf("ExtractAndLoadLibsumatrapdfRobust: ExtractLibsumatrapdfToDir failed for '%s'\n", dir);
-            return false;
+            // the size check above can fail for a moment while the dll is there and
+            // loaded by other instances, which then makes the write fail
+            realSize = file::GetSize(path);
+            if (realSize != expectedSize) {
+                return false;
+            }
+            logf("ExtractAndLoadLibsumatrapdfRobust: '%s' has the expected size, loading it\n", path);
+        } else {
+            justWritten = true;
         }
-        justWritten = true;
     }
     return LoadLibsumatrapdfFromFileRobust(path, expectedSize, justWritten);
 }
@@ -16688,7 +17000,6 @@ int pdfbake_main(int argc, char* argv[]);
 int mubar_main(int argc, char* argv[]);
 int mugrep_main(int argc, char* argv[]);
 
-int cmapdump_main(int argc, char* argv[]);
 int pdfaudit_main(int argc, char* argv[]);
 
 char** fz_argv_from_wargv(int argc, wchar_t** wargv);
@@ -17232,7 +17543,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
 
     LogCommandLine();
     LogOsInfo();
-    logf("elevated: %d\n", (int)IsProcessRunningElevated());
+    logf("elevated: %d, admin: %d\n", (int)IsProcessRunningElevated(), (int)IsProcessAdmin());
 
     if (gIsAsanBuild) {
         TempStr asanOpts = GetEnvVariableTemp(StrL("ASAN_OPTIONS"));
@@ -17294,6 +17605,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
         // dialog hangs inside PrintDlgExW instead of returning
         logf("WinMain: OleInitialize() failed with 0x%08x\n", (uint)ole.hr);
     }
+    BlockCrashingShellExtensions();
     InitAllCommonControls();
     AutoGdiPlusShutdown gdiPlus(true);
 
@@ -17355,7 +17667,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
             StartLogToFile(logFilePath, true);
             LogCommandLine();
             LogOsInfo();
-            logf("elevated: %d\n", (int)IsProcessRunningElevated());
+            logf("elevated: %d, admin: %d\n", (int)IsProcessRunningElevated(), (int)IsProcessAdmin());
         }
         // gRedrawLog = true;
     }

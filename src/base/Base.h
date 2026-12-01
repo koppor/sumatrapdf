@@ -2264,19 +2264,6 @@ TempStr GetFileNameTemp(Str url);
 
 using SeqStrings = const char*;
 
-// number of strings in a constexpr SeqStrings, for static_assert against an enum
-constexpr int SeqStrCount(SeqStrings s) {
-    int n = 0;
-    while (*s) {
-        while (*s) {
-            s++;
-        }
-        s++;
-        n++;
-    }
-    return n;
-}
-
 Str SeqStrFirst(SeqStrings strs);
 Str SeqStrNext(Str s);
 int SeqStrIndex(SeqStrings strs, Str toFind);
@@ -2707,7 +2694,6 @@ enum class ByteOrder {
 TempStr Utf16ToUtf8Temp(Str bytes, ByteOrder order);
 
 TempWStr AnsiToWStrTemp(Str src);
-Str AnsiToUtf8(Str src);
 TempStr AnsiToUtf8Temp(Str src);
 } // namespace strconv
 
@@ -2929,6 +2915,7 @@ Color AdjustLightness2(Color c, float units);
 float GetLightness(Color c);
 bool IsLightColor(Color c);
 Color AccentColor(Color col, int light, int dark = 0);
+Color BlendOver(Color col, Color bg, u8 a);
 Color EnsureContrast(Color fg, Color bg, int minDelta = 80);
 float ContrastRatio(Color a, Color b);
 Color EnsureContrastRatio(Color fg, Color bg, float minRatio);
