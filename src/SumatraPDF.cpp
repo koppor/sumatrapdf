@@ -2508,6 +2508,14 @@ static void FinishReloadDocument(MainWindow* win, WindowTab* tab, DocController*
     fs->windowState = wstate;
     fs->useDefaultState = false;
 
+    // The reloaded file may have different content (Overleaf recompile), so
+    // in-memory marker positions are stale: drop them and let the next paint
+    // re-load (stamp-checked) and re-scan the visible pages.
+    delete tab->pushedCitations;
+    tab->pushedCitations = nullptr;
+    tab->pushedCitationsLoaded = false;
+    VecClear(tab->bibScanPages);
+
     LoadArgs args(tab->filePath, win);
     args.showWin = true;
     args.placeWindow = false;
@@ -8822,6 +8830,15 @@ static TempStr PushedMarkersPathTemp(WindowTab* tab) {
     return path::JoinTemp(dir, name);
 }
 
+// The document's version stamp. A recompile (Overleaf, latexmk) shifts
+// content, so saved marker positions only fit the exact file they were
+// taken from; the entry hashes stay valid across versions.
+static TempStr DocStampLineTemp(WindowTab* tab) {
+    u64 t = FileTimeToU64(file::GetModificationTime(tab->filePath));
+    u64 sz = (u64)file::GetSize(tab->filePath);
+    return fmt("doc %u %u %u %u\n", (u32)(t >> 32), (u32)t, (u32)(sz >> 32), (u32)sz);
+}
+
 void RefHoverSaveMarkers(WindowTab* tab) {
     TempStr path = PushedMarkersPathTemp(tab);
     if (len(path) == 0) {
@@ -8829,6 +8846,7 @@ void RefHoverSaveMarkers(WindowTab* tab) {
     }
     dir::CreateAll(path::GetDirTemp(path));
     str::Builder sb;
+    sb.Append(DocStampLineTemp(tab));
     if (tab->pushedCitations) {
         for (int i = 0; i < tab->pushedCitations->len; i++) {
             const PushedCitation& pc = tab->pushedCitations->operator[](i);
@@ -8856,22 +8874,29 @@ void RefHoverLoadMarkers(WindowTab* tab) {
     if (len(data) == 0) {
         return;
     }
+    // Positions saved for another version of the document point at whatever
+    // content is there now; keep only the hashes and let the auto-scan put
+    // the dots back at the entries' current positions.
+    bool samePdf = str::StartsWith(data, Str(DocStampLineTemp(tab)));
     char* p = data.s;
     while (p && *p) {
         int page = 0, status = 0;
         float x, y, dx, dy;
         u32 hi = 0, lo = 0;
         if (sscanf(p, "%d %f %f %f %f %u %u %d", &page, &x, &y, &dx, &dy, &hi, &lo, &status) == 8 && page > 0) {
-            if (!tab->pushedCitations) {
-                tab->pushedCitations = new Vec<PushedCitation>();
+            u64 hash = ((u64)hi << 32) | lo;
+            RefHoverKnownAdd(hash, (RefHoverPushStatus)status);
+            if (samePdf) {
+                if (!tab->pushedCitations) {
+                    tab->pushedCitations = new Vec<PushedCitation>();
+                }
+                PushedCitation pc;
+                pc.srcPage = page;
+                pc.srcRect = RectF(x, y, dx, dy);
+                pc.entryTextHash = hash;
+                pc.status = (RefHoverPushStatus)status;
+                VecAppend(*tab->pushedCitations, pc);
             }
-            PushedCitation pc;
-            pc.srcPage = page;
-            pc.srcRect = RectF(x, y, dx, dy);
-            pc.entryTextHash = ((u64)hi << 32) | lo;
-            pc.status = (RefHoverPushStatus)status;
-            VecAppend(*tab->pushedCitations, pc);
-            RefHoverKnownAdd(pc.entryTextHash, pc.status);
         }
         p = strchr(p, '\n');
         if (p) {
