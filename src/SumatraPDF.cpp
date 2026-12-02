@@ -13408,11 +13408,11 @@ static void RepaintButton(HWND hwnd, int btnIdx, MainWindow* win) {
     HwndInvalidate(hwnd);
 }
 
-static void ClearAllHighlights(MainWindow* win) {
+static void ClearCaptionHover(MainWindow* win) {
+    // Keep the press until button-up or capture loss. The frame still owns capture when the overlay gets mouse-leave.
     for (int i = CB_BTN_FIRST; i < CB_BTN_COUNT; i++) {
-        if (win->captionBtn[i].highlighted || win->captionBtn[i].pressed) {
+        if (win->captionBtn[i].highlighted) {
             win->captionBtn[i].highlighted = false;
-            win->captionBtn[i].pressed = false;
             RepaintButton(win->hwndFrame, i, win);
         }
     }
@@ -13793,10 +13793,8 @@ static void DrawCaptionButton(MainWindow* win, HDC hdc, ButtonInfo* bi) {
     bool isSysButton = (button == CB_MINIMIZE || button == CB_MAXIMIZE || button == CB_RESTORE || button == CB_CLOSE);
 
     int stateId;
-    if (bi->pressed) {
-        stateId = CBS_PUSHED;
-    } else if (bi->highlighted) {
-        stateId = CBS_HOT;
+    if (bi->highlighted) {
+        stateId = bi->pressed ? CBS_PUSHED : CBS_HOT;
     } else if (bi->inactive) {
         stateId = kCbsInactive;
     } else {
@@ -14255,7 +14253,7 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         } break;
 
         case WM_NCMOUSELEAVE:
-            ClearAllHighlights(win);
+            ClearCaptionHover(win);
             break;
 
         case WM_MOUSEMOVE: {
@@ -14289,7 +14287,7 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         } break;
 
         case WM_MOUSELEAVE:
-            ClearAllHighlights(win);
+            ClearCaptionHover(win);
             break;
 
         case WM_LBUTTONDOWN: {
@@ -14297,6 +14295,7 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             int btnIdx = CaptionButtonAt(win, ptd);
             if (btnIdx >= 0) {
                 win->captionBtn[btnIdx].pressed = true;
+                win->captionBtn[btnIdx].highlighted = true;
                 win->captionPressPt = ptd;
                 RepaintButton(hwnd, btnIdx, win);
                 SetCapture(hwnd);
@@ -14459,7 +14458,7 @@ static LRESULT CALLBACK CaptionOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
         return 0;
     }
     if (msg == WM_MOUSELEAVE) {
-        ClearAllHighlights(win);
+        ClearCaptionHover(win);
         return 0;
     }
     if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
@@ -14783,7 +14782,7 @@ static void ApplyEmbeddedWindowChrome(MainWindow* win) {
 
 // Command a Shortcut binds to the mouse side button behind this WM_APPCOMMAND,
 // e.g. "Ctrl + XButton1"; 0 if none, so the button keeps going back / forward.
-static int MouseSideButtonCmd(LPARAM lp) {
+static int MouseSideButtonCmd(MainWindow* win, LPARAM lp) {
     if (GET_DEVICE_LPARAM(lp) != FAPPCOMMAND_MOUSE) {
         return 0;
     }
@@ -14802,7 +14801,8 @@ static int MouseSideButtonCmd(LPARAM lp) {
     bool ctrl = keys & MK_CONTROL;
     bool shift = keys & MK_SHIFT;
     bool alt = IsAltPressed();
-    return AcceleratorCmd(vk, ctrl, shift, alt);
+    int cmd = AcceleratorCmd(vk, ctrl, shift, alt);
+    return ResolveMarkupShortcut(cmd, GetMarkupSelection(win));
 }
 
 static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -14991,7 +14991,7 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             // both keyboard and mouse drivers should produce WM_APPCOMMAND
             // messages for their special keys, so handle these here and return
             // TRUE so as to not make them bubble up further
-            int cmd = MouseSideButtonCmd(lp);
+            int cmd = MouseSideButtonCmd(win, lp);
             if (cmd) {
                 HwndSendCommand(hwnd, cmd);
                 return TRUE;
@@ -15168,6 +15168,14 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
                 CloseWindow(win, true, true);
             }
         } break;
+
+        case WM_NCDESTROY:
+            // a host process that was killed (e.g. Total Commander) takes our
+            // embedded window with it, without WM_DESTROY
+            if (win) {
+                CloseWindow(win, true, true);
+            }
+            return DefWindowProc(hwnd, msg, wp, lp);
 
         case WM_QUERYENDSESSION: {
             // block logoff/shutdown while a print job runs. The reason shows
@@ -15716,11 +15724,6 @@ static HACCEL FindAcceleratorsForHwnd(HWND hwnd, HWND* hwndAccel, bool* forwardS
     if (forwardSysKeys) {
         *forwardSysKeys = false;
     }
-    HACCEL* accTables = GetAcceleratorTables();
-
-    HACCEL accTable = accTables[0];
-    HACCEL editAccTable = accTables[1];
-    HACCEL treeViewAccTable = accTables[2];
     // Only the properties window and its children use the edit table.
     // FindPropertyWindowByHwnd() also matches the owner frame (so we can
     // find the dialog for that document); treating the frame as an edit
@@ -15728,7 +15731,7 @@ static HACCEL FindAcceleratorsForHwnd(HWND hwnd, HWND* hwndAccel, bool* forwardS
     // (issue #5971).
     if (IsHwndInPropertiesWindow(hwnd)) {
         *hwndAccel = hwnd;
-        return editAccTable;
+        return GetAcceleratorTables(MarkupSelection::None)[1];
     }
 
     if (IsHwndInMergePdfWindow(hwnd)) {
@@ -15738,13 +15741,17 @@ static HACCEL FindAcceleratorsForHwnd(HWND hwnd, HWND* hwndAccel, bool* forwardS
     HWND hwndCP = CommandPaletteHwndForAccelerator(hwnd);
     if (hwndCP) {
         *hwndAccel = hwndCP;
-        return editAccTable;
+        return GetAcceleratorTables(MarkupSelection::None)[1];
     }
 
     MainWindow* win = FindMainWindowByHwnd(hwnd);
     if (!win) {
         return nullptr;
     }
+    HACCEL* accTables = GetAcceleratorTables(GetMarkupSelection(win));
+    HACCEL accTable = accTables[0];
+    HACCEL editAccTable = accTables[1];
+    HACCEL treeViewAccTable = accTables[2];
     *hwndAccel = win->hwndFrame;
     // Find bar/window are owned popups, not children of the frame. Their chrome,
     // ComboBox and inner Edit must use the edit table: F on the main table is

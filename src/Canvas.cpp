@@ -3665,15 +3665,8 @@ static int WheelPageTurnDelta(MainWindow* win, int delta) {
     return std::max(WHEEL_DELTA, lines * perLine);
 }
 
-static bool WheelMayTurnPage(MainWindow* win);
-static void OnWheelPageTurn(MainWindow* win);
-
 static void WheelTurnPage(MainWindow* win, int dir) {
     if (dir == 0) {
-        return;
-    }
-    if (!WheelMayTurnPage(win)) {
-        win->wheelAccumDelta = 0;
         return;
     }
     if (dir > 0) {
@@ -3681,7 +3674,8 @@ static void WheelTurnPage(MainWindow* win, int dir) {
     } else {
         win->ctrl->GoToNextPage();
     }
-    OnWheelPageTurn(win);
+    StopSmoothScroll(win);
+    win->wheelAccumDelta = 0;
     ReadAloudOnUserViewChanged(win);
 }
 
@@ -3705,12 +3699,11 @@ static bool FitContentWheelFlipsPage(DisplayModel* dm) {
     return true;
 }
 
-// Comics decode slowly. Queued wheel notches after a page turn skip unread
-// pages (#6144). Allow another turn only after the current page is on screen
-// and a short gap has passed.
+// When scrolling off the edge of a zoomed-in comic, queued notches can skip
+// unread pages (#6144). Wait for the new page to render and for a short gap.
 constexpr double kWheelPageTurnGapMs = 250;
 
-static bool WheelMayTurnPage(MainWindow* win) {
+static bool WheelMayTurnAtEdge(MainWindow* win) {
     DisplayModel* dm = win->AsFixed();
     if (!dm || !dm->GetEngine() || !dm->GetEngine()->isImageCollection) {
         return true;
@@ -3722,12 +3715,6 @@ static bool WheelMayTurnPage(MainWindow* win) {
         return false;
     }
     return true;
-}
-
-static void OnWheelPageTurn(MainWindow* win) {
-    StopSmoothScroll(win);
-    win->wheelAccumDelta = 0;
-    win->wheelPageTurnTime = TimeGet();
 }
 
 // Mouse-wheel on the citation-hover popup (cursor still on the citation
@@ -4065,7 +4052,7 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
     win->wheelEdgeAccumDelta = 0;
-    if (!WheelMayTurnPage(win)) {
+    if (!WheelMayTurnAtEdge(win)) {
         win->wheelAccumDelta = 0;
         return 0;
     }
@@ -4080,7 +4067,9 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
     } else {
         win->ctrl->GoToNextPage();
     }
-    OnWheelPageTurn(win);
+    StopSmoothScroll(win);
+    win->wheelAccumDelta = 0;
+    win->wheelPageTurnTime = TimeGet();
     ReadAloudOnUserViewChanged(win);
 
     return 0;
@@ -5530,6 +5519,8 @@ LRESULT CALLBACK WndProcCanvas(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_NCDESTROY) {
         delete (CanvasTouchpad*)RemovePropW(hwnd, kTouchpadProp);
+        // the child windows are gone already, and so may be the frame's WM_DESTROY
+        return DefWindowProc(hwnd, msg, wp, lp);
     }
 
     if (msg == WM_NCCALCSIZE && wp == TRUE) {
