@@ -229,6 +229,8 @@ import { testit as issue6578 } from "./issue-6578.ts";
 import { testit as issue6579 } from "./issue-6579.ts";
 import { testit as issue6630 } from "./issue-6630.ts";
 import { testit as issue6631 } from "./issue-6631.ts";
+import { testit as issue6639 } from "./issue-6639.ts";
+import { testit as issue6640 } from "./issue-6640.ts";
 import { testit as issue6632 } from "./issue-6632.ts";
 import { testit as issue6633 } from "./issue-6633.ts";
 import { testit as issue6635 } from "./issue-6635.ts";
@@ -409,6 +411,7 @@ import { testit as issueTrimMargins } from "./issue-trim-margins.ts";
 import { testit as trimEmptyMarginsRestore } from "./trim-empty-margins-restore.ts";
 import { testit as annotFilterSyntax } from "./annot-filter-syntax.ts";
 import { testit as annotListExpanded } from "./annot-list-expanded.ts";
+import { testit as annotNoteSplitter } from "./annot-note-splitter.ts";
 import { testit as annotCutPaste } from "./annot-cut-paste.ts";
 import { testit as ctxMenuReload } from "./ctx-menu-reload.ts";
 import { testit as tabCtxMenuClose } from "./tab-ctx-menu-close.ts";
@@ -591,6 +594,7 @@ import { testit as commandPaletteExternalReload } from "./command-palette-extern
 import { testit as tocShowOnOpen } from "./toc-show-on-open.ts";
 import { testit as tocSelectionVisible } from "./toc-selection-visible.ts";
 import { testit as tocTreeSentClick } from "./toc-tree-sent-click.ts";
+import { testit as tocFavorites } from "./toc-favorites.ts";
 import { testit as issue6132 } from "./issue-6132.ts";
 import { testit as issue6133 } from "./issue-6133.ts";
 import { testit as issue6135 } from "./issue-6135.ts";
@@ -675,12 +679,14 @@ export const tests: NamedTest[] = orderForReuse([
   // first: it drives the home page, whose thumbnail selection follows the
   // mouse, so it is the one test that cares what the machine was doing before
   ["issue-5978", issue5978],
+  ["issue-6640", issue6640],
   ["issue-6636", issue6636],
   ["issue-6144", issue6144],
   ["issue-6635", issue6635],
   ["issue-6633", issue6633],
   ["issue-6632", issue6632],
   ["issue-6631", issue6631],
+  ["issue-6639", issue6639],
   ["issue-6630", issue6630],
   ["refhover-lineno", refhoverLineno],
   ["refhover-footnote", refhoverFootnote],
@@ -914,6 +920,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["restore-session-close-reentry", restoreSessionCloseReentry],
   ["issue-4705", issue4705],
   ["toc-tree-sent-click", tocTreeSentClick],
+  ["toc-favorites", tocFavorites],
   ["issue-5956", issue5956],
   ["issue-6137", issue6137],
   ["issue-6387", issue6387],
@@ -1098,6 +1105,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6123", issue6123],
   ["annot-filter-syntax", annotFilterSyntax],
   ["annot-list-expanded", annotListExpanded],
+  ["annot-note-splitter", annotNoteSplitter],
   ["annot-filter-close-tab", annotFilterCloseTab],
   ["annot-filter-close-window", annotFilterCloseWindow],
   ["issue-6136", issue6136],

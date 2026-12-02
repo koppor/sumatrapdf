@@ -194,6 +194,7 @@ WindowTab::~WindowTab() {
     FileWatcherUnsubscribe(watcher);
     watcher = nullptr;
     delete selectionOnPage;
+    delete tocWithFavorites;
     HexViewFree(hex);
     hex = nullptr;
 #if !defined(SUMATRA_NG)

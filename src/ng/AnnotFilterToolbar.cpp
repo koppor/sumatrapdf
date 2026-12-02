@@ -26,6 +26,7 @@
 #include "AppSettings.h"
 #include "DisplayMode.h"
 #include "Annotation.h"
+#include "PdfDate.h"
 #include "AnnotSearch.h"
 #include "FilterUtil.h"
 #include "FilterHighlightDraw.h"
@@ -68,6 +69,7 @@ constexpr float kNoteLineDy = 15;
 // the eye and "?" beside the filter; not commands, so OnCmd tells them apart
 constexpr int kNoteToggleCmdId = -2;
 constexpr int kSyntaxHelpCmdId = -3;
+constexpr int kExpandToggleCmdId = -4;
 constexpr float kListBorderDx = 1;
 // orig's window: 360 x 540 beside the frame, never smaller than its content
 constexpr int kFloatWinDx = 360;
@@ -98,10 +100,15 @@ struct AnnotFilterToolbar : AnnotFilterToolbarBase {
     int sel = -1;
     int anchor = -1;
     Vec<u8> selected;
+    // per-row heights in dips while the expanded view is on (AnnotationsWindowExpanded),
+    // measured each build; empty rows mean uniform RowDy() rows
+    Vec<float> rowHeights;
+    float rowsTotalDy = 0;
     float scrollY = 0;
     int viewRows = kMaxListLines;
     gp::Bounds listBounds{};
     gp::Bounds cardBounds{};
+    gp::Bounds noteBounds{};
     gp::Bounds saveNewBounds{};
     Countdown selectPending;
     // the row context menu, and the row it is for
@@ -198,8 +205,49 @@ static float ViewDy(AnnotFilterToolbar* f) {
     return (float)f->viewRows * RowDy();
 }
 
+// orig's VirtListBox var-row helpers: the measured heights, when the expanded
+// view has them for every row
+static bool ExpandedRows(AnnotFilterToolbar* f) {
+    return gSettings->annotationsWindowExpanded && len(f->rowHeights) == ItemsCount(f);
+}
+
+static float ContentDy(AnnotFilterToolbar* f) {
+    return ExpandedRows(f) ? f->rowsTotalDy : (float)ItemsCount(f) * RowDy();
+}
+
+static float RowTopAt(AnnotFilterToolbar* f, int idx) {
+    if (!ExpandedRows(f)) {
+        return (float)idx * RowDy();
+    }
+    float y = 0;
+    for (int i = 0; i < idx; i++) {
+        y += f->rowHeights[i];
+    }
+    return y;
+}
+
+static float RowDyAt(AnnotFilterToolbar* f, int idx) {
+    return ExpandedRows(f) ? f->rowHeights[idx] : RowDy();
+}
+
+// the row at content offset y; ItemsCount() when y is below the last row
+static int RowFromY(AnnotFilterToolbar* f, float y) {
+    if (!ExpandedRows(f)) {
+        return (int)(y / RowDy());
+    }
+    float top = 0;
+    int n = ItemsCount(f);
+    for (int i = 0; i < n; i++) {
+        top += f->rowHeights[i];
+        if (y < top) {
+            return i;
+        }
+    }
+    return n;
+}
+
 static float MaxScrollY(AnnotFilterToolbar* f) {
-    return std::max((float)ItemsCount(f) * RowDy() - ViewDy(f), 0.f);
+    return std::max(ContentDy(f) - ViewDy(f), 0.f);
 }
 
 static void ScrollTo(AnnotFilterToolbar* f, float y) {
@@ -210,14 +258,15 @@ static void EnsureVisible(AnnotFilterToolbar* f, int idx) {
     if (idx < 0 || idx >= ItemsCount(f)) {
         return;
     }
-    float dy = RowDy();
-    float top = (float)idx * dy;
+    float top = RowTopAt(f, idx);
+    float dy = RowDyAt(f, idx);
     if (top < f->scrollY) {
         ScrollTo(f, top);
         return;
     }
     if (top + dy > f->scrollY + ViewDy(f)) {
-        ScrollTo(f, top + dy - ViewDy(f));
+        // a row taller than the view scrolls to its top
+        ScrollTo(f, dy > ViewDy(f) ? top : top + dy - ViewDy(f));
     }
 }
 
@@ -845,7 +894,9 @@ static void DeleteListSelection(AnnotFilterToolbar* f) {
     }
 }
 
-// a press on a row; a double-click selects that row alone and applies it now
+// a press on a row; a double-click selects that row alone and applies it now.
+// On an expanded row it also opens the comment editor (orig edits in place;
+// ng's comment editor is the annotation toolbar's card)
 static void ListRowClick(AnnotFilterToolbar* f, int idx, bool ctrl, bool shift, int clickCount) {
     if (!VecIsValidIndex(f->visibleAnnots, idx)) {
         return;
@@ -857,6 +908,9 @@ static void ListRowClick(AnnotFilterToolbar* f, int idx, bool ctrl, bool shift, 
     SetCurrentSelection(f, idx);
     OnListSelectionChanged(f);
     ApplySelectionNow(f);
+    if (gSettings->annotationsWindowExpanded) {
+        PostForWindow(f->win, StartSelectedAnnotContentsEdit, "StartAnnotContentsEdit");
+    }
 }
 
 // --- the gpui card ----------------------------------------------------------
@@ -873,6 +927,7 @@ struct AnnotFilterView {
     static void OnListDown(AnnotFilterView* self, gp::Ctx* cx, const gp::MouseDownEvent*);
     static void OnListUp(AnnotFilterView* self, gp::Ctx* cx, const gp::MouseUpEvent* ev);
     static void OnMenuAction(AnnotFilterView* self, gp::Ctx* cx, const gp::ActionEvent* ev);
+    static void OnNoteResize(AnnotFilterView* self, gp::Ctx* cx, const gp::DragMoveEvent* ev);
 };
 
 static gp::Entity<AnnotFilterView> gAnnotFilterView;
@@ -940,7 +995,7 @@ void AnnotFilterView::OnListUp(AnnotFilterView* self, gp::Ctx* cx, const gp::Mou
         return;
     }
     float y = ev->y - f->listBounds.y - kListBorderDx + f->scrollY;
-    int idx = y < 0 ? -1 : (int)(y / RowDy());
+    int idx = y < 0 ? -1 : RowFromY(f, y);
     Annotation* annot = VisibleAnnotAt(f, idx);
     if (!annot) {
         return;
@@ -1031,6 +1086,8 @@ void AnnotFilterView::OnCmd(AnnotFilterView* self, gp::Ctx* cx, const gp::ClickE
         DeleteListSelection(f);
     } else if (cmdId == kNoteToggleCmdId) {
         ToggleAnnotFilterNote(win);
+    } else if (cmdId == kExpandToggleCmdId) {
+        ToggleAnnotFilterExpanded(win);
     } else if (cmdId == kSyntaxHelpCmdId) {
         LaunchDocumentation(StrL(kAnnotSearchSyntaxDocUri));
     } else {
@@ -1059,8 +1116,13 @@ static gp::El* NoteIconButton(gp::Ctx* cx, Str id, const char* svg, Str tooltip,
     return b->IntoEl()->Shrink0();
 }
 
+// the note preview's height in lines (AnnotationsWindowNoteLines), clamped
+static int NoteLines() {
+    return limitValue(gSettings->annotationsWindowNoteLines, 1, 40);
+}
+
 static float NotePreviewDy() {
-    return (float)kAnnotNotePreviewLines * kNoteLineDy + 8;
+    return (float)NoteLines() * kNoteLineDy + 8;
 }
 
 // orig's VirtFixedLinesText: the selected annotation's note, always
@@ -1068,18 +1130,131 @@ static float NotePreviewDy() {
 static gp::El* BuildNotePreview(AnnotFilterToolbar* f, gp::Ctx* cx, Color colText, float fontScale) {
     Annotation* annot = VisibleAnnotAt(f, f->sel);
     Str text = annot ? Contents(annot) : Str{};
-    return gp::Div(cx->a)
-        ->W(gp::kFill)
-        ->H(NotePreviewDy())
-        ->Shrink0()
-        ->Pad(4)
-        ->Border(1, ToGpui(ThemeEdgeColor()))
-        ->ClipY()
-        ->Child(gp::TextEl(cx->a, GpuiDup(cx->a, text))
-                    ->Font(kListFontSize * fontScale)
-                    ->Fg(ToGpui(colText))
-                    ->Wrap()
-                    ->W(gp::kFill));
+    float font = kListFontSize * fontScale;
+    gp::El* box = gp::Div(cx->a)
+                      ->FlexCol()
+                      ->W(gp::kFill)
+                      ->H(NotePreviewDy())
+                      ->Shrink0()
+                      ->Pad(4)
+                      ->Border(1, ToGpui(ThemeEdgeColor()))
+                      ->ClipY()
+                      ->BoundsOut(&f->noteBounds);
+    box->Child(gp::TextEl(cx->a, GpuiDup(cx->a, text))
+                   ->Font(font)
+                   ->Fg(ToGpui(colText))
+                   ->Wrap()
+                   ->W(gp::kFill)
+                   ->Flex1()
+                   ->MinH(0)
+                   ->ClipY());
+    // the author and the date, muted at the bottom of the box
+    Str author = annot ? Author(annot) : Str{};
+    TempStr date = annot ? FormatPdfDateLocalTimeTemp(ModificationDate(annot)) : TempStr{};
+    if (len(author) > 0 || len(date) > 0) {
+        Color muted = EnsureContrast(ThemeWindowTextDisabledColor(), ThemeWindowControlBackgroundColor());
+        gp::El* meta = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->Shrink0()->Gap(8);
+        meta->Child(
+            gp::TextEl(cx->a, GpuiDup(cx->a, author))->Font(font)->Fg(ToGpui(muted))->Flex1()->MinW(0)->Truncate());
+        meta->Child(gp::TextEl(cx->a, GpuiDup(cx->a, date))->Font(font)->Fg(ToGpui(muted))->Shrink0());
+        box->Child(meta);
+    }
+    return box;
+}
+
+// orig's note splitter: dragging the bar above the note preview resizes it,
+// snapped to whole lines, persisted (AnnotationsWindowNoteLines)
+void AnnotFilterView::OnNoteResize(AnnotFilterView* self, gp::Ctx* cx, const gp::DragMoveEvent* ev) {
+    AnnotFilterToolbar* f = self->win ? self->win->annotFilterToolbar : nullptr;
+    if (!f || f->noteBounds.h <= 0) {
+        return;
+    }
+    float bottom = f->noteBounds.y + f->noteBounds.h; // the bottom edge stays put
+    float wantDy = bottom - ev->event.y;
+    int lines = (int)((wantDy - 8) / kNoteLineDy + 0.5f);
+    lines = limitValue(lines, 1, 40);
+    if (lines == NoteLines()) {
+        return;
+    }
+    gSettings->annotationsWindowNoteLines = lines;
+    ScheduleSaveSettings();
+    AnnotFilterNotify(self, cx);
+}
+
+// orig's MeasureAnnotListRowExpanded: a header line, an author / date line
+// when there is one, the whole comment wrapped to the row's width, in dips
+static void MeasureExpandedRows(AnnotFilterToolbar* f, gp::Ctx* cx, float font, float textW) {
+    VecReset(f->rowHeights);
+    f->rowsTotalDy = 0;
+    gp::PaintCtx* paint = &cx->win->paint;
+    float lineDy = ceilf(gp::MeasureText(paint, GStrL("Ag"), font, 0).h);
+    float padY = (float)DpiScale(kExpandedRowPadY);
+    for (Annotation* annot : f->visibleAnnots) {
+        float dy = 2 * padY + lineDy;
+        TempStr date = FormatPdfDateLocalTimeTemp(ModificationDate(annot));
+        if (len(Author(annot)) > 0 || len(date) > 0) {
+            dy += lineDy;
+        }
+        TempStr s = str::DupTemp(Contents(annot));
+        str::NormalizeNewlinesToLFInPlace(s);
+        if (len(s) > 0 && textW > 0) {
+            float textDy = gp::MeasureText(paint, ToGpui(Str(s)), font, textW, true).h;
+            dy += (float)DpiScale(kExpandedTextGap) + ceilf(textDy) + 2;
+        }
+        dy += 1; // the rule under the row
+        VecAppend(f->rowHeights, dy);
+        f->rowsTotalDy += dy;
+    }
+}
+
+// orig's DrawAnnotListRowExpanded: type + page, author + date muted, the
+// whole comment wrapped
+static gp::El* AnnotRowExpandedEl(AnnotFilterToolbar* f, gp::Ctx* cx, int idx, Color colBg, Color colText,
+                                  float fontScale, float rowH) {
+    float font = kListFontSize * fontScale;
+    Annotation* annot = f->visibleAnnots[idx];
+    if (IsSelected(f, idx)) {
+        colBg = AccentColor(colBg, 30);
+    }
+    Color muted = EnsureContrast(ThemeWindowTextDisabledColor(), colBg);
+    gp::El* row = gp::Div(cx->a)
+                      ->FlexCol()
+                      ->W(gp::kFill)
+                      ->H(rowH)
+                      ->Shrink0()
+                      ->PadX(6)
+                      ->PadY((float)DpiScale(kExpandedRowPadY))
+                      ->Bg(ToGpui(colBg))
+                      ->BorderB(1, ToGpui(ThemeEdgeColor()))
+                      ->ClipY()
+                      ->PathClick(GpuiDup(cx->a, fmt("annot-row-%d", idx)))
+                      ->OnClick(gp::ListenTo(gAnnotFilterView, &AnnotFilterView::OnRow, (intptr_t)idx));
+    gp::El* head = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->Shrink0()->Gap(8);
+    Str typeName = AnnotationReadableNameTemp(annot->type);
+    head->Child(
+        gp::TextEl(cx->a, GpuiDup(cx->a, typeName))->Font(font)->Fg(ToGpui(colText))->Flex1()->MinW(0)->Truncate());
+    head->Child(gp::TextEl(cx->a, GpuiDup(cx->a, fmt("%d", annot->pageNo)))->Font(font)->Fg(ToGpui(muted))->Shrink0());
+    row->Child(head);
+    Str author = Author(annot);
+    TempStr date = FormatPdfDateLocalTimeTemp(ModificationDate(annot));
+    if (len(author) > 0 || len(date) > 0) {
+        gp::El* meta = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->Shrink0()->Gap(8);
+        meta->Child(
+            gp::TextEl(cx->a, GpuiDup(cx->a, author))->Font(font)->Fg(ToGpui(muted))->Flex1()->MinW(0)->Truncate());
+        meta->Child(gp::TextEl(cx->a, GpuiDup(cx->a, date))->Font(font)->Fg(ToGpui(muted))->Shrink0());
+        row->Child(meta);
+    }
+    TempStr s = str::DupTemp(Contents(annot));
+    str::NormalizeNewlinesToLFInPlace(s);
+    if (len(s) > 0) {
+        row->Child(gp::TextEl(cx->a, GpuiDup(cx->a, Str(s)))
+                       ->Font(font)
+                       ->Fg(ToGpui(colText))
+                       ->Wrap()
+                       ->W(gp::kFill)
+                       ->PadT((float)DpiScale(kExpandedTextGap)));
+    }
+    return row;
 }
 
 // orig's DrawAnnotationListRow: type on the left, the contents in a muted
@@ -1337,6 +1512,9 @@ static gp::El* AnnotFilterContentEl(MainWindow* win, gp::Ctx* cx, bool ownWindow
                     ->W(gp::kFill)
                     ->Shrink0()
                     ->Child(editEl->Flex1()->MinW(0))
+                    ->Child(NoteIconButton(cx, StrL("annot-expand"), gIconListDetails,
+                                           Tr("Show author, date and the whole comment"), kExpandToggleCmdId,
+                                           gSettings->annotationsWindowExpanded, iconPx))
                     ->Child(NoteIconButton(cx, StrL("annot-note"), gIconEye, Tr("Show the selected annotation's note"),
                                            kNoteToggleCmdId, showNote, iconPx))
                     ->Child(NoteIconButton(cx, StrL("annot-help"), gIconHelpCircle, Tr("Search syntax"),
@@ -1345,8 +1523,9 @@ static gp::El* AnnotFilterContentEl(MainWindow* win, gp::Ctx* cx, bool ownWindow
     float rowDy = RowDy();
     int viewRows = limitValue((int)((ws.dipH - (float)kCardChromeDy) / rowDy), kMinListLines, kMaxListLines);
     if (ownWindow) {
-        // the list takes what the window has left, in whole rows
-        float noteDy = showNote ? NotePreviewDy() + gap : 0;
+        // the list takes what the window has left, in whole rows; the note
+        // brings its splitter bar and one more gap
+        float noteDy = showNote ? NotePreviewDy() + 4 + 2 * gap : 0;
         float chromeDy = 2 * pad + kEditDy + 4 * kBtnDy + 5 * gap + noteDy + 2 * kListBorderDx;
         viewRows = std::max((int)((ws.dipH - chromeDy) / rowDy), 1);
     }
@@ -1355,6 +1534,16 @@ static gp::El* AnnotFilterContentEl(MainWindow* win, gp::Ctx* cx, bool ownWindow
         ScrollTo(f, f->scrollY);
     }
     int n = ItemsCount(f);
+    VecReset(f->rowHeights);
+    f->rowsTotalDy = 0;
+    if (gSettings->annotationsWindowExpanded) {
+        // the width always leaves the scrollbar's strip out, so the scrollbar
+        // appearing cannot re-wrap the rows; listBounds is last frame's
+        float listW = f->listBounds.w > 0 ? f->listBounds.w : (float)DpiScale(380) - 2 * pad;
+        float textW = listW - 2 * kListBorderDx - 12 - (float)DpiScale(kScrollbarDx);
+        MeasureExpandedRows(f, cx, kListFontSize * fontScale, textW);
+        ScrollTo(f, f->scrollY);
+    }
     struct AnnotRowsUser {
         AnnotFilterToolbar* f = nullptr;
         Color colBg = 0;
@@ -1369,21 +1558,33 @@ static gp::El* AnnotFilterContentEl(MainWindow* win, gp::Ctx* cx, bool ownWindow
     rowsUser->colText = colText;
     rowsUser->fontScale = fontScale;
     rowsUser->rowDy = rowDy;
-    // orig's ScrollbarDx(): the rows keep clear of the scrollbar's strip
-    if (MaxScrollY(f) > 0) {
+    // orig's ScrollbarDx(): the rows keep clear of the scrollbar's strip;
+    // expanded rows always do, since their wrap width assumed it
+    if (ExpandedRows(f) || MaxScrollY(f) > 0) {
         rowsUser->padR = (float)DpiScale(kScrollbarDx);
     }
     auto rowFn = [](void* user, gp::Ctx* cx, int i) -> gp::El* {
         auto* u = (AnnotRowsUser*)user;
-        gp::El* row = AnnotRowEl(u->f, cx, i, u->colBg, u->colText, u->fontScale);
+        bool expanded = ExpandedRows(u->f);
+        gp::El* row = expanded ? AnnotRowExpandedEl(u->f, cx, i, u->colBg, u->colText, u->fontScale, RowDyAt(u->f, i))
+                               : AnnotRowEl(u->f, cx, i, u->colBg, u->colText, u->fontScale);
         if (u->padR <= 0) {
             return row;
         }
-        return gp::Div(cx->a)->W(gp::kFill)->H(u->rowDy)->Shrink0()->PadR(u->padR)->Child(row);
+        float dy = expanded ? RowDyAt(u->f, i) : u->rowDy;
+        return gp::Div(cx->a)->W(gp::kFill)->H(dy)->Shrink0()->PadR(u->padR)->Child(row);
     };
+    const float* sizes = nullptr;
+    if (ExpandedRows(f) && n > 0) {
+        float* hs = (float*)gp::Alloc(cx->a, n * (int)sizeof(float));
+        for (int i = 0; i < n; i++) {
+            hs[i] = f->rowHeights[i];
+        }
+        sizes = hs;
+    }
     // orig draws a dashed outline while the list has the keys
     gp::Rgba colRing = f->listFocused ? ToGpui(colText) : th.border;
-    gp::El* list = VirtualRows(cx, GStrL("annot-filter-list"), n, rowDy, 0, f->scrollY, rowFn, rowsUser)
+    gp::El* list = VirtualRows(cx, GStrL("annot-filter-list"), n, rowDy, 0, f->scrollY, rowFn, rowsUser, sizes)
                        ->W(gp::kFill)
                        ->H(ViewDy(f) + 2 * kListBorderDx)
                        ->Shrink0()
@@ -1413,6 +1614,16 @@ static gp::El* AnnotFilterContentEl(MainWindow* win, gp::Ctx* cx, bool ownWindow
         card->Child(listEl);
     }
     if (showNote) {
+        // the splitter above the preview; the card's Gap pads it on both sides
+        card->Child(gp::Div(cx->a)
+                        ->W(gp::kFill)
+                        ->H(4)
+                        ->Shrink0()
+                        ->Bg(th.border)
+                        ->Cursor(gp::CursorKind::RowResize)
+                        ->PathClick(GStrL("annot-note-splitter"))
+                        ->OnDrag(GStrL("sumatra-annot-note-splitter"))
+                        ->OnDragMove(gp::ListenTo(gAnnotFilterView, &AnnotFilterView::OnNoteResize)));
         card->Child(BuildNotePreview(f, cx, colText, fontScale));
     }
 
@@ -1500,14 +1711,39 @@ void AnnotFilterTestAction(MainWindow* win, Str action, int arg, int mods) {
         ScrollTo(f, (float)arg);
     } else if (str::EqI(action, StrL("note"))) {
         ToggleAnnotFilterNote(win);
+    } else if (str::EqI(action, StrL("expand"))) {
+        ToggleAnnotFilterExpanded(win);
     }
     AppShellInvalidate(win);
 }
 
-// what the eye button does; tests call it over -dbg-control
+// what the eye button does; tests call it over -dbg-control. The expanded
+// rows show the whole comment already, so the preview and they exclude each
+// other; the next build re-reads both settings
 void ToggleAnnotFilterNote(MainWindow* win) {
     gSettings->annotationsWindowShowNote = !gSettings->annotationsWindowShowNote;
+    if (gSettings->annotationsWindowShowNote && gSettings->annotationsWindowExpanded) {
+        gSettings->annotationsWindowExpanded = false;
+    }
     ScheduleSaveSettings();
+    AppShellInvalidate(win);
+}
+
+// what the expand button does: every row shows author, date and the whole
+// comment (AnnotationsWindowExpanded); the rows are re-measured next build
+void ToggleAnnotFilterExpanded(MainWindow* win) {
+    gSettings->annotationsWindowExpanded = !gSettings->annotationsWindowExpanded;
+    if (gSettings->annotationsWindowExpanded) {
+        gSettings->annotationsWindowShowNote = false;
+    }
+    ScheduleSaveSettings();
+    AnnotFilterToolbar* f = win ? win->annotFilterToolbar : nullptr;
+    if (f) {
+        VecReset(f->rowHeights);
+        f->rowsTotalDy = 0;
+        ScrollTo(f, f->scrollY);
+        EnsureVisible(f, f->sel);
+    }
     AppShellInvalidate(win);
 }
 
@@ -1558,6 +1794,15 @@ TempStr AnnotFilterToolbarStateTemp(MainWindow* win) {
     }
     out.Append(fmt("listRect=%d,%d,%d,%d rowDy=%d menu=%s\n", listRc.x, listRc.y, listRc.dx, listRc.dy, (int)RowDy(),
                    ToStrTemp(menu)));
+    // the expanded view and the first rows' measured heights, like orig's
+    str::Builder rowDys;
+    for (int i = 0; i < std::min(nVisible, 8); i++) {
+        if (i > 0) {
+            rowDys.AppendChar(',');
+        }
+        rowDys.Append(fmt("%d", (int)RowDyAt(f, i)));
+    }
+    out.Append(fmt("expanded=%d rowDys=%s\n", gSettings->annotationsWindowExpanded ? 1 : 0, ToStrTemp(rowDys)));
     for (int i = 0; i < nVisible; i++) {
         out.Append(fmt("annot=%d sel=%d page=%d %s\n", i, IsSelected(f, i) ? 1 : 0, f->visibleAnnots[i]->pageNo,
                        AnnotationListRowTextTemp(f->visibleAnnots[i])));
