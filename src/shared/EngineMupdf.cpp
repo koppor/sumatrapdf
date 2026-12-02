@@ -25,6 +25,7 @@
 
 extern "C" {
 #include <mupdf/pdf.h>
+#include "mupdf/pades-revisions.h"
 #include "mupdf/ofd-seal.h"
 #include "mupdf/ofd.h"
 #if OS_WIN
@@ -50,13 +51,45 @@ extern "C" {
 #include "Settings.h"
 #include "EngineMupdf.h"
 
+static Mutex gWebDocStyleMutex;
+static WebDocStyle gMarkdownStyle;
+static WebDocStyle gHtmlStyle;
+
+static void UpdateWebDocStyle(WebDocStyle& current, WebDocStyle style) {
+    Str name = EbookFontNameFromSetting(style.fontName);
+    style.fontName = str::Eq(name, current.fontName) ? current.fontName : str::Dup(GetPermArena(), name);
+    style.fontSize = style.fontSize > 0 && style.fontSize < 256 ? style.fontSize : 0;
+    style.lineSpacing = style.lineSpacing >= 0.5f && style.lineSpacing <= 5.f ? style.lineSpacing : 0;
+    current = style;
+}
+
+void SetWebDocStyles(WebDocStyle markdown, WebDocStyle html) {
+    ScopedMutex lock(&gWebDocStyleMutex);
+    UpdateWebDocStyle(gMarkdownStyle, markdown);
+    UpdateWebDocStyle(gHtmlStyle, html);
+}
+
+WebDocStyle GetWebDocStyle(FileType kind) {
+    ScopedMutex lock(&gWebDocStyleMutex);
+    return kind == FileType::Markdown ? gMarkdownStyle : gHtmlStyle;
+}
+
+TempStr WebDocMetricsCssTemp(const WebDocStyle& style, float fontSizePt) {
+    TempStr css;
+    if (fontSizePt > 0) {
+        css = fmt("html, body { font-size: %gpt !important; }\n", fontSizePt);
+    }
+    if (style.lineSpacing > 0) {
+        TempStr spacing =
+            fmt("body, p, li, dt, dd, td, th, blockquote { line-height: %g !important; }\n", style.lineSpacing);
+        css = css ? str::JoinTemp(css, spacing) : spacing;
+    }
+    return css;
+}
+
 // A5
 static float layoutA5DxPt = 420.F;
 static float layoutA5DyPt = 595.F;
-
-// A4
-static float layoutA4DxPt = 595.F;
-static float layoutA4DyPt = 842.F;
 
 static float layoutFontEm = 11.F;
 
@@ -96,31 +129,31 @@ Kind kindEngineMupdf = "enginePdf";
 // Whether to enable mupdf's JavaScript engine for newly loaded PDFs (form-field
 // calculate/validate/format). Set by the app from the DisableJavaScript pref;
 // PdfPreview/PdfFilter don't link Settings, so they keep the default.
-static bool gDisableFormJavaScript = false;
+static AtomicBool gDisableFormJavaScript = false;
 // disable mupdf's JavaScript engine for PDFs loaded after this call
 void EngineMupdfSetDisableJavaScript(bool disable) {
-    gDisableFormJavaScript = disable;
+    AtomicBoolSet(&gDisableFormJavaScript, disable);
 }
 
 // Whether a PDF may load an image from an external sibling file (issue #3731).
 // Set by the app from the AllowExternalImages pref; off by default (and in the
 // PdfPreview/PdfFilter DLLs, which don't link Settings).
-static bool gAllowExternalImages = false;
+static AtomicBool gAllowExternalImages = false;
 // allow PDFs to load images from an external sibling file (#3731), for PDFs
 // loaded after this call; set from gSettings->allowExternalImages
 void EngineMupdfSetAllowExternalImages(bool allow) {
-    gAllowExternalImages = allow;
+    AtomicBoolSet(&gAllowExternalImages, allow);
 }
 
 // Build a TOC from numbered headings when a document has no outline.
-static bool gAutoHeadingToc = false;
+static AtomicBool gAutoHeadingToc = false;
 void EngineMupdfSetAutoHeadingToc(bool enable) {
-    gAutoHeadingToc = enable;
+    AtomicBoolSet(&gAutoHeadingToc, enable);
 }
 
-static bool gShowAnnotAuthorInTooltip = false;
+static AtomicBool gShowAnnotAuthorInTooltip = false;
 void EngineMupdfSetAnnotAuthorInTooltip(AnnotAuthorVisibility visibility) {
-    gShowAnnotAuthorInTooltip = visibility == AnnotAuthorVisibility::Show;
+    AtomicBoolSet(&gShowAnnotAuthorInTooltip, visibility == AnnotAuthorVisibility::Show);
 }
 
 EngineMupdf* AsEngineMupdf(EngineBase* engine) {
@@ -140,7 +173,7 @@ void EngineMupdfStartHeadingToc(EngineBase* engine, const Func0& onDone, Heading
     if (!e) {
         return;
     }
-    if (start == HeadingTocStart::IfEnabled && !gAutoHeadingToc) {
+    if (start == HeadingTocStart::IfEnabled && !AtomicBoolGet(&gAutoHeadingToc)) {
         return;
     }
     e->headingTocDoneCb = onDone;
@@ -359,25 +392,8 @@ static void DestFromFzLinkDest(const fz_link_dest& ldest, RectF* rectOut, float*
     }
 }
 
-static int ResolveLink(fz_context* ctx, fz_document* doc, Str uri, float* xp, float* yp, float* zoomp = nullptr,
-                       RectF* rectp = nullptr) {
-    if (len(uri) == 0) {
-        return -1;
-    }
-    int pageNo = -1;
-    fz_link_dest ldest{};
-
-    fz_var(ldest);
-    fz_var(pageNo);
-    fz_try(ctx) {
-        ldest = fz_resolve_link_dest(ctx, doc, CStrTemp(uri));
-        pageNo = fz_page_number_from_location(ctx, doc, ldest.loc);
-    }
-    fz_catch(ctx) {
-        fz_warn(ctx, "fz_resolve_link_dest failed");
-        fz_report_error(ctx);
-        pageNo = -1;
-    }
+// pageNo is 0-based (-1 if unresolved); returns it 1-based, and the coordinates
+static int LinkDestPageNo(const fz_link_dest& ldest, int pageNo, float* xp, float* yp, float* zoomp, RectF* rectp) {
     if (pageNo < 0) {
         return -1;
     }
@@ -401,6 +417,51 @@ static int ResolveLink(fz_context* ctx, fz_document* doc, Str uri, float* xp, fl
         *rectp = rect;
     }
     return pageNo + 1;
+}
+
+static int ResolveLink(fz_context* ctx, fz_document* doc, Str uri, float* xp, float* yp, float* zoomp = nullptr,
+                       RectF* rectp = nullptr) {
+    if (len(uri) == 0) {
+        return -1;
+    }
+    int pageNo = -1;
+    fz_link_dest ldest{};
+
+    fz_var(ldest);
+    fz_var(pageNo);
+    fz_try(ctx) {
+        ldest = fz_resolve_link_dest(ctx, doc, CStrTemp(uri));
+        pageNo = fz_page_number_from_location(ctx, doc, ldest.loc);
+    }
+    fz_catch(ctx) {
+        fz_warn(ctx, "fz_resolve_link_dest failed");
+        fz_report_error(ctx);
+        pageNo = -1;
+    }
+    return LinkDestPageNo(ldest, pageNo, xp, yp, zoomp, rectp);
+}
+
+// For mupdf's html-doc (HTML, FB2, MOBI, Markdown, text; e->isHtmlDoc),
+// fz_load_outline() resolved the entries at layout, all in one walk
+// (ext/patches/0094). ResolveLink() gets the same destination, but walks the
+// whole document for each entry.
+static int ResolveHtmlOutlineEntry(fz_context* ctx, fz_document* doc, fz_outline* outline, float* xp, float* yp,
+                                   float* zoomp, RectF* rectp) {
+    if (outline->page.page < 0) {
+        return -1;
+    }
+    int pageNo = -1;
+    fz_var(pageNo);
+    fz_try(ctx) {
+        pageNo = fz_page_number_from_location(ctx, doc, outline->page);
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+        pageNo = -1;
+    }
+    // what htdoc_resolve_link() makes (fz_make_link_dest_xyz, not exported from libsumatrapdf)
+    fz_link_dest ldest = {outline->page, FZ_LINK_DEST_XYZ, outline->x, outline->y, NAN, NAN, 0};
+    return LinkDestPageNo(ldest, pageNo, xp, yp, zoomp, rectp);
 }
 
 // resolves just the chapter a uri targets, without laying it out. epub only
@@ -566,7 +627,11 @@ static IPageDestination* NewPageDestinationMupdf(EngineMupdf* e, fz_link* link, 
             loc = {chapter, 0};
         }
     } else {
-        pageNo = ResolveLink(ctx, doc, uri, &x, &y, &z, &destRect);
+        if (outline && e->isHtmlDoc) {
+            pageNo = ResolveHtmlOutlineEntry(ctx, doc, outline, &x, &y, &z, &destRect);
+        } else {
+            pageNo = ResolveLink(ctx, doc, uri, &x, &y, &z, &destRect);
+        }
         if (pageNo > 0) {
             resolvedInternal = true;
             loc = LocFromPageNo(pageNo);
@@ -630,6 +695,38 @@ static pdf_obj* FindLinkAnnot(fz_context* ctx, pdf_document* pdfdoc, int pageNo,
         }
     }
     return nullptr;
+}
+
+// MuPDF resolves named links to page coordinates, so inspect the annotation
+// before deciding whether a page-one link is a broken hyperref footnote.
+static bool IsPdfFootnoteLink(fz_context* ctx, pdf_document* doc, pdf_page* page, int pageNo, fz_rect rect) {
+    if (!doc || !page) {
+        return false;
+    }
+    bool footnote = false;
+    fz_var(footnote);
+    fz_try(ctx) {
+        fz_rect mediabox;
+        fz_matrix ctm;
+        pdf_page_transform(ctx, page, &mediabox, &ctm);
+        pdf_obj* annot = FindLinkAnnot(ctx, doc, pageNo, rect, ctm);
+        pdf_obj* dest = pdf_dict_get(ctx, annot, PDF_NAME(Dest));
+        if (!dest) {
+            pdf_obj* action = pdf_dict_get(ctx, annot, PDF_NAME(A));
+            if (pdf_name_eq(ctx, pdf_dict_get(ctx, action, PDF_NAME(S)), PDF_NAME(GoTo))) {
+                dest = pdf_dict_get(ctx, action, PDF_NAME(D));
+            }
+        }
+        if (pdf_is_name(ctx, dest)) {
+            footnote = str::StartsWith(Str(pdf_to_name(ctx, dest)), StrL("Hfootnote."));
+        } else if (pdf_is_string(ctx, dest)) {
+            footnote = str::StartsWith(Str(pdf_to_text_string(ctx, dest)), StrL("Hfootnote."));
+        }
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+    }
+    return footnote;
 }
 
 // A link annotation can carry a human-readable description of where it goes in
@@ -833,8 +930,7 @@ static void PdfCleanStringInPlace(WStr& ws) {
             break;
         }
     }
-    wstr::NormalizeWSInPlace(ws);
-    ws.len = len(ws);
+    ws.len -= wstr::NormalizeWSInPlace(ws);
 }
 
 static void* FzMemdup(fz_context* ctx, void* p, size_t size) {
@@ -858,6 +954,7 @@ static fz_buffer* FzBufferFromData(fz_context* ctx, const u8* data, int size) {
         return nullptr;
     }
     fz_buffer* buf = nullptr;
+    fz_var(buf);
     fz_try(ctx) {
         buf = fz_new_buffer_from_data(ctx, (u8*)dataCopy, size);
     }
@@ -1421,8 +1518,13 @@ static void AppendStextTextBlock(const fz_stext_block* block, str::Builder& cont
         // space.
         fz_stext_line* nextLine = line->next;
         bool dehyphen = nextLine && (line->flags & FZ_STEXT_LINE_FLAGS_JOINED) != 0;
-        bool soft = nextLine && IsSoftLineBreak(line, nextLine, block);
-        if (dehyphen || soft) {
+        int reflow = line->flags & (FZ_STEXT_LINE_FLAGS_REFLOW_JOIN | FZ_STEXT_LINE_FLAGS_REFLOW_SPACE |
+                                    FZ_STEXT_LINE_FLAGS_REFLOW_HARD);
+        if (reflow) {
+            if (reflow != FZ_STEXT_LINE_FLAGS_REFLOW_JOIN) {
+                AddLineSepUtf8(content, boxes, reflow == FZ_STEXT_LINE_FLAGS_REFLOW_SPACE ? softLineSep : hardLineSep);
+            }
+        } else if (dehyphen || (nextLine && IsSoftLineBreak(line, nextLine, block))) {
             bool hadHyphen = false;
             {
                 Str cur = ToStr(content);
@@ -1470,7 +1572,15 @@ static Str FzTextPageToUtf8(fz_stext_page* text, Rect** coordsOut, QuadF** quads
 
     AppendStextBlocks(text->first_block, content, boxes, seen, hardLineSep, softLineSep);
 
-    ReportIf(Utf8CodepointCount(ToStr(content)) != len(boxes));
+    if (ReportIf(Utf8CodepointCount(ToStr(content)) != len(boxes))) {
+        if (coordsOut) {
+            *coordsOut = nullptr;
+        }
+        if (quadsOut) {
+            *quadsOut = nullptr;
+        }
+        return {};
+    }
 
     int n = len(boxes);
     if (coordsOut) {
@@ -3455,7 +3565,9 @@ static Str PdfLoadAttachment(fz_context* ctx, pdf_document* doc, int no) {
             pdf_obj* fs = pdf_dict_get_val(ctx, dict, i);
             if (no == i + 1) {
                 fz_buffer* buf = pdf_load_embedded_file_contents(ctx, fs);
-                res = str::Dup(Str((char*)buf->data, (int)buf->len));
+                if (buf && buf->len <= INT_MAX) {
+                    res = str::Dup(Str((char*)buf->data, (int)buf->len));
+                }
                 fz_drop_buffer(ctx, buf);
                 break;
             }
@@ -3482,10 +3594,10 @@ static Str PdfLoadAnnotationAttachment(fz_context* ctx, pdf_document* doc, int o
             break;
         }
         fz_buffer* buf = pdf_load_embedded_file_contents(ctx, fs);
-        if (buf) {
+        if (buf && buf->len <= INT_MAX) {
             res = str::Dup(Str((char*)buf->data, (int)buf->len));
-            fz_drop_buffer(ctx, buf);
         }
+        fz_drop_buffer(ctx, buf);
         pdf_drop_obj(ctx, obj);
     }
     fz_catch(ctx) {
@@ -4032,9 +4144,15 @@ static void ForEachPageInfo(EngineMupdf* e, const Fn& fn) {
 
 //--- layers (optional content groups)
 
-// "1" / "0" per optional content group. Caller holds docLock
-static TempStr LayerStatesTemp(EngineMupdf* e) {
-    ReportDebugIf(!e->docLock.IsHeldByCurrentThread());
+static void RequireLock(const ScopedRecursiveMutex& scope, const RecursiveMutex* lock) {
+    if (ReportIf(!scope.Guards(lock))) {
+        CrashMe();
+    }
+}
+
+// "1" / "0" per optional content group.
+static TempStr LayerStatesTemp(EngineMupdf* e, const ScopedRecursiveMutex& scope) {
+    RequireLock(scope, &e->docLock);
     int n = e->layerCount;
     if (n <= 0) {
         return {};
@@ -4055,9 +4173,8 @@ static TempStr LayerStatesTemp(EngineMupdf* e) {
 }
 
 // remembers the document's own layer state, to save only what the user changed.
-// Caller holds docLock
-static void LoadLayerDefaults(EngineMupdf* e) {
-    ReportDebugIf(!e->docLock.IsHeldByCurrentThread());
+static void LoadLayerDefaults(EngineMupdf* e, const ScopedRecursiveMutex& scope) {
+    RequireLock(scope, &e->docLock);
     auto* ctx = e->Ctx();
     fz_try(ctx) {
         e->layerCount = pdf_count_layers(ctx, e->pdfdoc);
@@ -4066,7 +4183,7 @@ static void LoadLayerDefaults(EngineMupdf* e) {
         fz_report_error(ctx);
         e->layerCount = 0;
     }
-    str::ReplaceWithCopy(&e->layerStatesAtLoad, LayerStatesTemp(e));
+    str::ReplaceWithCopy(&e->layerStatesAtLoad, LayerStatesTemp(e, scope));
     str::ReplaceWithCopy(&e->layerStates, e->layerStatesAtLoad);
 }
 
@@ -4276,6 +4393,142 @@ Str LoadEmbeddedPDFFile(Str filePath) {
     return res;
 }
 
+// a text file's chapter headings: at least this many make it a book with a TOC
+constexpr int kMinTxtChapters = 2;
+constexpr int kMaxTxtHeadingCodepoints = 80;
+
+// Splits off the first word: letters, digits and '-' (twenty-one).
+static Str TxtFirstWord(Str s, Str* rest) {
+    int i = 0;
+    while (i < s.len && (str::IsAlNum(s.s[i]) || s.s[i] == '-' || (u8)s.s[i] >= 0x80)) {
+        i++;
+    }
+    *rest = Str(s.s + i, s.len - i);
+    return Str(s.s, i);
+}
+
+static bool IsTxtNumberWord(Str w) {
+    static const SeqStrings kWords =
+        "one\0two\0three\0four\0five\0six\0seven\0eight\0nine\0ten\0eleven\0twelve\0thirteen\0fourteen\0"
+        "fifteen\0sixteen\0seventeen\0eighteen\0nineteen\0twenty\0thirty\0forty\0fifty\0sixty\0seventy\0"
+        "eighty\0ninety\0hundred\0";
+    // twenty-one
+    for (Str rest = w; rest;) {
+        Str part;
+        str::CutChar(rest, '-', &part, &rest);
+        if (SeqStrIndexI(kWords, part) < 0) {
+            return false;
+        }
+    }
+    return len(w) > 0;
+}
+
+// 12, IV, Three, twenty-one
+static bool IsTxtChapterNumber(Str w) {
+    if (len(w) == 0) {
+        return false;
+    }
+    bool digits = true;
+    bool roman = true;
+    for (int i = 0; i < w.len; i++) {
+        digits = digits && str::IsDigit(w.s[i]);
+        roman = roman && str::ContainsChar(StrL("IVXLCDMivxlcdm"), w.s[i]);
+    }
+    return digits || roman || IsTxtNumberWord(w);
+}
+
+// "Chapter 12", "CHAPTER IV. Title", "Part Two", "Prologue", "Глава 3"
+static bool IsTxtLatinHeading(Str line) {
+    static const SeqStrings kNumbered = "chapter\0part\0book\0";
+    static const SeqStrings kNamed = "prologue\0epilogue\0preface\0foreword\0introduction\0afterword\0";
+    Str rest;
+    Str word = TxtFirstWord(line, &rest);
+    if (SeqStrIndexI(kNamed, word) >= 0) {
+        // alone, or followed by punctuation and a title ("Prologue: The Fall")
+        return len(rest) == 0 || !str::IsAlNum(rest.s[0]);
+    }
+    if (str::Eq(word, StrL("Глава")) || str::Eq(word, StrL("ГЛАВА"))) {
+        return len(rest) > 1 && rest.s[0] == ' ';
+    }
+    if (SeqStrIndexI(kNumbered, word) < 0 || len(rest) < 2 || rest.s[0] != ' ') {
+        return false;
+    }
+    Str num = TxtFirstWord(Str(rest.s + 1, rest.len - 1), &rest);
+    return IsTxtChapterNumber(num) && (len(rest) == 0 || !str::IsAlNum(rest.s[0]));
+}
+
+// is code point c one of the characters of UTF-8 string chars
+static bool Utf8HasCodepoint(Str chars, int c) {
+    for (int i = 0; i < chars.len;) {
+        if (Utf8CodepointNext(chars, i) == c) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// "第十二章 标题", "第3回", "楔子"
+static bool IsTxtCjkHeading(Str line) {
+    static const SeqStrings kNamed = "序章\0楔子\0尾声\0番外\0后记\0序言\0前言\0引子\0";
+    for (Str name = SeqStrFirst(kNamed); name; name = SeqStrNext(name)) {
+        if (str::StartsWith(line, name)) {
+            return true;
+        }
+    }
+    Str rest = line;
+    if (!str::TrimPrefix(rest, StrL("第"))) {
+        return false;
+    }
+    int nDigits = 0;
+    int i = 0;
+    while (i < rest.len) {
+        int next = i;
+        int c = Utf8CodepointNext(rest, next);
+        bool isNumeral = (c >= '0' && c <= '9') || (c >= 0xFF10 && c <= 0xFF19) ||
+                         Utf8HasCodepoint(StrL("〇零一二三四五六七八九十百千万两"), c);
+        if (!isNumeral) {
+            break;
+        }
+        nDigits++;
+        i = next;
+    }
+    if (nDigits == 0) {
+        return false;
+    }
+    int c = Utf8CodepointAtByte(rest, i);
+    return c != 0 && Utf8HasCodepoint(StrL("章回卷节集部篇"), c);
+}
+
+static bool IsBlankTxtLine(Str line) {
+    str::TrimWsBoth(line);
+    return len(line) == 0;
+}
+
+// Indexes of the lines that are chapter headings. A CJK heading is distinctive
+// enough on its own; a Latin one must stand alone between blank lines.
+static void FindTxtChapterLines(const StrVec& lines, Vec<int>& out) {
+    int n = len(lines);
+    for (int i = 0; i < n; i++) {
+        Str line = lines.At(i);
+        str::TrimWsBoth(line);
+        // full-width spaces indent Chinese text
+        while (str::TrimPrefix(line, StrL("\xE3\x80\x80"))) {
+        }
+        if (len(line) == 0 || Utf8CodepointCount(line) > kMaxTxtHeadingCodepoints) {
+            continue;
+        }
+        if (IsTxtCjkHeading(line)) {
+            VecAppend(out, i);
+            continue;
+        }
+        bool blankBefore = i == 0 || IsBlankTxtLine(lines.At(i - 1));
+        bool blankAfter = i == n - 1 || IsBlankTxtLine(lines.At(i + 1));
+        if (blankBefore && blankAfter && IsTxtLatinHeading(line)) {
+            VecAppend(out, i);
+        }
+    }
+}
+
 static Str TxtFileToHTML(Str path) {
     Str fd = file::ReadFileWithArena(path, GetTempArena());
     if (len(fd) == 0) {
@@ -4285,7 +4538,11 @@ static Str TxtFileToHTML(Str path) {
     AtomicIntInc(&gAllowAllocFailure);
     AutoCall decAllowAlloc(AtomicIntDec, &gAllowAllocFailure);
 
-    TempStr data = fd;
+    // the page is UTF-8 HTML; a UTF-16 BOM wouldn't be at the start for mupdf to see
+    TempStr data = DecodeTextToUtf8Temp(fd);
+    if (len(data) == 0) {
+        return {};
+    }
     data = str::ReplaceTemp(data, StrL("&"), StrL("&amp;"));
     if (len(data) == 0) {
         return {};
@@ -4302,18 +4559,45 @@ static Str TxtFileToHTML(Str path) {
     str::Builder d;
     d.Append(StrL(R"(<html>
     <head>
+<meta charset="utf-8">
 <style>
-    body {
-        color: 0xff0000;
-    }
     pre {
         white-space: pre-wrap;
+    }
+    h2 {
+        font-size: 1.2em;
     }
 </style>
     </head>
 <body>
     <pre>)"));
-    bool ok = d.Append(data);
+
+    // chapter headings become <h2>, which mupdf makes the table of contents
+    StrVec lines;
+    Split(&lines, data, StrL("\n"));
+    Vec<int> chapters;
+    FindTxtChapterLines(lines, chapters);
+    bool ok = true;
+    if (len(chapters) < kMinTxtChapters) {
+        ok = d.Append(data);
+    } else {
+        int next = 0;
+        for (int i = 0; i < len(lines); i++) {
+            Str line = lines.At(i);
+            if (next < len(chapters) && chapters[next] == i) {
+                next++;
+                str::TrimWsBoth(line);
+                d.Append(StrL("</pre><h2>"));
+                d.Append(line);
+                d.Append(StrL("</h2><pre>"));
+                continue;
+            }
+            ok = ok && d.Append(line);
+            if (i < len(lines) - 1) {
+                d.AppendChar('\n');
+            }
+        }
+    }
     if (!ok) {
         return {};
     }
@@ -4338,7 +4622,7 @@ bool EngineMupdf::Load(Str path, PasswordUI* pwdUI) {
     return Load(path, pwdUI, FileType::Unknown);
 }
 
-// kindHint only overrides the name for OFD, which is detected by content (e.g. a renamed .zip)
+// kindHint only overrides the name for OFD and SVG, which are detected by content (e.g. a renamed .zip)
 bool EngineMupdf::Load(Str path, PasswordUI* pwdUI, FileType kindHint) {
     bool ok;
     auto* ctx = Ctx();
@@ -4383,6 +4667,11 @@ bool EngineMupdf::Load(Str path, PasswordUI* pwdUI, FileType kindHint) {
     fz_stream* file = FzOpenOrReadFile(ctx, fnCopy, &fileBytes);
     // A .zip suffix would give MuPDF's comic handler priority over OFD.
     Str streamName = kind == FileType::Ofd ? StrL("file.ofd") : FilePath();
+    if (kindHint == FileType::Svg && kind != FileType::Svg) {
+        // an SVG found by its content, under another extension: MuPDF's own
+        // content check misses some (a BOM, an Illustrator DOCTYPE)
+        streamName = str::JoinTemp(path, StrL(".svg"));
+    }
     ok = LoadFromStream(file, streamName, pwdUI);
     if (!ok) {
         return false;
@@ -4406,6 +4695,7 @@ bool EngineMupdf::Load(Str path, PasswordUI* pwdUI, FileType kindHint) {
         fileBytes = nullptr;
         fz_drop_document(ctx, _doc);
         _doc = nullptr;
+        pdfdoc = nullptr;
         file = FzReadMaybeFixPDF(ctx, FilePath());
         if (!file) {
             return false;
@@ -4443,6 +4733,7 @@ bool EngineMupdf::Load(Str path, PasswordUI* pwdUI, FileType kindHint) {
 
     fz_drop_document(ctx, _doc);
     _doc = nullptr;
+    pdfdoc = nullptr;
 
     if (!LoadFromStream(file, FilePath(), pwdUI)) {
         return false;
@@ -4471,7 +4762,7 @@ static TempStr EbookLineSpacingCssTemp(float lineSpacing) {
 // whose own element matches: publishers routinely put the font on a <span> or
 // another inline element. pre, code, kbd, samp and tt are left out on purpose,
 // so code stays monospace
-static TempStr EbookFontFamilyCssTemp(Str fontName) {
+static TempStr DocumentFontCssTemp(Str fontName) {
     if (len(fontName) == 0) {
         return {};
     }
@@ -4513,7 +4804,7 @@ static TempStr EbookMarginCssTemp(const Vec<float>* margin, int displayDPI) {
 // img { height: auto } fix (#5805) is not part of it -- that one is ours, not
 // something the user configured
 TempStr EbookGeneratedCssTemp(Str fontName, const Vec<float>* margin, float lineSpacing, int displayDPI) {
-    TempStr res = EbookFontFamilyCssTemp(EbookFontNameFromSetting(fontName));
+    TempStr res = DocumentFontCssTemp(EbookFontNameFromSetting(fontName));
     TempStr parts[] = {EbookMarginCssTemp(margin, displayDPI), EbookLineSpacingCssTemp(lineSpacing)};
     for (TempStr part : parts) {
         if (len(part) == 0) {
@@ -4532,10 +4823,10 @@ bool EngineMupdf_UnitTestEbookLineSpacingCss() {
 }
 
 bool EngineMupdf_UnitTestEbookFontFamilyCss() {
-    if (EbookFontFamilyCssTemp({})) {
+    if (DocumentFontCssTemp({})) {
         return false;
     }
-    TempStr css = EbookFontFamilyCssTemp(StrL("Segoe UI"));
+    TempStr css = DocumentFontCssTemp(StrL("Segoe UI"));
     if (!str::Contains(css, StrL("font-family: \"Segoe UI\" !important;"))) {
         return false;
     }
@@ -4659,6 +4950,86 @@ bool EngineMupdf_UnitTestEbookMarginCss() {
     return len(EbookMarginCssTemp(&m, 96)) == 0;
 }
 
+// characters of HTML page 0 drawn into a text device, with the cookie's abort set or not
+static int HtmlPageCharsDrawn(fz_context* ctx, fz_document* doc, bool abort) {
+    fz_page* page = nullptr;
+    fz_stext_page* text = nullptr;
+    fz_device* dev = nullptr;
+    int n = -1;
+    fz_var(page);
+    fz_var(text);
+    fz_var(dev);
+    fz_try(ctx) {
+        page = fz_load_page(ctx, doc, 0);
+        text = fz_new_stext_page(ctx, fz_bound_page(ctx, page));
+        dev = fz_new_stext_device(ctx, text, nullptr);
+        fz_cookie cookie{};
+        cookie.abort = abort ? 1 : 0;
+        fz_run_page(ctx, page, dev, fz_identity, &cookie);
+        fz_close_device(ctx, dev);
+        n = 0;
+        for (fz_stext_block* b = text->first_block; b; b = b->next) {
+            if (b->type != FZ_STEXT_BLOCK_TEXT) {
+                continue;
+            }
+            for (fz_stext_line* l = b->u.t.first_line; l; l = l->next) {
+                for (fz_stext_char* c = l->first_char; c; c = c->next) {
+                    n++;
+                }
+            }
+        }
+    }
+    fz_always(ctx) {
+        fz_drop_device(ctx, dev);
+        fz_drop_stext_page(ctx, text);
+        fz_drop_page(ctx, page);
+    }
+    fz_catch(ctx) {
+        n = -1;
+    }
+    return n;
+}
+
+// An HTML / EPUB page render that is aborted (the page scrolled away) stops
+// drawing: mupdf's html drawing ignored the cookie (ext/patches/0108).
+bool EngineMupdf_UnitTestHtmlDrawAbort() {
+    fz_context* ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    if (!ctx) {
+        return false;
+    }
+    fz_register_document_handlers(ctx);
+    static const char kHtml[] = "<html><body><p>Some text that is drawn on the page.</p></body></html>";
+    fz_buffer* buf = nullptr;
+    fz_stream* stm = nullptr;
+    fz_document* doc = nullptr;
+    int drawn = -1;
+    int aborted = -1;
+    fz_var(buf);
+    fz_var(stm);
+    fz_var(doc);
+    fz_try(ctx) {
+        buf = fz_new_buffer_from_copied_data(ctx, (const u8*)kHtml, sizeof(kHtml) - 1);
+        stm = fz_open_buffer(ctx, buf);
+        doc = fz_open_document_with_stream(ctx, "page.html", stm);
+        drawn = HtmlPageCharsDrawn(ctx, doc, false);
+        aborted = HtmlPageCharsDrawn(ctx, doc, true);
+    }
+    fz_always(ctx) {
+        fz_drop_document(ctx, doc);
+        fz_drop_stream(ctx, stm);
+        fz_drop_buffer(ctx, buf);
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+    }
+    fz_drop_context(ctx);
+    if (drawn <= 0 || aborted != 0) {
+        fprintf(stderr, "html draw abort: drawn=%d aborted=%d\n", drawn, aborted);
+        return false;
+    }
+    return true;
+}
+
 bool EngineMupdf_UnitTestMergeEBookUI() {
     EBookUI g{};
     g.fontName = StrL("Georgia");
@@ -4777,11 +5148,11 @@ bool EngineMupdf_UnitTestPageLabels() {
         return false;
     }
     bool ok = engine->hasPageLabels && engine->PageCount() == 5 && engine->LogicalPageCount() == 2;
-    ok = ok && str::Eq(engine->GetPageLabeTemp(1), StrL("i"));
-    ok = ok && str::Eq(engine->GetPageLabeTemp(2), StrL("ii"));
-    ok = ok && str::Eq(engine->GetPageLabeTemp(3), StrL("iii"));
-    ok = ok && str::Eq(engine->GetPageLabeTemp(4), StrL("1"));
-    ok = ok && str::Eq(engine->GetPageLabeTemp(5), StrL("2"));
+    ok = ok && str::Eq(engine->GetPageLabelTemp(1), StrL("i"));
+    ok = ok && str::Eq(engine->GetPageLabelTemp(2), StrL("ii"));
+    ok = ok && str::Eq(engine->GetPageLabelTemp(3), StrL("iii"));
+    ok = ok && str::Eq(engine->GetPageLabelTemp(4), StrL("1"));
+    ok = ok && str::Eq(engine->GetPageLabelTemp(5), StrL("2"));
     ok = ok && engine->GetPageByLabel(StrL("i")) == 1;
     ok = ok && engine->GetPageByLabel(StrL("1")) == 4;
     ok = ok && engine->GetPageByLabel(StrL("2")) == 5;
@@ -4849,9 +5220,18 @@ bool EngineMupdf::LoadFromStream(fz_stream* stm, Str nameHint, PasswordUI* pwdUI
     // overrides with !important. User CustomCSS is appended after this.
     TempStr userCss = StrL("img { height: auto !important; max-width: 100% !important; }\n");
     int usePublisherCss = 1; // use the document's own (publisher) CSS by default
-    Str requestedFontName;   // the font name, checked for existence after layout
-    auto* eBookUI = GetEBookUI();
-    if (eBookUI) {
+    FileType kind = GuessFileTypeFromName(nameHint, true);
+    bool webDoc = kind == FileType::Markdown || kind == FileType::HTML;
+    Str requestedFontName; // the font name, checked for existence after layout
+    bool preserveMarkdownBreaks = false;
+    auto* eBookUI = webDoc ? nullptr : GetEBookUI();
+    if (webDoc) {
+        WebDocStyle style = GetWebDocStyle(kind);
+        preserveMarkdownBreaks = kind == FileType::Markdown && style.preserveLineBreaks;
+        requestedFontName = style.fontName;
+        userCss = str::JoinTemp(userCss, DocumentFontCssTemp(requestedFontName),
+                                WebDocMetricsCssTemp(style, DpiScale(style.fontSize, displayDPI)));
+    } else if (eBookUI) {
         // FileStates -> EBookUI overrides the global section for this document
         EBookUISettings s = MergeEBookUI(eBookUI, GetFileEBookUI(FilePath()));
         // accept any reasonable font size; the old upper bound of 30 made
@@ -4881,7 +5261,8 @@ bool EngineMupdf::LoadFromStream(fz_stream* stm, Str nameHint, PasswordUI* pwdUI
     }
     ebookUserCss = str::Dup(arena, userCss);
     ebookPublisherCss = usePublisherCss;
-    TempStr themeCss = ReflowDocumentThemeCssTemp();
+    Color themePageBg;
+    TempStr themeCss = ReflowDocumentThemeCssTemp(themePageBg);
     if (themeCss) {
         userCss = str::JoinTemp(userCss, themeCss);
     }
@@ -4895,9 +5276,10 @@ bool EngineMupdf::LoadFromStream(fz_stream* stm, Str nameHint, PasswordUI* pwdUI
     fz_var(fontDy);
     fz_var(dir);
     // a synthesized name for the stream (e.g. "<path>.html"), never a directory
-    FileType kind = GuessFileTypeFromName(nameHint, true);
     const char* nameHintZ = CStrTemp(nameHint);
-    if (kind == FileType::Markdown) {
+    // the file's folder, for its relative images (<img src="pic.png">); an HTML
+    // file opened without it showed none
+    if (webDoc) {
         TempStr parentDir = path::GetDirTemp(nameHint);
         if (len(parentDir) > 0) {
             fz_try(ctx) {
@@ -4910,7 +5292,9 @@ bool EngineMupdf::LoadFromStream(fz_stream* stm, Str nameHint, PasswordUI* pwdUI
         }
     }
     fz_try(ctx) {
-        if (dir) {
+        if (preserveMarkdownBreaks) {
+            _doc = fz_open_markdown_with_hardbreaks(ctx, stm, dir);
+        } else if (dir) {
             _doc = fz_open_document_with_stream_and_dir(ctx, nameHintZ, stm, dir);
         } else {
             _doc = fz_open_document_with_stream(ctx, nameHintZ, stm);
@@ -4940,6 +5324,18 @@ bool EngineMupdf::LoadFromStream(fz_stream* stm, Str nameHint, PasswordUI* pwdUI
     }
 
     isReflowable = fz_is_document_reflowable(ctx, _doc) != 0;
+    if (isReflowable) {
+        char format[32] = {};
+        fz_try(ctx) {
+            fz_lookup_metadata(ctx, _doc, FZ_META_FORMAT, format, sizeof(format));
+        }
+        fz_catch(ctx) {
+            fz_report_error(ctx);
+        }
+        isHtmlDoc = !str::StartsWith(Str(format), StrL("EPUB"));
+    }
+    // the CSS styles nothing else: a PDF page is recolored as a bitmap, from white
+    ebookPageBg = isReflowable ? themePageBg : kColWhite;
 
     // EBookUI.FontName only affects reflowable documents, and a name we can't
     // resolve silently renders in the default font. Note it for the UI (#4600).
@@ -5168,9 +5564,9 @@ static bool IsLinearizedFile(EngineMupdf* e) {
 }
 
 // one vector, pageCount full entries: PDF, XPS and single-chapter reflow docs
-// size of each page of a PDF, from its page object. Caller holds docLock
-static void LoadPdfPageMediaboxes(EngineMupdf* e) {
-    ReportDebugIf(!e->docLock.IsHeldByCurrentThread());
+// Size of each page of a PDF, from its page object.
+static void LoadPdfPageMediaboxes(EngineMupdf* e, const ScopedRecursiveMutex& scope) {
+    RequireLock(scope, &e->docLock);
     auto* ctx = e->Ctx();
     for (int pageNo = 0; pageNo < e->pageCount; pageNo++) {
         pdf_obj* pageref = nullptr;
@@ -5200,9 +5596,8 @@ static void LoadPdfPageMediaboxes(EngineMupdf* e) {
     }
 }
 
-// Caller holds docLock
-static void LoadPdfPageLabels(EngineMupdf* e) {
-    ReportDebugIf(!e->docLock.IsHeldByCurrentThread());
+static void LoadPdfPageLabels(EngineMupdf* e, const ScopedRecursiveMutex& scope) {
+    RequireLock(scope, &e->docLock);
     auto* ctx = e->Ctx();
     if (e->pageLabels) {
         e->pageLabels->~StrVec();
@@ -5360,7 +5755,7 @@ static void FinishNonPDFLoading(EngineMupdf* e) {
 // setting and restricted to sibling files (no path separators / drive specs)
 // for security -- Acrobat denies these by default too.
 static fz_buffer* EngineMupdfLoadExternalStream(fz_context* ctx, const char* filespec, void* opaque) {
-    if (!gAllowExternalImages) {
+    if (!AtomicBoolGet(&gAllowExternalImages)) {
         return nullptr;
     }
     EngineMupdf* e = (EngineMupdf*)opaque;
@@ -5383,6 +5778,7 @@ static fz_buffer* EngineMupdfLoadExternalStream(fz_context* ctx, const char* fil
         return nullptr;
     }
     fz_buffer* buf = nullptr;
+    fz_var(buf);
     fz_try(ctx) {
         buf = fz_new_buffer_from_copied_data(ctx, (u8*)data.s, (size_t)data.len);
     }
@@ -5480,7 +5876,7 @@ bool EngineMupdf::FinishLoading() {
 
     ScopedRecursiveMutex scope(&docLock);
 
-    LoadPdfPageMediaboxes(this);
+    LoadPdfPageMediaboxes(this, scope);
 
     fz_try(ctx) {
         outline = fz_load_outline(ctx, _doc);
@@ -5495,7 +5891,7 @@ bool EngineMupdf::FinishLoading() {
     }
 
     attachments = PdfLoadAttachments(ctx, pdfdoc, FilePath());
-    LoadLayerDefaults(this);
+    LoadLayerDefaults(this, scope);
 
     pdf_obj* origInfo = nullptr;
     fz_var(origInfo);
@@ -5549,7 +5945,7 @@ bool EngineMupdf::FinishLoading() {
         pdfInfo = nullptr;
     }
 
-    LoadPdfPageLabels(this);
+    LoadPdfPageLabels(this, scope);
 
     // enable mupdf's JavaScript engine so form-field calculate / validate /
     // format actions run (e.g. auto-summed totals on a fillable form). mujs is
@@ -5558,7 +5954,7 @@ bool EngineMupdf::FinishLoading() {
     // Use the engine's main context (_ctx), not a per-thread clone: MuJS stores
     // the fz_context passed here as its allocator and fz_drop_document() must
     // tear it down with the same context (see ~EngineMupdf).
-    if (!gDisableFormJavaScript) {
+    if (!AtomicBoolGet(&gDisableFormJavaScript)) {
         fz_try(_ctx) {
             pdf_enable_js(_ctx, pdfdoc);
         }
@@ -5603,8 +5999,8 @@ static bool RectNear(RectF a, RectF b) {
 // Caller holds pagesLock. Fixed-layout viewports are larger than the A5
 // placeholder; matching chapters share one box, a different size is per page.
 // True when a display model that cached the old size must rebuild.
-static bool ApplyChapterMediabox(EngineMupdf* e, int chapter, RectF measured) {
-    ReportDebugIf(!e->pagesLock.IsHeldByCurrentThread());
+static bool ApplyChapterMediabox(EngineMupdf* e, const ScopedRecursiveMutex& scope, int chapter, RectF measured) {
+    RequireLock(scope, &e->pagesLock);
     if (measured.IsEmpty() || chapter < 1 || chapter > len(e->chapterPages)) {
         return false;
     }
@@ -5730,10 +6126,11 @@ int EngineMupdf::LayOutChapter(int chapter) {
             // stale tail from before a re-pagination that shrank this chapter
             while (len(*v) > n) {
                 FzPageInfo* pi = (*v)[len(*v) - 1];
+                FreePageInfo(ctx, pi);
                 pi->~FzPageInfo();
                 VecRemoveLast(*v);
             }
-            staleBox = ApplyChapterMediabox(this, chapter, measured);
+            staleBox = ApplyChapterMediabox(this, pagesScope, chapter, measured);
         }
     }
     if (staleBox) {
@@ -5758,17 +6155,9 @@ static NO_INLINE IPageDestination* DestFromAttachment(EngineMupdf* engine, fz_ou
     return dest;
 }
 
-static bool IsAlnumW(WCHAR c) {
-#if OS_WIN
-    return IsCharAlphaNumericW(c) != 0;
-#else
-    return iswalnum((wint_t)c) != 0;
-#endif
-}
-
 static bool HasAlnumW(const WStr& ws) {
     for (int i = 0; i < ws.len; i++) {
-        if (IsAlnumW(ws.s[i])) {
+        if (IsAlNumW(ws.s[i])) {
             return true;
         }
     }
@@ -6231,7 +6620,7 @@ TocTree* EngineMupdf::GetToc() {
     // No DisplayModel (tests, -dump): generate headings now. The UI path starts
     // StartHeadingTocIfNeeded() instead so opening a long document does not
     // freeze the message loop. Skipped for a chaptered doc (see StartHeadingTocIfNeeded).
-    if (gAutoHeadingToc && !outline && !headingTocStarted && !HasChapters()) {
+    if (AtomicBoolGet(&gAutoHeadingToc) && !outline && !headingTocStarted && !HasChapters()) {
         headingTocStarted = true;
         int idCounter = 0;
         TocItem* headings = GenerateTocFromHeadings(this, idCounter);
@@ -6434,7 +6823,7 @@ static Str WidgetTooltipTemp(fz_context* ctx, pdf_annot* annot) {
 
 // must be called inside fz_try
 static Str GetAnnotAuthor(fz_context* ctx, pdf_annot* annot) {
-    if (!gShowAnnotAuthorInTooltip || !pdf_annot_has_author(ctx, annot)) {
+    if (!AtomicBoolGet(&gShowAnnotAuthorInTooltip) || !pdf_annot_has_author(ctx, annot)) {
         return {};
     }
 
@@ -6602,10 +6991,46 @@ static fz_stext_page* NewStextPage(fz_context* ctx, fz_page* page, const fz_stex
     return text;
 }
 
-// caller must hold pagesLock and renderLock
-static FzPageInfo* GetFzPageInfoLocked(EngineMupdf* e, Location loc, bool loadQuick, fz_cookie* cookie) {
-    ReportDebugIf(!e->pagesLock.IsHeldByCurrentThread());
-    ReportDebugIf(!e->renderLock.IsHeldByCurrentThread());
+enum class PageLockMode {
+    Wait,
+    Try
+};
+
+class PageRenderScope : NonCopyable {
+    EngineMupdf* engine = nullptr;
+
+  public:
+    explicit PageRenderScope(EngineMupdf* e, PageLockMode mode = PageLockMode::Wait) {
+        if (mode == PageLockMode::Wait) {
+            e->pagesLock.Lock();
+            e->renderLock.Lock();
+        } else {
+            if (!e->pagesLock.TryLock()) {
+                return;
+            }
+            if (!e->renderLock.TryLock()) {
+                e->pagesLock.Unlock();
+                return;
+            }
+        }
+        engine = e;
+    }
+
+    ~PageRenderScope() {
+        if (engine) {
+            engine->renderLock.Unlock();
+            engine->pagesLock.Unlock();
+        }
+    }
+
+    EngineMupdf* GetEngine() const { return engine; }
+};
+
+static FzPageInfo* GetFzPageInfoLocked(const PageRenderScope& scope, Location loc, bool loadQuick, fz_cookie* cookie) {
+    EngineMupdf* e = scope.GetEngine();
+    if (!e) {
+        return nullptr;
+    }
     auto* ctx = e->Ctx();
     // docLock too: loading a page loads its annotations and has MuPDF generate
     // their appearance streams, reading the same pdf objects the UI thread
@@ -6750,6 +7175,10 @@ static FzPageInfo* GetFzPageInfoLocked(EngineMupdf* e, Location loc, bool loadQu
             if (dest && (link->flags & FZ_LINK_FLAG_NOTEREF)) {
                 dest->isNoteRef = true;
             }
+            if (dest && dest->pageNo == 1 && pageNo != 1 && dest->GetDestPoint().y <= 0.f &&
+                !IsExternalLink(FzGetURL(link, nullptr))) {
+                dest->isBrokenPdfFootnote = IsPdfFootnoteLink(ctx, e->pdfdoc, pdfpage, pageNo, link->rect);
+            }
             if (dest && len(dest->GetValue()) == 0) {
                 dest->value = PdfLinkContents(ctx, e->pdfdoc, pdfpage, pageNo, link->rect);
             }
@@ -6785,25 +7214,16 @@ static FzPageInfo* GetFzPageInfoLocked(EngineMupdf* e, Location loc, bool loadQu
 // https://github.com/sumatrapdfreader/sumatrapdf/issues/4145
 // https://github.com/sumatrapdfreader/sumatrapdf/issues/4187
 FzPageInfo* EngineMupdf::GetFzPageInfoCanFail(int pageNo) {
-    if (!pagesLock.TryLock()) {
-        return nullptr;
-    }
-    if (!renderLock.TryLock()) {
-        pagesLock.Unlock();
-        return nullptr;
-    }
+    PageRenderScope scope(this, PageLockMode::Try);
     // GetFzPageInfoLocked() needs docLock; take it here too so this stays the
     // "give up rather than block the UI thread" path it exists to be
-    if (!docLock.TryLock()) {
-        renderLock.Unlock();
-        pagesLock.Unlock();
+    if (!scope.GetEngine() || !docLock.TryLock()) {
         return nullptr;
     }
-    FzPageInfo* res = GetFzPageInfoLocked(this, LocationFromPageNo(pageNo), true, nullptr);
-    docLock.Unlock();
-    renderLock.Unlock();
-    pagesLock.Unlock();
-    return res;
+    defer {
+        docLock.Unlock();
+    };
+    return GetFzPageInfoLocked(scope, LocationFromPageNo(pageNo), true, nullptr);
 }
 
 // Maybe: handle FZ_ERROR_TRYLATER, which can happen when parsing from network.
@@ -6830,12 +7250,8 @@ FzPageInfo* EngineMupdf::GetFzPageInfo(int pageNo, bool loadQuick, fz_cookie* co
 }
 
 FzPageInfo* EngineMupdf::GetFzPageInfo(Location loc, bool loadQuick, fz_cookie* cookie) {
-    // TODO: minimize time spent under pagesLock when fully loading
-    ScopedRecursiveMutex scope(&pagesLock);
-    // page-running operations on this specific page run under per-page lock.
-    // pagesLock (held above) serializes concurrent fz_load_page on _doc.
-    ScopedMutex ctxScope(&renderLock);
-    return GetFzPageInfoLocked(this, loc, loadQuick, cookie);
+    PageRenderScope scope(this);
+    return GetFzPageInfoLocked(scope, loc, loadQuick, cookie);
 }
 
 // hot path (Transform/CvtToScreen/GetTileRes for every PDF page render), so
@@ -7647,13 +8063,12 @@ void EngineMupdf::GetBitmapRecolorSkipRects(int pageNo, float zoom, int rotation
     // render threads render tiles of the same document at once; without this,
     // two of them ran fz_run_page on one fz_document concurrently and corrupted
     // the shared content-stream filter state (crash in next_endstream/memcpy).
-    ScopedRecursiveMutex pagesScope(&pagesLock);
-    ScopedMutex renderScope(&renderLock);
     // docLock as well: running a page reads its annotations, which a concurrent
     // annotation edit on the UI thread frees
+    PageRenderScope pageScope(this);
     ScopedRecursiveMutex docScope(&docLock);
 
-    FzPageInfo* pageInfo = GetFzPageInfoLocked(this, LocationFromPageNo(pageNo), false, nullptr);
+    FzPageInfo* pageInfo = GetFzPageInfoLocked(pageScope, LocationFromPageNo(pageNo), false, nullptr);
     if (!pageInfo || !pageInfo->page) {
         return;
     }
@@ -7723,8 +8138,9 @@ void EngineMupdf::RunCadDetection() {
     cadHairlineVector = res.hairlineVector;
     cadDetectDone = true;
     if (cadDetectEnable) {
-        logf("CAD enhance detect: score=%d reason=%s raster=%d hairline=%d\n", cadDetectScore,
-             Str(CadEnhanceReasonName(res.reason)), (int)cadRasterDominant, (int)cadHairlineVector);
+        logf("CAD enhance detect: score=%d reason=%s raster=%d hairline=%d showLineWeights=%d\n", cadDetectScore,
+             Str(CadEnhanceReasonName(res.reason)), (int)cadRasterDominant, (int)cadHairlineVector,
+             (int)GetShowLineWeights());
     } else if (cadDetectScore >= 30) {
         logf("CAD enhance not enabled: score=%d hairline=%d (auto threshold 60, or metadata+45)\n", cadDetectScore,
              (int)cadHairlineVector);
@@ -7745,12 +8161,29 @@ void EngineMupdf::ToggleCadEnhanceOverride() {
 
 // Transparent backdrop: leave unpainted samples at alpha 0 so the canvas
 // checkerboard (CmdToggleTransparencyGrid) shows through (issue #1809).
-static void ClearRenderedPagePixmap(fz_context* ctx, fz_pixmap* pix, const RenderPageArgs& args) {
+// A reflowable page gets its background from CSS, as a rectangle that can end
+// inside the bitmap's last pixel column or row. Starting from that color keeps
+// a white line from showing along the page's edge (#6610).
+static void ClearRenderedPagePixmap(fz_context* ctx, fz_pixmap* pix, const RenderPageArgs& args, Color pageBg) {
     if (args.transparentBackdrop) {
         fz_clear_pixmap(ctx, pix);
         return;
     }
     fz_clear_pixmap_with_value(ctx, pix, 0xff);
+    if (pageBg == kColWhite) {
+        return;
+    }
+
+    u8 r, g, b;
+    UnpackColor(pageBg, r, g, b);
+    // BGRA without row padding, see NewRenderTarget()
+    u8* px = pix->samples;
+    u8* end = px + (size_t)pix->w * (size_t)pix->h * 4;
+    for (; px < end; px += 4) {
+        px[0] = b;
+        px[1] = g;
+        px[2] = r;
+    }
 }
 
 static void MarkTransparentBackdropPixmap(Pixmap* pixmap, bool transparentBackdrop) {
@@ -7890,7 +8323,7 @@ Pixmap* EngineMupdf::RenderPage(RenderPageArgs& args) {
         // after-free. Hold renderLock to serialize.
         ScopedMutex rls(&renderLock);
         fz_try(ctx) {
-            ClearRenderedPagePixmap(ctx, target.fz, args);
+            ClearRenderedPagePixmap(ctx, target.fz, args, ebookPageBg);
             dev = fz_new_draw_device(ctx, ctm, target.fz);
             fz_device* drawDev = dev;
             if (disableAntiAlias) {
@@ -7900,7 +8333,7 @@ Pixmap* EngineMupdf::RenderPage(RenderPageArgs& args) {
                 dev = PdfCadEnhanceWrapDevice(ctx, dev);
             }
             if (args.target == RenderTarget::View && !GetShowLineWeights()) {
-                dev = PdfHairlineWrapDevice(ctx, dev);
+                dev = PdfHairlineWrapDevice(ctx, dev, &ctm.a);
             }
             fz_run_display_list(ctx, keptList, dev, fz_identity, pRect, fzcookie);
             if (RenderAborted(fzcookie)) {
@@ -7940,6 +8373,7 @@ Pixmap* EngineMupdf::RenderPage(RenderPageArgs& args) {
 
     page = pageInfo->page;
     if (!page) {
+        FreeRenderTarget(ctx, target);
         return nullptr;
     }
 
@@ -7953,14 +8387,14 @@ Pixmap* EngineMupdf::RenderPage(RenderPageArgs& args) {
     if (pdfdoc) {
         fz_try(ctx) {
             pdfpage = pdf_page_from_fz_page(ctx, page);
-            ClearRenderedPagePixmap(ctx, target.fz, args);
+            ClearRenderedPagePixmap(ctx, target.fz, args, ebookPageBg);
             dev = fz_new_draw_device(ctx, ctm, target.fz);
             drawDev = dev;
             if (disableAntiAlias) {
                 fz_enable_device_hints(ctx, dev, FZ_DONT_INTERPOLATE_IMAGES);
             }
             if (args.target == RenderTarget::View && !GetShowLineWeights()) {
-                dev = PdfHairlineWrapDevice(ctx, dev);
+                dev = PdfHairlineWrapDevice(ctx, dev, &ctm.a);
             }
             if (hideAnnotations) {
                 pdf_run_page_contents_with_usage(ctx, pdfpage, dev, fz_identity, usageZ, fzcookie);
@@ -8003,21 +8437,25 @@ Pixmap* EngineMupdf::RenderPage(RenderPageArgs& args) {
         }
     } else {
         fz_try(ctx) {
-            ClearRenderedPagePixmap(ctx, target.fz, args);
+            ClearRenderedPagePixmap(ctx, target.fz, args, ebookPageBg);
             dev = fz_new_draw_device(ctx, ctm, target.fz);
             if (disableAntiAlias) {
                 fz_enable_device_hints(ctx, dev, FZ_DONT_INTERPOLATE_IMAGES);
             }
-            fz_run_page_contents(ctx, page, dev, fz_identity, nullptr);
-            fz_close_device(ctx, dev);
-            fz_drop_device(ctx, dev);
-            pixmap = FinishRenderTarget(ctx, target, args.transparentBackdrop, &palettized);
-            if (!args.transparentBackdrop) {
-                AtomicIntSet(&renderPalettized, palettized ? 1 : 0);
+            fz_run_page_contents(ctx, page, dev, fz_identity, fzcookie);
+            if (!RenderAborted(fzcookie)) {
+                fz_close_device(ctx, dev);
+                pixmap = FinishRenderTarget(ctx, target, args.transparentBackdrop, &palettized);
+                if (!args.transparentBackdrop) {
+                    AtomicIntSet(&renderPalettized, palettized ? 1 : 0);
+                }
+                MarkTransparentBackdropPixmap(pixmap, args.transparentBackdrop);
             }
-            MarkTransparentBackdropPixmap(pixmap, args.transparentBackdrop);
         }
         fz_always(ctx) {
+            if (dev) {
+                fz_drop_device(ctx, dev);
+            }
             FreeRenderTarget(ctx, target);
         }
         fz_catch(ctx) {
@@ -8292,6 +8730,7 @@ Str EngineMupdf::GetImageDataForPageElement(IPageElement* ipel) {
         return {};
     }
     auto* ctx = Ctx();
+    ScopedMutex renderScope(&renderLock);
     ScopedRecursiveMutex scope(&docLock);
     fz_matrix imgCtm = fz_identity;
     fz_image* image = FzFindImageAtIdx(ctx, pageInfo, pel->imageID, &imgCtm);
@@ -8402,6 +8841,7 @@ static fz_pixmap* FzLoadOrientedImage(EngineMupdf* engine, int pageNo, RectF rec
         return nullptr;
     }
 
+    ScopedMutex renderScope(&engine->renderLock);
     ScopedRecursiveMutex scope(&engine->docLock);
 
     fz_matrix imgCtm = fz_identity;
@@ -8493,6 +8933,20 @@ Pixmap* EngineMupdfPageImagePixmap(EngineBase* engineBase, IPageElement* ipel) {
 }
 #endif
 
+// The image of a page element as 32bpp BGRA. Off Windows only mupdf engines
+// return one (no RenderedBitmap there); others return null.
+Pixmap* PageElementImagePixmap(EngineBase* engine, IPageElement* el) {
+    if (!engine || !el) {
+        return nullptr;
+    }
+#if OS_WIN
+    RenderedBitmap* bmp = engine->GetImageForPageElement(el);
+    return PixmapToBgra(PixmapFromRenderedBitmap(bmp));
+#else
+    return PixmapToBgra(EngineMupdfPageImagePixmap(engine, el));
+#endif
+}
+
 RenderedBitmap* EngineMupdf::GetPageImage(int pageNo, RectF rect, int imageIdx) {
 #if !OS_WIN
     (void)pageNo;
@@ -8570,7 +9024,11 @@ Str EngineMupdf::GetImagePngForPageElement(IPageElement* ipel) {
     return res;
 }
 
-static PageText ExtractPageTextLocked(EngineMupdf* e, FzPageInfo* pageInfo) {
+static PageText ExtractPageTextLocked(const PageRenderScope& scope, FzPageInfo* pageInfo) {
+    EngineMupdf* e = scope.GetEngine();
+    if (!e) {
+        return {};
+    }
     auto* ctx = e->Ctx();
     // callers hold pagesLock + renderLock; docLock is needed too because this
     // runs the whole page, annotations included, and text extraction happens on
@@ -8596,33 +9054,24 @@ static PageText ExtractPageTextLocked(EngineMupdf* e, FzPageInfo* pageInfo) {
 }
 
 PageText EngineMupdf::ExtractPageText(int pageNo) {
-    ScopedRecursiveMutex pagesScope(&pagesLock);
-    ScopedMutex renderScope(&renderLock);
-    FzPageInfo* pageInfo = GetFzPageInfoLocked(this, LocationFromPageNo(pageNo), true, nullptr);
+    PageRenderScope scope(this);
+    FzPageInfo* pageInfo = GetFzPageInfoLocked(scope, LocationFromPageNo(pageNo), true, nullptr);
     if (!pageInfo) {
         return {};
     }
-    return ExtractPageTextLocked(this, pageInfo);
+    return ExtractPageTextLocked(scope, pageInfo);
 }
 
 bool EngineMupdf::TryExtractPageText(int pageNo, PageText* out) {
-    if (!pagesLock.TryLock()) {
+    PageRenderScope scope(this, PageLockMode::Try);
+    if (!scope.GetEngine() || !docLock.TryLock()) {
         return false;
     }
-    if (!renderLock.TryLock()) {
-        pagesLock.Unlock();
-        return false;
-    }
-    FzPageInfo* pageInfo = GetFzPageInfoLocked(this, LocationFromPageNo(pageNo), true, nullptr);
-    if (!pageInfo) {
-        renderLock.Unlock();
-        pagesLock.Unlock();
-        *out = {};
-        return true;
-    }
-    *out = ExtractPageTextLocked(this, pageInfo);
-    renderLock.Unlock();
-    pagesLock.Unlock();
+    defer {
+        docLock.Unlock();
+    };
+    FzPageInfo* pageInfo = GetFzPageInfoLocked(scope, LocationFromPageNo(pageNo), true, nullptr);
+    *out = pageInfo ? ExtractPageTextLocked(scope, pageInfo) : PageText{};
     return true;
 }
 
@@ -9106,12 +9555,15 @@ static int LaterSignatures(fz_context* ctx, pdf_document* doc, const Vec<pdf_obj
 }
 
 static void AppendSigValidation(str::Builder& out, pdf_signature_error certErr, pdf_signature_error digestErr,
-                                int edits, int laterSigs) {
+                                bool edits, int laterSigs, bool validationOnly) {
     if (certErr != PDF_SIGNATURE_ERROR_OKAY) {
         out.Append(fmt("  Certificate: %s\n", Str(pdf_signature_error_description(certErr))));
     }
     if (digestErr != PDF_SIGNATURE_ERROR_OKAY) {
         out.Append(fmt("  Digest: %s\n", Str(pdf_signature_error_description(digestErr))));
+    } else if (validationOnly) {
+        out.Append(
+            StrL("  Only permitted signature validation data or document timestamps were added after signing.\n"));
     } else if (edits && laterSigs > 0) {
         out.Append(fmt("  %d later signature(s) were added; the bytes this signature covers are intact.\n", laterSigs));
     } else if (edits) {
@@ -9133,6 +9585,12 @@ static const char* SigSubFilter(fz_context* ctx, pdf_obj* vDict) {
 static bool SubFilterIsDocTimeStamp(const char* sf) {
     return sf && str::Eq(Str(sf), StrL("ETSI.RFC3161"));
 }
+
+#if OS_WIN || OS_DARWIN || defined(SUMATRA_HAVE_OPENSSL)
+static bool OnlyValidationUpdates(fz_context* ctx, pdf_document* doc, pdf_obj* field) {
+    return pdf_has_only_validation_updates(ctx, doc, SigCoveredEnd(ctx, doc, field));
+}
+#endif
 
 #if OS_WIN
 static const EutlLookup* gEutlLookup = nullptr;
@@ -9423,7 +9881,7 @@ static pkcs7_windows_rev_data* LoadDssRevocation(fz_context* ctx, pdf_document* 
 }
 
 static void AppendVerdict(str::Builder& s, PdfSigSummary* sum, PdfSigEntry* entry, bool isDocTs, SigLevel level,
-                          const pkcs7_windows_chain_info& chain, pdf_signature_error digErr, int edits, int laterSigs,
+                          const pkcs7_windows_chain_info& chain, pdf_signature_error digErr, bool unexpectedEdit,
                           i64 provenTime) {
     bool trusted = chain.os_trusted || chain.eu_chain_ok;
     Str status;
@@ -9446,7 +9904,7 @@ static void AppendVerdict(str::Builder& s, PdfSigSummary* sum, PdfSigEntry* entr
     } else if (!trusted) {
         status = StrL("Validity unknown: the signer's identity couldn't be verified.");
         unknown = true;
-    } else if (edits && laterSigs == 0) {
+    } else if (unexpectedEdit) {
         status = StrL("Validity unknown: the document was changed after this signature.");
         unknown = true;
     } else if (level == SigLevel::QualifiedESig) {
@@ -9568,6 +10026,9 @@ static void AppendSignatureFieldInfo(fz_context* ctx, str::Builder& s, pdf_pkcs7
     // the time this signature is checked as of: a trusted timestamp proves
     // when it was made, without one all we have is now
     i64 provenTime = 0;
+    fz_var(contents);
+    fz_var(contentsLen);
+    fz_var(provenTime);
     fz_try(ctx) {
         contentsLen = pdf_signature_contents(ctx, pdfdoc, sigObj, &contents);
         if (contentsLen > 0) {
@@ -9622,7 +10083,7 @@ static void AppendSignatureFieldInfo(fz_context* ctx, str::Builder& s, pdf_pkcs7
     }
 
     pdf_signature_error digErr = PDF_SIGNATURE_ERROR_UNKNOWN;
-    int edits = 0;
+    bool edits = false;
     fz_try(ctx) {
         digErr = pdf_check_digest(ctx, verifier, pdfdoc, sigObj);
         edits = pdf_signature_incremental_change_since_signing(ctx, pdfdoc, sigObj);
@@ -9630,9 +10091,15 @@ static void AppendSignatureFieldInfo(fz_context* ctx, str::Builder& s, pdf_pkcs7
     fz_catch(ctx) {
         fz_report_error(ctx);
     }
+    bool validationOnly = edits && digErr == PDF_SIGNATURE_ERROR_OKAY && OnlyValidationUpdates(ctx, pdfdoc, sigObj);
+    // A timestamp's presence cannot account for changes to ordinary PDF data.
+    if (docHasDocTs && !validationOnly) {
+        laterSigs = 0;
+    }
     SigLevel level = QualifiedLevel(info, chain);
     PdfSigEntry* entry = res ? new PdfSigEntry() : nullptr;
-    AppendVerdict(s, res ? &res->sum : nullptr, entry, isDocTs, level, chain, digErr, edits, laterSigs, provenTime);
+    bool unexpectedEdit = edits && !validationOnly && laterSigs == 0;
+    AppendVerdict(s, res ? &res->sum : nullptr, entry, isDocTs, level, chain, digErr, unexpectedEdit, provenTime);
 
     s.Append(isDocTs ? StrL("  Timestamp certificate:\n") : StrL("  User certificate:\n"));
     AppendTrustSource(s, chain);
@@ -9690,7 +10157,7 @@ static void AppendSignatureFieldInfo(fz_context* ctx, str::Builder& s, pdf_pkcs7
 
     pdf_signature_error certErr = CertErrFromChain(chain);
     if (!isDocTs) {
-        AppendSigValidation(s, certErr, digErr, edits, laterSigs);
+        AppendSigValidation(s, certErr, digErr, edits, laterSigs, validationOnly);
     }
 
     AppendRevocationLine(s, chain);
@@ -10155,8 +10622,9 @@ static void AppendOpenSslSigText(fz_context* ctx, str::Builder& out, pdf_pkcs7_v
 
     pdf_signature_error certErr = pdf_check_certificate(ctx, verifier, pdfdoc, field);
     pdf_signature_error digestErr = pdf_check_digest(ctx, verifier, pdfdoc, field);
-    int edits = pdf_signature_incremental_change_since_signing(ctx, pdfdoc, field);
-    AppendSigValidation(out, certErr, digestErr, edits, laterSigs);
+    bool edits = pdf_signature_incremental_change_since_signing(ctx, pdfdoc, field);
+    bool validationOnly = edits && digestErr == PDF_SIGNATURE_ERROR_OKAY && OnlyValidationUpdates(ctx, pdfdoc, field);
+    AppendSigValidation(out, certErr, digestErr, edits, laterSigs, validationOnly);
 
     pdf_obj* value = pdf_dict_get(ctx, field, PDF_NAME(V));
     if (!value) {
@@ -10169,6 +10637,19 @@ static void AppendOpenSslSigText(fz_context* ctx, str::Builder& out, pdf_pkcs7_v
         AppendSigDictText(ctx, out, value, StrL("contact"), PDF_NAME(ContactInfo));
     }
     AppendSigCertification(ctx, out, value);
+}
+#endif
+
+#if OS_WIN || OS_DARWIN || defined(SUMATRA_HAVE_OPENSSL)
+// the platform's signature verifier: CryptoAPI, Security.framework or OpenSSL
+static pdf_pkcs7_verifier* NewPkcs7Verifier(fz_context* ctx) {
+#if OS_WIN
+    return pkcs7_windows_new_verifier(ctx);
+#elif OS_DARWIN
+    return pkcs7_mac_new_verifier(ctx);
+#else
+    return pkcs7_openssl_new_verifier(ctx);
+#endif
 }
 #endif
 
@@ -10193,13 +10674,7 @@ static TempStr GetSignatures(EngineMupdf* e, PdfSigResult* res) {
 #endif
     fz_var(verifier);
     fz_try(ctx) {
-#if OS_WIN
-        verifier = pkcs7_windows_new_verifier(ctx);
-#elif OS_DARWIN
-        verifier = pkcs7_mac_new_verifier(ctx);
-#else
-        verifier = pkcs7_openssl_new_verifier(ctx);
-#endif
+        verifier = NewPkcs7Verifier(ctx);
         CollectSignatureFields(ctx, pdfdoc, fields);
 #if OS_WIN
         eutlList = gEutlLookup ? gEutlLookup->open() : nullptr;
@@ -10268,17 +10743,13 @@ bool EngineMupdfVerifySignatures(EngineBase* engine, Vec<PdfSigCheck*>& out) {
     ScopedRecursiveMutex scope(&e->docLock);
     pdf_pkcs7_verifier* verifier = nullptr;
     Vec<pdf_obj*> fields;
+    StrVec parts;
+    str::Builder signer;
     bool ok = true;
     fz_var(verifier);
     fz_var(ok);
     fz_try(ctx) {
-#if OS_WIN
-        verifier = pkcs7_windows_new_verifier(ctx);
-#elif OS_DARWIN
-        verifier = pkcs7_mac_new_verifier(ctx);
-#else
-        verifier = pkcs7_openssl_new_verifier(ctx);
-#endif
+        verifier = NewPkcs7Verifier(ctx);
         CollectSignatureFields(ctx, doc, fields);
         for (pdf_obj* field : fields) {
             auto* c = new PdfSigCheck();
@@ -10294,9 +10765,9 @@ bool EngineMupdfVerifySignatures(EngineBase* engine, Vec<PdfSigCheck*>& out) {
             if (name) {
                 char* formatted = pdf_signature_format_distinguished_name(ctx, name);
                 // without the parts the certificate leaves empty ("o=, ou=")
-                StrVec parts;
+                parts.Reset();
+                signer.Reset();
                 Split(&parts, Str(formatted ? formatted : ""), StrL(", "), true);
-                str::Builder signer;
                 for (Str part : parts) {
                     if (!str::EndsWith(part, StrL("="))) {
                         signer.Append(fmt("%s%s", len(signer) > 0 ? StrL(", ") : StrL(""), part));
@@ -10377,8 +10848,7 @@ void EngineMupdf::GetProperties(Props& propsOut) {
         }
         FreeProps(epubProps);
 
-        ArchiveExtractProgressCb emptyCb;
-        Archive* zip = OpenArchiveFromFile(path, /*eagerLoad=*/false, emptyCb);
+        Archive* zip = OpenArchiveFromFile(path, /*eagerLoad=*/false);
         if (zip) {
             str::Builder filesStr;
             const auto& fileInfos = zip->GetFileInfos();
@@ -10769,9 +11239,9 @@ static void SaveIncrementalFromMemory(EngineMupdf* e, Str path, const pdf_write_
 }
 
 // why an incremental save of path can't compare against memory, {} if it can.
-// Caller holds docLock.
-static Str WhyNotSaveFromMemory(EngineMupdf* e, Str path, const pdf_write_options& opts) {
-    ReportDebugIf(!e->docLock.IsHeldByCurrentThread());
+static Str WhyNotSaveFromMemory(EngineMupdf* e, const ScopedRecursiveMutex& scope, Str path,
+                                const pdf_write_options& opts) {
+    RequireLock(scope, &e->docLock);
     pdf_document* doc = e->pdfdoc;
     if (!opts.do_incremental) {
         return StrL("not incremental");
@@ -10842,7 +11312,7 @@ bool EngineMupdfSaveUpdated(EngineBase* engine, Str path, const ShowErrorCb& sho
         save_opts.do_garbage = 1;
     }
 
-    Str whyNotFromMemory = WhyNotSaveFromMemory(epdf, path, save_opts);
+    Str whyNotFromMemory = WhyNotSaveFromMemory(epdf, scope, path, save_opts);
     bool fromMemory = len(whyNotFromMemory) == 0;
     bool ok = false;
     fz_var(ok);
@@ -11162,6 +11632,8 @@ bool EngineMupdfStampText(EngineBase* engine, const Vec<PdfStamp>& stamps, Str* 
     Vec<fz_display_list*> lists;
     Vec<StampLine> lines;
     Vec<pdf_obj*> xobjs;
+    str::Builder encoded;
+    Vec<int> cps;
     fz_try(ctx) {
         // one step of the undo journal the document keeps
         pdf_begin_operation(ctx, doc, "Stamp text");
@@ -11173,8 +11645,8 @@ bool EngineMupdfStampText(EngineBase* engine, const Vec<PdfStamp>& stamps, Str* 
         bool anyStory = false;
         for (int i = 0; i < len(stamps) && ok; i++) {
             const PdfStamp& st = stamps[i];
-            str::Builder encoded;
-            Vec<int> cps;
+            encoded.Reset();
+            VecReset(cps);
             fz_display_list* list = nullptr;
             StampLine line;
             if (!StampTextToWinAnsi(st.text, encoded, cps)) {
@@ -11193,8 +11665,8 @@ bool EngineMupdfStampText(EngineBase* engine, const Vec<PdfStamp>& stamps, Str* 
         }
         for (int i = 0; i < len(stamps) && ok; i++) {
             const PdfStamp& st = stamps[i];
-            str::Builder encoded;
-            Vec<int> cps;
+            encoded.Reset();
+            VecReset(cps);
             bool latin = !lists[i];
             if (latin) {
                 StampTextToWinAnsi(st.text, encoded, cps);
@@ -11412,17 +11884,26 @@ bool EngineMupdfSaveCropped(EngineBase* engine, Str path, const Vec<RectF>& crop
     return ok;
 }
 
-// caller must hold pagesLock (protects pages[] and pageInfo->images)
-// returns 1 or 0, or -1 while the page isn't fully loaded
-static int HasClipOptimizationsLocked(EngineMupdf* e, int pageNo) {
-    ReportDebugIf(!e->pagesLock.IsHeldByCurrentThread());
-    ReportIf(pageNo < 1 || pageNo > e->pageCount);
+enum class ClipOptimization : u8 {
+    Unknown,
+    Disabled,
+    Enabled,
+    InvalidPage
+};
+
+static ClipOptimization TryClipOptimization(EngineMupdf* e, int pageNo) {
+    if (!e->pagesLock.TryLock()) {
+        return ClipOptimization::Unknown;
+    }
+    defer {
+        e->pagesLock.Unlock();
+    };
     if (pageNo < 1 || pageNo > e->pageCount) {
-        return 0;
+        return ClipOptimization::InvalidPage;
     }
     FzPageInfo* pageInfo = e->PageInfoByPageNo(pageNo);
     if (!pageInfo || !pageInfo->page || !pageInfo->fullyLoaded) {
-        return -1;
+        return ClipOptimization::Unknown;
     }
 
     fz_rect mbox = ToFzRect(e->PageMediabox(pageNo));
@@ -11430,10 +11911,10 @@ static int HasClipOptimizationsLocked(EngineMupdf* e, int pageNo) {
     for (auto& img : pageInfo->images) {
         fz_rect ir = img->rect;
         if (FzRectOverlap(mbox, ir) >= 0.9f) {
-            return 0;
+            return ClipOptimization::Disabled;
         }
     }
-    return 1;
+    return ClipOptimization::Enabled;
 }
 
 bool EngineMupdf::HasClipOptimizations(int pageNo) {
@@ -11449,35 +11930,28 @@ bool EngineMupdf::HasClipOptimizations(int pageNo) {
     // resolution. Answering "no" only while pagesLock happens to be busy made
     // the visible tiles re-render in a loop at higher zoom (#6154), so fall
     // back to the last answer we got for the page.
-    if (pagesLock.TryLock()) {
-        int res = HasClipOptimizationsLocked(this, pageNo);
-        pagesLock.Unlock();
-        if (res >= 0) {
-            ScopedMutex scope(&clipOptLock);
-            if (len(clipOptKnown) < pageNo) {
-                int prevLen = len(clipOptKnown);
-                VecResize(clipOptKnown, pageNo);
-                for (int i = prevLen; i < pageNo; i++) {
-                    clipOptKnown[i] = 0;
-                }
-            }
-            clipOptKnown[pageNo - 1] = res ? 2 : 1;
-            return res != 0;
-        }
+    ClipOptimization res = TryClipOptimization(this, pageNo);
+    if (res == ClipOptimization::InvalidPage) {
+        return false;
     }
-    // a page never seen loaded answers "no", same as before it's loaded
     ScopedMutex scope(&clipOptLock);
-    return pageNo <= len(clipOptKnown) && clipOptKnown[pageNo - 1] == 2;
+    if (res != ClipOptimization::Unknown) {
+        if (pageNo <= len(clipOptKnown) || VecResize(clipOptKnown, pageNo)) {
+            clipOptKnown[pageNo - 1] = (u8)res;
+        }
+        return res == ClipOptimization::Enabled;
+    }
+    return pageNo <= len(clipOptKnown) && clipOptKnown[pageNo - 1] == (u8)ClipOptimization::Enabled;
 }
 
-TempStr EngineMupdf::GetPageLabeTemp(int pageNo) const {
+TempStr EngineMupdf::GetPageLabelTemp(int pageNo) const {
     if (!pageLabels || pageNo < 1 || pageCount < pageNo) {
-        return EngineBase::GetPageLabeTemp(pageNo);
+        return EngineBase::GetPageLabelTemp(pageNo);
     }
 
     TempStr res = (*pageLabels)[pageNo - 1];
     if (len(res) == 0 || str::ContainsI(res, StrL(".pdg"))) {
-        return EngineBase::GetPageLabeTemp(pageNo);
+        return EngineBase::GetPageLabelTemp(pageNo);
     }
     return res;
 }
@@ -11510,7 +11984,7 @@ EngineBase* CreateEngineMupdfFromFile(Str path, FileType kind, int displayDPI, P
         return nullptr;
     }
     if (kind == FileType::Fb2z) {
-        AutoDelete archive = OpenArchiveFromFile(path, /*eagerLoad=*/true, gArchiveProgressCb);
+        AutoDelete archive = OpenArchiveFromFile(path, /*eagerLoad=*/true);
         if (!archive) {
             return {};
         }
@@ -11855,9 +12329,11 @@ static void DropPageImages(fz_context* ctx, FzPageInfo* pi) {
 
 // Drop cached page bits that were built from the old content stream.
 // Caller holds pagesLock and renderLock. Leaves annotation wrappers in place.
-static void InvalidateFzPageAfterContentChange(EngineMupdf* e, FzPageInfo* pi) {
-    ReportDebugIf(!e->pagesLock.IsHeldByCurrentThread());
-    ReportDebugIf(!e->renderLock.IsHeldByCurrentThread());
+static void InvalidateFzPageAfterContentChange(const PageRenderScope& scope, FzPageInfo* pi) {
+    EngineMupdf* e = scope.GetEngine();
+    if (!e) {
+        return;
+    }
     auto* ctx = e->Ctx();
     if (pi->displayList) {
         fz_drop_display_list(ctx, pi->displayList);
@@ -11898,11 +12374,10 @@ bool EngineMupdfApplyRedactions(EngineBase* engine, Vec<Annotation*>& deletedOut
     bool any = false;
     // MuPDF journals each page separately; applying is one undo step.
     ScopedEngineOperation op(engine, "Apply redactions");
-    ScopedRecursiveMutex pagesScope(&e->pagesLock);
-    ScopedMutex renderScope(&e->renderLock);
+    PageRenderScope scope(e);
 
     for (int pageNo = 1; pageNo <= e->pageCount; pageNo++) {
-        FzPageInfo* pi = GetFzPageInfoLocked(e, e->LocationFromPageNo(pageNo), true, nullptr);
+        FzPageInfo* pi = GetFzPageInfoLocked(scope, e->LocationFromPageNo(pageNo), true, nullptr);
         if (!pi || !pi->page) {
             continue;
         }
@@ -11972,7 +12447,7 @@ bool EngineMupdfApplyRedactions(EngineBase* engine, Vec<Annotation*>& deletedOut
             ScopedRecursiveMutex docScope(&e->docLock);
             RebuildCommentsFromAnnotations(ctx, pi);
         }
-        InvalidateFzPageAfterContentChange(e, pi);
+        InvalidateFzPageAfterContentChange(scope, pi);
         e->InvalidateTextForPage(pageNo);
         any = true;
     }
@@ -11999,6 +12474,7 @@ Str EngineMupdfImageAsPng(EngineBase* engine, int pageNo, int imageIdx) {
         return {};
     }
     auto* ctx = e->Ctx();
+    ScopedMutex renderScope(&e->renderLock);
     ScopedRecursiveMutex scope(&e->docLock);
     fz_image* image = FzFindImageAtIdx(ctx, pi, imageIdx);
     if (!image) {
@@ -12087,9 +12563,8 @@ bool EngineMupdfReplaceImage(EngineBase* engine, int pageNo, int imageIdx, Str i
     }
     auto* ctx = e->Ctx();
     ScopedEngineOperation op(engine, "Replace image");
-    ScopedRecursiveMutex pagesScope(&e->pagesLock);
-    ScopedMutex renderScope(&e->renderLock);
-    FzPageInfo* pi = GetFzPageInfoLocked(e, e->LocationFromPageNo(pageNo), true, nullptr);
+    PageRenderScope scope(e);
+    FzPageInfo* pi = GetFzPageInfoLocked(scope, e->LocationFromPageNo(pageNo), true, nullptr);
     if (!pi || !pi->page) {
         return false;
     }
@@ -12135,7 +12610,7 @@ bool EngineMupdfReplaceImage(EngineBase* engine, int pageNo, int imageIdx, Str i
         logf("EngineMupdfReplaceImage: image %d on page %d not replaced\n", imageIdx, pageNo);
         return false;
     }
-    InvalidateFzPageAfterContentChange(e, pi);
+    InvalidateFzPageAfterContentChange(scope, pi);
     e->InvalidateTextForPage(pageNo);
     e->modifiedAnnotations = true;
     StartLoadingFileBytes(e);
@@ -12306,8 +12781,7 @@ static void ResyncWrapperList(EngineMupdf* e, int pageNo, Vec<Annotation*>& wrap
 // every cached rendering of the page.
 static void SyncPagesAfterUndoRedo(EngineMupdf* e, Vec<Annotation*>& removedOut) {
     auto* ctx = e->Ctx();
-    ScopedRecursiveMutex pagesScope(&e->pagesLock);
-    ScopedMutex renderScope(&e->renderLock);
+    PageRenderScope scope(e);
     ForEachPageInfo(e, [&](FzPageInfo* pi) {
         if (!pi || !pi->page) {
             return;
@@ -12343,7 +12817,7 @@ static void SyncPagesAfterUndoRedo(EngineMupdf* e, Vec<Annotation*>& removedOut)
                 RebuildCommentsFromAnnotations(ctx, pi);
             }
         }
-        InvalidateFzPageAfterContentChange(e, pi);
+        InvalidateFzPageAfterContentChange(scope, pi);
         e->InvalidateTextForPage(pi->pageNo);
     });
 }
@@ -12392,6 +12866,7 @@ bool EngineMupdfMergePdfs(const Vec<PdfMergeSource>& srcs, const Vec<PdfMergePag
     Vec<u8> grafted;
     VecAppendBlanks(grafted, nPages);
     bool hasRepeated = false;
+    Vec<u8> used;
     pdf_document* doc = nullptr;
     pdf_document* src = nullptr;
     pdf_graft_map* map = nullptr;
@@ -12403,7 +12878,6 @@ bool EngineMupdfMergePdfs(const Vec<PdfMergeSource>& srcs, const Vec<PdfMergePag
     fz_try(ctx) {
         doc = OpenPdfForMerge(ctx, srcs[0]);
         int nBase = pdf_count_pages(ctx, doc);
-        Vec<u8> used;
         VecAppendBlanks(used, nBase);
         for (int i = 0; i < nPages; i++) {
             if (pages[i].src == 0) {
@@ -12541,9 +13015,8 @@ bool EngineMupdfGetStyledPage(EngineBase* engine, int pageNo, StyledPage& out) {
     if (!e) {
         return false;
     }
-    ScopedRecursiveMutex pagesScope(&e->pagesLock);
-    ScopedMutex renderScope(&e->renderLock);
-    FzPageInfo* pageInfo = GetFzPageInfoLocked(e, e->LocationFromPageNo(pageNo), true, nullptr);
+    PageRenderScope scope(e);
+    FzPageInfo* pageInfo = GetFzPageInfoLocked(scope, e->LocationFromPageNo(pageNo), true, nullptr);
     if (!pageInfo || !pageInfo->page) {
         return false;
     }
@@ -12684,12 +13157,14 @@ bool EngineMupdfSaveAsPdf(EngineBase* engine, Str destPath) {
         return false;
     }
     fz_context* ctx = e->Ctx();
+    ScopedMutex renderScope(&e->renderLock);
     ScopedRecursiveMutex scope(&e->docLock);
     fz_document_writer* writer = nullptr;
     fz_page* page = nullptr;
     bool ok = false;
     fz_var(writer);
     fz_var(page);
+    fz_var(ok);
     fz_try(ctx) {
         writer = fz_new_pdf_writer(ctx, CStrTemp(destPath), nullptr);
         int n = fz_count_pages(ctx, e->_doc);
@@ -12736,15 +13211,15 @@ void EngineMupdf::ApplyReflowThemeCss() {
     // drop a count started against the layout we're about to throw away
 #endif
     CancelBackgroundChapterLayout();
-    TempStr themeCss = ReflowDocumentThemeCssTemp();
+    Color pageBg;
+    TempStr themeCss = ReflowDocumentThemeCssTemp(pageBg);
     TempStr fullCss = ebookUserCss;
     if (themeCss) {
         fullCss = fullCss ? str::JoinTemp(fullCss, themeCss) : themeCss;
     }
     const char* cssZ = fullCss ? CStrTemp(fullCss) : "";
 
-    ScopedRecursiveMutex pagesScope(&pagesLock);
-    ScopedMutex renderScope(&renderLock);
+    PageRenderScope scope(this);
     ScopedRecursiveMutex docScope(&docLock);
 
     fz_context* ctx = Ctx();
@@ -12754,8 +13229,8 @@ void EngineMupdf::ApplyReflowThemeCss() {
 #endif
         return;
     }
-    ForEachPageInfo(this, [this, ctx](FzPageInfo* pi) {
-        InvalidateFzPageAfterContentChange(this, pi);
+    ForEachPageInfo(this, [&scope, ctx](FzPageInfo* pi) {
+        InvalidateFzPageAfterContentChange(scope, pi);
         if (pi->page) {
             fz_drop_page(ctx, pi->page);
             pi->page = nullptr;
@@ -12766,6 +13241,7 @@ void EngineMupdf::ApplyReflowThemeCss() {
     fz_var(ok);
     fz_try(ctx) {
         fz_style_document(ctx, _doc, ebookPublisherCss, cssZ);
+        ebookPageBg = pageBg;
         fz_layout_document(ctx, _doc, ebookLayoutW, ebookLayoutH, ebookLayoutEm);
         ok = true;
     }
@@ -12946,7 +13422,7 @@ bool EngineMupdfToggleLayerRow(EngineBase* engine, int row) {
     fz_catch(ctx) {
         fz_report_error(ctx);
     }
-    TempStr states = LayerStatesTemp(epdf);
+    TempStr states = LayerStatesTemp(epdf, doc);
     if (str::Eq(states, epdf->layerStates)) {
         return false;
     }
@@ -12996,7 +13472,7 @@ void EngineMupdfSetLayerStates(EngineBase* engine, Str states) {
     fz_catch(ctx) {
         fz_report_error(ctx);
     }
-    str::ReplaceWithCopy(&epdf->layerStates, LayerStatesTemp(epdf));
+    str::ReplaceWithCopy(&epdf->layerStates, LayerStatesTemp(epdf, doc));
     DropDisplayListsForLayers(epdf);
 }
 
@@ -13426,6 +13902,10 @@ TempStr EngineMupdfGetPdfOutline(Str path) {
     fz_outline* outline = nullptr;
     fz_buffer* buf = nullptr;
     fz_output* out = nullptr;
+    fz_var(doc);
+    fz_var(outline);
+    fz_var(buf);
+    fz_var(out);
     fz_try(ctx) {
         doc = fz_open_document(ctx, CStrTemp(path));
         outline = fz_load_outline(ctx, doc);
@@ -13861,6 +14341,7 @@ TempStr EngineMupdfGetPdfInfo(Str path, Str password) {
     fz_register_document_handlers(ctx);
     TempStr res;
     fz_buffer* buf = nullptr;
+    fz_var(buf);
     fz_try(ctx) {
         buf = pdfinfo_to_buffer(ctx, CStrTemp(path), CStrTemp(password));
         unsigned char* data;

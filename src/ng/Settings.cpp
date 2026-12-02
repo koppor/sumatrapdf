@@ -111,8 +111,8 @@ static const StructInfo gFixedPageUIInfo = {
     "continuous view)\0experimental: instead of a single background color, fade through these colors from the top of "
     "the document to the bottom (stops are spread evenly, at most 3 colors). The shifting background is meant to give "
     "a subconscious sense of reading progress. Suggested values: #2828aa #28aa28 #aa2828\0if given, sets the canvas "
-    "background color for PDF, DjVu and XPS files\0measurement grid overlay (View > Page Grid). Spacing, slant and "
-    "style are saved; showing the grid is session-only. Drag a grid line while Configure Page Grid is open, or "
+    "background color for PDF, DjVu and XPS files\0measurement grid overlay (View > Show > Page Grid). Spacing, slant "
+    "and style are saved; showing the grid is session-only. Drag a grid line while Configure Page Grid is open, or "
     "Alt+drag, to resize cells with equal width and height",
     false};
 static_assert(dimof(gFixedPageUIFields) == 9);
@@ -263,6 +263,10 @@ static const StructInfo gChmUIInfo = {
 static_assert(dimof(gChmUIFields) == 2);
 
 static const FieldInfo gMarkdownUIFields[] = {
+    {offsetof(MarkdownUI, maxContentWidth), SettingType::Int, 0},
+    {offsetof(MarkdownUI, fontName), SettingType::String, (intptr_t)""},
+    {offsetof(MarkdownUI, fontSize), SettingType::Float, (intptr_t)"0"},
+    {offsetof(MarkdownUI, lineSpacing), SettingType::Float, (intptr_t)"0"},
     {offsetof(MarkdownUI, useFixedPageUI), SettingType::Bool, false},
     {offsetof(MarkdownUI, preserveLineBreaks), SettingType::Bool, false},
 };
@@ -270,23 +274,31 @@ static const StructInfo gMarkdownUIInfo = {
     sizeof(MarkdownUI),
     (u16)dimof(gMarkdownUIFields),
     gMarkdownUIFields,
-    "UseFixedPageUI\0PreserveLineBreaks",
-    "if true, use MuPDF (cmark-gfm) to render markdown; if false, use WebView2 browser view when available\0if true, "
-    "preserve source line breaks in the Markdown browser view; false uses standard Markdown paragraph wrapping",
+    "MaxContentWidth\0FontName\0FontSize\0LineSpacing\0UseFixedPageUI\0PreserveLineBreaks",
+    "maximum browser reading width in CSS pixels; 0 uses the default (980)\0font family for Markdown prose\0base text "
+    "size in points; 0 keeps the viewer or document default\0prose line-height multiplier from 0.5 to 5; 0 keeps the "
+    "viewer or document default\0if true, use MuPDF (cmark-gfm) to render markdown; if false, use WebView2 browser "
+    "view when available\0if true, preserve source line breaks in Markdown; false uses standard Markdown paragraph "
+    "wrapping",
     false};
-static_assert(dimof(gMarkdownUIFields) == 2);
+static_assert(dimof(gMarkdownUIFields) == 6);
 
 static const FieldInfo gHtmlUIFields[] = {
+    {offsetof(HtmlUI, fontName), SettingType::String, (intptr_t)""},
+    {offsetof(HtmlUI, fontSize), SettingType::Float, (intptr_t)"0"},
+    {offsetof(HtmlUI, lineSpacing), SettingType::Float, (intptr_t)"0"},
     {offsetof(HtmlUI, useFixedPageUI), SettingType::Bool, false},
 };
 static const StructInfo gHtmlUIInfo = {
     sizeof(HtmlUI),
     (u16)dimof(gHtmlUIFields),
     gHtmlUIFields,
-    "UseFixedPageUI",
-    "if true, use MuPDF to render HTML; if false, use WebView2 browser view when available",
+    "FontName\0FontSize\0LineSpacing\0UseFixedPageUI",
+    "font family for HTML prose\0base text size in points; 0 keeps the viewer or document default\0prose line-height "
+    "multiplier from 0.5 to 5; 0 keeps the viewer or document default\0if true, use MuPDF to render HTML; if false, "
+    "use WebView2 browser view when available",
     false};
-static_assert(dimof(gHtmlUIFields) == 1);
+static_assert(dimof(gHtmlUIFields) == 4);
 
 static const FieldInfo gClaudeCodeFields[] = {
     {offsetof(ClaudeCode, model), SettingType::String, (intptr_t)"sonnet"},
@@ -870,7 +882,7 @@ const FieldInfo gFileStateFields[] = {
     {offsetof(FileState, eBookUI), SettingType::StructPtr, (intptr_t)&gFileEBookUIInfo},
     {offsetof(FileState, tocState), SettingType::IntArray, 0},
     {offsetof(FileState, filePath), SettingType::String, 0},
-    {offsetof(FileState, decryptionKey), SettingType::String, 0},
+    {offsetof(FileState, decryptionKey), SettingType::String, 0, false, true},
     {offsetof(FileState, sidebarView), SettingType::String, 0, false, false, gEnumFileStateSidebarView, "bookmarks"},
     {offsetof(FileState, displayMode), SettingType::String, (intptr_t)"automatic", false, false,
      gEnumFileStateDisplayMode, nullptr},
@@ -884,6 +896,7 @@ const FieldInfo gFileStateFields[] = {
     {offsetof(FileState, openCount), SettingType::Int, 0},
     {offsetof(FileState, pageNo), SettingType::String, (intptr_t)"1"},
     {offsetof(FileState, pageCount), SettingType::Int, 0},
+    {offsetof(FileState, flatPageNo), SettingType::Int, 0},
     {offsetof(FileState, rotation), SettingType::Int, 0},
     {offsetof(FileState, brightness), SettingType::Int, 0},
     {offsetof(FileState, contrast), SettingType::Int, 0},
@@ -910,9 +923,10 @@ StructInfo gFileStateInfo = {
     (u16)dimof(gFileStateFields),
     gFileStateFields,
     "Favorites\0EBookUI\0TocState\0FilePath\0DecryptionKey\0SidebarView\0DisplayMode\0Zoom\0BgCol\0TabCol\0LayerStates"
-    "\0MeasurementUnit\0ContentSha1\0MeasurementScale\0OpenCount\0PageNo\0PageCount\0Rotation\0Brightness\0Contrast\0Wi"
-    "ndowState\0SidebarDx\0ScrollPos\0WindowPos\0IsPinned\0IsMissing\0UseDefaultState\0ShowToc\0DisplayR2L\0UniformPage"
-    "Width\0TrimEmptyMargins\0UserCrop\0FreePan\0FacingStepOne\0Mirror\0ReadingAutoScrollSpeed\0ReadColumns",
+    "\0MeasurementUnit\0ContentSha1\0MeasurementScale\0OpenCount\0PageNo\0PageCount\0FlatPageNo\0Rotation\0Brightness\0"
+    "Contrast\0WindowState\0SidebarDx\0ScrollPos\0WindowPos\0IsPinned\0IsMissing\0UseDefaultState\0ShowToc\0DisplayR2L"
+    "\0UniformPageWidth\0TrimEmptyMargins\0UserCrop\0FreePan\0FacingStepOne\0Mirror\0ReadingAutoScrollSpeed\0ReadColumn"
+    "s",
     "pages of this document bookmarked in the Favorites menu\0reflowable (ebook) settings for just this document. The "
     "block is absent until you add it; a field left empty or 0 uses the global EBookUI value. The global section's "
     "WindowBgCol and DefaultDisplayMode are already per-document as BgCol and DisplayMode below\0data required to "
@@ -925,12 +939,13 @@ StructInfo gFileStateInfo = {
     "then its size and modification time when hashed, to match SumatraPDF Web files\0calibrated measurement units per "
     "document coordinate; 0 uses points\0number of times this document has been opened recently\0number of the last "
     "read page, or `bm:<bookmark>` for documents with chapters (folds in ReparseIdx; see PagePosition.cpp)\0number of "
-    "pages in the document when it was last open; 0 if unknown. Used to show reading progress on the home page\0how "
-    "far pages have been rotated as a multiple of 90 degrees\0brightness of rendered pages, -100 to 100; 0 leaves them "
-    "unchanged. Set with CmdAdjustBrightness\0contrast of rendered pages, -100 to 100; 0 leaves them unchanged. Set "
-    "with CmdAdjustContrast\0state of the window. 1 is normal, 2 is maximized, 3 is fullscreen, 4 is minimized\0width "
-    "of the bookmarks / favorites sidebar in screen pixels, as last resized\0how far this document has been scrolled "
-    "(in x and y direction)\0default position (can be on any monitor)\0if true, the document is \"pinned\" to the "
+    "pages in the document when it was last open; 0 if unknown. Used to show reading progress on the home page\0last "
+    "whole-book page for a chapter bookmark, or 0 if pagination was incomplete\0how far pages have been rotated as a "
+    "multiple of 90 degrees\0brightness of rendered pages, -100 to 100; 0 leaves them unchanged. Set with "
+    "CmdAdjustBrightness\0contrast of rendered pages, -100 to 100; 0 leaves them unchanged. Set with "
+    "CmdAdjustContrast\0state of the window. 1 is normal, 2 is maximized, 3 is fullscreen, 4 is minimized\0width of "
+    "the bookmarks / favorites sidebar in screen pixels, as last resized\0how far this document has been scrolled (in "
+    "x and y direction)\0default position (can be on any monitor)\0if true, the document is \"pinned\" to the "
     "Frequently Read list, so that recently opened documents don't displace it\0if true, the file is considered "
     "missing and won't be shown in any list\0if true, this document opens with the global defaults instead of the "
     "values below\0if true, show the table of contents (Bookmarks) sidebar when the document has one\0if true, the "
@@ -943,7 +958,7 @@ StructInfo gFileStateInfo = {
     "uses the global ReadingAutoScrollSpeed\0if true, scrolling reads a two-column page down its left column, then its "
     "right one (View / Read Columns)",
     false};
-static_assert(dimof(gFileStateFields) == 37);
+static_assert(dimof(gFileStateFields) == 38);
 
 static const FieldInfo gPointF_2_Fields[] = {
     {offsetof(PointF, x), SettingType::Float, (intptr_t)"0"},
@@ -1161,6 +1176,7 @@ static const FieldInfo gSettingsFields[] = {
     {offsetof(Settings, tocWrapText), SettingType::Bool, false},
     {offsetof(Settings, autoGenerateTOC), SettingType::Bool, false},
     {offsetof(Settings, showStartPage), SettingType::Bool, true},
+    {offsetof(Settings, disableCrashReports), SettingType::Bool, false},
     {offsetof(Settings, sidebarDx), SettingType::Int, 0, true},
     {offsetof(Settings, scrollbars), SettingType::String, (intptr_t)"smart", false, false, gEnumSettingsScrollbars,
      nullptr},
@@ -1172,7 +1188,7 @@ static const FieldInfo gSettingsFields[] = {
     {offsetof(Settings, continuousScrollFollowsRotation), SettingType::Bool, false},
     {offsetof(Settings, ignoreDestinationZoom), SettingType::Bool, false},
     {offsetof(Settings, highlightLinkDestination), SettingType::Bool, false},
-    {offsetof(Settings, flashFindMatch), SettingType::Bool, true},
+    {offsetof(Settings, flashFindMatch), SettingType::Int, 1},
     {offsetof(Settings, citationHoverDelay), SettingType::Int, -1},
     {offsetof(Settings, readAloudVoiceId), SettingType::String, 0},
     {offsetof(Settings, readAloudSpeed), SettingType::Float, (intptr_t)"1"},
@@ -1272,13 +1288,15 @@ static const FieldInfo gSettingsFields[] = {
     {offsetof(Settings, customScreenDPI), SettingType::Int, 0, OS_WASM != 0},
     {(size_t)-1, SettingType::Comment, 0},
     {(size_t)-1, SettingType::Comment, (intptr_t)"You're not expected to change those manually", true},
-    {offsetof(Settings, defaultPasswords), SettingType::StringArray, 0, true},
+    {offsetof(Settings, defaultPasswords), SettingType::StringArray, 0, true, true},
     {offsetof(Settings, uiLanguage), SettingType::String, 0, true},
     {offsetof(Settings, versionToSkip), SettingType::String, 0, true},
     {offsetof(Settings, windowState), SettingType::Int, 1, true},
     {offsetof(Settings, windowPos), SettingType::Compact, (intptr_t)&gRectInfo, true},
     {offsetof(Settings, searchUIWindowPos), SettingType::Compact, (intptr_t)&gRect_1_Info, true},
     {offsetof(Settings, annotationsWindowShowNote), SettingType::Bool, false, true},
+    {offsetof(Settings, annotationsWindowExpanded), SettingType::Bool, false, true},
+    {offsetof(Settings, annotationsWindowNoteLines), SettingType::Int, 6, true},
     {offsetof(Settings, helpWindowPos), SettingType::Compact, (intptr_t)&gRect_2_Info, true},
     {offsetof(Settings, fileStates), SettingType::Array, (intptr_t)&gFileStateInfo, true},
     {offsetof(Settings, sessionData), SettingType::Array, (intptr_t)&gSessionDataInfo, true},
@@ -1287,7 +1305,7 @@ static const FieldInfo gSettingsFields[] = {
     {offsetof(Settings, openCountWeek), SettingType::Int, 0, true},
     {offsetof(Settings, propWinPos), SettingType::Compact, (intptr_t)&gPointInfo, true},
     {offsetof(Settings, checkForUpdates), SettingType::Bool, true, true},
-    {offsetof(Settings, onlineApiKey), SettingType::String, 0, true},
+    {offsetof(Settings, onlineApiKey), SettingType::String, 0, true, true},
     {offsetof(Settings, onlineServer), SettingType::String, 0, true},
     {(size_t)-1, SettingType::Comment, 0, true},
     {(size_t)-1, SettingType::Comment, (intptr_t)"Settings below are not recognized by the current version", true},
@@ -1308,42 +1326,42 @@ const StructInfo gSettingsInfo = {
     "howLinks\0ShowDocumentErrors\0HighlightFormFields\0ClickEdgeToTurnPage\0DisableLinks\0DisableLeftDragPan\0Explorer"
     "QuickLook\0RememberViewOffsetOnPageTurn\0MouseWheelTurnsPage\0InvertMouseWheel\0ScrollEdgeTurnsPage\0ShowDocumentF"
     "ocusIndicator\0ShowAnnotationNotification\0ShowFileNavigateHint\0ShowAnnotationAuthorInTooltip\0ShowTocPageNumbers"
-    "\0TocWrapText\0AutoGenerateTOC\0ShowStartPage\0SidebarDx\0Scrollbars\0ScrollbarInSinglePage\0SmoothScroll\0ScrollL"
-    "ineAmount\0SaveMemory\0PaddingAfterLastPage\0ContinuousScrollFollowsRotation\0IgnoreDestinationZoom\0HighlightLink"
-    "Destination\0FlashFindMatch\0CitationHoverDelay\0ReadAloudVoiceId\0ReadAloudSpeed\0ReadAloudSentenceColor\0ReadAlo"
-    "udWordColor\0ReadingAutoScrollSpeed\0ReadingAutoScrollMinutes\0ReadingBar\0FastScrollOverScrollbar\0PreventSleepIn"
-    "Fullscreen\0TabWidth\0TabsEqualWidth\0Theme\0HelpTheme\0LastLightTheme\0LastDarkTheme\0DocumentColorsFollowTheme\0"
-    "TocDy\0SidebarMiddleDy\0ToolbarCustomLayout\0ToolbarShowReadAloud\0ToolbarSize\0TreeFontName\0TreeFontSize\0UIFont"
-    "Size\0DisableAntiAlias\0EngineeringDrawingEnhance\0ShowLineWeights\0DisableAutoLinks\0UseSysColors\0UseTabs\0ShowC"
-    "aption\0SelectionToolbar\0SelectionToolbarLayout\0TabsMru\0CtrlTabSimple\0ZoomLevels\0ZoomIncrement\0FitWidthPerce"
-    "nt\0\0FixedPageUI\0\0EBookUI\0\0ComicBookUI\0\0ImageUI\0\0ChmUI\0\0MarkdownUI\0\0HtmlUI\0\0ClaudeCode\0\0GrokBuild"
-    "\0\0CodexBuild\0\0AntiGravity\0\0CustomAI\0\0AIChat\0\0AIChatSidebarDx\0\0TranslateToLang\0TranslateFromLang\0Tran"
-    "slateEngine\0\0Annotations\0\0ExternalViewers\0\0ForwardSearch\0\0PrinterDefaults\0\0Fullscreen\0\0SelectionHandle"
-    "rs\0\0TextSnippets\0\0Shortcuts\0\0Themes\0\0TabGroups\0\0CustomScreenDPI\0\0\0DefaultPasswords\0UiLanguage\0Versi"
-    "onToSkip\0WindowState\0WindowPos\0SearchUIWindowPos\0AnnotationsWindowShowNote\0HelpWindowPos\0FileStates\0Session"
-    "Data\0ReopenOnce\0TimeOfLastUpdateCheck\0OpenCountWeek\0PropWinPos\0CheckForUpdates\0OnlineApiKey\0OnlineServer\0"
-    "\0",
+    "\0TocWrapText\0AutoGenerateTOC\0ShowStartPage\0DisableCrashReports\0SidebarDx\0Scrollbars\0ScrollbarInSinglePage\0"
+    "SmoothScroll\0ScrollLineAmount\0SaveMemory\0PaddingAfterLastPage\0ContinuousScrollFollowsRotation\0IgnoreDestinati"
+    "onZoom\0HighlightLinkDestination\0FlashFindMatch\0CitationHoverDelay\0ReadAloudVoiceId\0ReadAloudSpeed\0ReadAloudS"
+    "entenceColor\0ReadAloudWordColor\0ReadingAutoScrollSpeed\0ReadingAutoScrollMinutes\0ReadingBar\0FastScrollOverScro"
+    "llbar\0PreventSleepInFullscreen\0TabWidth\0TabsEqualWidth\0Theme\0HelpTheme\0LastLightTheme\0LastDarkTheme\0Docume"
+    "ntColorsFollowTheme\0TocDy\0SidebarMiddleDy\0ToolbarCustomLayout\0ToolbarShowReadAloud\0ToolbarSize\0TreeFontName"
+    "\0TreeFontSize\0UIFontSize\0DisableAntiAlias\0EngineeringDrawingEnhance\0ShowLineWeights\0DisableAutoLinks\0UseSys"
+    "Colors\0UseTabs\0ShowCaption\0SelectionToolbar\0SelectionToolbarLayout\0TabsMru\0CtrlTabSimple\0ZoomLevels\0ZoomIn"
+    "crement\0FitWidthPercent\0\0FixedPageUI\0\0EBookUI\0\0ComicBookUI\0\0ImageUI\0\0ChmUI\0\0MarkdownUI\0\0HtmlUI\0\0C"
+    "laudeCode\0\0GrokBuild\0\0CodexBuild\0\0AntiGravity\0\0CustomAI\0\0AIChat\0\0AIChatSidebarDx\0\0TranslateToLang\0T"
+    "ranslateFromLang\0TranslateEngine\0\0Annotations\0\0ExternalViewers\0\0ForwardSearch\0\0PrinterDefaults\0\0Fullscr"
+    "een\0\0SelectionHandlers\0\0TextSnippets\0\0Shortcuts\0\0Themes\0\0TabGroups\0\0CustomScreenDPI\0\0\0DefaultPasswo"
+    "rds\0UiLanguage\0VersionToSkip\0WindowState\0WindowPos\0SearchUIWindowPos\0AnnotationsWindowShowNote\0AnnotationsW"
+    "indowExpanded\0AnnotationsWindowNoteLines\0HelpWindowPos\0FileStates\0SessionData\0ReopenOnce\0TimeOfLastUpdateChe"
+    "ck\0OpenCountWeek\0PropWinPos\0CheckForUpdates\0OnlineApiKey\0OnlineServer\0\0",
     "\0\0default layout of pages. page aspect (3.7+): first open of a PDF, XPS, DjVu, PostScript or DVI file uses page "
     "1 — taller than wide is continuous + fit width, wider than tall is single page + fit page; a remembered FileState "
     "still wins\0default zoom. valid values: fit page, fit width, fit height, fit content or percent like 100%\0if "
     "true, JavaScript in PDF documents is disabled (e.g. form-field calculations won't run)\0if true, a PDF may load "
     "an image stored in a separate file referenced by name (an external image stream); the file must sit next to the "
     "PDF. Off by default for security (matches Acrobat)\0if true, show the SyncTeX inverse search command line in "
-    "Settings -> Options, so a double-click in the document can jump to the matching line in a LaTeX editor\0if true, "
-    "Esc key closes SumatraPDF\0if true, show the full path to the document in the title bar\0pattern used to launch "
-    "the LaTeX editor when doing inverse search\0if true, restoring a session delays loading each document, and any "
-    "access to its file, until its tab is selected\0background color of the area around the document, traditionally "
-    "yellow. Only applies to the Light theme; the default #80fff200 is a marker meaning \"use the theme's color\", so "
-    "setting any other value also colorizes the toolbar and sidebars\0if true, doesn't open Home tab\0if true, doesn't "
-    "offer to download the caj2pdf converter. CAJ files open only if it's already downloaded\0if true, the home page "
-    "lists documents by how often they've been opened (the pre-3.6 behavior); if false, the most recently opened come "
-    "first\0how the home page shows the document history: thumbnails (a grid of page previews) or list (one row per "
-    "file)\0how the home page thumbnail is made from a document's first page: legacy (the top of the page, cropped to "
-    "a 212x150 frame) or full (the whole page, scaled to fit a 150x212 frame). Changing it re-creates the thumbnails "
-    "of the files that still exist in a background process\0file open dialog used by Open File: empty or os (standard "
-    "Windows file picker), or sumatrapdf (Navigate Files in Folder). Toggled by Settings / SumatraPDF File "
-    "Picker\0which dialog Print (Ctrl+P) opens: empty or auto (the Windows 11 dialog with print preview where it's "
-    "available, the classic one everywhere else), modern (the Windows 11 dialog), or classic (the classic dialog, "
+    "Settings -> Settings..., so a double-click in the document can jump to the matching line in a LaTeX editor\0if "
+    "true, Esc key closes SumatraPDF\0if true, show the full path to the document in the title bar\0pattern used to "
+    "launch the LaTeX editor when doing inverse search\0if true, restoring a session delays loading each document, and "
+    "any access to its file, until its tab is selected\0background color of the area around the document, "
+    "traditionally yellow. Only applies to the Light theme; the default #80fff200 is a marker meaning \"use the "
+    "theme's color\", so setting any other value also colorizes the toolbar and sidebars\0if true, doesn't open Home "
+    "tab\0if true, doesn't offer to download the caj2pdf converter. CAJ files open only if it's already downloaded\0if "
+    "true, the home page lists documents by how often they've been opened (the pre-3.6 behavior); if false, the most "
+    "recently opened come first\0how the home page shows the document history: thumbnails (a grid of page previews) or "
+    "list (one row per file)\0how the home page thumbnail is made from a document's first page: legacy (the top of the "
+    "page, cropped to a 212x150 frame) or full (the whole page, scaled to fit a 150x212 frame). Changing it re-creates "
+    "the thumbnails of the files that still exist in a background process\0file open dialog used by Open File: empty "
+    "or os (standard Windows file picker), or sumatrapdf (Navigate Files in Folder). Toggled by Settings / SumatraPDF "
+    "File Picker\0which dialog Print (Ctrl+P) opens: empty or auto (the Windows 11 dialog with print preview where "
+    "it's available, the classic one everywhere else), modern (the Windows 11 dialog), or classic (the classic dialog, "
     "whose Preferences button opens the printer driver's own property sheet). modern falls back to the classic dialog "
     "when Windows can't show the modern one\0if true, a document will be reloaded automatically whenever it's changed "
     "(currently doesn't work for documents shown in the ebook UI)\0if true, opening a digitally signed PDF shows "
@@ -1358,86 +1376,88 @@ const StructInfo gSettingsInfo = {
     "display settings\0if true, store display settings for each document separately (i.e. everything after "
     "UseDefaultState in FileStates)\0if true and SessionData isn't empty, that session will be restored at startup\0if "
     "true, a document of the restored session that no longer exists keeps its tab, which shows that the file is "
-    "missing; if false, its tab is dropped at startup\0if true, open documents in the already running SumatraPDF "
+    "missing; if false, its tab is dropped at startup. A file in a temporary folder (e.g. an Outlook attachment, "
+    "deleted when Outlook closes) loses its tab either way\0if true, open documents in the already running SumatraPDF "
     "instead of starting a new one\0what happens when opening a document already open, or reusing a window, on another "
     "virtual desktop: switch switches to that desktop, move pulls the window onto the current desktop, copy opens the "
     "document again on the current desktop. a new window always opens on the current desktop (Windows 10+)\0if true, "
     "show the menu bar (F9 toggles it; the choice is remembered across sessions)\0if true, show the menu bar when "
     "using tabs (useTabs = true)\0if true, show the current page as n/N after the file name on tabs\0if true, show "
-    "reading progress (n/N, or chapter:page for ebooks) on home page thumbnails and list rows\0if true, a document "
-    "with chapters (EPUB, MOBI) shows the current place as a chapter and a page within that chapter, in the toolbar, "
-    "Go to Page and the page-info tip. if false, those show one page number for the whole document. the saved position "
-    "stays a chapter bookmark either way, and next / previous page still cross chapters\0if true, show tips on the "
-    "home page\0up to 13 custom colors for the background color picker, separated by space (e.g. '#ff0000 #00ff00 "
-    "#0000ff')\0legacy bool for toolbar; if Toolbar is empty, derived as show/hide (internal; use Toolbar "
-    "instead)\0toolbar mode: show (pinned), hide (no toolbar), overlay (toolbar floats over the page, sized to its "
-    "natural width and centered, only shown when the mouse is near it). if empty, derived from ShowToolbar\0where the "
-    "toolbar is placed: top or bottom (applies to both show and overlay modes)\0where Toggle Page Info (i) shows the "
-    "page information: notification (or legacy), a tip over the document; bottom, a bar below the document with more "
-    "about the file and the page; bottom-overlay, the same bar drawn over the bottom of the document\0height in points "
-    "of a thin bar along the bottom of the document that shows how far into it the current page is; 0 or less means no "
-    "bar\0if true, the find UI is a floating, movable window with a results list instead of the compact toolbar "
-    "overlay\0if true, show the sidebar's bottom panel: Favorites, unless SidebarBottomView says otherwise\0what the "
-    "sidebar's bottom panel shows: favorites (the default), bookmarks or thumbnails\0if true, and the sidebar's top "
-    "and bottom panels are visible, show a middle panel between them with the view neither of them shows\0if true, "
-    "favorites within each file are sorted alphabetically by name (or page label); if false (the default), they are "
-    "sorted by page number\0if true, favorites within each file keep the order set in Edit Favorites and new ones are "
-    "added at the end; set by moving a favorite there, cleared by Sort By Name\0if true, show the table of contents "
-    "(Bookmarks) sidebar when the document has one\0if true, every document with bookmarks opens with the Bookmarks "
-    "sidebar, even one that was closed with it hidden\0if true, a document without bookmarks (and with more than one "
-    "page) opens with the sidebar showing page thumbnails\0if true, put the bookmarks / favorites sidebar on the right "
-    "of the window (left is the default; right-to-left UI languages already put it on the right)\0if true, the "
-    "bookmarks / favorites sidebar takes no space: it slides over the document when the mouse reaches the window's "
-    "edge and hides when the mouse leaves it\0what showing / hiding the bookmarks / favorites sidebar does to the "
-    "window: empty or keep (the window keeps its size and position, the document area shrinks), or grow (the window "
-    "grows by the sidebar width where the document can't spare it, and shrinks back on hide)\0if true, draw a blue "
-    "border around links in the document\0if false, opening a document with errors doesn't show the Errors in document "
-    "notification. Show Errors stays in the context menu\0if true, highlight empty fillable PDF form fields in pale "
-    "blue so they are easy to find\0if true, a click (not a drag) on the left fifth of the page area goes to the "
-    "previous page and a click on the right fifth goes to the next page (reversed in manga / right-to-left mode). "
-    "Links, annotations and presentation-mode clicks are unchanged\0if true, document links are ignored so you can "
-    "select and read (useful for drawings with many links); if false, clicking a link follows it\0if true, dragging "
-    "with the left mouse button where there is no text selects text instead of panning the page. Shift + left drag, "
-    "right drag and the scrollbars still pan\0if true, Space in File Explorer (or on the desktop) previews the "
-    "selected file in a popup window, like macOS Quick Look. Esc or Space closes it; Left / Right open the previous / "
-    "next file in the folder. Starts a small background helper at logon so it works even when SumatraPDF is not "
-    "open\0if true, next/previous page keeps the same view position on the page instead of jumping to the top (useful "
-    "when zoomed in on similarly sized pages)\0if true, one mouse-wheel notch goes to the next / previous page instead "
-    "of scrolling; combine with RememberViewOffsetOnPageTurn to read zoomed-in pages without touching the keyboard. "
-    "Alt + wheel still scrolls, Shift + wheel scrolls horizontally and Ctrl + wheel zooms\0if true, the mouse wheel "
-    "scrolls (and turns pages) the other way, as natural scrolling does; Ctrl + wheel zoom is unchanged\0if true, in "
-    "single page / facing / book view, scrolling past the top or bottom of a zoomed-in page goes to the previous / "
-    "next page; if false, scrolling stops at the edge and the page is changed only by the keyboard, toolbar or "
-    "scrollbar. A page that fits the window has nothing to scroll, so a wheel notch turns it either way\0if true, draw "
-    "a focus ring around the document when it has keyboard focus (Tab to the page area)\0if true, show a tip when "
-    "hovering an annotation (e.g. \"Highlight annotation. Ctrl+click to edit.\")\0if true, going on at the end of a "
-    "document (next page, Page Down, Space) offers the next file in the folder, and going on again opens it. Closing "
-    "the hint sets it to false\0if true, show the author at the bottom of an annotation tooltip as \"Author: "
-    "<author>\"\0if true, show page numbers (labels) right-aligned on bookmark / table-of-contents entries\0if true, "
-    "long bookmark / table-of-contents entries wrap to the sidebar's width instead of being cut off\0if true, a PDF "
-    "without an outline gets a table of contents built from numbered headings in its text (Generate Table Of Contents "
-    "command does it on demand)\0if true, show a list of frequently read documents when no document is loaded\0width "
-    "of the favorites / bookmarks sidebar in screen pixels, as last resized (0 means the default)\0scrollbar mode: "
-    "smart (overlay scrollbar with auto-hide), overlay (always visible overlay scrollbar), hidden (no scrollbars)\0if "
-    "true, show a scrollbar in single page mode as well\0if true, smooth mouse-wheel and arrow-key scrolling "
-    "(exponential chase of the target; continuous input stays fluid)\0distance, in screen pixels at 96 DPI, scrolled "
-    "by an arrow-key press or one mouse-wheel line; values below 1 use 16\0how hard to free unused page and image "
-    "caches to save RAM (0 to 100). 0 keeps them until an allocation fails; 100 drops them as soon as a page is "
-    "off-screen\0if true, continuous view has extra scroll room after the last page so you can scroll the end of the "
-    "document to the top of the window\0if true, continuous view stacks the next page where the bottom of a rotated "
-    "page points: left after Rotate Right, right after Rotate Left, up after a half turn. Off, the next page stays "
-    "below\0if true, going to a destination (clicking a bookmark or a link inside the document) keeps the current zoom "
-    "instead of applying the zoom the destination asks for; it still goes to the page and the position. Same as Adobe "
-    "Reader's 'forbid the change of the current zoom factor during execution of Go to Destination actions'\0if true, "
-    "following an internal link or bookmark flashes a highlight at the destination so you can see where you landed (a "
-    "bibliography entry, figure, or named destination). The color and fade match ForwardSearch. Off when the "
-    "destination is only a page with no position\0if true, Find Next / Find Previous blinks a ring around the found "
-    "text a few times, so it's easy to spot on a busy page. The color matches ForwardSearch\0how long an "
-    "internal-document link has to be hovered, in milliseconds, before a popup rendering the destination region "
-    "(citation entry, figure, footnote) appears. -1 (the default) disables the popup; set a positive value like 300 to "
-    "enable it\0voice id for Read Aloud text-to-speech; empty or unset means system default. Voice ids match those "
-    "used internally by the Read Aloud Voice menu (WinRT voice id or SAPI token id)\0playback speed multiplier for "
-    "Read Aloud text-to-speech (0.5 .. 3.0), 1 is normal speed; can also be changed from the Read Aloud playback "
+    "reading progress on home page thumbnails and list rows. Ebooks show chapter and page when ShowChaptersInEbooks is "
+    "enabled or whole-book pagination is unavailable\0if true, a document with chapters (EPUB, MOBI) shows the current "
+    "place as a chapter and a page within that chapter, in the toolbar, Go to Page and the page-info tip. if false, "
+    "those show one page number for the whole document. the saved position stays a chapter bookmark either way, and "
+    "next / previous page still cross chapters\0if true, show tips on the home page\0up to 13 custom colors for the "
+    "background color picker, separated by space (e.g. '#ff0000 #00ff00 #0000ff')\0legacy bool for toolbar; if Toolbar "
+    "is empty, derived as show/hide (internal; use Toolbar instead)\0toolbar mode: show (pinned), hide (no toolbar), "
+    "overlay (toolbar floats over the page, sized to its natural width and centered, only shown when the mouse is near "
+    "it). if empty, derived from ShowToolbar\0where the toolbar is placed: top or bottom (applies to both show and "
+    "overlay modes)\0where Toggle Page Info (i) shows the page information: notification (or legacy), a tip over the "
+    "document; bottom, a bar below the document with more about the file and the page; bottom-overlay, the same bar "
+    "drawn over the bottom of the document\0height in points of a thin bar along the bottom of the document that shows "
+    "how far into it the current page is; 0 or less means no bar\0if true, the find UI is a floating, movable window "
+    "with a results list instead of the compact toolbar overlay\0if true, show the sidebar's bottom panel: Favorites, "
+    "unless SidebarBottomView says otherwise\0what the sidebar's bottom panel shows: favorites (the default), "
+    "bookmarks or thumbnails\0if true, and the sidebar's top and bottom panels are visible, show a middle panel "
+    "between them with the view neither of them shows\0if true, favorites within each file are sorted alphabetically "
+    "by name (or page label); if false (the default), they are sorted by page number\0if true, favorites within each "
+    "file keep the order set in Edit Favorites and new ones are added at the end; set by moving a favorite there, "
+    "cleared by Sort By Name\0if true, show the table of contents (Bookmarks) sidebar when the document has one\0if "
+    "true, every document with bookmarks opens with the Bookmarks sidebar, even one that was closed with it hidden\0if "
+    "true, a document without bookmarks (and with more than one page) opens with the sidebar showing page "
+    "thumbnails\0if true, put the bookmarks / favorites sidebar on the right of the window (left is the default; "
+    "right-to-left UI languages already put it on the right)\0if true, the bookmarks / favorites sidebar takes no "
+    "space: it slides over the document when the mouse reaches the window's edge and hides when the mouse leaves "
+    "it\0what showing / hiding the bookmarks / favorites sidebar does to the window: empty or keep (the window keeps "
+    "its size and position, the document area shrinks), or grow (the window grows by the sidebar width where the "
+    "document can't spare it, and shrinks back on hide)\0if true, draw a blue border around links in the document\0if "
+    "false, opening a document with errors doesn't show the Errors in document notification. Show Errors stays in the "
+    "context menu\0if true, highlight empty fillable PDF form fields in pale blue so they are easy to find\0if true, a "
+    "click (not a drag) on the left fifth of the page area goes to the previous page and a click on the right fifth "
+    "goes to the next page (reversed in manga / right-to-left mode). Links, annotations and presentation-mode clicks "
+    "are unchanged\0if true, document links are ignored so you can select and read (useful for drawings with many "
+    "links); if false, clicking a link follows it\0if true, dragging with the left mouse button where there is no text "
+    "selects text instead of panning the page. Shift + left drag, right drag and the scrollbars still pan\0if true, "
+    "Space in File Explorer (or on the desktop) previews the selected file in a popup window, like macOS Quick Look. "
+    "Esc or Space closes it; Left / Right open the previous / next file in the folder. Starts a small background "
+    "helper at logon so it works even when SumatraPDF is not open\0if true, next/previous page keeps the same view "
+    "position on the page instead of jumping to the top (useful when zoomed in on similarly sized pages)\0if true, one "
+    "mouse-wheel notch goes to the next / previous page instead of scrolling; combine with "
+    "RememberViewOffsetOnPageTurn to read zoomed-in pages without touching the keyboard. Alt + wheel still scrolls, "
+    "Shift + wheel scrolls horizontally and Ctrl + wheel zooms\0if true, the mouse wheel scrolls (and turns pages) the "
+    "other way, as natural scrolling does; Ctrl + wheel zoom is unchanged\0if true, in single page / facing / book "
+    "view, scrolling past the top or bottom of a zoomed-in page goes to the previous / next page; if false, scrolling "
+    "stops at the edge and the page is changed only by the keyboard, toolbar or scrollbar. A page that fits the window "
+    "has nothing to scroll, so a wheel notch turns it either way\0if true, draw a focus ring around the document when "
+    "it has keyboard focus (Tab to the page area)\0if true, show a tip when hovering an annotation (e.g. \"Highlight "
+    "annotation. Ctrl+click to edit.\")\0if true, going on at the end of a document (next page, Page Down, Space) "
+    "offers the next file in the folder, and going on again opens it. Closing the hint sets it to false\0if true, show "
+    "the author at the bottom of an annotation tooltip as \"Author: <author>\"\0if true, show page numbers (labels) "
+    "right-aligned on bookmark / table-of-contents entries\0if true, long bookmark / table-of-contents entries wrap to "
+    "the sidebar's width instead of being cut off\0if true, a PDF without an outline gets a table of contents built "
+    "from numbered headings in its text (Generate Table Of Contents command does it on demand)\0if true, show a list "
+    "of frequently read documents when no document is loaded\0keep crash reports local and disable automatic "
+    "diagnostic uploads\0width of the favorites / bookmarks sidebar in screen pixels, as last resized (0 means the "
+    "default)\0scrollbar mode: smart (overlay scrollbar with auto-hide), overlay (always visible overlay scrollbar), "
+    "hidden (no scrollbars)\0if true, show a scrollbar in single page mode as well\0if true, smooth mouse-wheel and "
+    "arrow-key scrolling (exponential chase of the target; continuous input stays fluid)\0distance, in screen pixels "
+    "at 96 DPI, scrolled by an arrow-key press or one mouse-wheel line; values below 1 use 16\0how hard to free unused "
+    "page and image caches to save RAM (0 to 100). 0 keeps them until an allocation fails; 100 drops them as soon as a "
+    "page is off-screen\0if true, continuous view has extra scroll room after the last page so you can scroll the end "
+    "of the document to the top of the window\0if true, continuous view stacks the next page where the bottom of a "
+    "rotated page points: left after Rotate Right, right after Rotate Left, up after a half turn. Off, the next page "
+    "stays below\0if true, going to a destination (clicking a bookmark or a link inside the document) keeps the "
+    "current zoom instead of applying the zoom the destination asks for; it still goes to the page and the position. "
+    "Same as Adobe Reader's 'forbid the change of the current zoom factor during execution of Go to Destination "
+    "actions'\0if true, following an internal link or bookmark flashes a highlight at the destination so you can see "
+    "where you landed (a bibliography entry, figure, or named destination). The color and fade match ForwardSearch. "
+    "Off when the destination is only a page with no position\0how many times Find Next / Find Previous blinks a ring "
+    "around the found text, so it's easy to spot on a busy page; 0 turns it off. The color matches ForwardSearch\0how "
+    "long an internal-document link has to be hovered, in milliseconds, before a popup rendering the destination "
+    "region (citation entry, figure, footnote) appears. -1 (the default) disables the popup; set a positive value like "
+    "300 to enable it\0voice id for Read Aloud text-to-speech; empty or unset means system default. Voice ids match "
+    "those used internally by the Read Aloud Voice menu (WinRT voice id or SAPI token id)\0playback speed multiplier "
+    "for Read Aloud text-to-speech (0.5 .. 3.0), 1 is normal speed; can also be changed from the Read Aloud playback "
     "bar\0color of the line Read Aloud draws under the sentence being read (beside it in vertical text)\0color of the "
     "line Read Aloud draws under the word being read (beside it in vertical text)\0pixels per second for Automatically "
     "Scroll (View menu / Ctrl+Shift+H). 1 to 320; also changed from the auto-scroll bar and the arrow keys while "
@@ -1511,15 +1531,17 @@ const StructInfo gSettingsInfo = {
     "language\0SumatraPDF won't offer to update to this version again\0default state of the window. 1 is normal, 2 is "
     "maximized, 3 is fullscreen, 4 is minimized\0default position (x, y) and size (width, height) of the "
     "window\0position/size of the floating find window (see SearchUIFloating)\0if true, the Annotations window shows "
-    "the selected annotation's note under the list\0position/size of the in-app Help: Manual window\0information about "
-    "opened files (in most recently used order)\0state of the last session, usage depends on RestoreSession\0data "
-    "required for reloading documents after an auto-update\0data required to determine when SumatraPDF last checked "
-    "for updates\0value required to determine recency for the OpenCount value in FileStates\0position of the document "
+    "the selected annotation's note under the list\0if true, the Annotations window shows every annotation expanded: "
+    "author, date and the full comment\0height of the note preview under the Annotations window's list, in text lines; "
+    "drag its top edge to change it\0position/size of the in-app Help: Manual window\0information about opened files "
+    "(in most recently used order)\0state of the last session, usage depends on RestoreSession\0data required for "
+    "reloading documents after an auto-update\0data required to determine when SumatraPDF last checked for "
+    "updates\0value required to determine recency for the OpenCount value in FileStates\0position of the document "
     "properties window\0if true, check once a day whether an update is available\0API key for SumatraPDF Web. Set from "
     "File / Link SumatraPDF Web. Do not share the settings file.\0an empty value means the public SumatraPDF Web site. "
     "The dialog does not edit it.\0\0Settings below are not recognized by the current version",
     false};
-static_assert(dimof(gSettingsFields) == 200);
+static_assert(dimof(gSettingsFields) == 203);
 static const FieldInfo gTheme_1_Fields[] = {
     {offsetof(Theme, name), SettingType::String, (intptr_t)""},
     {offsetof(Theme, textColor), SettingType::Color, (intptr_t)""},

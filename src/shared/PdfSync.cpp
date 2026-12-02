@@ -3,6 +3,7 @@
 
 #include "base/Base.h"
 #include <errno.h>
+#include <locale.h>
 #if !OS_WASM
 #include <synctex_parser.h>
 #endif
@@ -15,6 +16,32 @@
 #include "DocController.h"
 #include "EngineBase.h"
 #include "PdfSync.h"
+
+#if OS_WASM
+
+// A browser tab has no TeX editor to sync with, so none of the parser is built.
+
+Synchronizer::Synchronizer(Str syncFilePathIn, Str pdffilename) {
+    syncFilePath = str::Dup(syncFilePathIn);
+    pdfPath = str::Dup(pdffilename);
+}
+
+Synchronizer::~Synchronizer() {
+    str::Free(syncFilePath);
+    str::Free(pdfPath);
+}
+
+int Synchronizer::Create(Str, EngineBase* engine, Synchronizer** sync) {
+    if (!sync || !engine) {
+        return PDFSYNCERR_INVALID_ARGUMENT;
+    }
+    *sync = nullptr;
+    return PDFSYNCERR_SYNCFILE_NOTFOUND;
+}
+
+void DeleteSyncTempFiles() {}
+
+#else
 
 // size of the mark highlighting the location calculated by forward-search
 constexpr int kMarkSize = 10;
@@ -138,11 +165,6 @@ int Synchronizer::Create(Str pdffilename, EngineBase* engine, Synchronizer** syn
         return PDFSYNCERR_INVALID_ARGUMENT;
     }
 
-#if OS_WASM
-    // a browser tab has no TeX editor to sync with: no LaTeX integration
-    (void)pdffilename;
-    return PDFSYNCERR_SYNCFILE_NOTFOUND;
-#else
     if (!str::EndsWithI(pdffilename, StrL(".pdf"))) {
         return PDFSYNCERR_INVALID_ARGUMENT;
     }
@@ -168,7 +190,6 @@ int Synchronizer::Create(Str pdffilename, EngineBase* engine, Synchronizer** syn
     }
 
     return PDFSYNCERR_SYNCFILE_NOTFOUND;
-#endif
 }
 
 // PDFSYNC synchronizer
@@ -222,7 +243,11 @@ int Pdfsync::RebuildIndexIfNeeded() {
 
     Vec<int> filestack;
     int page = 1;
-    VecAppend(sheetIndex, 0);
+    int maxPageNo = engine->PageCount();
+    // indexed by sheet number; -1 for a sheet the file doesn't describe
+    for (int i = 0; i <= maxPageNo; i++) {
+        VecAppend(sheetIndex, -1);
+    }
 
     // add the initial tex file to the source file stack
     VecAppend(filestack, len(srcfiles));
@@ -230,7 +255,6 @@ int Pdfsync::RebuildIndexIfNeeded() {
     VecAppend(fileIndex, {});
 
     // parse data
-    int maxPageNo = engine->PageCount();
     while (Str line = ReadSyncLine(rest)) {
         switch (line.s[0]) {
             case 'l': {
@@ -242,11 +266,17 @@ int Pdfsync::RebuildIndexIfNeeded() {
                 }
             } break;
 
-            case 's':
-                if (!str::IsNull(str::Parse(line, "s %u", &page))) {
-                    VecAppend(sheetIndex, len(points));
+            case 's': {
+                uint sheet = 0;
+                if (str::IsNull(str::Parse(line, "s %u", &sheet))) {
+                    break;
                 }
-                break;
+                // page 0 skips the 'p' records of a sheet that isn't in the document
+                page = (sheet >= 1 && sheet <= (uint)maxPageNo) ? (int)sheet : 0;
+                if (page > 0) {
+                    sheetIndex[page] = len(points);
+                }
+            } break;
 
             case 'p': {
                 if (0 == page || page > maxPageNo) {
@@ -260,7 +290,7 @@ int Pdfsync::RebuildIndexIfNeeded() {
 
             case '(': {
                 TempStr filename = strconv::AnsiToUtf8Temp(Str(line.s + 1, line.len - 1));
-                if (len(filename) > 0 && filename.s[0] == '"' && filename.s[len(filename) - 1] == '"') {
+                if (len(filename) >= 2 && filename.s[0] == '"' && filename.s[len(filename) - 1] == '"') {
                     filename = str::DupTemp(Str(filename.s + 1, len(filename) - 2));
                 }
                 // undecorate the filepath: replace * by space and / by \ (backslash)
@@ -321,7 +351,7 @@ int Pdfsync::DocToSource(int pageNo, Point pt, Str& filename, int* line, int* co
 
     // find the entry in the index corresponding to this page
     int nPages = engine->PageCount();
-    if (pageNo == 0 || pageNo >= len(sheetIndex) || pageNo > nPages) {
+    if (pageNo < 1 || pageNo >= len(sheetIndex) || pageNo > nPages || sheetIndex[pageNo] < 0) {
         return PDFSYNCERR_INVALID_PAGE_NUMBER;
     }
 
@@ -458,12 +488,12 @@ int Pdfsync::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
 
     // records have been found for the desired source position:
     // we now find the page and positions in the PDF corresponding to these found records
-    int firstPage = UINT_MAX;
+    int firstPage = 0;
     for (PdfsyncPoint& p : points) {
         if (!VecContains(found_records, (int)p.record)) {
             continue;
         }
-        if (firstPage != UINT_MAX && firstPage != (int)p.page) {
+        if (firstPage != 0 && firstPage != (int)p.page) {
             continue;
         }
         firstPage = *page = (int)p.page;
@@ -718,7 +748,7 @@ int SyncTex::DocToSource(int pageNo, Point pt, Str& filename, int* line, int* co
         return PDFSYNCERR_UNKNOWN_SOURCEFILE;
     }
 
-    filename = str::Dup(name);
+    str::ReplaceWithCopy(&filename, name);
     if (len(filename) == 0) {
         return PDFSYNCERR_OUTOFMEMORY;
     }
@@ -841,4 +871,62 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
     }
     return PDFSYNCERR_SUCCESS;
 }
+
+#if IS_DEBUG
+// the magnification and X offset SyncTeX parses for pdfPath, with LC_NUMERIC
+// set to locale, and LC_NUMERIC after the parse (restored after that); false
+// if the locale or the parse fails
+static bool ParseSynctexInLocale(Str pdfPath, const char* locale, float* mag, int* xOffset, TempStr* localeAfter) {
+    TempStr saved = str::DupTemp(Str(setlocale(LC_NUMERIC, nullptr)));
+    if (!setlocale(LC_NUMERIC, locale)) {
+        return false;
+    }
+    synctex_scanner_p scanner = synctex_scanner_new_with_output_file(CStrTemp(pdfPath), nullptr, 1);
+    if (scanner) {
+        *mag = synctex_scanner_magnification(scanner);
+        *xOffset = synctex_scanner_x_offset(scanner);
+        synctex_scanner_free(scanner);
+    }
+    *localeAfter = str::DupTemp(Str(setlocale(LC_NUMERIC, nullptr)));
+    setlocale(LC_NUMERIC, CStrTemp(saved));
+    return scanner != nullptr;
+}
+
+// SyncTeX parses its decimals ("Magnification:1.5", "X Offset:1.5in") the
+// same in any locale and leaves the app's locale alone. It switched LC_NUMERIC
+// to "C" around strtod() and back with a pointer into setlocale()'s buffer,
+// which the switch had overwritten: the app was left in "C" (and, while
+// switched, other threads parsed numbers in "C").
+bool PdfSync_UnitTestNumberLocale() {
+    TempStr pdfPath = str::JoinTemp(GetTempFilePathTemp(StrL("syn")), StrL(".pdf"));
+    TempStr synctexPath = str::JoinTemp(path::GetPathNoExtTemp(pdfPath), StrL(".synctex"));
+    Str synctex = StrL(
+        "SyncTeX Version:1\nInput:1:test.tex\nOutput:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\n"
+        "Content:\n{1\n(1,5:13569629,10238041:9965148,465734,140115\nx1,2:13860384,10238041\n)\n}1\n"
+        "Postamble:\nCount:3\nPost scriptum:\nMagnification:1.5\nX Offset:1.5in\n");
+    if (!file::WriteFile(synctexPath, synctex)) {
+        return false;
+    }
+    float magC = 0, magDe = 0;
+    int xC = 0, xDe = 0;
+    TempStr after;
+    bool ok = ParseSynctexInLocale(pdfPath, "C", &magC, &xC, &after) && xC != 0;
+    // in a German locale too, where the system has one
+    TempStr saved = str::DupTemp(Str(setlocale(LC_NUMERIC, nullptr)));
+    bool hasDe = setlocale(LC_NUMERIC, "de-DE") != nullptr;
+    setlocale(LC_NUMERIC, CStrTemp(saved));
+    if (ok && hasDe) {
+        bool okDe = ParseSynctexInLocale(pdfPath, "de-DE", &magDe, &xDe, &after);
+        if (!okDe || magDe != magC || xDe != xC || !str::Eq(after, StrL("de-DE"))) {
+            fprintf(stderr, "synctex in de-DE: magnification %g x offset %d (in C: %g %d), locale after: %s\n", magDe,
+                    xDe, magC, xC, after.s ? after.s : "");
+            ok = false;
+        }
+    }
+    file::Delete(synctexPath);
+    return ok;
+}
+#endif
 #endif // !OS_WASM
+
+#endif // OS_WASM

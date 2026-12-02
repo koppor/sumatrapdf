@@ -322,6 +322,9 @@ struct FileState {
     // number of pages in the document when it was last open; 0 if unknown.
     // Used to show reading progress on the home page
     int pageCount;
+    // last whole-book page for a chapter bookmark, or 0 if pagination was
+    // incomplete
+    int flatPageNo;
     // how far pages have been rotated as a multiple of 90 degrees
     int rotation;
     // brightness of rendered pages, -100 to 100; 0 leaves them unchanged.
@@ -736,10 +739,10 @@ struct ComicBookUI {
     bool landscapeAsSpread;
 };
 
-// measurement grid overlay (View > Page Grid). Spacing, slant and style
-// are saved; showing the grid is session-only. Drag a grid line while
-// Configure Page Grid is open, or Alt+drag, to resize cells with equal
-// width and height
+// measurement grid overlay (View > Show > Page Grid). Spacing, slant
+// and style are saved; showing the grid is session-only. Drag a grid
+// line while Configure Page Grid is open, or Alt+drag, to resize cells
+// with equal width and height
 struct PageGrid {
     // distance between major vertical grid lines, in PDF points (1/72
     // inch)
@@ -794,10 +797,10 @@ struct FixedPageUI {
     // if given, sets the canvas background color for PDF, DjVu and XPS
     // files
     ParsedColor windowBgCol;
-    // measurement grid overlay (View > Page Grid). Spacing, slant and
-    // style are saved; showing the grid is session-only. Drag a grid line
-    // while Configure Page Grid is open, or Alt+drag, to resize cells with
-    // equal width and height
+    // measurement grid overlay (View > Show > Page Grid). Spacing, slant
+    // and style are saved; showing the grid is session-only. Drag a grid
+    // line while Configure Page Grid is open, or Alt+drag, to resize cells
+    // with equal width and height
     PageGrid pageGrid;
 };
 
@@ -908,17 +911,34 @@ struct ReadingBar {
 // customization options for Markdown UI. If UseFixedPageUI is true,
 // MuPDF is used; otherwise WebView2 browser view is used when available
 struct MarkdownUI {
+    // maximum browser reading width in CSS pixels; 0 uses the default
+    // (980)
+    int maxContentWidth;
+    // font family for Markdown prose
+    Str fontName;
+    // base text size in points; 0 keeps the viewer or document default
+    float fontSize;
+    // prose line-height multiplier from 0.5 to 5; 0 keeps the viewer or
+    // document default
+    float lineSpacing;
     // if true, use MuPDF (cmark-gfm) to render markdown; if false, use
     // WebView2 browser view when available
     bool useFixedPageUI;
-    // if true, preserve source line breaks in the Markdown browser view;
-    // false uses standard Markdown paragraph wrapping
+    // if true, preserve source line breaks in Markdown; false uses
+    // standard Markdown paragraph wrapping
     bool preserveLineBreaks;
 };
 
 // customization options for HTML UI. If UseFixedPageUI is true, MuPDF
 // is used; otherwise WebView2 browser view is used when available
 struct HtmlUI {
+    // font family for HTML prose
+    Str fontName;
+    // base text size in points; 0 keeps the viewer or document default
+    float fontSize;
+    // prose line-height multiplier from 0.5 to 5; 0 keeps the viewer or
+    // document default
+    float lineSpacing;
     // if true, use MuPDF to render HTML; if false, use WebView2 browser
     // view when available
     bool useFixedPageUI;
@@ -953,6 +973,12 @@ struct Settings {
     // if true, the Annotations window shows the selected annotation's note
     // under the list
     bool annotationsWindowShowNote;
+    // if true, the Annotations window shows every annotation expanded:
+    // author, date and the full comment
+    bool annotationsWindowExpanded;
+    // height of the note preview under the Annotations window's list, in
+    // text lines; drag its top edge to change it
+    int annotationsWindowNoteLines;
     // zoom levels which zooming steps through in addition to Fit Page and
     // Fit Width. The largest value is also the highest zoom that can be
     // set at all, so listing levels above 6400 (up to 1000000) is how you
@@ -1232,8 +1258,8 @@ struct Settings {
     // next to the PDF. Off by default for security (matches Acrobat)
     bool allowExternalImages;
     // if true, show the SyncTeX inverse search command line in Settings ->
-    // Options, so a double-click in the document can jump to the matching
-    // line in a LaTeX editor
+    // Settings..., so a double-click in the document can jump to the
+    // matching line in a LaTeX editor
     bool enableTeXEnhancements;
     // if true, Esc key closes SumatraPDF. In presentation or fullscreen
     // mode, Esc leaves that mode first
@@ -1287,7 +1313,9 @@ struct Settings {
     bool restoreSession;
     // if true, a document of the restored session that no longer exists
     // keeps its tab, which shows that the file is missing; if false, its
-    // tab is dropped at startup
+    // tab is dropped at startup. A file in a temporary folder (e.g. an
+    // Outlook attachment, deleted when Outlook closes) loses its tab
+    // either way
     bool keepMissingSessionTabs;
     // if true, open documents in the already running SumatraPDF instead of
     // starting a new one
@@ -1307,8 +1335,9 @@ struct Settings {
     bool showTips;
     // if true, show the current page as n/N after the file name on tabs
     bool showPageNumberInTabs;
-    // if true, show reading progress (n/N, or chapter:page for ebooks) on
-    // home page thumbnails and list rows
+    // if true, show reading progress on home page thumbnails and list
+    // rows. Ebooks show chapter and page when ShowChaptersInEbooks is
+    // enabled or whole-book pagination is unavailable
     bool showHomePageReadingProgress;
     // if true, a document with chapters (EPUB, MOBI) shows the current
     // place as a chapter and a page within that chapter, in the toolbar,
@@ -1423,6 +1452,8 @@ struct Settings {
     // if true, show a list of frequently read documents when no document
     // is loaded
     bool showStartPage;
+    // keep crash reports local and disable automatic diagnostic uploads
+    bool disableCrashReports;
     // if true, show a scrollbar in single page mode as well
     bool scrollbarInSinglePage;
     // if true, smooth mouse-wheel and arrow-key scrolling (exponential
@@ -1447,10 +1478,10 @@ struct Settings {
     // ForwardSearch. Off when the destination is only a page with no
     // position
     bool highlightLinkDestination;
-    // if true, Find Next / Find Previous blinks a ring around the found
-    // text a few times, so it's easy to spot on a busy page. The color
-    // matches ForwardSearch
-    bool flashFindMatch;
+    // how many times Find Next / Find Previous blinks a ring around the
+    // found text, so it's easy to spot on a busy page; 0 turns it off. The
+    // color matches ForwardSearch
+    int flashFindMatch;
     // if true, mouse wheel scrolling is faster when mouse is over a
     // scrollbar
     bool fastScrollOverScrollbar;
@@ -1515,7 +1546,7 @@ struct FieldInfo;
 struct StructInfo;
 extern const StructInfo gFavoriteInfo;
 extern const StructInfo gFileEBookUIInfo;
-extern const FieldInfo gFileStateFields[37];
+extern const FieldInfo gFileStateFields[38];
 extern StructInfo gFileStateInfo;
 extern const StructInfo gTabStateInfo;
 extern const StructInfo gSessionDataInfo;

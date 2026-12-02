@@ -128,7 +128,9 @@ void SetQuadPointsAsRect(Annotation*, const Vec<RectF>&);
 Vec<RectF> GetQuadPointsAsRect(Annotation*);
 
 Str Author(Annotation*);
+bool SetAuthor(Annotation*, Str);
 time_t ModificationDate(Annotation*);
+bool SetModificationDate(Annotation*, time_t);
 void SetModificationDateToNow(Annotation*);
 int PopupId(Annotation*); // -1 if not exist
 Str AnnotationReadableNameTemp(AnnotationType tp);
@@ -216,7 +218,7 @@ bool ToggleFormButton(Annotation*);
 
 bool AnnotationIsLive(Annotation*);
 
-void DeleteAnnotation(Annotation*);
+void DeleteAnnotationWithoutUI(Annotation*);
 bool AnnotationCanBeMoved(AnnotationType);
 bool AnnotationIsTextMarkup(AnnotationType);
 bool AnnotationCanBeResized(AnnotationType);

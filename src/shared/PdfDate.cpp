@@ -5,20 +5,42 @@
 
 #include "PdfDate.h"
 
+// "YYYY-MM-DD HH:MM[:SS]" in local time, the format FormatPdfDateLocalTimeTemp
+// shows; false when the text is not such a date
+bool ParsePdfDateLocalTime(Str s, time_t* out) {
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+    int n = sscanf(CStrTemp(s), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se);
+    if (n < 5) {
+        return false;
+    }
+    if (y < 1970 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 ||
+        se < 0 || se > 59) {
+        return false;
+    }
+    struct tm tm{};
+    tm.tm_year = y - 1900;
+    tm.tm_mon = mo - 1;
+    tm.tm_mday = d;
+    tm.tm_hour = h;
+    tm.tm_min = mi;
+    tm.tm_sec = se;
+    tm.tm_isdst = -1;
+    time_t t = mktime(&tm);
+    if (t == (time_t)-1) {
+        return false;
+    }
+    *out = t;
+    return true;
+}
+
 TempStr FormatPdfDateLocalTimeTemp(time_t secs) {
     if (secs == 0) {
         return {};
     }
     struct tm tm;
-#if OS_WIN
-    if (localtime_s(&tm, &secs) != 0) {
+    if (!LocalTime(secs, &tm)) {
         return {};
     }
-#else
-    if (!localtime_r(&secs, &tm)) {
-        return {};
-    }
-#endif
     char buf[64];
     size_t n = strftime(buf, sizeof buf, "%Y-%m-%d %H:%M", &tm);
     return str::DupTemp(Str(buf, (int)n));
@@ -30,11 +52,10 @@ TempStr FormatPdfDateNowTemp() {
     time_t t = time(nullptr);
     struct tm lt{};
     struct tm gt{};
+    LocalTime(t, &lt);
 #if OS_WIN
-    localtime_s(&lt, &t);
     gmtime_s(&gt, &t);
 #else
-    localtime_r(&t, &lt);
     gmtime_r(&t, &gt);
 #endif
     // local minus UTC, in minutes; the day can differ across midnight

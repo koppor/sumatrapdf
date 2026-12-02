@@ -37,7 +37,6 @@ int GetAppFontSizeForDpi(int dpi);
 PlatformFont* GetAppFont();
 PlatformFont* GetAppFontForDpi(int dpi);
 int GetAppMenuFontSizeForDpi(int dpi);
-bool IsAppFontSizeDefault();
 PlatformFont* GetAppMenuFont();
 PlatformFont* GetAppMenuFontForDpi(int dpi);
 PlatformFont* GetAppBiggerFont();
@@ -84,7 +83,6 @@ u8* SettingFieldPtr(int offset);
 
 FileState* NewFileState(Str);
 void DeleteFileState(FileState*);
-void DeleteFileStates(Vec<FileState*>*);
 
 // a document's per-file ebook settings are read on the thread that loads it,
 // so a load that doesn't run on the UI thread needs its own copy (#4600).

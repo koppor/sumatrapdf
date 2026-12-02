@@ -56,9 +56,6 @@ extern "C" {
 #include "Notifications.h"
 #include "SumatraTest.h"
 
-// internal LZX test hook, defined in chm.c but not exposed in chm.h
-extern "C" int LZX_test_pretree_make_decode_table(void);
-
 void EnsureTestSettings() {
     // engine creation reads a few fields off gSettings (e.g. disableAntiAlias)
     if (!gSettings) {
@@ -100,21 +97,12 @@ TempStr SynctexResultTemp(Str pdfPath, Str srcPath, int line) {
     return ToStrTemp(out);
 }
 
-// Headless CHM exercise test. Runs an isolated PRETREE make_decode_table check (so
-// ASan can catch the lzx overflow on a heap buffer), opens the chm via chm_open,
-// reads every entry, and optionally loads ChmFile / EngineChm.
+// Headless CHM exercise test. Opens the chm via chm_open, reads every entry
+// (ASan catches an lzx overflow), and optionally loads ChmFile / EngineChm.
 // Used by tests/issue-chm-lzx.ts; not meant for end users.
 TempStr ChmResultTemp(Str chmPath, int* exitCodeOut) {
     str::Builder out;
     bool ok = true;
-
-    int pretreeRes = LZX_test_pretree_make_decode_table();
-    if (pretreeRes == 1) {
-        out.Append(StrL("pretree_isolated=REJECTED\n"));
-    } else {
-        out.Append(fmt("pretree_isolated=UNEXPECTED_%d\n", pretreeRes));
-        ok = false;
-    }
 
     Str fileData = file::ReadFile(chmPath);
     if (len(fileData) == 0) {
@@ -493,7 +481,12 @@ TempStr RotatedTextMouseDragResultTemp(Str word, int* exitCodeOut) {
     PointF p0{(float)(coords[first].x + (coords[first].dx / 2.0)), (float)(coords[first].y + (coords[first].dy / 2.0))};
     PointF p1{(float)(coords[last].x + coords[last].dx), (float)(coords[last].y + (coords[last].dy / 2.0))};
     if (quads) {
-        p0 = quads[first].Center();
+        // a quarter into the first glyph along its baseline: its center is the
+        // half-glyph split (FindClosestGlyphIn's t > 0.5), so a press there
+        // rounded to screen pixels could start the selection at the next glyph
+        PointF lead{(quads[first].ul.x + quads[first].ll.x) / 2.f, (quads[first].ul.y + quads[first].ll.y) / 2.f};
+        PointF center = quads[first].Center();
+        p0 = {(lead.x + center.x) / 2.f, (lead.y + center.y) / 2.f};
         // past the last glyph along its baseline so the final letter is included
         p1 = {(quads[last].ur.x + quads[last].lr.x) / 2.f, (quads[last].ur.y + quads[last].lr.y) / 2.f};
     }
@@ -916,16 +909,15 @@ TempStr ImageOrientationResultTemp(Str pdfPath, int pageNo, Str bmpPath, int* ex
         SafeEngineRelease(&engine);
         return fail(StrL("ERROR no-image-element"));
     }
-    RenderedBitmap* bmp = engine->GetImageForPageElement(imgEl);
+    Pixmap* px = PageElementImagePixmap(engine, imgEl);
     Str origData = engine->GetImageDataForPageElement(imgEl);
     int dataLen = len(origData);
     str::Free(origData);
     SafeEngineRelease(&engine);
-    if (!bmp) {
+    if (!px) {
         return fail(StrL("ERROR no-image"));
     }
-    Pixmap* px = PixmapToBgra(PixmapFromRenderedBitmap(bmp)); // takes ownership of bmp
-    if (!px || !px->data) {
+    if (!px->data) {
         FreePixmap(px);
         return fail(StrL("ERROR no-pixmap"));
     }
@@ -1168,12 +1160,26 @@ TempStr RenderSelectionsResultTemp(int* exitCodeOut) {
 // Citation hover popup state. action "show" first opens the popup for the link
 // at canvas point (x, y), as hovering does: a test's cursor can't hold a hover.
 // Used by tests/issue-6252.ts.
-TempStr RefHoverResultTemp(Str action, int x, int y, int* exitCodeOut) {
+TempStr RefHoverResultTemp(Str action, int x, int y, int pageNo, int* exitCodeOut) {
     if (exitCodeOut) {
         *exitCodeOut = 0;
     }
     MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
     DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    // "showat" takes page coordinates on a visible page, so a test can point
+    // at a link it found with TestPageLinks without screen-coordinate math
+    if (str::Eq(action, StrL("showat")) && dm) {
+        if (!dm->ValidPageNo(pageNo) || !dm->PageVisible(pageNo)) {
+            if (exitCodeOut) {
+                *exitCodeOut = 1;
+            }
+            return fmt("ERROR page-not-visible page=%d", pageNo);
+        }
+        Point pt = dm->CvtToScreen(pageNo, PointF((float)x, (float)y));
+        x = pt.x;
+        y = pt.y;
+        action = StrL("show");
+    }
     if (str::Eq(action, StrL("show")) && dm) {
         if (!win->refHover) {
             win->refHover = RefHoverCreate(win->hwndCanvas);
@@ -1181,10 +1187,10 @@ TempStr RefHoverResultTemp(Str action, int x, int y, int* exitCodeOut) {
         win->refHover->ctrl = win->ctrl;
         win->refHover->linkHandler = win->linkHandler;
         // TryLock lookup misses while a render holds the page lock; wait instead
-        int pageNo = 0;
-        IPageElement* el = dm->GetElementAtPos({x, y}, &pageNo);
-        if (!el && dm->ValidPageNo(pageNo)) {
-            el = EngineMupdfElementAtPosWait(dm->GetEngine(), pageNo, dm->CvtFromScreen({x, y}, pageNo));
+        int srcPageNo = 0;
+        IPageElement* el = dm->GetElementAtPos({x, y}, &srcPageNo);
+        if (!el && dm->ValidPageNo(srcPageNo)) {
+            el = EngineMupdfElementAtPosWait(dm->GetEngine(), srcPageNo, dm->CvtFromScreen({x, y}, srcPageNo));
         }
         if (!RefHoverScheduleLink(win->refHover, win->hwndCanvas, dm, x, y, el, 0)) {
             if (exitCodeOut) {
@@ -1195,7 +1201,7 @@ TempStr RefHoverResultTemp(Str action, int x, int y, int* exitCodeOut) {
     }
     // canvas point of the current page's x-th EPUB footnote link, to click
     if (str::Eq(action, StrL("noteref")) && dm) {
-        int pageNo = dm->CurrentPageNo();
+        pageNo = dm->CurrentPageNo();
         int n = 0;
         for (IPageElement* el : dm->GetEngine()->GetElements(pageNo)) {
             IPageDestination* dest = el && el->Is(kindPageElementDest) ? el->AsLink() : nullptr;
@@ -1220,8 +1226,8 @@ TempStr RefHoverResultTemp(Str action, int x, int y, int* exitCodeOut) {
         return fmt("OK visible=0");
     }
     auto& d = s->displayed;
-    return fmt("OK visible=1 hwnd=%d page=%d y=%d zoom=%d x=%d", (int)(INT_PTR)s->hwndPopup, d.destPage,
-               (int)d.region.y, (int)(d.userZoom * 100), (int)d.region.x);
+    return fmt("OK visible=1 hwnd=%d page=%d y=%d zoom=%d x=%d w=%d h=%d", (int)(INT_PTR)s->hwndPopup, d.destPage,
+               (int)d.region.y, (int)(d.userZoom * 100), (int)d.region.x, (int)d.region.dx, (int)d.region.dy);
 }
 
 // The current document: from a temporary folder?, is the notification about
@@ -1357,6 +1363,28 @@ TempStr FrameNcStripsResultTemp(int* exitCodeOut) {
         *exitCodeOut = 0;
     }
     return ToStrTemp(sb);
+}
+
+// The top edge the first window's frame paints in its client area, as on
+// Windows 10; "force" paints it on any Windows. Used by tests/issue-6608.ts.
+TempStr FrameTopEdgeResultTemp(Str action, int* exitCodeOut) {
+    MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+    if (!win) {
+        if (exitCodeOut) {
+            *exitCodeOut = 2;
+        }
+        return str::DupTemp(StrL("NOTREADY no-window"));
+    }
+    if (str::Eq(action, StrL("force"))) {
+        ForceFrameTopEdge(win);
+    }
+    Rect edge;
+    Color col = 0;
+    GetFrameTopEdge(win, edge, col);
+    if (exitCodeOut) {
+        *exitCodeOut = 0;
+    }
+    return fmt("edge=%d color=%02x%02x%02x", edge.dy, (int)GetRed(col), (int)GetGreen(col), (int)GetBlue(col));
 }
 
 // Sends the frame a mouse wheel while the window is marked as being closed, as

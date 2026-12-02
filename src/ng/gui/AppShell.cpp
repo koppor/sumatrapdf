@@ -26,6 +26,7 @@
 #include "EngineBase.h"
 #include "base/GuessFileType.h"
 #include "EngineAll.h"
+#include "EmbeddedResources.h"
 #include "TextSelection.h"
 #include "ProgressUpdateUI.h"
 #include "TextSearch.h"
@@ -98,13 +99,17 @@
 
 #include "SumatraLog.h"
 
-// every command goes through one gpui action, with the command id as its
-// argument. The bindings carry a key context so a menu row does not pick up
+// Command bindings carry a key context so a menu row does not pick up
 // another command's stroke through Kbd::ForAction
 static const char* kShellKeyContext = "SumatraWindow";
 
 static uint32_t ActSumatraCmd() {
     static uint32_t id = gp::ActionOf(GStrL("sumatra::Cmd"));
+    return id;
+}
+
+static uint32_t ActMarkupShortcut() {
+    static uint32_t id = gp::ActionOf(GStrL("sumatra::MarkupShortcut"));
     return id;
 }
 
@@ -1168,6 +1173,40 @@ gp::App* AppShellGetApp() {
     return gApp;
 }
 
+// where the window's content (client area) starts on screen
+Point AppShellContentOrigin(MainWindow* win) {
+#if OS_WIN
+    POINT o{0, 0};
+    if (HWND hwnd = AppShellNativeHwnd(win)) {
+        ClientToScreen(hwnd, &o);
+    }
+    return Point(o.x, o.y);
+#else
+    Rect content = win && win->gpuiWin ? FromGpui(gp::WindowContentBounds(win->gpuiWin)) : Rect{};
+    if (content.IsEmpty()) {
+        content = AppShellWindowScreenRect(win);
+    }
+    return Point(content.x, content.y);
+#endif
+}
+
+// A rect in window dips as screen pixels, for tests. Off Windows tests use
+// gpui's window coordinates, so it comes back as is.
+Rect AppShellDipsToScreen(gp::Window* gw, float x, float y, float dx, float dy) {
+#if OS_WIN
+    HWND hwnd = gw ? (HWND)gp::PlatWindowHandle(gw) : nullptr;
+    float scale = hwnd ? (float)DpiGetForHwnd(hwnd) / 96.f : 1.f;
+    POINT p{(int)(x * scale), (int)(y * scale)};
+    if (hwnd) {
+        ClientToScreen(hwnd, &p);
+    }
+    return Rect{p.x, p.y, (int)(dx * scale), (int)(dy * scale)};
+#else
+    (void)gw;
+    return Rect{(int)x, (int)y, (int)dx, (int)dy};
+#endif
+}
+
 #if !OS_WIN
 static bool SystemUsesDarkMode() {
     return gApp && gp::AppWindowAppearance(gApp) == gp::WindowAppearance::Dark;
@@ -1226,7 +1265,7 @@ void AppShellReapClosedWindows() {
         }
         logf("AppShellReapClosedWindows: window 0x%p was closed\n", win);
         win->gpuiWin = nullptr;
-        CloseWindow(win, false, false);
+        CloseWindow(win, false);
     }
 }
 
@@ -1374,7 +1413,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE int sumatra_wasm_key_wanted(int vk, int ch, int 
     if (inTextField && ctrl && !alt && IsTextEditKey(vk)) {
         return 1;
     }
-    return WasmAcceleratorCmd((u16)vk, (u32)ch, ctrl != 0, shift != 0, alt != 0) != 0 ? 1 : 0;
+    return WasmAcceleratorCmd((u16)vk, (u32)ch, ctrl != 0, shift != 0, alt != 0, GetMarkupSelection(win)) != 0;
 }
 
 // the key the page took from the browser, delivered the way gpui delivers keys
@@ -1417,7 +1456,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void sumatra_wasm_fullscreen_left() {
 extern "C" EMSCRIPTEN_KEEPALIVE const char* sumatra_wasm_build_info() {
     static char* info = nullptr;
     if (!info) {
-        info = str::Dup(fmt("%s %s", currentVersion, gitCommidId)).s;
+        info = str::Dup(fmt("%s %s", currentVersion, gitCommitId)).s;
     }
     return info;
 }
@@ -1532,7 +1571,7 @@ static void BindKeys() {
         }
         gp::KeyBinding& b = bindings[nBind++];
         b.stroke = strokes[i].stroke.s;
-        b.action = ActSumatraCmd();
+        b.action = strokes[i].markup == MarkupSelection::None ? ActSumatraCmd() : ActMarkupShortcut();
         b.context = kShellKeyContext;
         b.arg = (intptr_t)strokes[i].cmd;
     }
@@ -2092,6 +2131,28 @@ static bool FailedTabFileExists(WindowTab* tab) {
 
 // a fixed-page document draws through DocCanvas, the Home tab through
 // HomePage, a CHM or markdown document through the browser view
+// the popup menus open in the frame (tab, toolbar and context menus, a menu
+// bar drop-down), in frame client pixels. A popup not laid out yet asks for
+// another frame.
+static void PopupMenuRects(ShellView* self, gp::Ctx* cx, Vec<Rect>& out) {
+    Vec<gp::Bounds> bounds;
+    TrackedPopupBounds(cx, bounds);
+    auto* mb = (gpc::AppMenuBarState*)gp::EntityGet(cx->app, self->menuBarState.id);
+    if (mb && mb->selected >= 0 && self->menuPopupIdx >= 0) {
+        AppendPopupMenuBounds(cx, self->menuPopupState.Get(cx), bounds);
+    }
+    float k = gp::WindowScaleFactor(cx->win);
+    for (const gp::Bounds& b : bounds) {
+        if (b.w <= 0 || b.h <= 0) {
+            AppShellInvalidate(self->win);
+            continue;
+        }
+        int x = (int)floorf(b.x * k);
+        int y = (int)floorf(b.y * k);
+        VecAppend(out, Rect(x, y, (int)ceilf((b.x + b.w) * k) - x, (int)ceilf((b.y + b.h) * k) - y));
+    }
+}
+
 static gp::El* BuildCanvas(ShellView* self, gp::Ctx* cx, bool overlayUp) {
     MainWindow* win = self->win;
     const gp::Theme& th = gp::ThemeNow(cx->app);
@@ -2115,6 +2176,9 @@ static gp::El* BuildCanvas(ShellView* self, gp::Ctx* cx, bool overlayUp) {
         if (win->captionOverlayShown && ShowCaption(win) && !gSettings->showCaption) {
             clipTop = std::max(0, CaptionDy(win, win->isMenuBarVisible, TabsAreVisible(win)) - win->canvasRc.y);
         }
+        Vec<Rect> holes;
+        PopupMenuRects(self, cx, holes);
+        BrowserViewSetHoles(browser, holes);
         box->Child(BrowserViewBuild(browser, cx, clipTop));
         return box;
     }
@@ -2316,11 +2380,18 @@ static gp::El* BuildBody(ShellView* self, gp::Ctx* cx, bool overlayUp) {
 // canvas it belongs to, with orig's five NotifCorner anchors, its close box
 // and the tip markup ([text](CmdFoo), **bold**, (Kbd/..)) as real spans.
 
-constexpr int kNotifPadX = 10;
-constexpr int kNotifPadY = 6;
+// orig's NotificationWnd::BuildTree padding and kCloseLeftMargin - padding
+constexpr int kNotifPadX = 12;
+constexpr int kNotifPadY = 8;
 // orig's kTopLeftMargin
 constexpr int kNotifTopLeftMargin = 8;
-constexpr int kNotifCloseGap = 8;
+constexpr int kNotifCloseGap = 4;
+// orig's kProgressDy
+constexpr int kNotifProgressDy = 5;
+// orig's kPadding between stacked notifications
+constexpr int kNotifStackGap = 6;
+// orig's VirtCloseButton x (kColCloseXDef)
+constexpr Color kNotifCloseCol = MkRgb(0xa0, 0xa0, 0xa0);
 constexpr int kNotifCloseDx = 16;
 
 static bool NotifShownNow(MainWindow* win, NotificationWnd* n);
@@ -2345,8 +2416,8 @@ static bool NotifShownNow(MainWindow* win, NotificationWnd* n) {
 // close box stays reachable even for a very long message (issue #2916)
 static float NotifMaxTextDx(MainWindow* win) {
     int dx = win->canvasRc.dx - 2 * DpiScale(kNotifTopLeftMargin);
-    // the card's border, its padding and the close box after the text
-    dx -= 2 + 2 * kNotifPadX + kNotifCloseGap + kNotifCloseDx;
+    // the card's padding and the close box after the text
+    dx -= 2 * kNotifPadX + kNotifCloseGap + kNotifCloseDx;
     return dx > 0 ? (float)dx : (float)(1 << 20);
 }
 
@@ -2393,12 +2464,7 @@ static gp::El* BuildNotifCard(gp::Ctx* cx, NotificationWnd* n) {
     Color colText = n->warning ? ThemeNotificationsHighlightTextColor() : ThemeNotificationsTextColor();
     Color colLink = n->warning ? ThemeNotificationsHighlightLinkColor() : ThemeWindowLinkColor();
     bool isBar = n->corner == NotifCorner::BottomBar;
-    gp::El* card = gp::Div(cx->a)
-                       ->FlexCol()
-                       ->PadX((float)kNotifPadX)
-                       ->PadY((float)kNotifPadY)
-                       ->Bg(ToGpui(colBg))
-                       ->Border(1, ToGpui(ThemeWindowTextColor()));
+    gp::El* card = gp::Div(cx->a)->FlexCol()->PadX((float)kNotifPadX)->PadY((float)kNotifPadY)->Bg(ToGpui(colBg));
     gp::El* row = gp::Div(cx->a)->FlexRow()->ItemsCenter()->Gap((float)kNotifCloseGap);
     if (isBar) {
         card->W(gp::kFill);
@@ -2406,16 +2472,18 @@ static gp::El* BuildNotifCard(gp::Ctx* cx, NotificationWnd* n) {
     }
     row->Child(BuildNotifSpans(cx, n, colText, colLink));
     row->Child(gp::TextEl(cx->a, GStrL("\xc3\x97"))
-                   ->Font(14)
-                   ->Fg(ToGpui(colText))
+                   ->Font(18)
+                   ->Fg(ToGpui(kNotifCloseCol))
                    ->Cursor(gp::CursorKind::Pointer)
                    ->PathClick(GpuiDup(cx->a, fmt("notif-%d-close", (int)n->key)))
                    ->OnClick(gp::ListenTo(ShellViewOf(n->win), &ShellView::OnNotifClose, (intptr_t)n->key)));
     card->Child(row);
+    // flat: a light track with the done part in the progress color over it
     if (n->progressPerc >= 0) {
-        gp::Rgba col = ToGpui(ThemeNotificationsProgressColor());
-        gp::El* progress = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->H(5)->Border(1, col);
-        progress->Child(gp::Div(cx->a)->WFrac((float)n->progressPerc / 100.f)->H(gp::kFill)->Bg(col));
+        float frac = (float)std::clamp(n->progressPerc, 0, 100) / 100.f;
+        gp::El* progress = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->H((float)kNotifProgressDy);
+        progress->Bg(ToGpui(ThemeNotificationsProgressTrackColor(colBg)));
+        progress->Child(gp::Div(cx->a)->WFrac(frac)->H(gp::kFill)->Bg(ToGpui(ThemeNotificationsProgressColor())));
         card->Gap((float)kNotifPadY)->Child(progress);
     }
     return card;
@@ -2435,16 +2503,17 @@ static void BuildNotifications(MainWindow* win, gp::Ctx* cx, gp::El* parent) {
         if (!stacks[ci]) {
             bool atRight = n->corner == NotifCorner::TopRight || n->corner == NotifCorner::BottomRight;
             bool atBottom = n->corner != NotifCorner::TopLeft && n->corner != NotifCorner::TopRight;
-            gp::El* st = gp::Div(cx->a)->FlexCol()->Gap(4)->Absolute();
+            gp::El* st = gp::Div(cx->a)->FlexCol()->Gap((float)kNotifStackGap)->Absolute();
             if (n->corner == NotifCorner::BottomBar) {
                 st->Left(0)->Right(0)->Bottom(0);
             } else {
                 float mx = (float)DpiScale(n->xMargin);
                 float my = (float)DpiScale(n->yMargin);
+                // each card as wide as its own message, as orig sizes each window
                 if (atRight) {
                     st->Right(mx)->ItemsEnd();
                 } else {
-                    st->Left(mx);
+                    st->Left(mx)->ItemsStart();
                 }
                 if (atBottom) {
                     st->Bottom(my);
@@ -2634,20 +2703,24 @@ static void OnCmdOutsideShell(gp::Window* gw, gp::ActionEvent* ev) {
 }
 
 void ShellView::OnCmd(ShellView* self, gp::Ctx* cx, const gp::ActionEvent* ev) {
-    if (gChordKey && !gCmdSuppressed) {
+    int cmd = (int)ev->arg;
+    if (ev->action == ActMarkupShortcut()) {
+        cmd = ResolveMarkupShortcut(cmd, GetMarkupSelection(self->win));
+    }
+    if (gChordKey && !gCmdSuppressed && cmd) {
         gIgnoreRepeatKey = gChordKey;
     }
     gChordKey = 0;
-    if (gCmdSuppressed) {
+    if (gCmdSuppressed || !cmd) {
         gCmdSuppressed = false;
         const_cast<gp::ActionEvent*>(ev)->propagate = true;
         return;
     }
-    if (SendEditToInput(cx->app, cx->win, (int)ev->arg)) {
+    if (SendEditToInput(cx->app, cx->win, cmd)) {
         gp::Notify(cx);
         return;
     }
-    ExecuteCmd(self->win, (int)ev->arg);
+    ExecuteCmd(self->win, cmd);
     gp::Notify(cx);
 }
 
@@ -2769,6 +2842,7 @@ void ShellView::OnMouseDown(ShellView* self, gp::Ctx* cx, const gp::MouseDownEve
             bool isBack = ev->button == gp::MouseButton::NavigateBack;
             const gp::Modifiers& m = ev->modifiers;
             int cmd = AcceleratorCmd(isBack ? VK_XBUTTON1 : VK_XBUTTON2, m.control, m.shift, m.alt, m.platform);
+            cmd = ResolveMarkupShortcut(cmd, GetMarkupSelection(self->win));
             if (!cmd) {
                 cmd = isBack ? CmdNavigateBack : CmdNavigateForward;
             }
@@ -2841,7 +2915,8 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
         self->menuKey = 0;
     }
     bool editFocused = IsTextFieldFocused(cx);
-    gCmdSuppressed = editFocused && SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform) == 0;
+    gCmdSuppressed = editFocused && SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform,
+                                                       GetMarkupSelection(win)) == 0;
     // orig's dialogs are windows of their own with no accelerator table, so
     // no shortcut reaches the document while one is up. Properties keeps the
     // edit table only in its own window: Home and End on the frame still
@@ -2931,7 +3006,8 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     if (navRes == NavKeyResult::Typed) {
         // its filter box has the focus now: the character goes there and the
         // key must not also run a command
-        gCmdSuppressed = SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform) == 0;
+        gCmdSuppressed =
+            SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform, GetMarkupSelection(win)) == 0;
         gp::Notify(cx);
         return;
     }
@@ -3069,7 +3145,7 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     // orig's FrameOnKeydown / FrameOnChar: a black or white presentation screen
     // swallows a key that is not an accelerator and goes back to the slide
     if (win->InBlankPresentation()) {
-        if (SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform) == 0) {
+        if (SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform, GetMarkupSelection(win)) == 0) {
             if (ev->vk == VK_ESCAPE || (ev->vk == 0 && ev->ch != 0)) {
                 win->ChangePresentationMode(WindowMode::Presentation);
             }
@@ -3080,8 +3156,9 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     }
     // orig translates accelerators before its Esc handling, so a Shift + Esc
     // shortcut (e.g. CmdMinimizeWindow, #6491) runs instead
-    bool escShortcut = (ev->shift || ev->ctrl || ev->alt) &&
-                       SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform) != 0;
+    bool escShortcut =
+        (ev->shift || ev->ctrl || ev->alt) &&
+        SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform, GetMarkupSelection(win)) != 0;
     if (ev->vk == VK_ESCAPE && !escShortcut) {
         if (IsFormFieldEditActive()) {
             CommitFormFieldEdit(false);
@@ -3097,6 +3174,8 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
             // the page box gave the focus back
         } else if (DialogsOnEscape(win)) {
             // the topmost dialog is gone now
+        } else if (win->IsCurrentTabAbout() && HomePageClearSelection(win)) {
+            // Home's selected file group is cleared
         } else if (ReadingAutoScrollIsOn(win)) {
             // orig's PreTranslate: these two take Esc before the frame does
             ReadingAutoScrollStop(win);
@@ -3264,7 +3343,7 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     // key event of its own, without a virtual key
     if (ev->vk == 0 && ev->ch != 0) {
         // orig's TranslateAccelerator on WM_CHAR: '.', the palette prefixes
-        int cmd = frameKeys && !IsTextFieldFocused(cx) ? AsciiAcceleratorCmd(ev->ch) : 0;
+        int cmd = frameKeys && !IsTextFieldFocused(cx) ? AsciiAcceleratorCmd(ev->ch, GetMarkupSelection(win)) : 0;
         if (cmd != 0) {
             ExecuteCmd(win, cmd);
             mut->propagate = false;
@@ -3344,9 +3423,7 @@ void ShellView::OnKeyUp(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) {
     }
 }
 
-#if OS_DARWIN || OS_WASM
-// The framebuffer is a scaled copy of the logical canvas. Tiles have to be
-// rendered at that scale or the page is stretched.
+// Document geometry is in DIPs. Rasterize tiles at the framebuffer scale.
 static void ApplyRenderScale(MainWindow* win) {
     DisplayModel* dm = win->AsFixed();
     if (!dm) {
@@ -3358,7 +3435,6 @@ static void ApplyRenderScale(MainWindow* win) {
     }
     dm->renderScale = scale;
 }
-#endif
 
 // A page that is still painting, a wheel animation, a drag-scroll and a
 // running reading auto-scroll need a frame cadence. Everything else the
@@ -3506,9 +3582,7 @@ void ShellView::OnTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent* ev) {
         return;
     }
     MaybeRevealStartupWindow(win);
-#if OS_DARWIN || OS_WASM
     ApplyRenderScale(win);
-#endif
     // ng: gpui reports the interval asked for, not the time that passed; a
     // WM_TIMER comes about every 27 ms for a 16 ms interval and slower still
     // in a background window, so timeouts are counted in real time
@@ -3820,9 +3894,7 @@ gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
     int border = AppShellFrameBorder(win);
     bool tbAtBottom = ToolbarAtBottom();
     win->canvasRc = CanvasRcForFrame(win, win->frameRc.dx, win->frameRc.dy, menuBarShown, TabsAreVisible(win));
-#if OS_DARWIN || OS_WASM
     ApplyRenderScale(win);
-#endif
     // only when it really changed: SetViewPortSize relayouts, which repaints,
     // which would come straight back here
     Size vps = win->GetViewPortSize();
@@ -3848,6 +3920,7 @@ gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
                        ->OnKeyDown(gp::Listen(cx, &ShellView::OnKeyDown))
                        ->OnKeyUp(gp::Listen(cx, &ShellView::OnKeyUp))
                        ->OnAction(ActSumatraCmd(), gp::Listen(cx, &ShellView::OnCmd))
+                       ->OnAction(ActMarkupShortcut(), gp::Listen(cx, &ShellView::OnCmd))
                        ->OnDrop(GStrL("ExternalPaths"), gp::Listen(cx, &ShellView::OnExternalDrop));
     if (border > 0) {
         root->Pad((float)border)->Bg(ToGpui(ThemeControlBackgroundColor()));
@@ -3999,6 +4072,13 @@ MainWindow* AppShellCreateWindow(gp::App* app, int dipW, int dipH, bool hiddenUn
     // orig sets tabsInTitlebar from UseTabs when it creates the frame
     gp::WinOpts opts;
     opts.clientTitleBar = CanHaveTabsInTitlebar() && (SettingsUseTabs() || !gSettings->showCaption);
+#if OS_LINUX
+    // Match sumatrapdf.desktop and supply an icon for portable builds.
+    opts.appId = GStrL("sumatrapdf");
+    int iconSize = 0;
+    AutoFree<u8> icon(GetEmbeddedFileData(StrL("sumatrapdf-64.png"), &iconSize));
+    opts.iconPng = ToGpui(Str((const char*)icon.Get(), iconSize));
+#endif
     // drawn while hidden; MaybeRevealStartupWindow shows it
     opts.show = !hiddenUntilReady;
     ui->hiddenUntilReady = hiddenUntilReady;

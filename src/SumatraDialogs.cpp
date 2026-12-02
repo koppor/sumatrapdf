@@ -105,6 +105,7 @@ constexpr int kDlgBtnRadius = 4;
 
 VirtButton* NewDlgButton(HWND hwndForDpi, Str text, PlatformFont* font, DlgButtonStyle style, bool isDefault) {
     VirtButton* b = NewThemedButton(hwndForDpi, text, font, isDefault);
+    b->SetFlag(vwfPrimaryClickOnly, true);
     b->cornerRadius = DpiScale(kDlgBtnRadius);
     SetVirtButtonStyle(b, style);
     return b;
@@ -142,7 +143,6 @@ bool CreateToolDialog(WindowBase* w, HWND owner, Str title, PlatformFont* font, 
     args.font = font;
     args.isRtl = IsUIRtl();
     args.bgColor = bg;
-    args.icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(GetAppIconID()));
     w->CreateCustom(args);
     if (!w->hwnd) {
         return false;

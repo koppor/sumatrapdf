@@ -127,6 +127,130 @@ static void AuthorYearEntryFitsToOneEntry() {
     utassert(box.dx < kPageW);
 }
 
+// (3d2) Author-year hanging indent, link dest pointing into the gap above the
+// entry head (XYZ dests often anchor a few points above the first line, inside
+// the previous entry's last line): the out-dented head line below must win over
+// the y-nearest continuation line, so the box excludes the previous entry.
+static void AuthorYearDestAboveHead() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    AddText(text, coords, n, 1024, L"Prior, A. (2016). Earlier work title.", 72, 170);
+    AddText(text, coords, n, 1024, L"someurl.example/path/ Accessed 18 July 2026.", 92, 185);
+    AddText(text, coords, n, 1024, L"Vendor, C. (2017). License usage study.", 72, 197);
+    AddText(text, coords, n, 1024, L"Empirical Journal, 22(3), 1537-1577.", 92, 212);
+    AddText(text, coords, n, 1024, L"Next, D. (2018). Following entry.", 72, 236);
+    // dest 7pt above the head: nearer to the previous entry's last line
+    RectF box = DetectEntryBox(WStr(text, n), coords, Mediabox(), 72.f, 190.f);
+    utassert(!IsEmpty(box));
+    // starts at the head line (197 minus padding), not the tail line at y=185
+    utassert(box.y >= 190.f && box.y <= 197.f);
+    // covers the full entry (both lines), nothing of the next entry
+    utassert(box.y + box.dy >= 224.f);
+    utassert(box.y + box.dy < 236.f);
+}
+
+// (3d3) Entry cut by a page break: the next page's reference column starts
+// with indented continuation lines. FindPageWrapContinuation returns their
+// box (dropping the running header, which sits a large gap above the body)
+// and empty when the page starts with a new (flush) entry instead.
+static void PageWrapContinuationFound() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    AddText(text, coords, n, 1024, L"36                              Author et al.", 72, 57);
+    AddText(text, coords, n, 1024, L"tail of the entry cut by the page break. Work-", 92, 94);
+    AddText(text, coords, n, 1024, L"shop Papers, vol. 12, pp. 10-20.", 92, 106);
+    AddText(text, coords, n, 1024, L"Next, D. (2024) The following entry here.", 72, 118);
+    RectF box = FindPageWrapContinuation(WStr(text, n), coords, Mediabox(), 20);
+    utassert(!IsEmpty(box));
+    // starts at the first tail line, header excluded
+    utassert(box.y >= 85.f && box.y <= 94.f);
+    // covers both tail lines, not the next entry's head line
+    utassert(box.y + box.dy >= 118.f);
+    utassert(box.y + box.dy <= 125.f);
+
+    // flush first body line = a new entry starts the page: no continuation
+    n = 0;
+    AddText(text, coords, n, 1024, L"36                              Author et al.", 72, 57);
+    AddText(text, coords, n, 1024, L"Next, D. (2024) A new entry starting flush on", 72, 94);
+    AddText(text, coords, n, 1024, L"this page, with its continuation line.", 92, 106);
+    utassert(IsEmpty(FindPageWrapContinuation(WStr(text, n), coords, Mediabox(), 20)));
+}
+
+// (3d3b) The tail is in the next page's first column, wherever that is: its
+// margin can differ from this page's (odd / even pages), and a right-column
+// entry continues in the next page's left column, not its right one.
+static void PageWrapUsesNextPageFirstColumn() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    // margins swapped: the column starts at x=90, the tail is indented to 110
+    AddText(text, coords, n, 1024, L"tail of the entry cut by the page break. Work-", 110, 94);
+    AddText(text, coords, n, 1024, L"shop Papers, vol. 12, pp. 10-20.", 110, 106);
+    AddText(text, coords, n, 1024, L"Next, D. (2024) The following entry here.", 90, 118);
+    AddText(text, coords, n, 1024, L"Other, G. (2025) And one more entry here.", 90, 130);
+    RectF box = FindPageWrapContinuation(WStr(text, n), coords, Mediabox(), 20);
+    utassert(!IsEmpty(box));
+    utassert(box.y >= 85.f && box.y <= 94.f);
+    utassert(box.y + box.dy <= 125.f);
+
+    // two columns: the left one starts with a new entry. The indented lines
+    // topping the right column continue another entry and must not be taken.
+    n = 0;
+    AddText(text, coords, n, 1024, L"Next, D. (2024) A new entry here", 50, 94);
+    AddText(text, coords, n, 1024, L"with its continuation line.", 70, 106);
+    AddText(text, coords, n, 1024, L"Other, G. (2025) Another entry", 50, 118);
+    AddText(text, coords, n, 1024, L"tail of some other entry, cut", 340, 94);
+    AddText(text, coords, n, 1024, L"by the column break, pp. 1-9.", 340, 106);
+    AddText(text, coords, n, 1024, L"Right, H. (2026) A right entry.", 320, 118);
+    utassert(IsEmpty(FindPageWrapContinuation(WStr(text, n), coords, Mediabox(), 20)));
+}
+
+// (3d3c) A tail starts at the entry's own continuation indent. A paragraph
+// whose first line is indented by some other amount is not one.
+static void PageWrapIndentMustMatch() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    AddText(text, coords, n, 1024, L"The first line of an unrelated paragraph", 84, 94);
+    AddText(text, coords, n, 1024, L"which continues flush with the margin and", 72, 106);
+    AddText(text, coords, n, 1024, L"goes on for a few more lines like this.", 72, 118);
+    utassert(IsEmpty(FindPageWrapContinuation(WStr(text, n), coords, Mediabox(), 20)));
+    // the same lines are a tail of an entry indented by 12
+    utassert(!IsEmpty(FindPageWrapContinuation(WStr(text, n), coords, Mediabox(), 12)));
+}
+
+// (3d4) pageWrapOut: mayWrap is set when the fitted entry ends its column with no
+// text below (it may continue on the next page), not when a sibling follows.
+static void EntryMayWrapAtColumnEnd() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    AddText(text, coords, n, 1024, L"Last, E. (2023) A study cut by the page", 72, 700);
+    AddText(text, coords, n, 1024, L"break: its tail is on the next page and", 92, 712);
+    EntryPageWrap wrap;
+    bool isBib = false;
+    DetectEntryBox(WStr(text, n), coords, Mediabox(), 72.f, 700.f, nullptr, &isBib, &wrap);
+    utassert(wrap.mayWrap);
+    utassert(isBib);
+    utassert(wrap.indentDx == 20);
+
+    // a page number below the entry is not text that follows it
+    AddText(text, coords, n, 1024, L"36", 300, 760);
+    wrap = {};
+    DetectEntryBox(WStr(text, n), coords, Mediabox(), 72.f, 700.f, nullptr, &isBib, &wrap);
+    utassert(wrap.mayWrap);
+
+    n = 0;
+    AddText(text, coords, n, 1024, L"First, F. (2022) A complete entry with", 72, 200);
+    AddText(text, coords, n, 1024, L"its continuation line right here.", 92, 212);
+    AddText(text, coords, n, 1024, L"Second, S. (2023) The following entry.", 72, 224);
+    wrap = {};
+    DetectEntryBox(WStr(text, n), coords, Mediabox(), 72.f, 200.f, nullptr, &isBib, &wrap);
+    utassert(!wrap.mayWrap);
+}
+
 // (3e) Single-line description-list entries (abbreviation lists) with normal
 // leading: the next entry is detected by a new line back at the entry's X
 // before any continuation indent was seen (rule (d)).
@@ -1087,7 +1211,286 @@ static void TwoColumnWatermarkStaysInColumn() {
     utassert(box.x + box.dx < 340.f);
 }
 
+// every popup's state stays live, however many windows there are
+static void ManyLiveStatesTracked() {
+    constexpr int kStates = 100;
+    RefHoverState* states[kStates];
+    for (int i = 0; i < kStates; i++) {
+        // only identity matters: never dereferenced
+        states[i] = (RefHoverState*)(uintptr_t)(16 * (i + 1));
+        RefHoverRegisterLiveState(states[i]);
+    }
+    for (int i = 0; i < kStates; i++) {
+        utassert(RefHoverIsLiveState(states[i]));
+    }
+    for (int i = 0; i < kStates; i++) {
+        RefHoverUnregisterLiveState(states[i]);
+        utassert(!RefHoverIsLiveState(states[i]));
+    }
+}
+
+// DetectEntryBoxAt: cursor in the middle of a wrapped bracket entry walks up
+// to the '[' label line and detects the whole entry, not just lines below.
+static void EntryAtCursorMidBracketEntry() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    AddText(text, coords, n, 1024, L"[Foo10] Smith J., 2010, Some title.", 72, 200);
+    AddText(text, coords, n, 1024, L"continuation line of the entry.", 92, 215);
+    AddText(text, coords, n, 1024, L"[Bar11] Doe J., 2011, Another title.", 72, 240);
+    AddText(text, coords, n, 1024, L"continuation line of the entry.", 92, 255);
+    // cursor on entry 1's second line
+    bool isBib = false;
+    RectF box = DetectEntryBoxAt(WStr(text, n), coords, Mediabox(), 150.f, 220.f, &isBib);
+    utassert(isBib);
+    utassert(!IsEmpty(box));
+    utassert(box.y <= 200.f + 6.f);
+    utassert(box.y + box.dy > 215.f);
+    utassert(box.y + box.dy < 240.f);
+    // cursor on entry 2's label line detects entry 2
+    isBib = false;
+    box = DetectEntryBoxAt(WStr(text, n), coords, Mediabox(), 100.f, 245.f, &isBib);
+    utassert(isBib);
+    utassert(box.y >= 228.f && box.y <= 246.f);
+}
+
+// DetectEntryBoxAt: author-year hanging indent — cursor on the indented
+// continuation line walks up to the out-dented head.
+static void EntryAtCursorAuthorYear() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    AddText(text, coords, n, 1024, L"Smith, J. (2010). Some title here.", 72, 200);
+    AddText(text, coords, n, 1024, L"Journal of Things, 12(3), 45-67.", 92, 215);
+    AddText(text, coords, n, 1024, L"Doe, A. (2011). Another work title.", 72, 240);
+    AddText(text, coords, n, 1024, L"Other Journal, 4(2), 89-101.", 92, 255);
+    bool isBib = false;
+    RectF box = DetectEntryBoxAt(WStr(text, n), coords, Mediabox(), 150.f, 220.f, &isBib);
+    utassert(isBib);
+    utassert(!IsEmpty(box));
+    utassert(box.y <= 200.f && box.y >= 188.f);
+    utassert(box.y + box.dy > 215.f);
+    utassert(box.y + box.dy < 240.f);
+}
+
+// DetectEntryBoxAt: a cursor far from any glyph (margin / below the last
+// entry) detects nothing.
+static void EntryAtCursorInMarginRejected() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    AddText(text, coords, n, 1024, L"[Foo10] Smith J., 2010, Some title.", 72, 200);
+    AddText(text, coords, n, 1024, L"continuation line of the entry.", 92, 215);
+    bool isBib = true;
+    RectF box = DetectEntryBoxAt(WStr(text, n), coords, Mediabox(), 300.f, 500.f, &isBib);
+    utassert(!isBib);
+    utassert(IsEmpty(box));
+}
+
+// FindBibEntryHeads: a '[' leading its line is an entry head; a '[' inside a
+// body line is not. Column gutters keep the right column's heads separate.
+static void BibEntryHeadsFound() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    AddText(text, coords, n, 1024, L"[Foo10] Smith J., 2010, Some title.", 72, 200);
+    AddText(text, coords, n, 1024, L"continuation with [cite] inside.", 92, 215);
+    AddText(text, coords, n, 1024, L"[Bar11] Doe J., 2011, Another one.", 72, 240);
+    Point heads[8];
+    int nHeads = FindBibEntryHeads(WStr(text, n), coords, heads, 8);
+    utassert(nHeads == 2);
+    utassert(heads[0].x == 72 && heads[0].y == 200);
+    utassert(heads[1].x == 72 && heads[1].y == 240);
+}
+
+// ExtractRegionTextTemp: wrapped lines joined with a space, except inside a
+// URL (no separator), after an end-of-line hyphen (dehyphenated between
+// lowercase letters, kept without a space otherwise), and when the engine's
+// text has no separator between the lines (it dehyphenated them itself).
+static void RegionTextLineJoins() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    // The engine inserts a separator glyph with an empty box between lines.
+    auto addSep = [&] { AddText(text, coords, n, 1024, L"\n", 0, 0); };
+    AddText(text, coords, n, 1024, L"study on works. https://doi.org/10.", 72, 200);
+    addSep();
+    AddText(text, coords, n, 1024, L"1007/s1-2 and hyphen-", 92, 215);
+    addSep();
+    AddText(text, coords, n, 1024, L"ated with Smith-", 92, 230);
+    addSep();
+    AddText(text, coords, n, 1024, L"Jones pp 1537-", 92, 245);
+    addSep();
+    AddText(text, coords, n, 1024, L"1577 done. Work", 92, 260);
+    // no separator: the engine already dehyphenated "Work-" / "shop"
+    AddText(text, coords, n, 1024, L"shop Proc", 92, 275);
+    RectF region{60.f, 190.f, 400.f, 110.f};
+    TempStr s = ExtractRegionTextTemp(WStr(text, n), coords, region);
+    utassert(len(s) > 0);
+    utassert(str::Eq(Str(s), StrL("study on works. https://doi.org/10.1007/s1-2 and hyphenated with Smith-Jones "
+                                  "pp 1537-1577 done. Workshop Proc")));
+}
+
+// A margin line-number column (latex lineno draft) is stripped even when some
+// numbers sit within the side gap of an entry label on their line (#koppor).
+static void MarginLineNumbersStripped() {
+    WCHAR text[2048];
+    Rect coords[2048];
+    int n = 0;
+    // 10 right-aligned numbers, 24pt apart: spans 240pt of the 792pt page
+    WCHAR num[8];
+    for (int k = 0; k < 10; k++) {
+        int v = 1712 + k;
+        num[0] = (WCHAR)(L'0' + (v / 1000));
+        num[1] = (WCHAR)(L'0' + ((v / 100) % 10));
+        num[2] = (WCHAR)(L'0' + ((v / 10) % 10));
+        num[3] = (WCHAR)(L'0' + (v % 10));
+        AddText(text, coords, n, 2048, WStr((const WCHAR*)num, 4), 96, 100 + (k * 24));
+    }
+    int nNumbers = n;
+    // three lines have an entry label only 4pt right of the number column
+    AddText(text, coords, n, 2048, L"[10] Author, A.: A tool paper", 124, 100);
+    AddText(text, coords, n, 2048, L"[11] Writer, B.: Another entry", 124, 148);
+    AddText(text, coords, n, 2048, L"[12] Thinker, C.: A third entry", 124, 196);
+
+    WCHAR outText[2048];
+    Rect outCoords[2048];
+    int outLen = StripMarginLineNumberGlyphs(WStr(text, n), coords, Mediabox(), outText, outCoords);
+    utassert(outLen == n - nNumbers);
+    for (int i = 0; i < outLen; i++) {
+        utassert(outCoords[i].x >= 124);
+    }
+}
+
+// Bracket entry labels form an aligned, increasing digit column too, but their
+// digits touch the brackets, so the isolation majority keeps them.
+static void BracketLabelColumnNotStripped() {
+    WCHAR text[2048];
+    Rect coords[2048];
+    int n = 0;
+    for (int k = 0; k < 8; k++) {
+        WCHAR line[32] = L"[0] Author, A.: entry text";
+        line[1] = (WCHAR)(L'1' + k);
+        AddText(text, coords, n, 2048, WStr((const WCHAR*)line, (int)wcslen(line)), 72, 100 + (k * 30));
+    }
+    WCHAR outText[2048];
+    Rect outCoords[2048];
+    int outLen = StripMarginLineNumberGlyphs(WStr(text, n), coords, Mediabox(), outText, outCoords);
+    utassert(outLen == n);
+}
+
+static void InteriorNumbersNotStripped() {
+    WCHAR text[2048];
+    Rect coords[2048];
+    int n = 0;
+    for (int k = 0; k < 8; k++) {
+        int y = 100 + k * 30;
+        WCHAR digit = (WCHAR)(L'1' + k);
+        AddText(text, coords, n, 2048, L"Table row", 65, y);
+        AddText(text, coords, n, 2048, WStr(&digit, 1), 285, y);
+        AddText(text, coords, n, 2048, L"Description", 360, y);
+    }
+    WCHAR outText[2048];
+    Rect outCoords[2048];
+    utassert(StripMarginLineNumberGlyphs(WStr(text, n), coords, Mediabox(), outText, outCoords) == n);
+}
+
+static void LongNumericRunsNotStripped() {
+    WCHAR text[256];
+    Rect coords[256];
+    int n = 0;
+    for (int line = 0; line < 8; line++) {
+        for (int digit = 0; digit < 20; digit++) {
+            text[n] = digit == 19 ? (WCHAR)(L'0' + line) : L'9';
+            coords[n++] = Rect{35 + digit, 100 + line * 30, 1, kLineH};
+        }
+    }
+    WCHAR outText[256];
+    Rect outCoords[256];
+    utassert(StripMarginLineNumberGlyphs(WStr(text, n), coords, Mediabox(), outText, outCoords) == n);
+}
+
+// End to end: with the line numbers stripped, the entry box anchors on the
+// bracket label beside them and stops at the next entry.
+static void MarginLineNumbersEntryDetected() {
+    WCHAR text[4096];
+    Rect coords[4096];
+    int n = 0;
+    WCHAR num[8];
+    // numbers continue below the entries so the column spans a quarter page
+    for (int k = 0; k < 20; k++) {
+        int v = 1712 + k;
+        num[0] = (WCHAR)(L'0' + (v / 1000));
+        num[1] = (WCHAR)(L'0' + ((v / 100) % 10));
+        num[2] = (WCHAR)(L'0' + ((v / 10) % 10));
+        num[3] = (WCHAR)(L'0' + (v % 10));
+        AddText(text, coords, n, 4096, WStr((const WCHAR*)num, 4), 96, 100 + (k * 12));
+    }
+    AddText(text, coords, n, 4096, L"[10] Jouault, F.: ATL: a model transformation", 124, 100);
+    AddText(text, coords, n, 4096, L"tool. Science of Computer Programming (2008)", 145, 112);
+    AddText(text, coords, n, 4096, L"[11] Rutkowski, M.: TOSCA simple profile in", 124, 124);
+    AddText(text, coords, n, 4096, L"YAML version 1.3. OASIS standard (2020)", 145, 136);
+    AddText(text, coords, n, 4096, L"[12] Wirth, N.: Program development by", 124, 148);
+    AddText(text, coords, n, 4096, L"stepwise refinement. CACM (1971)", 145, 160);
+
+    WCHAR cleanText[4096];
+    Rect cleanCoords[4096];
+    int cleanLen = StripMarginLineNumberGlyphs(WStr(text, n), coords, Mediabox(), cleanText, cleanCoords);
+    utassert(cleanLen < n);
+
+    // the link dest anchors a few points above the entry, as XYZ dests do
+    RectF box = DetectEntryBox(WStr(cleanText, cleanLen), cleanCoords, Mediabox(), 129.f, 96.f);
+    utassert(!IsEmpty(box));
+    utassert(box.x >= 100.f);
+    utassert(box.y + box.dy <= 124.f + 6.f);
+}
+
+// A footnote marker whose link destination is broken: the note is found on
+// the marker's own page, flagged with the same digit, stopping at the next
+// note's marker. Punctuation poking into the link rectangle is ignored.
+static void FootnoteFoundFromMarker() {
+    WCHAR text[2048];
+    Rect coords[2048];
+    int n = 0;
+    AddText(text, coords, n, 2048, L"Body text referencing a repository", 72, 100);
+    // the superscript marker "1" right after the body word, with the period
+    // of the sentence overlapping the link rectangle
+    AddText(text, coords, n, 2048, L"1", 276, 100);
+    AddText(text, coords, n, 2048, L".", 282, 100);
+    // the footnotes at the page bottom
+    AddText(text, coords, n, 2048, L"1 https://example.org/some-repository", 72, 700);
+    AddText(text, coords, n, 2048, L"2 A second note that must stay out", 72, 714);
+
+    RectF srcRect{275.f, 100.f, 9.f, 12.f};
+    RectF box = FindFootnoteBox(WStr(text, n), coords, Mediabox(), srcRect);
+    utassert(!IsEmpty(box));
+    // the first note's line plus padding, ending above the second note's text
+    utassert(box.y >= 690.f);
+    utassert(box.y + box.dy < 714.f + kLineH);
+}
+
+// No digits under the link rectangle: not a footnote marker, no box.
+static void FootnoteNoMarkerNoBox() {
+    WCHAR text[2048];
+    Rect coords[2048];
+    int n = 0;
+    AddText(text, coords, n, 2048, L"Body text without any footnote here", 72, 100);
+    AddText(text, coords, n, 2048, L"1 https://example.org/some-repository", 72, 700);
+
+    RectF srcRect{100.f, 100.f, 30.f, 12.f};
+    RectF box = FindFootnoteBox(WStr(text, n), coords, Mediabox(), srcRect);
+    utassert(IsEmpty(box));
+}
+
 void RefHoverTest() {
+    FootnoteFoundFromMarker();
+    FootnoteNoMarkerNoBox();
+    MarginLineNumbersStripped();
+    BracketLabelColumnNotStripped();
+    InteriorNumbersNotStripped();
+    LongNumericRunsNotStripped();
+    MarginLineNumbersEntryDetected();
+    ManyLiveStatesTracked();
     TwoColumnNumericLeftEntryNotHijacked();
     TwoColumnNumericReferenceFound();
     TwoColumnWideSecondLineStaysInColumn();
@@ -1100,6 +1503,11 @@ void RefHoverTest() {
     NormalizeGlyphLinesFlattensLine();
     VariableGlyphTopsEntryNotHijacked();
     AuthorYearEntryFitsToOneEntry();
+    AuthorYearDestAboveHead();
+    PageWrapContinuationFound();
+    PageWrapUsesNextPageFirstColumn();
+    PageWrapIndentMustMatch();
+    EntryMayWrapAtColumnEnd();
     BodyTextParenRejected();
     BracketEntryFitsToOneEntry();
     CaptionExtensionPicksTopmost();
@@ -1134,4 +1542,9 @@ void RefHoverTest() {
     NumericCitationWrapOutOfOrder();
     NumericCitationWrapTwoColumn();
     NumericReferenceFoundOnBibPage();
+    RegionTextLineJoins();
+    BibEntryHeadsFound();
+    EntryAtCursorMidBracketEntry();
+    EntryAtCursorAuthorYear();
+    EntryAtCursorInMarginRejected();
 }

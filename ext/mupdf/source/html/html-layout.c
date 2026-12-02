@@ -1010,6 +1010,7 @@ static void position_absolute_inlines(fz_context *ctx, layout_data *ld, fz_html_
 static void layout_flow(fz_context *ctx, layout_data *ld, fz_html_box *box, fz_html_box *top)
 {
 	fz_html_flow *node, *line, *candidate, *desperate;
+	fz_html_flow *prev = NULL;
 	fz_html_flow *start_flow = NULL;
 	float line_w, candidate_w, desperate_w, indent, bounds_w;
 	int justify_align;
@@ -1198,7 +1199,7 @@ static void layout_flow(fz_context *ctx, layout_data *ld, fz_html_box *box, fz_h
 			/* Remember overflow-wrap word fragments, unless at the beginning of a line. */
 			if (node->overflow_wrap && node != line)
 			{
-				desperate = node;
+				desperate = prev;
 				desperate_w = line_w;
 			}
 			line_w += node->w;
@@ -1244,7 +1245,8 @@ static void layout_flow(fz_context *ctx, layout_data *ld, fz_html_box *box, fz_h
 			}
 			else
 			{
-				break_at = desperate;
+				desperate->breaks_line = 1;
+				break_at = desperate->next;
 				break_w = desperate_w;
 			}
 
@@ -1257,6 +1259,7 @@ static void layout_flow(fz_context *ctx, layout_data *ld, fz_html_box *box, fz_h
 
 			line = break_at;
 			node = break_at;
+			prev = NULL;
 			candidate = NULL;
 			candidate_w = 0;
 			desperate = NULL;
@@ -1277,6 +1280,7 @@ static void layout_flow(fz_context *ctx, layout_data *ld, fz_html_box *box, fz_h
 		}
 		else
 		{
+			prev = node;
 			node = node->next;
 		}
 	}
@@ -3540,6 +3544,27 @@ find_inline_background_color(fz_context *ctx, fz_html_box *box)
 	return (fz_css_color){ 0, 0, 0, 0 };
 }
 
+static void flush_flow_text(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_text **text,
+	int filling, fz_css_color fill_color, int stroking, fz_css_color stroke_color,
+	fz_stroke_state *ss, float line_width)
+{
+	if (!*text)
+		return;
+	if (filling)
+	{
+		unpacked_color color = unpack_color(fill_color);
+		fz_fill_text(ctx, dev, *text, ctm, fz_device_rgb(ctx), color.rgb, color.a, fz_default_color_params);
+	}
+	if (stroking)
+	{
+		unpacked_color color = unpack_color(stroke_color);
+		ss->linewidth = line_width;
+		fz_stroke_text(ctx, dev, *text, ss, ctm, fz_device_rgb(ctx), color.rgb, color.a, fz_default_color_params);
+	}
+	fz_drop_text(ctx, *text);
+	*text = NULL;
+}
+
 static int draw_flow_box(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart)
 {
 	fz_html_flow *node;
@@ -3600,20 +3625,15 @@ static int draw_flow_box(fz_context *ctx, fz_html_box *box, float page_top, floa
 					continue;
 			}
 
-			if (node->type == FLOW_WORD || node->type == FLOW_SPACE || node->type == FLOW_SHYPHEN)
+			if (style->visibility == V_VISIBLE &&
+				(node->type == FLOW_WORD || (node->type == FLOW_SPACE && !node->breaks_line) ||
+					(node->type == FLOW_SHYPHEN && node->breaks_line)))
 			{
 				string_walker walker;
 				fz_css_color bg;
 				const char *s;
 				float x, y;
 				float em;
-
-				if (node->type == FLOW_SPACE && node->breaks_line)
-					continue;
-				if (node->type == FLOW_SHYPHEN && !node->breaks_line)
-					continue;
-				if (style->visibility != V_VISIBLE)
-					continue;
 
 				em = node->box->s.layout.em;
 
@@ -3645,22 +3665,8 @@ static int draw_flow_box(fz_context *ctx, fz_html_box *box, float page_top, floa
 					/* Or we're stroking, and the color or linewidth has changed... */
 					(prev_stroking && (!color_eq(style->text_stroke_color, prev_stroke_color) || line_width != prev_line_width)))
 				{
-					if (text)
-					{
-						if (prev_filling)
-						{
-							unpacked_color color = unpack_color(prev_fill_color);
-							fz_fill_text(ctx, dev, text, ctm, fz_device_rgb(ctx), color.rgb, color.a, fz_default_color_params);
-						}
-						if (prev_stroking)
-						{
-							unpacked_color color = unpack_color(prev_stroke_color);
-							ss->linewidth = prev_line_width;
-							fz_stroke_text(ctx, dev, text, ss, ctm, fz_device_rgb(ctx), color.rgb, color.a, fz_default_color_params);
-						}
-						fz_drop_text(ctx, text);
-						text = NULL;
-					}
+					flush_flow_text(ctx, dev, ctm, &text, prev_filling, prev_fill_color, prev_stroking,
+						prev_stroke_color, ss, prev_line_width);
 					prev_filling = filling;
 					prev_stroking = stroking;
 				}
@@ -3753,10 +3759,16 @@ static int draw_flow_box(fz_context *ctx, fz_html_box *box, float page_top, floa
 						{
 							if (walker.glyph_info[i].cluster == k)
 							{
+								/* SumatraPDF: AAT (morx) shaping marks a glyph it
+								 * deleted as 0xFFFF; keep its text, draw no glyph
+								 * (FreeType warned or drew junk; idea from Vira Reader) */
+								int gid = (int)walker.glyph_info[i].codepoint;
+								if (gid == 0xFFFF)
+									gid = -1;
 								trm.e = x + walker.glyph_pos[i].x_offset * node_scale;
 								trm.f = y - walker.glyph_pos[i].y_offset * node_scale - page_top;
 								fz_show_glyph(ctx, text, walker.font, trm,
-										walker.glyph_info[i].codepoint, c,
+										gid, c,
 										0, node->bidi_level, box->markup_dir, node->markup_lang);
 								c = -1; /* for subsequent glyphs in x-to-many mappings */
 							}
@@ -3781,22 +3793,8 @@ static int draw_flow_box(fz_context *ctx, fz_html_box *box, float page_top, floa
 			}
 			else if (node->type == FLOW_IMAGE)
 			{
-				if (text)
-				{
-					if (filling)
-					{
-						unpacked_color color = unpack_color(prev_fill_color);
-						fz_fill_text(ctx, dev, text, ctm, fz_device_rgb(ctx), color.rgb, color.a, fz_default_color_params);
-					}
-					if (stroking)
-					{
-						unpacked_color color = unpack_color(prev_stroke_color);
-						ss->linewidth = line_width;
-						fz_stroke_text(ctx, dev, text, ss, ctm, fz_device_rgb(ctx), color.rgb, color.a, fz_default_color_params);
-					}
-					fz_drop_text(ctx, text);
-					text = NULL;
-				}
+				flush_flow_text(ctx, dev, ctm, &text, prev_filling, prev_fill_color, prev_stroking,
+					prev_stroke_color, ss, prev_line_width);
 				if (style->visibility == V_VISIBLE)
 				{
 					float alpha = style->color.a / 255.0f;
@@ -3805,24 +3803,18 @@ static int draw_flow_box(fz_context *ctx, fz_html_box *box, float page_top, floa
 					fz_fill_image(ctx, dev, node->content.image, itm, alpha, fz_default_color_params);
 				}
 			}
+			if (text && (prev_filling || prev_stroking) && node->breaks_line && (dev->hints & FZ_WANT_REFLOW_BREAKS))
+			{
+				const char *sep = node->type == FLOW_BREAK ? "\n" : node->type == FLOW_SPACE ? " " : "";
+				flush_flow_text(ctx, dev, ctm, &text, prev_filling, prev_fill_color, prev_stroking,
+					prev_stroke_color, ss, prev_line_width);
+				fz_begin_metatext(ctx, dev, FZ_METATEXT_REFLOW_BREAK, sep);
+				fz_end_metatext(ctx, dev);
+			}
 		}
 
-		if (text)
-		{
-			if (filling)
-			{
-				unpacked_color color = unpack_color(prev_fill_color);
-				fz_fill_text(ctx, dev, text, ctm, fz_device_rgb(ctx), color.rgb, color.a, fz_default_color_params);
-			}
-			if (stroking)
-			{
-				unpacked_color color = unpack_color(prev_stroke_color);
-				ss->linewidth = prev_line_width;
-				fz_stroke_text(ctx, dev, text, ss, ctm, fz_device_rgb(ctx), color.rgb, color.a, fz_default_color_params);
-			}
-			fz_drop_text(ctx, text);
-			text = NULL;
-		}
+		flush_flow_text(ctx, dev, ctm, &text, prev_filling, prev_fill_color, prev_stroking,
+			prev_stroke_color, ss, prev_line_width);
 
 		if (line)
 		{
@@ -4248,11 +4240,15 @@ static void draw_list_mark(fz_context *ctx, fz_html_box *box, float page_top, fl
 		fz_rethrow(ctx);
 }
 
-static int draw_block_box(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart);
-static int draw_table_row(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart);
+static int draw_block_box(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart, fz_cookie *cookie);
+static int draw_table_row(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart, fz_cookie *cookie);
 
-static int draw_box(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart)
+static int draw_box(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart, fz_cookie *cookie)
 {
+	/* SumatraPDF: an aborted render (e.g. the page scrolled away) stops here,
+	 * like reaching the restart place (idea from Vira Reader) */
+	if (cookie && cookie->abort)
+		return 1;
 	int ret = 0;
 	int str = fz_html_tag_to_structure(box->tag);
 
@@ -4264,7 +4260,7 @@ static int draw_box(fz_context *ctx, fz_html_box *box, float page_top, float pag
 	case BOX_TABLE_ROW:
 		if (restart && restart->end == box)
 			ret = 1;
-		else if (draw_table_row(ctx, box, page_top, page_bot, dev, ctm, hb_buf, restart))
+		else if (draw_table_row(ctx, box, page_top, page_bot, dev, ctm, hb_buf, restart, cookie))
 			ret = 1;
 		break;
 	case BOX_TABLE:
@@ -4272,7 +4268,7 @@ static int draw_box(fz_context *ctx, fz_html_box *box, float page_top, float pag
 	case BOX_BLOCK:
 		if (restart && restart->end == box)
 			ret = 1;
-		else if (draw_block_box(ctx, box, page_top, page_bot, dev, ctm, hb_buf, restart))
+		else if (draw_block_box(ctx, box, page_top, page_bot, dev, ctm, hb_buf, restart, cookie))
 			ret = 1;
 		break;
 	case BOX_FLOW:
@@ -4746,7 +4742,7 @@ static void transform_page_window(fz_html_box *box, float x0, float y0, float x1
 	*page_bot = bot;
 }
 
-static int draw_block_box(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart)
+static int draw_block_box(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart, fz_cookie *cookie)
 {
 	fz_html_box *child;
 	float x0, y0, x1, y1;
@@ -4813,7 +4809,7 @@ static int draw_block_box(fz_context *ctx, fz_html_box *box, float page_top, flo
 
 	for (child = box->down; child; child = child->next)
 	{
-		if (draw_box(ctx, child, page_top, page_bot, dev, ctm, hb_buf, restart))
+		if (draw_box(ctx, child, page_top, page_bot, dev, ctm, hb_buf, restart, cookie))
 		{
 			stopped = 1;
 			break;
@@ -4845,7 +4841,7 @@ static int draw_block_box(fz_context *ctx, fz_html_box *box, float page_top, flo
 	return stopped;
 }
 
-static int draw_table_row(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart)
+static int draw_table_row(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart, fz_cookie *cookie)
 {
 	/* Table rows don't draw background colors or borders */
 
@@ -4869,14 +4865,14 @@ static int draw_table_row(fz_context *ctx, fz_html_box *box, float page_top, flo
 		return 1;
 
 	for (child = box->down; child; child = child->next)
-		if (draw_box(ctx, child, page_top, page_bot, dev, ctm, hb_buf, restart))
+		if (draw_box(ctx, child, page_top, page_bot, dev, ctm, hb_buf, restart, cookie))
 			return 1;
 
 	return 0;
 }
 
-void
-fz_draw_restarted_html(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_html_box *top, float page_top, float page_bot, fz_html_restarter *restart)
+static void
+draw_restarted_html(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_html_box *top, float page_top, float page_bot, fz_html_restarter *restart, fz_cookie *cookie)
 {
 	fz_html_box *box;
 	hb_buffer_t *hb_buf = NULL;
@@ -4893,7 +4889,7 @@ fz_draw_restarted_html(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_html_b
 		unlocked = 1;
 
 		for (box = top->down; box; box = box->next)
-			if (draw_box(ctx, box, page_top, page_bot, dev, ctm, hb_buf, restart))
+			if (draw_box(ctx, box, page_top, page_bot, dev, ctm, hb_buf, restart, cookie))
 				break;
 	}
 	fz_always(ctx)
@@ -4910,7 +4906,13 @@ fz_draw_restarted_html(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_html_b
 }
 
 void
-fz_draw_html(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_html *html, int page)
+fz_draw_restarted_html(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_html_box *top, float page_top, float page_bot, fz_html_restarter *restart)
+{
+	draw_restarted_html(ctx, dev, ctm, top, page_top, page_bot, restart, NULL);
+}
+
+void
+fz_draw_html(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_html *html, int page, fz_cookie *cookie)
 {
 	float page_top = page * html->page_h;
 	float page_bot = (page + 1) * html->page_h;
@@ -4922,7 +4924,7 @@ fz_draw_html(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_html *html, int 
 
 	ctm = fz_pre_translate(ctm, html->page_margin[L], html->page_margin[T]);
 
-	fz_draw_restarted_html(ctx, dev, ctm, html->tree.root, page_top, page_bot, NULL);
+	draw_restarted_html(ctx, dev, ctm, html->tree.root, page_top, page_bot, NULL, cookie);
 }
 
 void fz_draw_story(fz_context *ctx, fz_story *story, fz_device *dev, fz_matrix ctm)

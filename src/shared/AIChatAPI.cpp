@@ -44,7 +44,7 @@ static void AppendAPIMessage(str::Builder& messages, Str role, Str text) {
 }
 
 // one Chat Completions call; runs on a worker thread, the tab state keeps a ref
-struct AIChatAPIRequest : HttpStreamSink {
+struct AIChatAPIRequest {
     AtomicRefCount refs = 1;
     HttpStreamCancel cancel;
     APIRequestMode mode = APIRequestMode::Sync;
@@ -90,9 +90,7 @@ struct AIChatAPIRequest : HttpStreamSink {
         error = str::Dup(safe);
     }
 
-    bool IsCanceled() override { return cancel.IsCanceled(); }
-
-    void OnStatus(int code) override { status = code; }
+    bool IsCanceled() { return cancel.IsCanceled(); }
 
     void ParseEvent() {
         Str data = ToStr(event);
@@ -168,7 +166,7 @@ struct AIChatAPIRequest : HttpStreamSink {
         }
     }
 
-    bool OnData(Str bytes) override {
+    bool OnData(Str bytes) {
         if (IsCanceled()) {
             return false;
         }
@@ -240,7 +238,12 @@ struct AIChatAPIRequest : HttpStreamSink {
         if (len(key) > 0) {
             headers.Append(fmt("\r\nAuthorization: Bearer %s", key));
         }
-        bool ok = HttpPostStream(url, ToStr(headers), body, this, &cancel);
+        HttpStreamCallbacks callbacks{
+            this,
+            [](void* ctx, int code) { ((AIChatAPIRequest*)ctx)->status = code; },
+            [](void* ctx, Str bytes) { return ((AIChatAPIRequest*)ctx)->OnData(bytes); },
+        };
+        bool ok = HttpPostStream(url, ToStr(headers), body, callbacks, cancel);
         if (IsCanceled()) {
             return;
         }
@@ -352,12 +355,12 @@ static bool ValidAPIURL(Str url) {
     }
     int schemeLen = tls ? 8 : 7;
     Str rest(url.s + schemeLen, len(url) - schemeLen);
-    Str host;
+    Str host = rest;
     if (!str::Cut(rest, StrL("/"), &host, nullptr)) {
         str::Cut(rest, StrL("?"), &host, nullptr);
     }
     if (len(host) == 0) {
-        host = rest;
+        return false;
     }
     for (int i = 0; i < len(url); i++) {
         char c = url.s[i];
@@ -405,9 +408,9 @@ static bool ResolveAPIEndpoint(Str model, APIEndpoint& ep, Str& error) {
     Str key = gSettings->customAI.apiKey;
     Str env = gSettings->customAI.apiKeyEnv;
     if (len(env) > 0) {
-        const char* value = getenv(CStrTemp(env));
-        if (value && *value) {
-            key = Str(value);
+        TempStr value = GetEnvVariableTemp(env);
+        if (len(value) > 0) {
+            key = value;
         }
     }
     for (int i = 0; i < len(key); i++) {
@@ -520,7 +523,7 @@ struct CustomAIProvider : AIChatProvider {
     CustomAIProvider() {
         backend = AIChatBackend::CustomAPI;
         name = StrL("Custom AI");
-        virtualHost = StrL("custom-ai.local");
+        virtualHost = StrL("https://sumatrapdf.custom-ai/");
         webViewDataDirPrefix = StrL("CustomAIWebView");
         docUri = StrL("AI-chat");
         optionItems = "Chat Completions\0";

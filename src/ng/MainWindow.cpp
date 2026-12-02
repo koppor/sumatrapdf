@@ -126,7 +126,6 @@ struct ControllerCallbackHandler : DocControllerCallback {
             gRenderCache->FreeForDisplayModel(dm);
         }
     }
-    void RenderThumbnail(DisplayModel*, Size, const OnBitmapRendered*) override {}
     void GotoLink(IPageDestination* dest) override {
         if (win->linkHandler) {
             win->linkHandler->GotoLink(dest);
@@ -313,6 +312,8 @@ void SelectTocItemInTree(MainWindow* win, TocItem* tocItem) {
 }
 
 MainWindow::MainWindow(gpui::Window* w) {
+    static u64 nextLifetimeId = 0;
+    lifetimeId = ++nextLifetimeId;
     static int nextTestId = 1;
     testId = nextTestId++;
     gpuiWin = w;

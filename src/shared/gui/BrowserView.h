@@ -1,6 +1,9 @@
 /* Copyright 2026 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
+#ifndef SUMATRA_BROWSER_VIEW_H
+#define SUMATRA_BROWSER_VIEW_H
+
 // Browser host shared by the document models. The original uses WebView2/IE;
 // ng uses the GPUI WebView.
 
@@ -45,7 +48,7 @@ struct BrowserViewCallback {
     virtual ~BrowserViewCallback() = default;
 };
 
-// takes ownership of nothing; `cb` outlives the view (the model owns it)
+// The caller keeps cb alive until BrowserViewDelete() returns.
 BrowserView* BrowserViewCreate(MainWindow* win, HWND hwndParent, BrowserViewCallback* cb, Str virtualHost);
 void BrowserViewDelete(BrowserView*);
 MainWindow* BrowserViewWindow(BrowserView*);
@@ -92,6 +95,7 @@ bool BrowserViewCreateInProgress();
 
 // the element the webview is positioned over; asked once a frame by the shell
 gpui::El* BrowserViewBuild(BrowserView*, gpui::Ctx* cx, int clipTop = 0);
+void BrowserViewSetHoles(BrowserView*, const Vec<Rect>& holes);
 // the shell's tick: makes the views BrowserViewBuild() asked for
 void BrowserViewCreatePending(MainWindow* win, gpui::Ctx* cx);
 // ng: for a view shown in a tool window (the F1 manual): the frame's tick
@@ -102,3 +106,5 @@ void BrowserViewSetBackground(BrowserView*, Color);
 
 // is there an embedded browser at all (WebView2 runtime installed)
 bool BrowserViewAvailable();
+
+#endif

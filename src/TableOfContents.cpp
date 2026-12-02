@@ -133,7 +133,9 @@ void GoToTocLink(GoToTocLinkData* d) {
     // isn't unselected in UpdateTocSelection right again
     win->tocKeepSelection = true;
     if (d->dest) {
-        ctrl->HandleLink(d->dest, win->linkHandler);
+        if (!FollowTocFavorite(win, d->dest)) {
+            ctrl->HandleLink(d->dest, win->linkHandler);
+        }
     } else if (d->pageNo > 0) {
         ctrl->GoToPage(d->pageNo, true);
     }
@@ -553,12 +555,12 @@ static void TocContextMenu(ContextMenuEvent* ev) {
         TempStr delText;
         if (win->ctrl->HasChapters()) {
             Location loc = win->ctrl->LocationFromPageNo(pageNo);
-            addText = fmt(Tr("Add chapter %d page %d to favorites").s, loc.chapter, loc.page);
-            delText = fmt(Tr("Remove chapter %d page %d from favorites").s, loc.chapter, loc.page);
+            addText = fmt(Tr("Add Chapter %d Page %d to Favorites").s, loc.chapter, loc.page);
+            delText = fmt(Tr("Remove Chapter %d Page %d from Favorites").s, loc.chapter, loc.page);
         } else {
-            TempStr pageLabel = win->ctrl->GetPageLabeTemp(pageNo);
-            addText = fmt(Tr("Add page %s to favorites").s, pageLabel);
-            delText = fmt(Tr("Remove page %s from favorites").s, pageLabel);
+            TempStr pageLabel = win->ctrl->GetPageLabelTemp(pageNo);
+            addText = fmt(Tr("Add Page %s to Favorites").s, pageLabel);
+            delText = fmt(Tr("Remove Page %s from Favorites").s, pageLabel);
         }
 
         if (isBookmarked) {
@@ -657,7 +659,7 @@ void LoadTocTree(MainWindow* win) {
         win->tocFilterEdit->SetText(StrL(""));
     }
 
-    auto* tocTree = tab->ctrl ? tab->ctrl->GetToc() : nullptr;
+    auto* tocTree = LoadTocWithFavorites(tab);
     if (!tocTree || !tocTree->root || !tocTree->root->child) {
         return;
     }
@@ -668,7 +670,9 @@ void LoadTocTree(MainWindow* win) {
     // consider a ToC tree right-to-left if a more than half of the
     // alphabetic characters are in a right-to-left script
     int l2r = 0, r2l = 0;
-    GetLeftRightCounts(tocTree->root, l2r, r2l);
+    TocItem* first = tocTree->root->child;
+    TocItem* outline = tab->tocWithFavorites ? first->next : first;
+    GetLeftRightCounts(outline ? outline : first, l2r, r2l);
     bool isRTL = r2l > l2r;
 
     TreeView* treeView = win->tocTreeView;
@@ -677,7 +681,7 @@ void LoadTocTree(MainWindow* win) {
 
     UpdateControlsColors(win);
     SetInitialExpandState(tocTree->root, tab->tocState);
-    AutoExpandTopLevelItems(tocTree->root->child);
+    AutoExpandTopLevelItems(outline);
 
     treeView->onCustomDraw = MkFunc1Void(OnTocCustomDraw);
     treeView->onMeasureLines = MkFunc1Void(OnTocMeasureLines);
@@ -737,6 +741,7 @@ void ReloadTocTree(WindowTab* tab) {
     int currPageNo = win->currPageNo;
 
     ClearTocBox(win);
+    win->currPageNo = currPageNo;
     LoadTocTree(win);
 
     if (!treeView || !tab->currToc) {
@@ -753,6 +758,25 @@ void ReloadTocTree(WindowTab* tab) {
     }
     // nothing matched (or nothing was selected): fall back to the current page
     UpdateTocSelection(win, currPageNo);
+}
+
+void RefreshTocFavorites(MainWindow* win) {
+    WindowTab* tab = win->CurrentTab();
+    if (!tab || !tab->ctrl || (!win->tocLoaded && !IsSidebarViewShown(win, SidebarView::Bookmarks))) {
+        return;
+    }
+    FileState* fs = GetFavByFilePath(tab->ctrl->GetFilePath());
+    if (!tab->tocWithFavorites && (!fs || len(*fs->favorites) == 0)) {
+        return;
+    }
+    if (tab->currToc) {
+        UpdateTocExpansionState(tab->tocState, win->tocTreeView, tab->currToc);
+    }
+    TempStr filter = win->tocFilterEdit ? win->tocFilterEdit->GetTextTemp() : Str{};
+    ReloadTocTree(tab);
+    if (len(filter) && win->tocFilterEdit && win->tocLoaded) {
+        win->tocFilterEdit->SetText(filter);
+    }
 }
 
 // TODO: use https://docs.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getobject?redirectedfrom=MSDN
@@ -793,7 +817,7 @@ static int TocPageReserveDx(MainWindow* win, TocItem* tocItem, Gfx& gfx, Platfor
     if (!gSettings->showTocPageNumbers || !win || !win->ctrl || tocItem->pageNo <= 0) {
         return 0;
     }
-    TempStr label = win->ctrl->GetPageLabeTemp(tocItem->pageNo);
+    TempStr label = win->ctrl->GetPageLabelTemp(tocItem->pageNo);
     if (len(label) == 0) {
         return 0;
     }
@@ -872,7 +896,7 @@ static void DrawTocItemPostPaint(TreeView::CustomDrawEvent* ev, MainWindow* win)
     bool showPage = gSettings->showTocPageNumbers && win && win->ctrl && tocItem->pageNo > 0;
     TempStr pageLabel{};
     if (showPage) {
-        pageLabel = win->ctrl->GetPageLabeTemp(tocItem->pageNo);
+        pageLabel = win->ctrl->GetPageLabelTemp(tocItem->pageNo);
         if (len(pageLabel) == 0) {
             showPage = false;
         }

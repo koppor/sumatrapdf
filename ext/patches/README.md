@@ -92,6 +92,28 @@ relative to `ext/mupdf`, so `-p1` from inside that directory.
 | `0089-pdf-undo-purge-resource-cache` | undo / redo drop cached font / colorspace / image resources for the objects they swap, so a free text edited after an undo doesn't use a missing font (#6549) |
 | `0090-pdf-fit-rich-text-in-autosize-field` | an auto-size single-line text field shrinks Thai / Hindi / Arabic text to fit instead of wrapping it out of sight |
 | `0091-pdf-free-text-vertical-align` | a free text's `/DS` `vertical-align:middle\|bottom` puts its text in the middle or at the bottom of the box (text box Vertical Alignment) |
+| `0092-markdown-hard-line-breaks` | open Markdown with soft line breaks preserved for the fixed-page view |
+| `0093-redact-actualtext-despite-alt` | redaction keeps editing a tagged element's `/ActualText` when its `/Alt` (a description) doesn't match the text; `/ActualText` kept the redacted words |
+| `0094-html-outline-targets-one-walk` | an HTML / FB2 / MOBI outline is resolved in one walk of the tree (`fz_find_html_targets`), not one per entry; long books took seconds to open |
+| `0095-pdf-dest-rotated-page-axes` | a link / bookmark destination on a page rotated 90 or 270 degrees keeps the right coordinate; `/XYZ null 500` went to a made-up height |
+| `0096-pdf-signature-widget-error` | creating a signature field that fails reports the error instead of returning the deleted widget, which Sign PDF went on to sign |
+| `0097-scalable-image-subarea-ctm` | a partly visible SVG / display-list image (a tile of a zoomed page) was stretched over the whole image; after `0057` |
+| `0098-pdf-password-field-appearance` | a password field's appearance stream has one `*` per character; the typed password was saved in the clear |
+| `0099-pdf-combo-display-text` | a combo box with [export, display] options shows the display text; it showed the export value ("2") |
+| `0100-dirname-backslash` | `fz_dirname` splits on `\` too on Windows; a document opened by its Windows path got `.` as its folder, so an HTML page's relative images weren't found |
+| `0101-pdf-font-resource-ttc-face` | two faces of a `.ttc` added to a PDF are two fonts; the second got the first one's glyphs |
+| `0102-pdf-tounicode-surrogates` | an embedded font's ToUnicode gives emoji / rare CJK as UTF-16 surrogate pairs, not `<1f600>` |
+| `0103-html-size-counts-images` | an HTML / EPUB chapter's size in the store counts its images (`<img>`, CSS backgrounds); image-heavy books were undercounted |
+| `0104-pdf-abandon-purge-resource-cache` | an abandoned edit forgets the cached fonts / images of the objects it rolls back, like undo (`0089`) |
+| `0105-pdf-form-reset-keeps-appearance` | a form reset switches checkboxes / radio buttons with their own appearance, not a regenerated generic one |
+| `0106-pdf-script-button-value` | a checkbox / radio value set by a script (or our radio toggle) is a name in `/V`, and buttons keep their own appearances |
+| `0107-html-aat-deleted-glyph` | a glyph an Apple font's morx shaping deleted (0xFFFF) isn't drawn |
+| `0108-html-draw-abort-cookie` | drawing an HTML / EPUB page stops when the render is aborted |
+| `0109-pdf-appearance-encoding-check` | form text the simple writer can't encode in the encoding it picks ("x ≈ 5", "Привет ™") takes the rich layout instead of replacement characters; after `0009` |
+| `0110-svg-image-preserve-aspect-ratio` | an SVG `<image>` keeps its aspect ratio (`preserveAspectRatio`, default `xMidYMid meet`); it was stretched to its box; after `0044` / `0056` |
+| `0111-stext-hangul-word-spaces` | infer word spaces after Hangul using the existing glyph-gap threshold (#6625) |
+| `0112-stext-reflow-line-breaks` | keep the source separator at reflowed line and page breaks (#6635) |
+| `backport-ab37474fc-redact-actualtext` | redaction rewrites a tagged element's `/ActualText`, not `/Alt`; the redacted words stayed in the file (mupdf bug 709973) |
 
 That is the whole list: `ext/mupdf` is byte-for-byte `1.28.6` plus these
 patches, and nothing else.

@@ -35,6 +35,7 @@
 #include "FilterHighlightDraw.h"
 #include "PagePosition.h"
 #include "SidebarPanel.h"
+#include "TableOfContents.h"
 #include "Favorites.h"
 #include "MenuDefs.h"
 
@@ -113,7 +114,7 @@ void AppendFavMenus(MenuRef m, Str currFilePath) {
         }
         AppendFavMenuItems(sub, f, favs, favIdx, combined, f == currFileFav);
         if (!combined) {
-            Str s = Tr("Current file");
+            Str s = Tr("Current File");
             if (f != currFileFav) {
                 s = MenuToSafeStringTemp(path::GetBaseNameTemp(filePath));
             }
@@ -329,6 +330,7 @@ void ToggleFavoritesTab(MainWindow* win) {
 }
 
 void UpdateFavoritesTree(MainWindow* win) {
+    RefreshTocFavorites(win);
     TreeView* treeView = win->favTreeView;
     // rebuild (honors current search filter if any)
     ApplyFavFilter(win);

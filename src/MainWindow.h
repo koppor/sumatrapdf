@@ -68,9 +68,6 @@ struct FindMatch {
     Str snippet; // UTF-8, owned (freed when findMatches is rebuilt)
 };
 
-// factor by how large the non-maximized caption should be in relation to the tabbar
-constexpr float kCaptionTabBarDyFactor = 1.0f;
-
 // gap in pixels between top of caption and tabs; this area allows dragging the window
 constexpr int kCaptionTopPadding = 8;
 
@@ -242,6 +239,7 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     MainWindow(const MainWindow&) = delete;
     MainWindow& operator=(const MainWindow&) = delete;
     ~MainWindow();
+    u64 lifetimeId = 0;
 
     // TODO: error windows currently have
     //       !IsAboutWindow() && !IsDocLoaded()
@@ -883,7 +881,9 @@ bool IsMainWindowValidAndNotClosing(MainWindow*);
 bool IsCurrentTab(MainWindow* win, WindowTab* tab);
 bool IsWindowTabValid(WindowTab*);
 void PostForWindow(MainWindow*, void (*fn)(MainWindow*), Kind kind);
+void PostForWindow(MainWindow*, u64 lifetimeId, void (*fn)(MainWindow*), Kind kind);
 void PostForTab(WindowTab*, void (*fn)(WindowTab*), Kind kind);
+void PostForTabFromThread(WindowTab*, void (*fn)(WindowTab*), Kind kind);
 extern Vec<MainWindow*> gWindows;
 extern bool gShowFrameRate;
 void HighlightTab(MainWindow*, WindowTab*);

@@ -6,8 +6,6 @@
 // VirtCloseButton. Include after gui/VirtCtrl.h (and its PlatformFont/Gfx
 // prerequisites).
 
-constexpr int kTabMinDx = 100;
-
 struct TabsCtrl;
 struct TabInfo;
 struct TabCtrl;
@@ -16,8 +14,6 @@ struct TabGroupHeader;
 struct VirtRoot;
 struct VirtCloseButton;
 struct VirtMouseEvent;
-
-constexpr Color kTabDefaultBgCol = (Color)-1;
 
 struct TabInfo {
     Str text;
@@ -194,7 +190,6 @@ struct TabsCtrl : VirtCtrl {
     int InsertTab(int idx, TabInfo*, bool update = true);
     TabInfo* GetTab(int idx);
     int TabDx(int idx);
-    void SwapTabs(int idx1, int idx2);
 
     void SetTextAndTooltip(int idx, Str text, Str tooltip);
     void SetPageText(int idx, Str);

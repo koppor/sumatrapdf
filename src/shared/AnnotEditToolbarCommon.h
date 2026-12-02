@@ -110,6 +110,7 @@ void DetachAnnotationFromEditors(Annotation* annot);
 void ChipThicknessPicked(AnnotEditToolbarBase* tb, int width);
 void ChipOpacityPicked(AnnotEditToolbarBase* tb, int percent);
 void ChipTextSizePicked(AnnotEditToolbarBase* tb, int size);
+float MeasureFreeTextHeight(Annotation* annot, Str text, int textSize, float scale, int width);
 Annotation* LiveToolbarAnnot(AnnotEditToolbarBase* tb);
 AnnotEditKind ChipColorKind(AnnotEditToolbarBase* tb);
 void ChipColorPicked(AnnotEditToolbarBase* tb, Color col);
@@ -135,9 +136,4 @@ constexpr int kFreeTextSizeMax = 72;
 
 constexpr int kOpacityPercentMin = 10;
 
-// GDI's Arial is not quite MuPDF's Helvetica; leave room rather than let the
-// annotation wrap a line the box showed whole
-constexpr float kInPlaceWidthSlack = 1.03f;
-
 void PostedStartContentsEdit(MainWindow* win);
-Size FreeTextGrowth(Size box, Size fitOld, Size fitNew);

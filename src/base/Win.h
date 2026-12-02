@@ -168,7 +168,7 @@ void TreeViewExpandRecursively(HWND hTree, HTREEITEM hItem, uint flag, bool subt
 
 int MsgBox(HWND, Str text, Str caption, UINT flags);
 void MsgBoxWarning(HWND hwnd, Str msg, Str title = Str());
-HWND ShowTextInWindow(Str title, Str text, HWND* hwndPtr = nullptr);
+HWND ShowTextInWindow(Str title, Str text, HWND* hwndPtr = nullptr, const TextWindowOption* option = nullptr);
 void ShowTextInWindowDialog(Str title, Str text);
 
 //--- GDI: draw / measure
@@ -214,7 +214,6 @@ struct RenderedBitmap {
 };
 
 HBITMAP CreateMemoryBitmap(Size size, HANDLE* hDataMapping = nullptr);
-bool BlitHBITMAP(HBITMAP hbmp, HDC hdc, Rect target);
 
 inline bool IsPrinterDC(HDC hdc) {
     int tech = GetDeviceCaps(hdc, TECHNOLOGY);
@@ -251,14 +250,6 @@ class DeferWinPosHelper {
     void MoveWindow(HWND hWnd, int x, int y, int cx, int cy, BOOL bRepaint = TRUE);
     void MoveWindow(HWND hWnd, Rect r);
     void MoveWindowNoCopyBits(HWND hWnd, Rect r);
-};
-
-//--- DC state
-
-struct SavedDCState {
-    HWND hwnd;
-    HDC hdc;
-    HFONT oldFont;
 };
 
 //--- clipboard
@@ -312,10 +303,13 @@ bool IsProcess32();
 bool IsArmBuild();
 bool IsRunningInWow64();
 bool IsProcessAndOsArchSame();
+// Windows 11 is 10.0.22000 and up
+constexpr DWORD kWin11Build = 22000;
 bool GetOsVersion(OSVERSIONINFOEX& ver);
 TempStr OsNameFromVerTemp(const OSVERSIONINFOEX& ver);
 TempStr GetWindowsVerTemp();
 bool IsProcessRunningElevated();
+bool IsProcessAdmin();
 bool CanTalkToProcess(DWORD procId);
 void DisableDataExecution();
 void MaskFpExceptions();
@@ -340,10 +334,8 @@ TempStr CpuFeaturesTemp();
 
 //--- environment / errors / paths
 
-TempStr GetEnvVariableTemp(Str name);
 TempStr GetLastErrorStrTemp(DWORD& err);
 void LogLastError(DWORD err = 0);
-Str GetLastErrorAsStr(Arena* arena);
 TempStr GetSpecialFolderTemp(int csidl, bool createIfMissing = false);
 // initialCch is only a starting guess; tests pass a tiny value to force the retry
 TempStr GetTempDirTemp(int initialCch = MAX_PATH);
@@ -364,6 +356,7 @@ extern bool gBlockExternalLaunch;
 // how many were blocked, for a test to check
 extern int gExternalLaunchesBlocked;
 bool ExternalLaunchBlocked(Str what);
+void SetExternalLaunchAllowDir(Str dir);
 bool LaunchFileShell(Str path, Str params = Str(), Str verb = Str(), bool hidden = false);
 bool LaunchBrowser(Str url);
 void OpenPathInDefaultFileManager(Str path);
@@ -393,8 +386,6 @@ bool WriteRegStr(HKEY keySub, Str keyName, Str valName, Str value);
 bool LoggedWriteRegStr(HKEY keySub, Str keyName, Str valName, Str value);
 bool ReadRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD& value);
 bool WriteRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD value);
-bool LoggedWriteRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD value);
-bool LoggedWriteRegNone(HKEY hkey, Str key, Str valName);
 bool CreateRegKey(HKEY keySub, Str keyName);
 bool DeleteRegKey(HKEY keySub, Str keyName, bool resetACLFirst = false);
 bool LoggedDeleteRegKey(HKEY keySub, Str keyName, bool resetACLFirst = false);
@@ -412,6 +403,8 @@ uint GuessTextCodepage(Str data, uint defVal = CP_ACP);
 TempStr NormalizeString(Str str, int /* NORM_FORM */ form);
 void VariantInitBstr(VARIANT& urlVar, WStr s);
 bool DDEExecute(WStr server, WStr topic, WStr command);
+// makes creating clsid fail in this process, on every thread (Windows 8+)
+bool BlockComClass(const CLSID& clsid);
 
 //--- resources / instance / common controls
 
@@ -440,7 +433,6 @@ LARGE_INTEGER TimeNow();
 //--- misc
 
 TempStr GetDefaultPrinterNameTemp();
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 // IUnknown::Release() for a COM object with an AtomicInt refCount: calls `del` at 0
 // (a lambda, so the object's private destructor stays reachable)

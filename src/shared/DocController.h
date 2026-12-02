@@ -1,6 +1,8 @@
 /* Copyright 2022 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
+#include "gui/BrowserView.h"
+
 struct DocController;
 struct ChmModel;
 struct MarkdownModel;
@@ -13,9 +15,6 @@ struct TocTree;
 struct TocItem;
 struct MainWindow;
 struct FileState;
-struct RenderedBitmap;
-struct BrowserView;
-struct BrowserViewCallback;
 // chapter-aware page location; full definition in ChapterTable.h
 struct Location;
 enum class DisplayMode;
@@ -38,8 +37,6 @@ IPageDestination* NewBrowserDestination(Arena* arena, Str url, int pageNo, Brows
 TocItem* NewBrowserTocItem(Arena* arena, Str title, int pageNo, Str url, BrowserUrlType type);
 TocTree* BuildBrowserTocTree(Arena* arena, Vec<BrowserTocTraceItem>& trace);
 
-using OnBitmapRendered = Func1<RenderedBitmap*>;
-
 struct DocControllerCallback {
     virtual ~DocControllerCallback() = default;
     // tell the UI to show the pageNo as current page (which also syncs
@@ -56,7 +53,6 @@ struct DocControllerCallback {
     // start (or continue) chained predictive rendering anchored to originPageNo
     virtual void RequestPredictiveRendering(DisplayModel* dm, int originPageNo, const int* pages, int nPages) = 0;
     virtual void CleanUp(DisplayModel* dm) = 0;
-    virtual void RenderThumbnail(DisplayModel* dm, Size size, const OnBitmapRendered*) = 0;
     // ChmModel //
     // tell the UI to move focus back to the main window
     // (if always == false, then focus is only moved if it's inside
@@ -84,8 +80,11 @@ extern Func1<DocController*> gOnDocControllerDestroyed;
 
 struct DocController {
     DocControllerCallback* cb;
+    // unique for the life of the process: unlike the address, it tells apart
+    // a controller from a later one allocated at the same place
+    int lifetimeId = 0;
 
-    explicit DocController(DocControllerCallback* cb) : cb(cb) { ReportIf(!cb); }
+    explicit DocController(DocControllerCallback* cb);
     virtual ~DocController();
 
     // meta data
@@ -146,11 +145,9 @@ struct DocController {
     // get display state (pageNo, zoom, scroll etc. of the document)
     virtual void GetDisplayState(FileState* fs) = 0;
     // asynchronously calls saveThumbnail (fails silently)
-    virtual void CreateThumbnail(Size size, const OnBitmapRendered* saveThumbnail) = 0;
-
     // page labels (optional)
     virtual bool HasPageLabels() const { return false; }
-    virtual TempStr GetPageLabeTemp(int pageNo) const { return fmt("%d", pageNo); }
+    virtual TempStr GetPageLabelTemp(int pageNo) const { return fmt("%d", pageNo); }
     virtual int GetPageByLabel(Str label) const { return ParseInt(label); }
 
     // common shortcuts
@@ -196,7 +193,7 @@ struct DocController {
     virtual BrowserDocController* AsBrowser() { return nullptr; }
 };
 
-struct BrowserDocController : DocController {
+struct BrowserDocController : DocController, BrowserViewCallback {
     explicit BrowserDocController(DocControllerCallback* cb);
     ~BrowserDocController() override;
 
@@ -231,10 +228,10 @@ struct BrowserDocController : DocController {
     LRESULT PassUIMsg(UINT msg, WPARAM wp, LPARAM lp) const;
     void FinishDocumentLoad(int pageNo);
     void FinishPendingFind();
-    void OnFindResult(int gen, int current, int total);
-    void OnFindAllResult(Str payload);
-    void DownloadData(Str url, Str data);
-    void OnLButtonDown();
+    void OnFindResult(int gen, int current, int total) override;
+    void OnFindAllResult(Str payload) override;
+    void DownloadData(Str url, Str data) override;
+    void OnLButtonDown() override;
     bool SetParentWindow(MainWindow* win, HWND hwndParent);
     void RemoveParentWindow();
     void DestroyParentWindow();
@@ -254,7 +251,6 @@ struct BrowserDocController : DocController {
     int currentPageNo = 1;
     Str currentPageUrl;
     BrowserView* docView = nullptr;
-    BrowserViewCallback* browserCb = nullptr;
     float initZoom;
     float zoomVirtual = 100.0f;
     PointF htmlScrollPos = PointF(-1, -1);
@@ -275,7 +271,6 @@ struct BrowserDocController : DocController {
 
     void ClearDataCache();
 
-    virtual BrowserViewCallback* CreateBrowserCallback() = 0;
     virtual Str BrowserVirtualHost() const { return {}; }
     virtual bool OpenLinkedDocument(Str) { return false; }
     virtual bool DisplayPage(Str pageUrl) = 0;

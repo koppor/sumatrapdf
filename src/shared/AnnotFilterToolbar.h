@@ -21,6 +21,8 @@ void AnnotFilterOnMouseDown(MainWindow*, float x, float y);
 bool AnnotFilterOnEscape(MainWindow*);
 void AnnotFilterTestAction(MainWindow*, Str action, int arg, int mods);
 void ToggleAnnotFilterNote(MainWindow*);
+void ToggleAnnotFilterExpanded(MainWindow*);
+void AnnotFilterStartFieldEdit(MainWindow*, int field);
 void AnnotFilterTick(MainWindow*, int elapsedMs);
 gpui::El* AnnotFilterListBuild(MainWindow*, gpui::Ctx*);
 TempStr AnnotFilterToolbarStateTemp(MainWindow*);

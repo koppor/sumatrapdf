@@ -453,6 +453,11 @@ static void TabsContextMenu(TabsCtrl* tabsCtrl, VirtMouseEvent* ev) {
     if (!IsMainWindowValidAndNotClosing(win)) {
         return;
     }
+    // the menu loop pumps messages: the tab may have closed or moved meanwhile
+    tabIdx = win->GetTabIdx(tabUnderMouse);
+    if (tabIdx < 0) {
+        return;
+    }
     if (StripGroupCmd(win, tabUnderMouse, cmdId)) {
         return;
     }
@@ -668,6 +673,10 @@ void SaveCurrentWindowTab(MainWindow* win) {
         UpdateTocExpansionState(tab->tocState, win->tocTreeView, tocTree);
     }
     VerifyWindowTab(win, tab);
+
+    if (tab->ctrl && tab->ctrl->HasChapters()) {
+        UpdateTabFileDisplayStateForTab(tab);
+    }
 
     // update the selection history
     VecRemove(*win->tabSelectionHistory, tab);

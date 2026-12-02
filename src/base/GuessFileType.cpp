@@ -170,8 +170,6 @@ int FileTypeIndexOf(const FileType* types, int nTypes, FileType ft) {
 }
 
 #define FILE_SIGS(V)                                      \
-    V(0, "Rar!\x1A\x07\x00", FileType::Rar)               \
-    V(0, "Rar!\x1A\x07\x01\x00", FileType::Rar)           \
     V(0, "7z\xBC\xAF\x27\x1C", FileType::SevenZ)          \
     V(0, "PK\x03\x04", FileType::Zip)                     \
     V(0, "ITOLITLS", FileType::Lit)                       \
@@ -264,32 +262,68 @@ static bool IsPSFileContent(Str d) {
     return isPJL;
 }
 
-// https://github.com/file/file/blob/7449263e1d6167233b3b6abfc3e4c13407d6432c/magic/Magdir/animation#L265
-// https://nokiatech.github.io/heif/technical.html
-// HEIF is the container, HEIC is its HEVC-coded flavour. We decode both
-// the same way, so .heif and .heic share one FileType.
-// ftyp brands per https://github.com/strukturag/libheif/issues/83
-static FileType DetectHicAndAvif(Str d) {
-    if (d.len < 0x18) {
-        return FileType::Unknown;
+// the FileType a HEIF/AVIF ftyp brand names, Unknown for other brands
+static FileType HeifBrandType(const u8* b) {
+    // AVIF: still image, image sequence (animated), intra-only sequence
+    static const char* kAvif[] = {"avif", "avis", "avio"};
+    // HEVC-coded images and image sequences
+    static const char* kHeic[] = {"heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs"};
+    for (const char* s : kAvif) {
+        if (MemEq(b, s, 4)) {
+            return FileType::Avif;
+        }
     }
-    // clang-format off
-static const struct {
-    int off;
-    Str brand;
-    FileType type;
-} kBrands[] = {
-    {4, StrL("ftypheic"), FileType::Heic}, {4, StrL("ftypheix"), FileType::Heic},
-    {4, StrL("ftypmif1"), FileType::Heic}, {4, StrL("ftypavif"), FileType::Avif},
-    {16, StrL("mif1heic"), FileType::Heic},
-};
-    // clang-format on
-    for (auto& b : kBrands) {
-        if (str::StartsWith(Str(d.s + b.off, d.len - b.off), b.brand)) {
-            return b.type;
+    for (const char* s : kHeic) {
+        if (MemEq(b, s, 4)) {
+            return FileType::Heic;
         }
     }
     return FileType::Unknown;
+}
+
+// https://nokiatech.github.io/heif/technical.html
+// https://aomediacodec.github.io/av1-avif/
+// HEIF is the container, HEIC is its HEVC-coded flavour. We decode both
+// the same way, so .heif and .heic share one FileType.
+// The ftyp box has a major brand, a minor version and compatible brands. The
+// major brand can name the codec ("avif", "avis" for an animated AVIF,
+// "heic", "hevc" for a HEIC sequence) or only the HEIF structure ("mif1"
+// for an image, "msf1" for an image sequence, "miaf"), with the codec among
+// the compatible brands. ftyp brands per
+// https://github.com/strukturag/libheif/issues/83
+static FileType DetectHicAndAvif(Str d) {
+    ByteReader r(d);
+    if (r.len < 16 || !MemEq(r.d + 4, "ftyp", 4)) {
+        return FileType::Unknown;
+    }
+    // ftyp is never sized 0 (to the end) or 1 (64-bit size)
+    u32 boxSize = r.UInt32BE(0);
+    if (boxSize < 16) {
+        return FileType::Unknown;
+    }
+    int end = boxSize < (u32)r.len ? (int)boxSize : r.len;
+    FileType major = HeifBrandType(r.d + 8);
+    if (major != FileType::Unknown) {
+        return major;
+    }
+    bool isHeif = MemEq(r.d + 8, "mif1", 4) || MemEq(r.d + 8, "msf1", 4) || MemEq(r.d + 8, "miaf", 4);
+    FileType compat = FileType::Unknown;
+    // compatible brands follow the minor version at 12
+    for (int off = 16; off + 4 <= end; off += 4) {
+        const u8* b = r.d + off;
+        FileType ft = HeifBrandType(b);
+        if (ft == FileType::Avif || (ft == FileType::Heic && compat == FileType::Unknown)) {
+            compat = ft;
+        }
+        if (MemEq(b, "mif1", 4) || MemEq(b, "msf1", 4) || MemEq(b, "miaf", 4)) {
+            isHeif = true;
+        }
+    }
+    if (compat != FileType::Unknown) {
+        return compat;
+    }
+    // a HEIF without a codec brand
+    return isHeif ? FileType::Heic : FileType::Unknown;
 }
 
 static bool HasWebpSignature(Str d) {
@@ -335,9 +369,65 @@ static bool HasJxlSignature(Str d) {
            (d.len >= sizeofi(jxlContainer) && MemEq(data, jxlContainer, sizeofi(jxlContainer)));
 }
 
+// A standalone SVG: an XML document whose root element is <svg>. Skips a
+// UTF-8 BOM, the XML declaration and other processing instructions, comments
+// and a DOCTYPE (whose internal subset can declare entities, as Adobe
+// Illustrator's does); "<!DOCTYPE svg" is enough by itself. An SVG inside
+// HTML isn't one. Like probe-image-size's SVG check, but only what fits in d.
+static bool IsSvgFileContent(Str d) {
+    const char* s = d.s;
+    const char* end = d.s + d.len;
+    if (end - s >= 3 && MemEq(s, "\xEF\xBB\xBF", 3)) {
+        s += 3;
+    }
+    // the part of [s, end) after the first `what`, or nullptr
+    auto after = [&](const char* from, Str what) -> const char* {
+        int i = str::IndexOf(Str(from, (int)(end - from)), what);
+        return i < 0 ? nullptr : from + i + what.len;
+    };
+    for (;;) {
+        while (s < end && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) {
+            s++;
+        }
+        Str rest(s, (int)(end - s));
+        if (str::StartsWith(rest, StrL("<?"))) {
+            s = after(s + 2, StrL("?>"));
+        } else if (str::StartsWith(rest, StrL("<!--"))) {
+            s = after(s + 4, StrL("-->"));
+        } else if (str::StartsWithI(rest, StrL("<!DOCTYPE"))) {
+            s += 9;
+            while (s < end && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) {
+                s++;
+            }
+            if (end - s >= 4 && MemEq(s, "svg", 3) && (s[3] == ' ' || s[3] == '>' || s[3] == '\r' || s[3] == '\n')) {
+                return true;
+            }
+            if (str::StartsWithI(Str(s, (int)(end - s)), StrL("html"))) {
+                // HTML that starts with an <svg> element
+                return false;
+            }
+            // skip to the '>' that ends it, past an internal subset in [ ]
+            while (s && s < end && *s != '>') {
+                s = *s == '[' ? after(s, StrL("]")) : s + 1;
+            }
+            s = s && s < end ? s + 1 : nullptr;
+        } else {
+            return end - s >= 5 && MemEq(s, "<svg", 4) &&
+                   (s[4] == ' ' || s[4] == '>' || s[4] == '/' || s[4] == '\t' || s[4] == '\r' || s[4] == '\n');
+        }
+        if (!s) {
+            return false;
+        }
+    }
+}
+
 // detect file type based on file content
 static FileType DetectFileTypeFromData(Str d) {
     // TODO: sniff .fb2 content
+    if (HasRarSignature(d)) {
+        return FileType::Rar;
+    }
+
     u8* data = (u8*)d.s;
     int dataLen = d.len;
     int n = dimofi(gFileSigs);
@@ -374,6 +464,9 @@ static FileType DetectFileTypeFromData(Str d) {
     }
     if (HasJxlSignature(d)) {
         return FileType::Jxl;
+    }
+    if (IsSvgFileContent(d)) {
+        return FileType::Svg;
     }
     return FileType::Unknown;
 }
@@ -421,7 +514,7 @@ static void ParsePng(ByteReader r, FileTypeInfo& res) {
         } else if (MemEq(type, "IEND", 4)) {
             break;
         }
-        if (chunkLen > (u32)r.len) {
+        if (idx > r.len - 12 || chunkLen > (u32)(r.len - idx - 12)) {
             break;
         }
         idx += 12 + (int)chunkLen; // length + type + data + crc
@@ -543,9 +636,11 @@ static void ParseJpeg(ByteReader r, FileTypeInfo* res, int* orientationOut) {
             if (res) {
                 JpegSizeFromExif(r, idx + 8, *res);
             }
-            if (orientationOut) {
+            if (orientationOut && *orientationOut == 0) {
                 *orientationOut = ExifOrientationFromTiff(r, idx + 8);
-                return;
+                if (!res) {
+                    return;
+                }
             }
         }
         idx += segLen;
@@ -762,7 +857,7 @@ static void ParseBmp(ByteReader r, FileTypeInfo& res) {
     }
     res.imageDx = (int)r.UInt32LE(off + 18);
     int dy = (int)r.UInt32LE(off + 22);
-    res.imageDy = dy >= 0 ? dy : -dy; // negative height means a top-down bitmap
+    res.imageDy = dy == INT_MIN ? 0 : (dy >= 0 ? dy : -dy); // negative height means a top-down bitmap
 }
 
 static void ParseTga(ByteReader r, FileTypeInfo& res) {
@@ -802,11 +897,11 @@ static void ParseWebp(ByteReader r, FileTypeInfo& res) {
             AppendImageSize(res, nFrames, cap, w, h);
             nFrames++;
         }
-        u32 advance = size + (size & 1); // chunks are padded to even size
-        if (advance >= (u32)r.len) {
+        u32 pad = size & 1;
+        if (size > (u32)(r.len - payload) || pad > (u32)(r.len - payload) - size) {
             break;
         }
-        idx = payload + (int)advance;
+        idx = payload + (int)(size + pad);
     }
     if (nFrames > 0) {
         res.nImages = nFrames;
@@ -1081,7 +1176,7 @@ FileTypeInfo GuessFileInfoFromData(Str d) {
             break;
         case FileType::Jpeg:
             res.nImages = 1;
-            ParseJpeg(r, &res, nullptr);
+            ParseJpeg(r, &res, &res.orientation);
             break;
         case FileType::Gif:
             ParseGif(r, res);
@@ -1117,9 +1212,7 @@ FileTypeInfo GuessFileInfoFromData(Str d) {
         default:
             break;
     }
-    if (res.ft == FileType::Jpeg) {
-        ParseJpeg(r, nullptr, &res.orientation);
-    } else if (res.ft == FileType::Webp) {
+    if (res.ft == FileType::Webp) {
         res.orientation = WebpExifOrientation(d);
     }
     if (res.nImages != 1) {
@@ -1155,9 +1248,7 @@ void FreeFileTypeInfo(FileTypeInfo* fti) {
 }
 
 FileType GuessFileTypeFromData(Str d) {
-    FileTypeInfo fti = GuessFileInfoFromData(d);
-    FreeFileTypeInfo(&fti);
-    return fti.ft;
+    return DetectFileTypeFromData(d);
 }
 
 // parse an embedded-PDF path of the form "c:/foo.pdf:${pdfStreamNo}"
@@ -1239,48 +1330,22 @@ FileType GuessFileTypeFromName(Str path, bool notDir) {
     return FileType::Unknown;
 }
 
-// clang-format off
-static const FileType gImageTypes[] = {
-    FileType::Png,
-    FileType::Jpeg,
-    FileType::Jpeg,
-    FileType::Gif,
-    FileType::Bmp,
-    FileType::Tiff,
-    FileType::Tiff,
-    FileType::Tga,
-    FileType::Jxr,
-    FileType::Webp,
-    FileType::Jp2,
-    FileType::Heic,
-    FileType::Avif,
-    FileType::Ico
+static const struct {
+    FileType type;
+    Str ext;
+} gImageFormats[] = {
+    {FileType::Png, StrL(".png")},   {FileType::Jpeg, StrL(".jpg")},  {FileType::Gif, StrL(".gif")},
+    {FileType::Bmp, StrL(".bmp")},   {FileType::Tiff, StrL(".tif")},  {FileType::Tga, StrL(".tga")},
+    {FileType::Jxr, StrL(".jxr")},   {FileType::Webp, StrL(".webp")}, {FileType::Jp2, StrL(".jp2")},
+    {FileType::Heic, StrL(".heic")}, {FileType::Avif, StrL(".avif")}, {FileType::Jxl, StrL(".jxl")},
+    {FileType::Ico, StrL(".ico")},
 };
 
-static constexpr SeqStrings gImageFormatExts =
-    ".png\0"
-    ".jpg\0"
-    ".jpeg\0"
-    ".gif\0"
-    ".bmp\0"
-    ".tif\0"
-    ".tiff\0"
-    ".tga\0"
-    ".jxr\0"
-    ".webp\0"
-    ".jp2\0"
-    ".heic\0"
-    ".avif\0"
-    ".ico\0"
-    "\0";
-// clang-format on
-// GfxFileExtFromTypeTemp() maps an index in one to the same index in the other
-static_assert(SeqStrCount(gImageFormatExts) == dimof(gImageTypes));
-
 TempStr GfxFileExtFromTypeTemp(FileType ft) {
-    int idx = FileTypeIndexOf(gImageTypes, dimofi(gImageTypes), ft);
-    if (idx >= 0) {
-        return SeqStrByIndex(gImageFormatExts, idx);
+    for (const auto& format : gImageFormats) {
+        if (format.type == ft) {
+            return format.ext;
+        }
     }
     return {};
 }
@@ -1381,8 +1446,7 @@ FileType GuessFileTypeFromFile(Str path) {
     if (res != FileType::Zip) {
         return res;
     }
-    ArchiveExtractProgressCb emptyCb;
-    Archive* archive = OpenArchiveFromFile(path, /*eagerLoad=*/false, emptyCb);
+    Archive* archive = OpenArchiveFromFile(path, /*eagerLoad=*/false);
     if (!archive) {
         return res;
     }
@@ -1403,28 +1467,30 @@ FileType GuessFileTypeFromZipData(Str data) {
 }
 
 static FileType GuessArchiveType(Archive* archive) {
-    FileType res = FileType::Zip;
     if (IsXpsArchive(archive)) {
-        res = FileType::Xps;
         FileType office = OfficeArchiveType(archive);
-        if (office != FileType::Unknown) {
-            res = office;
-        }
+        return office != FileType::Unknown ? office : FileType::Xps;
     }
     if (IsEpubArchive(archive)) {
-        res = FileType::Epub;
+        return FileType::Epub;
     }
     if (IsFb2Archive(archive)) {
-        res = FileType::Fb2z;
+        return FileType::Fb2z;
     }
     // an encrypted OFD has only Encryptions.xml in the clear
     if (archive->GetFileId(StrL("OFD.xml")) >= 0 || archive->GetFileId(StrL("Encryptions.xml")) >= 0) {
-        res = FileType::Ofd;
+        return FileType::Ofd;
     }
-    return res;
+    return FileType::Zip;
 }
 
 FileType GuessFileType(Str path, bool sniff) {
     FileType ft = sniff ? GuessFileTypeFromFile(path) : FileType::Unknown;
+    if (ft == FileType::Svg) {
+        // SVG is text: a .txt, .html or .md file that starts with <svg> stays
+        // what its name says; the content decides for an unknown extension
+        FileType byName = GuessFileTypeFromName(path);
+        return byName != FileType::Unknown ? byName : ft;
+    }
     return ft != FileType::Unknown ? ft : GuessFileTypeFromName(path);
 }

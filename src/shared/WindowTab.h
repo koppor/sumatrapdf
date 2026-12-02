@@ -4,6 +4,7 @@
 struct AIChatAPIRequest;
 struct SelectionOnPage;
 struct MainWindow;
+struct PushedCitation;
 struct DocController;
 struct DisplayModel;
 struct ChmModel;
@@ -108,6 +109,7 @@ struct WindowTab {
         HexView,   // filePath's bytes (CmdViewAsHex)
     };
     MainWindow* win = nullptr;
+    u64 lifetimeId = 0;
     DocController* ctrl = nullptr;
     HexView* hex = nullptr;
     u64 loadStartedAt = 0;
@@ -116,14 +118,17 @@ struct WindowTab {
     i64 loadCopyBytesTotal = 0;
 #if !defined(SUMATRA_NG)
     LoadArgs* pendingLoadArgs = nullptr;
+    LoadArgs* pendingFolderLoad = nullptr; // owned by the background load
+    void ClearPendingFolderLoad();
 #endif
     // FileWatcher token for unsubscribing
     WatchedFile* watcher = nullptr;
     // list of rectangles of the last rectangular, text or image selection
     // (split by page, in user coordinates)
     Vec<SelectionOnPage>* selectionOnPage = nullptr;
-    TocTree* currToc = nullptr;   // not owned by us
-    TabState* tabState = nullptr; // when lazy loading
+    TocTree* currToc = nullptr;          // controller tree or tocWithFavorites
+    TocTree* tocWithFavorites = nullptr; // owned sidebar copy
+    TabState* tabState = nullptr;        // when lazy loading
     Annotation* selectedAnnotation = nullptr;
 #if !defined(SUMATRA_NG)
     HWND hwndPDFInfo = nullptr;
@@ -135,6 +140,8 @@ struct WindowTab {
     i64 autoReloadSize = -1;
     u64 autoReloadStartMs = 0;
     FILETIME autoReloadModTime{};
+    // an async auto-reload's engine load is running on a background thread
+    bool autoReloadInFlight = false;
 #if defined(SUMATRA_NG)
     Countdown autoReload;
 #endif
@@ -227,6 +234,17 @@ struct WindowTab {
     // Skip the next file-watcher auto-reload (e.g. after we save annotations
     // and already call ReloadDocument ourselves). Consumed by kAutoReloadTimerID.
     bool ignoreNextAutoReload = false;
+    // In-text citation markers painted as colored dots on the source page.
+    // Populated by the Ctrl+J push UI task on a successful add (and by the
+    // future page-scan flow on a positive existence-check); read by Canvas
+    // WM_PAINT. Pointer-owned so callers can null-check cheaply; allocated
+    // lazily on first push to avoid a Vec for every tab that never sees a
+    // citation push.
+    Vec<PushedCitation>* pushedCitations = nullptr;
+    // pushedCitations restored from disk for this document (lazy, first paint)
+    bool pushedCitationsLoaded = false;
+    // pages already auto-scanned for bibliography entries (JabRef existence)
+    Vec<int> bibScanPages;
     // follow the spoken word while reading; disabled when the user scrolls away
     bool readAloudAutoScroll = false;
     AutoScroll autoScroll;
@@ -273,4 +291,16 @@ bool IsPdfDoc(WindowTab* tab);
 bool IsEpubDoc(WindowTab* tab);
 bool IsMupdfNonPdfDoc(WindowTab* tab);
 bool IsCajDoc(WindowTab* tab);
-TempStr LoadingMessageTemp(WindowTab* tab);
+TempStr LoadingMessageTemp(WindowTab* tab, Str path = {});
+
+enum class AutoReloadTrigger {
+    TabFocus,
+    Timer,
+    TimerInMenu,
+};
+enum class AutoReloadAction {
+    Nothing,
+    Retry,
+    Reload,
+};
+AutoReloadAction DecideAutoReload(WindowTab* tab, AutoReloadTrigger trigger);

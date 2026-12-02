@@ -246,7 +246,6 @@ struct NoopDocControllerCallback : DocControllerCallback {
     void RequestRendering(DisplayModel*, int) override {}
     void RequestPredictiveRendering(DisplayModel*, int, const int*, int) override {}
     void CleanUp(DisplayModel*) override {}
-    void RenderThumbnail(DisplayModel*, Size, const OnBitmapRendered*) override {}
     void FocusFrame(bool) override {}
     void SaveDownload(Str, Str) override {}
     void FindResultReceived(int, int, int) override {}
@@ -269,7 +268,10 @@ static bool LayoutDocument(Str path, float zoom, DisplayMode mode) {
     }
 
     NoopDocControllerCallback cb;
-    auto* dm = new DisplayModel(engine, &cb);
+    auto* dm = DisplayModel::Create(engine, &cb);
+    if (!dm) {
+        return false;
+    }
     dm->SetInitialViewSettings(mode, 1, kLayoutViewPort, 96);
     dm->SetViewPortSize(kLayoutViewPort);
     dm->SetZoomVirtual(zoom, nullptr);
