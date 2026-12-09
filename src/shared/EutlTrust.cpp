@@ -269,18 +269,29 @@ static bool IsXmlTslUrl(Str url) {
     return str::EndsWithI(url, StrL("xml")) || str::EndsWithI(url, StrL("xtsl"));
 }
 
-static bool HttpGetBounded(Str url, str::Builder& out) {
-    HttpRsp rsp;
-    if (!HttpGet(url, &rsp) || !IsHttpRspOk(&rsp)) {
+static bool IsCanceled(AtomicBool* cancel) {
+    return cancel && AtomicBoolGet(cancel);
+}
+
+// Through a temp file, not HttpGet(): that stops at 1 MB and still says it
+// worked, and DE's list is 6.5 MB (#6670)
+static bool HttpGetBounded(Str url, str::Builder& out, AtomicBool* cancel) {
+    TempStr tmpPath = GetTempFilePathTemp(StrL("eutl"));
+    if (len(tmpPath) == 0) {
         return false;
     }
-    Str d = ToStr(rsp.data);
-    if (len(d) == 0 || len(d) > kMaxXmlBytes) {
-        return false;
+    bool ok = HttpGetToFile(url, tmpPath, Func1<HttpProgress*>(), kMaxXmlBytes, cancel);
+    if (ok) {
+        Str d = file::ReadFile(tmpPath);
+        ok = len(d) > 0;
+        if (ok) {
+            out.Reset();
+            out.Append(d);
+        }
+        str::Free(d);
     }
-    out.Reset();
-    out.Append(d);
-    return true;
+    file::Delete(tmpPath);
+    return ok;
 }
 
 // ---- the downloaded list ---------------------------------------------------
@@ -480,18 +491,79 @@ TempStr EutlCacheInfoTemp() {
     return res;
 }
 
+// One update at a time: the dialog's button, opening Properties and checking a
+// tab's signatures can all ask together, and they write the same file. One that
+// waited behind an update that worked takes its result instead of downloading
+// again.
+static Mutex gUpdateMu;
+static AtomicInt gUpdateGen = 0;
+// of the update running now; total is 0 until the LOTL says how many lists
+static AtomicInt gProgressDone = 0;
+static AtomicInt gProgressTotal = 0;
+static void (*gOnProgress)() = nullptr;
+
+void EutlSetOnProgress(void (*fn)()) {
+    gOnProgress = fn;
+}
+
+void EutlGetProgress(int* done, int* total) {
+    *done = AtomicIntGet(&gProgressDone);
+    *total = AtomicIntGet(&gProgressTotal);
+}
+
+static void SetProgress(int done, int total) {
+    AtomicIntSet(&gProgressDone, done);
+    AtomicIntSet(&gProgressTotal, total);
+    if (gOnProgress) {
+        gOnProgress();
+    }
+}
+
+static bool EutlUpdateLocked(Str* errOut, AtomicBool* cancel);
+
+static bool FailUpdate(Str* errOut, Str msg) {
+    if (errOut) {
+        *errOut = str::Dup(msg);
+    }
+    return false;
+}
+
+bool EutlUpdate(Str* errOut, AtomicBool* cancel) {
+    int gen = AtomicIntGet(&gUpdateGen);
+    // not a plain Lock(): one waiting behind another update can still be canceled
+    while (!gUpdateMu.TryLock()) {
+        if (IsCanceled(cancel)) {
+            return FailUpdate(errOut, StrL("canceled"));
+        }
+        SleepInMs(100);
+    }
+    defer {
+        gUpdateMu.Unlock();
+    };
+    if (AtomicIntGet(&gUpdateGen) != gen) {
+        return true;
+    }
+    bool ok = EutlUpdateLocked(errOut, cancel);
+    if (ok) {
+        AtomicIntInc(&gUpdateGen);
+    }
+    SetProgress(0, 0);
+    return ok;
+}
+
 // TLS is what vouches for these downloads: we don't verify the lists' own XML
 // signatures, so a national list that isn't on https is left out.
-bool EutlUpdate(Str* errOut) {
-    auto fail = [errOut](Str msg) {
-        if (errOut) {
-            *errOut = str::Dup(msg);
-        }
-        return false;
-    };
+static bool EutlUpdateLocked(Str* errOut, AtomicBool* cancel) {
+    auto fail = [errOut](Str msg) { return FailUpdate(errOut, msg); };
+    SetProgress(0, 0);
     str::Builder lotl;
-    if (!HttpGetBounded(Str(kLotlUrl), lotl)) {
-        return fail(StrL("failed to download the EU LOTL"));
+    if (!HttpGetBounded(Str(kLotlUrl), lotl, cancel)) {
+        if (IsCanceled(cancel)) {
+            return fail(StrL("canceled"));
+        }
+        return fail(
+            StrL("Could not download the EU trusted list. Check your internet connection or firewall and "
+                 "try again."));
     }
     Vec<EutlParsedPeriod> periods;
     StrVec tslUrls;
@@ -503,22 +575,32 @@ bool EutlUpdate(Str* errOut) {
             delete b;
         }
     };
-    int fetched = 0;
-    for (int i = 0; i < len(tslUrls) && fetched < kMaxTslLists; i++) {
+    StrVec urls;
+    for (int i = 0; i < len(tslUrls) && len(urls) < kMaxTslLists; i++) {
         Str url = tslUrls[i];
         if (!str::StartsWithI(url, StrL("https://")) || !IsXmlTslUrl(url)) {
             logf("EutlUpdate: skip TSL '%s'\n", url);
             continue;
         }
+        urls.Append(url);
+    }
+    int fetched = 0;
+    for (int i = 0; i < len(urls); i++) {
+        if (IsCanceled(cancel)) {
+            return fail(StrL("canceled"));
+        }
+        SetProgress(i, len(urls));
+        Str url = urls[i];
         auto* tsl = new str::Builder();
         VecAppend(lists, tsl);
-        if (!HttpGetBounded(url, *tsl)) {
+        if (!HttpGetBounded(url, *tsl, cancel)) {
             logf("EutlUpdate: failed to download TSL '%s'\n", url);
             continue;
         }
         EutlParseTsl(ToStr(*tsl), periods, nullptr);
         fetched++;
     }
+    SetProgress(len(urls), len(urls));
     if (len(periods) == 0) {
         return fail(StrL("the EU lists contained no qualified services"));
     }

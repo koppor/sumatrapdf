@@ -29,6 +29,7 @@
 #include "Theme.h"
 #include "Annotation.h"
 #include "AnnotTextPopup.h"
+#include "AnnotEditToolbar.h"
 #include "SumatraConfig.h"
 #include "SumatraPDF.h"
 #include "Canvas.h"
@@ -44,6 +45,10 @@
 #include "HomePageCommon.h"
 #include "Translations.h"
 #include "Toolbar.h"
+#include "ProgressUpdateUI.h"
+#include "TextSelection.h"
+#include "TextSearch.h"
+#include "SearchAndDDE.h"
 #include "PagePosition.h"
 #include "resource.h"
 #include "DarkMode.h"
@@ -137,6 +142,10 @@ static MenuDef menuDefContext[] = {
         CmdShowAnnotationText,
     },
     {
+        TrN("Add Comme&nt..."),
+        CmdAddComment,
+    },
+    {
         TrN("Save Attachment..."),
         CmdSaveAttachment,
     },
@@ -168,6 +177,10 @@ static MenuDef menuDefContext[] = {
     {
         TrN("Document"),
         menuDefDocumentOperations,
+    },
+    {
+        TrN("Recognize Text (OCR)"),
+        menuDefOcr,
     },
     {
         TrN("Read Aloud"),
@@ -311,6 +324,20 @@ static void AppendTextSnippetsToMenu(HMENU m) {
     HMENU sub = CreatePopupMenu();
     AppendCommandsToMenu(sub, cmds, true);
     AppendMenuW(m, MF_POPUP | MF_ENABLED, (UINT_PTR)sub, ToWStrTemp(Tr("Insert Te&xt")).s);
+}
+
+// custom text stamps and Manage Stamps..., in a Stamps submenu
+static void AppendStampsToMenu(HMENU m) {
+    Vec<CustomCommand*> cmds;
+    GetCommandsWithOrigId(cmds, CmdInsertTextStamp);
+    HMENU sub = CreatePopupMenu();
+    AppendCommandsToMenu(sub, cmds, true);
+    if (len(cmds) > 0) {
+        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+    }
+    TempStr manage = AppendAccelKeyToMenuStringTemp(Tr("&Manage Stamps..."), CmdManageStamps);
+    AppendMenuW(sub, MF_STRING | MF_ENABLED, (UINT_PTR)CmdManageStamps, CWStrTemp(manage));
+    AppendMenuW(m, MF_POPUP | MF_ENABLED, (UINT_PTR)sub, ToWStrTemp(Tr("Sta&mps")).s);
 }
 
 static void AppendExternalViewersToMenu(HMENU menuFile, Str filePath) {
@@ -462,12 +489,13 @@ HMENU BuildMenuFromDef(MenuDef* menuDef, HMENU menu, BuildMenuCtx* ctx) {
         bool snippetsHere = menuDef == menuDefCreateAnnotUnderCursor && cmdId == CmdAnnotationHighlightBrush;
         if (snippetsHere && ctx && ctx->supportsAnnots) {
             AppendTextSnippetsToMenu(menu);
+            AppendStampsToMenu(menu);
         }
 
         // custom selection handlers go before the built-in translate / search submenus
         if (md.submenu == menuDefTranslateWith) {
-            // handlers run on selected text; comics and images have none
-            bool canSelectText = !ctx || !ctx->isImageCollection;
+            // handlers run on selected text
+            bool canSelectText = !ctx || !ctx->isImageCollection || ctx->hasRecognizedImageText;
             if (canSelectText && menuDef == menuDefMainSelection) {
                 AppendSelectionHandlersToMenu(menu, true);
             } else if (canSelectText && menuDef == menuDefSelection) {
@@ -548,6 +576,9 @@ HMENU BuildMenuFromDef(MenuDef* menuDef, HMENU menu, BuildMenuCtx* ctx) {
             }
             title = AppendAccelKeyToMenuStringTemp(title, accelCmdId);
             UINT flags = MF_STRING | (disableMenu ? MF_DISABLED : MF_ENABLED);
+            if (menuDef == menuDefOcr && ctx && IsOcrMenuChecked(ctx->tab, cmdId)) {
+                flags |= MF_CHECKED;
+            }
             WCHAR* ws = CWStrTemp(title);
             AppendMenuW(menu, flags, cmdId, ws);
         }
@@ -768,8 +799,10 @@ static void MenuUpdateDisplayMode(MainWindow* win) {
         MenuSetChecked(win->menu, CmdToggleTrimEmptyMargins, dm->GetTrimEmptyMargins());
         MenuSetEnabled(win->menu, CmdToggleTrimEmptyMargins, true);
         MenuSetChecked(win->menu, CmdToggleMirror, dm->GetMirror());
-        MenuSetEnabled(win->menu, CmdShowWholePages, !dm->GetUserCrop().IsEmpty());
-        MenuSetEnabled(win->menu, CmdSaveTrimmedPagesAs, !dm->GetUserCrop().IsEmpty() || dm->GetTrimEmptyMargins());
+        MenuSetEnabled(win->menu, CmdShowWholePages, dm->HasUserCrop());
+        MenuSetChecked(win->menu, CmdToggleCropPreview, dm->HasUserCrop() && dm->GetCropPreview());
+        MenuSetChecked(win->menu, CmdLockSelectionRatio, win->lockSelectionRatio);
+        MenuSetEnabled(win->menu, CmdSaveTrimmedPagesAs, dm->HasUserCrop() || dm->GetTrimEmptyMargins());
         MenuSetChecked(win->menu, CmdToggleReadColumns, dm->GetReadColumns());
         MenuSetEnabled(win->menu, CmdToggleColumnsWholePage, dm->GetReadColumns());
         MenuSetChecked(win->menu, CmdToggleColumnsWholePage, dm->ShowsColumnsWholePage());
@@ -846,8 +879,10 @@ static void MenuUpdateStateForWindow(MainWindow* win) {
 
     DisplayModel* dm = tab ? tab->AsFixed() : nullptr;
     EngineBase* engine = dm ? dm->GetEngine() : nullptr;
+    MenuSetChecked(win->menu, CmdSearchScannedPages, tab && tab->searchScannedPages);
+    MenuSetChecked(win->menu, CmdToggleAutoOcr, tab && tab->autoOcr);
     if (engine) {
-        MenuSetEnabled(win->menu, CmdFindFirst, !engine->isImageCollection);
+        MenuSetEnabled(win->menu, CmdFindFirst, NeedsFindUI(win));
     }
 
     if (win->IsDocLoaded() && !fileExists) {
@@ -1186,7 +1221,9 @@ void OnWindowContextMenu(MainWindow* win, int x, int y) {
 
     auto* ctx = NewBuildMenuCtx(tab, cursorPos);
     AutoDelete delCtx(ctx);
+    ctx->isPageContextMenu = true;
     HMENU popup = BuildMenuFromDef(menuDefContext, CreatePopupMenu(), ctx);
+    ctx->isPageContextMenu = false;
 
     // in fullscreen, add "Menu" as first item containing the full menu bar
     bool isFullScreen = win->IsFullScreenOrPresentation();
@@ -1218,13 +1255,16 @@ void OnWindowContextMenu(MainWindow* win, int x, int y) {
         MenuSetText(popup, CmdSearchGoogleLensPage, pageItem);
     }
 
+    // on an annotation that has a comment, the item edits it
+    if (!ctx->hasSelection && ctx->annotationUnderCursor && AnnotationHasText(ctx->annotationUnderCursor)) {
+        MenuSetText(popup, CmdAddComment, Tr("Edit Comme&nt..."));
+    }
+
     win->contextMenuPt = cursorPos;
-    bool isImageDoc = engine && (engine->isImageCollection || engine->kind == kindEngineImage ||
-                                 engine->kind == kindEngineImageDir || engine->kind == kindEngineComicBooks);
-    win->contextMenuPtValid = !isImageDoc && ReadAloudCanReadFromCursor(dm, cursorPos);
+    bool canRead = engine && engine->CanSelectPageText();
+    win->contextMenuPtValid = canRead && ReadAloudCanReadFromCursor(dm, cursorPos);
     HMENU readAloudCtxMenu = GetReadAloudContextSubmenu();
-    // no text to speak on comics / image folders / single images
-    if (readAloudCtxMenu && !isImageDoc) {
+    if (readAloudCtxMenu && canRead) {
         RebuildReadAloudMenu(win, readAloudCtxMenu, true, win->contextMenuPtValid);
     }
 
@@ -1342,6 +1382,11 @@ void OnWindowContextMenu(MainWindow* win, int x, int y) {
     if (pageEl && pageNoUnderEl > 0) {
         win->contextMenuHighlightRect = pageEl->GetRect();
         win->contextMenuHighlightPageNo = pageNoUnderEl;
+        win->contextMenuHighlightAnnot = nullptr;
+        if (pageEl->Is(kindPageElementComment)) {
+            win->contextMenuHighlightAnnot =
+                ContextMenuMarkAnnot(ctx->annotationUnderCursor, pageEl->GetRect(), pageNoUnderEl);
+        }
         HwndRepaintNow(win->hwndCanvas);
     }
 
@@ -1361,6 +1406,7 @@ void OnWindowContextMenu(MainWindow* win, int x, int y) {
     // clear the highlight after context menu closes
     if (win->contextMenuHighlightPageNo > 0) {
         win->contextMenuHighlightPageNo = 0;
+        win->contextMenuHighlightAnnot = nullptr;
         HwndRepaintNow(win->hwndCanvas);
     }
 
@@ -1370,7 +1416,7 @@ void OnWindowContextMenu(MainWindow* win, int x, int y) {
         return;
     }
     // a text snippet goes where the menu was opened
-    if (cmd && cmd->origId == CmdInsertTextSnippet) {
+    if (cmd && (cmd->origId == CmdInsertTextSnippet || cmd->origId == CmdInsertTextStamp)) {
         HwndSendCommand(win->hwndFrame, cmd->id, MAKELPARAM(x, y));
         return;
     }
@@ -1448,6 +1494,15 @@ void OnWindowContextMenu(MainWindow* win, int x, int y) {
             }
             return;
         };
+        case CmdAddComment:
+            // the text selection becomes a highlight; else the annotation the
+            // menu was opened on gets its comment edited
+            if (ctx->hasSelection) {
+                HwndSendCommand(win->hwndFrame, CmdAddComment);
+            } else {
+                AddCommentToAnnotation(win, ctx->annotationUnderCursor);
+            }
+            return;
         case CmdShowAnnotationText: {
             Annotation* annot = ctx->annotationUnderCursor;
             if (annot) {

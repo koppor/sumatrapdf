@@ -43,11 +43,49 @@ UpdateInfoFetch ClassifyUpdateInfoFetch(Str url, int error, int httpStatus, int 
                                         int nAllowed);
 
 TempStr InstallerUpgradeArgsTemp(bool installed, bool preRelease, Str selfPath);
+void DeleteFileAfterDelay(Str path, int sleepMs);
 
 #if !OS_WIN
 // implemented by ng: base/Win.h has them on Windows
 bool IsProcess64();
 bool IsArmBuild();
+#endif
+
+// ng on Linux: how this build was packaged, from usr/share/sumatrapdf/package.txt
+// (written by cmd/helper/ng-linux-pkg.ts). None: a build from source
+enum class LinuxPkgKind : u8 {
+    None = 0,
+    Deb,
+    Rpm,
+    Arch,
+    AppImage,
+    Tar,
+    Aur,
+};
+
+// "Kind: deb\nKey: ubuntu24.04-x86_64\n" => Deb, key "ubuntu24.04-x86_64".
+// None when the kind is unknown or the key isn't [a-z0-9._-]
+LinuxPkgKind ParseLinuxPackageInfo(Str d, TempStr* keyOut);
+// the update info's Package-<key> url and its Package-<key>-Sha256; false
+// when it has no url for key
+bool FindLinuxPackage(Str updateInfo, Str key, TempStr* urlOut, TempStr* sha256Out);
+// AppImage, .deb, .rpm and Arch packages install the next version themselves
+bool LinuxPkgInstallsItself(LinuxPkgKind kind);
+
+// ng: why the update couldn't be installed, in words for the dialog that
+// offers the website instead (ng's UpdateCheck.cpp). Also logged.
+void UpdateErrorSet(Str msg);
+
+#if OS_LINUX
+// ng: UpdateSelf_linux.cpp
+LinuxPkgKind LinuxSelfPackageKind(TempStr* keyOut);
+bool LinuxCanInstallUpdate(LinuxPkgKind kind);
+TempStr LinuxUpdateDownloadPathTemp(LinuxPkgKind kind, Str url);
+bool LinuxReplaceAppImage(Str newPath);
+int LinuxRunPackageInstall(LinuxPkgKind kind, Str pkgPath);
+bool LinuxStartRelauncher(Str exePath);
+TempStr LinuxRelaunchPathTemp(LinuxPkgKind kind);
+void LinuxDeleteUpdateDownload(Str path);
 #endif
 
 #if OS_DARWIN
@@ -79,6 +117,8 @@ struct UpdateInfo {
     Str builtOn; // optional "yyyy-mm-dd" from the update-check file
     // optional, where the browser gets this build when we can't install it (ng)
     Str downloadPage;
+    // ng on Linux: how dlURL installs (LinuxPkgKind)
+    LinuxPkgKind linuxPkgKind = LinuxPkgKind::None;
 
     UpdateInfo() = default;
     ~UpdateInfo() {

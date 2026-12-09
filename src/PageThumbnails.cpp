@@ -20,13 +20,17 @@
 #include "DisplayMode.h"
 #include "DocController.h"
 #include "EngineBase.h"
+#include "Commands.h"
 #include "DisplayModel.h"
+#include "RenderCache.h"
 #include "MainWindow.h"
 #include "Theme.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "SumatraPDF.h"
 #include "PagePosition.h"
+#include "PdfTools.h"
+#include "Translations.h"
 #include "PageThumbnails.h"
 
 constexpr int kThumbnailDx = 120;
@@ -55,6 +59,9 @@ struct PageThumbnailsCache {
     // render with the document's own engine, so unsaved page edits show;
     // else with a copy loaded from the file, which doesn't compete with the view
     bool liveEngine = false;
+    // bumped by Refresh / RefreshPage: a thumbnail rendered before that (in
+    // the old colors, of the old page) stays stale and is rendered again
+    u32 generation = 0;
 };
 
 struct ThumbnailRowsModel : ListBoxModel {
@@ -69,6 +76,7 @@ struct ThumbnailRenderTask {
     int pageNo = 0;
     Location loc;
     Pixmap* bitmap = nullptr;
+    u32 generation = 0;
 };
 
 struct ThumbnailRenderWorker {
@@ -79,6 +87,7 @@ struct ThumbnailRenderWorker {
     int rotation = 0;
     int thumbDx = 0;
     int thumbDy = 0;
+    u32 generation = 0;
 };
 
 static void FreeThumbnail(Pixmap* thumbnail) {
@@ -120,7 +129,10 @@ static void DetachThumbnailCache(PageThumbnailsCache* cache) {
     }
 }
 
-Pixmap* RenderPageThumbnail(EngineBase* engine, int pageNo, Location loc, int rotation, int thumbDx, int thumbDy) {
+// inViewColors: recolored like the view (page colors, Invert Colors, grayscale;
+// #6681), else in the document's own colors
+Pixmap* RenderPageThumbnail(EngineBase* engine, int pageNo, Location loc, int rotation, int thumbDx, int thumbDy,
+                            bool inViewColors) {
     // reflow docs share one mediabox; don't use a flat pageNo that a clone's
     // chapter layout may have already shifted
     int boxPage = loc.IsValid() && engine->isReflowable ? 1 : pageNo;
@@ -138,7 +150,13 @@ Pixmap* RenderPageThumbnail(EngineBase* engine, int pageNo, Location loc, int ro
     pageRect = engine->Transform(pageRect, boxPage, 1.0f, rotation, true);
     RenderPageArgs args(pageNo, zoom, rotation, &pageRect, RenderTarget::View);
     args.loc = loc;
-    return PixmapToBgr(engine->RenderPage(args));
+    Pixmap* bmp = nullptr;
+    if (inViewColors && gRenderCache) {
+        bmp = gRenderCache->RenderInViewColors(engine, args);
+    } else {
+        bmp = engine->RenderPage(args);
+    }
+    return PixmapToBgr(bmp);
 }
 
 static void FinishThumbnailRender(ThumbnailRenderTask* task) {
@@ -146,7 +164,7 @@ static void FinishThumbnailRender(ThumbnailRenderTask* task) {
     int idx = task->pageNo - 1;
     bool isValid = !cache->job.IsDetached() && idx >= 0 && idx < len(cache->thumbnails);
     if (isValid) {
-        cache->stale[idx] = 0;
+        cache->stale[idx] = task->generation == cache->generation ? 0 : 1;
         if (task->bitmap) {
             FreeThumbnail(cache->thumbnails[idx]);
             cache->thumbnails[idx] = task->bitmap;
@@ -179,7 +197,8 @@ static void RenderAndPostThumbnail(ThumbnailRenderWorker* worker, EngineBase* en
     task->cache = worker->cache;
     task->pageNo = pageNo;
     task->loc = loc;
-    task->bitmap = RenderPageThumbnail(engine, pageNo, loc, worker->rotation, worker->thumbDx, worker->thumbDy);
+    task->generation = worker->generation;
+    task->bitmap = RenderPageThumbnail(engine, pageNo, loc, worker->rotation, worker->thumbDx, worker->thumbDy, true);
     uitask::Post(MkFunc0<ThumbnailRenderTask>(FinishThumbnailRender, task));
 }
 
@@ -236,6 +255,7 @@ PageThumbnailsCtrl::PageThumbnailsCtrl(MainWindow* win, PlatformFont* font, int 
 
     onDrawItem = MkMethod1<PageThumbnailsCtrl, DrawItemEvent*, &PageThumbnailsCtrl::DrawRow>(this);
     VirtCtrl::onMouseDown = MkMethod1<PageThumbnailsCtrl, VirtMouseEvent*, &PageThumbnailsCtrl::OnThumbMouseDown>(this);
+    VirtCtrl::onMouseUp = MkMethod1<PageThumbnailsCtrl, VirtMouseEvent*, &PageThumbnailsCtrl::OnThumbMouseUp>(this);
     VirtCtrl::onMouseMove = MkMethod1<PageThumbnailsCtrl, VirtMouseEvent*, &PageThumbnailsCtrl::OnThumbMouseMove>(this);
     VirtCtrl::onMouseWheel =
         MkMethod1<PageThumbnailsCtrl, VirtMouseEvent*, &PageThumbnailsCtrl::OnThumbMouseWheel>(this);
@@ -266,6 +286,8 @@ void PageThumbnailsCtrl::SetTab(WindowTab* newTab) {
     dm = tab ? tab->AsFixed() : nullptr;
     pageCount = dm ? dm->PageCount() : 0;
     selectedPage = dm ? ClampI(dm->CurrentPageNo(), 1, std::max(pageCount, 1)) : 1;
+    VecClear(ocrPages);
+    ocrAnchor = 0;
 
     rowsModel->rows = (pageCount + cols - 1) / cols;
     SetModel(rowsModel);
@@ -294,6 +316,7 @@ void PageThumbnailsCtrl::ResetCache() {
 
 // the document was re-rendered: so are the thumbnails, the old ones shown meanwhile
 void PageThumbnailsCtrl::Refresh() {
+    cache->generation++;
     for (int i = 0; i < len(cache->thumbnails); i++) {
         cache->stale[i] = cache->thumbnails[i] ? 1 : 0;
     }
@@ -306,6 +329,7 @@ void PageThumbnailsCtrl::RefreshPage(int pageNo) {
     if (idx < 0 || idx >= len(cache->thumbnails)) {
         return;
     }
+    cache->generation++;
     cache->stale[idx] = cache->thumbnails[idx] ? 1 : 0;
     StartRendering();
 }
@@ -367,7 +391,7 @@ void PageThumbnailsCtrl::DrawRow(DrawItemEvent* ev) {
         int col = pageNo - firstPage;
         int x = left + (col * (thumbDx + gap));
         Rect pageRect{x, ev->itemRect.y, thumbDx, thumbDy};
-        bool isCurrent = pageNo == selectedPage;
+        bool isCurrent = len(ocrPages) ? VecContains(ocrPages, pageNo) : pageNo == selectedPage;
         ev->gfx->FillRect(pageRect, kColWhite);
 
         Pixmap* thumbnail = ThumbnailToDraw(cache, pageNo - 1);
@@ -488,6 +512,19 @@ void PageThumbnailsCtrl::OnThumbMouseDown(VirtMouseEvent* ev) {
         return;
     }
     if (pageNo > 0 && ev->button == 0) {
+        if ((ev->isCtrl || ev->isShift) && CanRecognizePages(tab)) {
+            if (!len(ocrPages)) {
+                ocrAnchor = selectedPage;
+                VecAppend(ocrPages, selectedPage);
+            }
+            SelectOcrThumbnail(ocrPages, ocrAnchor, pageNo, ev->isShift, ev->isCtrl);
+            Invalidate();
+            ev->didHandle = true;
+            return;
+        }
+        VecClear(ocrPages);
+        ocrAnchor = pageNo;
+        Invalidate();
         SelectPage(pageNo);
         OpenSelectedPage();
         ev->didHandle = true;
@@ -501,6 +538,40 @@ void PageThumbnailsCtrl::OnThumbMouseDown(VirtMouseEvent* ev) {
     VirtListBox::OnMouseDown(ev);
     if (scrollY != oldScrollY) {
         StartRendering();
+    }
+}
+
+void PageThumbnailsCtrl::OnThumbMouseUp(VirtMouseEvent* ev) {
+    VirtListBox::OnMouseUp(ev);
+    if (host != ThumbnailsHost::Sidebar || ev->button != 1 || !CanRecognizePages(tab)) {
+        return;
+    }
+    int page = PageAtPoint(ev->pt);
+    if (page < 1) {
+        return;
+    }
+    Vec<int> pages;
+    if (VecContains(ocrPages, page)) {
+        pages = ocrPages;
+    } else {
+        VecAppend(pages, page);
+    }
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+    AppendMenuW(menu, MF_STRING, CmdRecognizeTextRange, CWStrTemp(Tr("Recognize Text on Selected Pages")));
+    AppendMenuW(menu, MF_STRING, CmdRedoPageOcr, CWStrTemp(Tr("Redo OCR on Selected Pages")));
+    POINT screen{ev->ptWindow.x, ev->ptWindow.y};
+    HWND hwnd = GetHwnd();
+    ClientToScreen(hwnd, &screen);
+    auto* owner = win;
+    auto* source = dm;
+    int action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+    if (action && IsMainWindowValid(owner) && owner->AsFixed() == source) {
+        auto mode = action == CmdRedoPageOcr ? OcrPageMode::Redo : OcrPageMode::Add;
+        RecognizeTextOnPages(owner, pages, {}, mode);
     }
 }
 
@@ -706,6 +777,7 @@ void PageThumbnailsCtrl::StartRendering() {
     worker->rotation = cache->rotation;
     worker->thumbDx = cache->thumbDx;
     worker->thumbDy = cache->thumbDy;
+    worker->generation = cache->generation;
     if (!cache->renderEngine) {
         worker->sourceEngine = engine;
         engine->AddRef();

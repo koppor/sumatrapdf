@@ -25,6 +25,7 @@
 #include "base/GuessFileType.h"
 #include "EngineAll.h"
 #include "DisplayModel.h"
+#include "RenderCache.h"
 #include "FileHistory.h"
 #include "Commands.h"
 #include "Translations.h"
@@ -33,8 +34,10 @@
 #include "MainWindow.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
+#include "PdfTools.h"
 #include "Favorites.h"
 #include "TableOfContents.h"
+#include "TableOfContentsCommon.h"
 #include "gui/AppShell.h"
 #include "gui/DocCanvas.h"
 #include "FilterHighlightDraw.h"
@@ -125,6 +128,9 @@ struct SidebarUI {
     float thumbScrollY = 0;
     int thumbRevealPage = 0;
     int thumbSelectedPage = 0;
+    Vec<int> thumbOcrPages;
+    int thumbOcrAnchor = 0;
+    DisplayModel* thumbOcrDoc = nullptr;
     bool thumbSelectionPinned = false;
     // view icons, Bookmarks / Thumbnails / Favorites / Signatures / Layers, for each panel
     gpui::Bounds viewIconBounds[3][5]{};
@@ -206,6 +212,7 @@ struct SidebarView {
     static void OnFavSplitterDone(SidebarView* self, gp::Ctx* cx, const gp::MouseUpEvent*);
     static void OnMiddleSplitter(SidebarView* self, gp::Ctx* cx, const gp::DragMoveEvent* ev);
     static void OnThumbClick(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t pageNo);
+    static void OnThumbOcr(SidebarView* self, gp::Ctx* cx, const gp::ActionEvent*);
     static void OnThumbScroll(SidebarView* self, gp::Ctx* cx, const gp::ScrollEvent* ev);
     static void OnThumbClose(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnPanelView(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t arg);
@@ -698,8 +705,13 @@ static void ToggleContent(MainWindow* win, SidebarContent content) {
     if (!ContentAvailable(win, content)) {
         return;
     }
+    bool restored = RestoreHiddenSidebar(win);
     SidebarSlot shown;
     if (ShownSlot(win, content, &shown)) {
+        if (restored) {
+            SidebarFocusPanel(win, shown);
+            return;
+        }
         HidePanel(win, shown);
         ScheduleSaveSettings();
         return;
@@ -742,13 +754,34 @@ void SidebarToggleFavorites(MainWindow* win) {
     ToggleContent(win, SidebarContent::Favorites);
 }
 
+bool IsSidebarVisible(MainWindow* win) {
+    return win->uiState.tocVisible || win->uiState.favVisible;
+}
+
+void ShowSidebarForToggle(MainWindow* win) {
+    if (!IsSidebarVisible(win)) {
+        SidebarContent content =
+            ContentAvailable(win, SidebarContent::Bookmarks) ? SidebarContent::Bookmarks : SidebarContent::Thumbnails;
+        ToggleContent(win, content);
+        return;
+    }
+    if (gSettings->sidebarAutoHide) {
+        SidebarFocusTop(win);
+    }
+}
+
 // orig's Layers view is about the document, so it shows in the top panel only
 void SidebarToggleLayers(MainWindow* win) {
     if (!win || !win->CurrentTab() || !SidebarHasLayers(win)) {
         return;
     }
+    bool restored = RestoreHiddenSidebar(win);
     SidebarSlot shown;
     if (ShownSlot(win, SidebarContent::Layers, &shown)) {
+        if (restored) {
+            SidebarFocusPanel(win, shown);
+            return;
+        }
         HidePanel(win, shown);
         ScheduleSaveSettings();
         return;
@@ -765,6 +798,7 @@ void SidebarShowSignatures(MainWindow* win) {
     if (!win || !win->CurrentTab() || !TabHasSignatures(win->CurrentTab())) {
         return;
     }
+    RestoreHiddenSidebar(win);
     SetPanelContent(win, SidebarSlot::Top, SidebarContent::Signatures);
     SetSidebarVisibility(win, true, win->uiState.favVisible, SidebarResizeFrame::Adjust);
     SidebarFocusPanel(win, SidebarSlot::Top);
@@ -1314,6 +1348,18 @@ TempStr SidebarTestToc(MainWindow* win, Str op, int arg) {
         }
         TocTreeItemClicked(win, item);
         return StrL("ok");
+    }
+    // expand-row / collapse-row: the row at arg, not the selection, which
+    // syncing to the current page can move between two requests
+    bool expandRow = str::Eq(op, StrL("expand-row"));
+    if (expandRow || str::Eq(op, StrL("collapse-row"))) {
+        TocItem* item = VisibleTocAt(root, arg);
+        if (!item) {
+            return StrL("ERR no-row");
+        }
+        TocSetExpanded(item, expandRow);
+        AppShellInvalidate(win);
+        return fmt("tocRows=%d", CountVisibleToc(root));
     }
     TocItem* sel = ui->tocSel;
     if (!sel) {
@@ -1879,17 +1925,55 @@ void SidebarView::OnFavSplitterDone(SidebarView*, gp::Ctx* cx, const gp::MouseUp
     gp::Notify(cx);
 }
 
-void SidebarView::OnThumbClick(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t pageNo) {
+void SidebarView::OnThumbClick(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent* ev, int64_t pageNo) {
     DisplayModel* dm = self->win->AsFixed();
     if (!dm || pageNo < 1 || pageNo > dm->PageCount()) {
         return;
     }
-    dm->GoToPage((int)pageNo, 0, true);
     SidebarUI* ui = Ui(self->win);
+    if ((ev->modifiers.Secondary() || ev->modifiers.shift) && CanRecognizePages(self->win->CurrentTab())) {
+        if (!len(ui->thumbOcrPages) && ui->thumbSelectedPage > 0) {
+            ui->thumbOcrAnchor = ui->thumbSelectedPage;
+            VecAppend(ui->thumbOcrPages, ui->thumbSelectedPage);
+        }
+        SelectOcrThumbnail(ui->thumbOcrPages, ui->thumbOcrAnchor, (int)pageNo, ev->modifiers.shift,
+                           ev->modifiers.Secondary());
+        gp::Notify(cx);
+        return;
+    }
+    VecClear(ui->thumbOcrPages);
+    ui->thumbOcrAnchor = (int)pageNo;
+    dm->GoToPage((int)pageNo, 0, true);
     ui->thumbSelectedPage = (int)pageNo;
     ui->thumbSelectionPinned = true;
     ui->thumbRevealPage = (int)pageNo;
     gp::Notify(cx);
+}
+
+static uint32_t ActThumbOcr() {
+    static uint32_t id = gp::ActionOf(GStrL("sumatra::ThumbOcr"));
+    return id;
+}
+
+static uint32_t ActThumbRedoOcr() {
+    static uint32_t id = gp::ActionOf(GStrL("sumatra::ThumbRedoOcr"));
+    return id;
+}
+
+void SidebarView::OnThumbOcr(SidebarView* self, gp::Ctx*, const gp::ActionEvent* ev) {
+    auto* ui = Ui(self->win);
+    if (self->win->AsFixed() != ui->thumbOcrDoc) {
+        return;
+    }
+    int page = (int)ev->arg;
+    Vec<int> pages;
+    if (VecContains(ui->thumbOcrPages, page)) {
+        pages = ui->thumbOcrPages;
+    } else {
+        VecAppend(pages, page);
+    }
+    auto mode = ev->action == ActThumbRedoOcr() ? OcrPageMode::Redo : OcrPageMode::Add;
+    RecognizeTextOnPages(self->win, pages, {}, mode);
 }
 
 void SidebarView::OnThumbScroll(SidebarView* self, gp::Ctx* cx, const gp::ScrollEvent* ev) {
@@ -2076,6 +2160,8 @@ struct SidebarThumbWorker {
     int next = 0; // pages[next] is rendered next
 };
 
+// in the colors the view shows the page in: page colors, Invert Colors,
+// grayscale (#6681)
 Pixmap* RenderPageThumb(EngineBase* engine, int pageNo, Location loc, int rotation) {
     int boxPage = loc.IsValid() && engine->isReflowable ? 1 : pageNo;
     RectF pageRect = engine->PageMediabox(boxPage);
@@ -2091,7 +2177,8 @@ Pixmap* RenderPageThumb(EngineBase* engine, int pageNo, Location loc, int rotati
     pageRect = engine->Transform(pageRect, boxPage, 1.0f, rotation, true);
     RenderPageArgs args(pageNo, zoom, rotation, &pageRect, RenderTarget::View);
     args.loc = loc;
-    return PixmapToBgr(engine->RenderPage(args));
+    Pixmap* bmp = gRenderCache ? gRenderCache->RenderInViewColors(engine, args) : engine->RenderPage(args);
+    return PixmapToBgr(bmp);
 }
 
 static void FinishSidebarThumb(SidebarThumbTask* task) {
@@ -2209,6 +2296,13 @@ static void StartSidebarThumbs(MainWindow* win, int firstPage, int lastPage) {
     }
 }
 
+// the page colors changed: drop the thumbnails, painting renders them again
+void SidebarRefreshThumbnails(MainWindow* win) {
+    if (win && win->sidebar) {
+        DetachThumbCache(win->sidebar);
+    }
+}
+
 void SidebarRefreshThumbnailPage(MainWindow* win, int pageNo) {
     SidebarUI* ui = win ? win->sidebar : nullptr;
     SidebarThumbCache* cache = ui ? ui->thumbCache : nullptr;
@@ -2250,6 +2344,12 @@ static gp::El* BuildThumbPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot) {
     if (!dm) {
         return pane;
     }
+    if (ui->thumbOcrDoc != dm) {
+        ui->thumbOcrDoc = dm;
+        VecClear(ui->thumbOcrPages);
+        ui->thumbOcrAnchor = 0;
+    }
+    bool canOcr = CanRecognizePages(win->CurrentTab());
     SidebarThumbCache* cache = EnsureThumbCache(win);
     int pageCount = dm->PageCount();
     VecResize(ui->thumbBounds, pageCount);
@@ -2299,7 +2399,9 @@ static gp::El* BuildThumbPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot) {
                                ->PathClick(GpuiDup(cx->a, fmt("sidebar-thumb-%d", pageNo)))
                                ->BoundsOut(&ui->thumbBounds[pageNo - 1])
                                ->OnClick(gp::ListenTo(ui->view, &SidebarView::OnThumbClick, (intptr_t)pageNo));
-            if (pageNo == ui->thumbSelectedPage) {
+            bool selected =
+                len(ui->thumbOcrPages) ? VecContains(ui->thumbOcrPages, pageNo) : pageNo == ui->thumbSelectedPage;
+            if (selected) {
                 cell->Border(3, gp::Rgba{0, 120, 215, 0xff});
             }
             if (thumb && thumb->bitmap) {
@@ -2314,6 +2416,18 @@ static gp::El* BuildThumbPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot) {
                             ->PadX(6)
                             ->Absolute()
                             ->Bottom(4));
+            if (canOcr) {
+                auto* menu = gpc::PopupMenu::New(cx, GpuiDup(cx->a, fmt("thumb-ocr-menu-%d", pageNo)))->MinW(240);
+                menu->MenuWithAction(ToGpui(Tr("Recognize Text on Selected Pages")), ActThumbOcr(), pageNo);
+                menu->MenuWithAction(ToGpui(Tr("Redo OCR on Selected Pages")), ActThumbRedoOcr(), pageNo);
+                auto* context = gpc::ContextMenu::New(cx, GpuiDup(cx->a, fmt("thumb-ocr-%d", pageNo)))
+                                    ->Child(cell)
+                                    ->Menu(TrackPopup(cx, menu))
+                                    ->IntoEl();
+                context->OnAction(ActThumbOcr(), gp::ListenTo(ui->view, &SidebarView::OnThumbOcr));
+                context->OnAction(ActThumbRedoOcr(), gp::ListenTo(ui->view, &SidebarView::OnThumbOcr));
+                cell = context;
+            }
             rowEl->Child(cell);
         }
         grid->Child(rowEl);
@@ -2416,13 +2530,19 @@ TempStr SidebarThumbnailsResultTemp(int* exitCodeOut) {
         int dy = (int)((b.y + b.h) / s + 0.5f) - y;
         sb.Append(fmt("%d:%d,%d,%d,%d;", pageNo, x, y, dx, dy));
     }
+    sb.Append(StrL(" selectedPages="));
+    if (ui) {
+        for (int page : ui->thumbOcrPages) {
+            sb.Append(fmt("%d,", page));
+        }
+    }
     if (exitCodeOut) {
         *exitCodeOut = 0;
     }
     return ToStrTemp(sb);
 }
 
-// the bookmark rows, for tests: "OK rowDy=18 width=240 wrap=1", then
+// the bookmark rows, for tests: "OK rowDy=18 width=240 wrap=1 laidOutDx=240", then
 // "row y=0 dy=36 title=..." each (#1139)
 TempStr TocRowsResultTemp(int* exitCodeOut) {
     *exitCodeOut = 2;
@@ -2434,7 +2554,10 @@ TempStr TocRowsResultTemp(int* exitCodeOut) {
     *exitCodeOut = 0;
     str::Builder out;
     int wrap = gSettings->tocWrapText ? 1 : 0;
-    out.Append(fmt("OK rowDy=%d width=%d wrap=%d\n", (int)kRowDy, (int)ui->tocView.w, wrap));
+    // laidOutDx: the width the rows were laid out for; the first frame lays
+    // them out before the pane has one
+    out.Append(fmt("OK rowDy=%d width=%d wrap=%d laidOutDx=%d\n", (int)kRowDy, (int)ui->tocView.w, wrap,
+                   (int)ui->tocLayoutKey.viewDx));
     for (const TocRow& r : ui->tocRows) {
         out.Append(fmt("row y=%d dy=%d title=%s\n", (int)r.top, (int)r.dy, r.item->title));
     }

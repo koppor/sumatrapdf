@@ -33,6 +33,99 @@ enum class MergeSavePages {
     Selected
 };
 
+enum class MergeHistoryStep {
+    Undo,
+    Redo
+};
+
+template <typename Page>
+struct MergeEditState {
+    Vec<Page> pages;
+    int focusIdx;
+    int anchorIdx;
+};
+
+// Keep page metadata, including selection, independently of the thumbnail cache.
+template <typename Page>
+struct MergeEditHistory {
+    using State = MergeEditState<Page>;
+    Vec<State*> undo;
+    Vec<State*> redo;
+
+    MergeEditHistory() = default;
+    MergeEditHistory(const MergeEditHistory&) = delete;
+    MergeEditHistory& operator=(const MergeEditHistory&) = delete;
+    ~MergeEditHistory() { Reset(); }
+
+    static void Clear(Vec<State*>& stack) {
+        for (auto* state : stack) {
+            delete state;
+        }
+        VecClear(stack);
+    }
+
+    void Reset() {
+        Clear(undo);
+        Clear(redo);
+    }
+
+    bool CanStep(MergeHistoryStep step) const { return len(step == MergeHistoryStep::Undo ? undo : redo) > 0; }
+
+    void Record(State& before, const Vec<Page>& after) {
+        if (len(before.pages) == len(after)) {
+            int i = 0;
+            while (i < len(after) && before.pages[i].SamePage(after[i])) {
+                i++;
+            }
+            if (i == len(after)) {
+                return;
+            }
+        }
+        Clear(redo);
+        Push(undo, before.pages, before.focusIdx, before.anchorIdx);
+    }
+
+    bool Step(MergeHistoryStep step, Vec<Page>& pages, int& focusIdx, int& anchorIdx) {
+        auto& from = step == MergeHistoryStep::Undo ? undo : redo;
+        auto& to = step == MergeHistoryStep::Undo ? redo : undo;
+        if (len(from) == 0) {
+            return false;
+        }
+        State* state = VecPop(from);
+        Push(to, pages, focusIdx, anchorIdx);
+        VecTransferAppend(pages, state->pages);
+        focusIdx = state->focusIdx;
+        anchorIdx = state->anchorIdx;
+        delete state;
+        return true;
+    }
+
+  private:
+    static void Push(Vec<State*>& stack, Vec<Page>& pages, int focusIdx, int anchorIdx) {
+        constexpr int kMaxMergeEdits = 64;
+        if (len(stack) == kMaxMergeEdits) {
+            delete VecPopAt(stack, 0);
+        }
+        auto* state = new State{Vec<Page>{}, focusIdx, anchorIdx};
+        VecTransferAppend(state->pages, pages);
+        VecAppend(stack, state);
+    }
+};
+
+template <typename Page>
+void MergeSourceIndices(const Vec<Page>& pages, int sourceCount, Vec<int>& indices) {
+    Vec<u8> used;
+    VecAppendBlanks(used, sourceCount);
+    for (const Page& page : pages) {
+        used[page.SourceIndex()] = 1;
+    }
+    for (int i = 0; i < sourceCount; i++) {
+        if (used[i]) {
+            VecAppend(indices, i);
+        }
+    }
+}
+
 // the tool dialogs' layout, in dips: the lines the user types in, then the
 // files, then the footer, hairlines between them, as the palette draws
 constexpr int kToolDlgMinDx = 520;
@@ -185,6 +278,8 @@ struct PdfToolJob {
     virtual int Run();
     // pages done and to do, for a dialog that shows progress
     AtomicInt nDone = 0;
+    AtomicInt cancelled = 0;
+    bool canCancel = false;
     int nTotal = 0;
     // called instead of FinishPdfToolJob, for an owner that isn't a tool dialog
     Func1<PdfToolJob*> onFinish;
@@ -207,6 +302,29 @@ void StartPdfToolJob(PdfToolJob* job);
 void FreePdfToolJob(PdfToolJob* job);
 int RunPdfToolJobNow(PdfToolJob* job);
 PdfToolJob* NewStampJob(EngineBase* engine, bool watermark, Str text, const Vec<int>& pages, int posIdx, Str destPath);
+struct PdfPageAdjustment;
+constexpr int kPdfAdjustPreviewSize = 220;
+bool ParsePdfAdjustAngle(Str text, float& angle);
+int PdfAdjustmentQuarter(PdfPageAdjustment);
+float RotatePdfAngle(float angle, int degrees);
+void PdfAdjustFlipLabels(StrVec& items);
+void PdfAdjustCornerLabels(StrVec& items);
+float DetectPdfPageSkew(EngineBase* engine, int pageNo);
+PdfToolJob* NewPdfAdjustJob(EngineBase*, const Vec<int>& pages, PdfPageAdjustment, Str destPath);
+bool PdfOcrLanguageOk(Str language);
+Str DefaultOcrLanguage();
+void SetDefaultOcrLanguage(Str language);
+void ListOcrLanguages(StrVec& codes, StrVec& labels);
+Str SelectedOcrEngine();
+void SetOcrEngine(Str code);
+void ListOcrEngines(StrVec& codes, StrVec& labels);
+void StartOcrDiscovery();
+void StopOcrDiscovery();
+TempStr OcrLanguageSetupTemp(Str requestedLanguage);
+TempStr PdfOcrDataDirTemp(Str language);
+enum class PdfOcrText;
+PdfToolJob* NewPdfOcrJob(EngineBase*, const Vec<int>& pages, Str language, PdfOcrText, Str destPath);
+PdfToolJob* NewOcrTextJob(WindowTab*, Str range, Str destPath);
 PdfToolJob* NewImagesJob(EngineBase* engine, int rotation, Str templatePath, const Vec<int>& pages, int dpi);
 PdfToolJob* NewEpubToPdfJob(Str srcPath, Str destPath, const EbookPdfPageSize& ps, int fontSize);
 PdfToolJob* NewCajToPdfJob(Str srcPath, Str destPath);

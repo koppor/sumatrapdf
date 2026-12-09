@@ -59,6 +59,9 @@ constexpr int MbRetYes = 6;
 constexpr int MbRetNo = 7;
 
 void MsgBox(MainWindow* win, Str text, Str caption, uint flags, Func1<int> onResult = {});
+// MsgBox whose OK / Cancel buttons (MbOkCancel) say okText / cancelText
+void MsgBoxLabeled(MainWindow* win, Str text, Str caption, uint flags, Str okText, Str cancelText,
+                   Func1<int> onResult = {});
 void NativeMsgBoxSetEnabled(bool enabled);
 // ng: a message box raised while a tool window of `win` is the active window
 // is drawn in that window (gui/ToolWindow.cpp asks for it and gives it keys)
@@ -116,6 +119,9 @@ bool TakeTestOpenFileNames(StrVec& out);
 gpui::El* SavePathDialogBuild(MainWindow* win, gpui::Ctx* cx);
 
 void ShowGoToPageDialog(MainWindow* win);
+void ShowDocumentTextDialog(MainWindow* win, Str title, Str label, Str initial, Func1<Str> onDone);
+void SetTestDocumentText(Str);
+bool TakeTestDocumentText(Str&);
 void CloseGoToPageDialog();
 bool IsGoToPageDialogVisible();
 gpui::El* GoToPageDialogBuild(MainWindow* win, gpui::Ctx* cx);
@@ -174,7 +180,27 @@ void CloseChangeScrollbarDialog();
 bool IsChangeScrollbarDialogVisible();
 gpui::El* ChangeScrollbarDialogBuild(MainWindow* win, gpui::Ctx* cx);
 
+// macOS only (FileAssociationsDialog_mac.cpp)
+void ShowFileAssociationsDialog(MainWindow* win);
+void FileAssociationsOk();
+void CloseFileAssociationsDialog();
+bool IsFileAssociationsDialogVisible();
+gpui::El* FileAssociationsDialogBuild(MainWindow* win, gpui::Ctx* cx);
+
 void ShowChangeLanguageDialog(MainWindow* win);
+void ShowCustomizeToolbarDialog(MainWindow* win);
+TempStr CustomizeToolbarDialogTestTemp(Str action, int arg);
+void CloseCustomizeToolbarDialog();
+bool IsCustomizeToolbarDialogVisible();
+gpui::El* CustomizeToolbarDialogBuild(MainWindow* win, gpui::Ctx* cx);
+void ShowManageStampsDialog(MainWindow* win);
+TempStr ManageStampsDialogTestTemp(Str action, Str arg1, Str arg2);
+void CloseManageStampsDialog();
+bool IsManageStampsDialogVisible();
+gpui::El* ManageStampsDialogBuild(MainWindow* win, gpui::Ctx* cx);
+void ShowOcrLanguageDialog(MainWindow* win);
+void ShowOcrEngineDialog(MainWindow* win);
+void ShowOcrLanguageSetup(MainWindow* win, Str language);
 bool ChangeLanguageMoveSelection(int dir);
 void ChangeLanguageOk();
 void CloseChangeLanguageDialog();

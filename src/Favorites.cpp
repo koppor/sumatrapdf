@@ -21,6 +21,7 @@
 #include "FileHistory.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "Toolbar.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "resource.h"
@@ -331,6 +332,7 @@ void ToggleFavoritesTab(MainWindow* win) {
 
 void UpdateFavoritesTree(MainWindow* win) {
     RefreshTocFavorites(win);
+    ToolbarUpdateStateForWindow(win, false);
     TreeView* treeView = win->favTreeView;
     // rebuild (honors current search filter if any)
     ApplyFavFilter(win);
@@ -435,7 +437,7 @@ static void DrawFavItemText(TreeView::CustomDrawEvent* ev, MainWindow* win) {
     }
     bool hasFocus = (GetFocus() == tv->hwnd);
     Color bgCol, txtCol;
-    ResolveTreeFilterItemColors(hdc, itemRect, tv->bgColor, tv->textColor, isSelected, hasFocus, &bgCol, &txtCol);
+    ResolveTreeFilterItemColors(tv->bgColor, tv->textColor, isSelected, hasFocus, &bgCol, &txtCol);
     GfxHdc gfx(hdc);
     DrawTreeItemFilterHighlight(&gfx, labelRect, fti->text, words, bgCol, txtCol, tv->GetFont(), fti->fileNameOffset,
                                 fti->fileNameLen);

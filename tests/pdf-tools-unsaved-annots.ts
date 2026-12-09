@@ -60,6 +60,13 @@ async function ngLayout(client: ControlClient, tool: Tool): Promise<string[]> {
   return String(res[1] ?? "").split("\n");
 }
 
+let lastNgState = "";
+
+async function ngState(client: ControlClient, tool: Tool): Promise<string> {
+  const res = await client.request(ControlCommand.TestToolWindow, ["state", tool.ngName, "", 0, 0, 0, 0]);
+  return String(res[1] ?? "");
+}
+
 function center(line: string): { x: number; y: number } {
   const m = /rect=(-?\d+),(-?\d+),(\d+),(\d+)/.exec(line)!;
   return { x: +m[1]! + Math.floor(+m[3]! / 2), y: +m[2]! + Math.floor(+m[4]! / 2) };
@@ -81,6 +88,13 @@ async function runNgDialog(client: ControlClient, tool: Tool): Promise<void> {
   );
   const text = tool.password ? kPassword : tool.pages;
   if (text) {
+    // under load the dialog can focus its input after the button is laid
+    // out: typing before that went nowhere and the tool never ran
+    await pollUntil(
+      () => ngState(client, tool),
+      (st) => / edit=1/.test(st),
+      { timeoutMs: 10000 * SLOW_BUILD_FACTOR, error: (st) => `${name}: '${tool.title}' input not focused: ${st}` },
+    );
     if (tool.pages) {
       // select the default range so typing replaces it
       const kCtrl = 2;
@@ -90,8 +104,22 @@ async function runNgDialog(client: ControlClient, tool: Tool): Promise<void> {
     for (const ch of text) {
       await client.request(ControlCommand.TestToolWindow, ["input", tool.ngName, "char", ch.charCodeAt(0), 0, 0, 0]);
     }
+    await pollUntil(
+      () => ngState(client, tool),
+      (st) => st.includes(`editText='${text}'`),
+      { timeoutMs: 10000 * SLOW_BUILD_FACTOR, error: (st) => `${name}: '${tool.title}' input: ${st}` },
+    );
   }
-  await ngClick(client, tool, center(button!));
+  // Encrypt's button is enabled by the typed password. A click is hit-tested
+  // against the last painted frame: under load that frame still had the
+  // button disabled, the click was lost and the tool never ran
+  const label = `label='${tool.action ?? tool.title}'`;
+  const enabled = await pollUntil(
+    async () => (await ngLayout(client, tool)).find((l) => l.startsWith("node ") && l.includes(label)),
+    (l) => !!l && !l.includes("disabled=1"),
+    { timeoutMs: 10000 * SLOW_BUILD_FACTOR, error: (l) => `${name}: '${tool.title}' button stays disabled: ${l}` },
+  );
+  await ngClick(client, tool, center(enabled ?? button!));
 }
 
 function hasStamp(pdf: string, password: string): boolean {
@@ -118,13 +146,21 @@ async function runTool(dir: string, src: string, launchArgs: string[], tool: Too
     sendCommand(frame, cmdId(tool.cmd));
     if (USE_NG) {
       await runNgDialog(client, tool);
+      lastNgState = await ngState(client, tool);
     } else {
       await runOrigDialog(proc.pid!, client, tool);
     }
     const out = await pollUntil(
       () => readdirSync(dir).find((f) => !before.has(f) && f.endsWith(".pdf")),
       (f) => !!f && existsSync(join(dir, f)),
-      { timeoutMs: 30000 * SLOW_BUILD_FACTOR, error: () => `${name}: ${tool.title}: no output in ${dir}` },
+      {
+        timeoutMs: 30000 * SLOW_BUILD_FACTOR,
+        // it failed only in the full Mac suite, slow from its first tool: say what was there
+        error: () =>
+          `${name}: ${tool.title}: no output in ${dir} (has ${readdirSync(dir).join(", ")}; dialog ${
+            USE_NG ? lastNgState : "?"
+          })`,
+      },
     );
     // written once the app opens it; an encrypted output waits in its password dialog
     if (outPassword) {
@@ -154,8 +190,9 @@ export async function testit(): Promise<void> {
     mkdirSync(sub);
     const src = join(sub, "src.pdf");
     writeFileSync(src, makeTopBottomPdf(2));
+    const t0 = performance.now();
     await runTool(sub, src, [], tool, tool.password ? kPassword : "");
-    console.log(`${name}: ${tool.title} OK`);
+    console.log(`${name}: ${tool.title} OK in ${Math.round(performance.now() - t0)} ms`);
   }
 
   const sub = join(dir, decrypt.ngName);

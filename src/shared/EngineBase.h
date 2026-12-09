@@ -23,6 +23,8 @@ struct ILinkHandler {
     virtual bool GoToPrevPage(bool toBottom = false) = 0;
     virtual void ScrollTo(IPageDestination*) = 0;
     virtual void ScrollTo(int pageNo, RectF rect, float zoom) = 0;
+    // flash a box the document asks to point out after a jump (EPLAN links)
+    virtual void MarkDestination(int pageNo, RectF rect) = 0;
     virtual void LaunchURL(Str) = 0;
     virtual void LaunchFile(Str path, IPageDestination*) = 0;
     // first ToC entry whose title (partially) matches name; nullptr if none
@@ -109,6 +111,11 @@ struct PageText {
     Rect* coords = nullptr;
     QuadF* quads = nullptr; // glyph corners; null when the engine only has AABBs
     int nCodepoints = 0;    // number of Unicode codepoints and bounding boxes in coords
+};
+
+enum class OcrPageMode {
+    Add,
+    Redo,
 };
 
 void FreePageText(PageText*);
@@ -582,9 +589,14 @@ class EngineBase {
     virtual bool TryExtractPageText(int pageNo, PageText* out);
 
     bool HasTextForPage(int pageNo);
+    bool CanSelectPageText();
     void RequestTextExtraction(int pageNo);
     Str GetTextForPage(int pageNo, int* lenOut = nullptr, Rect** coordsOut = nullptr, QuadF** quadsOut = nullptr);
     bool TryGetTextForPage(int pageNo, int* lenOut = nullptr, Rect** coordsOut = nullptr, QuadF** quadsOut = nullptr);
+    u64 TextCacheRevision();
+    bool HasOcrText(int pageNo);
+    PageText OcrSourceText(int pageNo);
+    bool CacheOcrPageText(int pageNo, u64 revision, const PageText& source, PageText* text, OcrPageMode mode);
     void InvalidateTextForPage(int pageNo);
     virtual void ReleaseTextExtractionThreadContext() {}
     // pages where clipping doesn't help are rendered in larger tiles

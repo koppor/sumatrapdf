@@ -30,6 +30,7 @@
 #include "CommandAvailability.h"
 #include "ExternalViewers.h"
 #include "Menu.h"
+#include "PdfTools.h"
 #include "Notifications.h"
 #include "Translations.h"
 #include "SumatraPDF.h"
@@ -68,6 +69,7 @@
 #include "HomePage.h"
 #include "ImageSaveCropResize.h"
 #include "MainWindowCommon.h"
+#include "LaserPointerCursor.h"
 
 #include "SumatraLog.h"
 
@@ -100,8 +102,12 @@ struct ControllerCallbackHandler : DocControllerCallback {
                 UpdateWindowTitle(win);
             }
         }
+        bool pageChanged = pageNo != win->currPageNo;
         win->currPageNo = pageNo;
         UpdateTocSelection(win, pageNo);
+        if (pageChanged) {
+            AnnotFilterPageChanged(win);
+        }
         ShowPageInfoIfWanted(win);
         AppShellInvalidate(win);
     }
@@ -115,6 +121,7 @@ struct ControllerCallbackHandler : DocControllerCallback {
         if (gRenderCache) {
             gRenderCache->RequestRendering(dm, pageNo);
         }
+        ScheduleAutoOcr(win, dm);
     }
     void RequestPredictiveRendering(DisplayModel* dm, int originPageNo, const int* pages, int nPages) override {
         if (gRenderCache) {
@@ -330,6 +337,7 @@ MainWindow::MainWindow(gpui::Window* w) {
 }
 
 MainWindow::~MainWindow() {
+    delete laserTrail;
     isBeingClosed = true;
     StripGroupsDelete(this);
     FinishStressTest(this);

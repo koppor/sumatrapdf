@@ -15,6 +15,7 @@ struct MainWindow;
 struct PlatformFont;
 struct VirtCtrl;
 struct VirtText;
+struct ToolbarPageTotal;
 struct VirtHost;
 struct VirtIconButton;
 struct Edit;
@@ -28,6 +29,7 @@ void ToolbarUpdateStateForWindow(MainWindow*, bool setButtonsVisibility);
 void UpdateToolbarButtonsToolTipsForWindow(MainWindow*);
 void UpdateToolbarFindText(MainWindow*);
 void UpdateToolbarPageText(MainWindow*, int pageCount, bool updateOnly = false);
+void UpdateToolbarZoomText(MainWindow*);
 void UpdateFindbox(MainWindow*);
 void SetToolbarButtonEnableState(MainWindow*, int cmdId, bool isEnabled);
 bool ShouldShowToolbar(MainWindow*);
@@ -35,6 +37,7 @@ bool ShouldOverlayToolbar(MainWindow*);
 void ShowOrHideToolbar(MainWindow*);
 void PositionOverlayToolbar(MainWindow*);
 void UpdateOverlayToolbarForMouse(MainWindow*);
+Rect OverlayToolbarShownRect(MainWindow*);
 void RevealOverlayToolbar(MainWindow*);
 
 // delay before the overlay toolbar hides after the mouse moves away
@@ -143,7 +146,9 @@ struct ToolbarVirt {
     Wrap* buttonRow = nullptr;
     VirtText* pageLabel = nullptr;
     VirtText* pageLabel2 = nullptr; // "Page:" before pageEdit, only for HasChapters() docs
-    VirtText* pageTotal = nullptr;
+    ToolbarPageTotal* pageTotal = nullptr;
+    // the zoom between Zoom Out and Zoom In, e.g. "125%"
+    VirtButton* zoomText = nullptr;
     VirtText* chapterTotal = nullptr; // only for HasChapters() docs
     PlatformFont* platformFont = nullptr;
     int iconSize = 0;

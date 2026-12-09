@@ -19,6 +19,25 @@ constexpr int kMaxLayoutButtons = 64;
 constexpr int PageInfoId = (int)CmdLast + 16;
 constexpr int WarningMsgId = (int)CmdLast + 17;
 
+struct DocController;
+struct ToolbarPageText {
+    Str prefix;
+    Str number;
+    Str suffix;
+    int digits = 0;
+};
+
+ToolbarPageText GetToolbarPageText(DocController*, int pageCount);
+
+template <typename Measure>
+auto MaxPageDigitWidth(Measure measure) {
+    auto width = measure(StrL("0"));
+    for (char digit = '1'; digit <= '9'; digit++) {
+        width = std::max(width, measure(Str(&digit, 1)));
+    }
+    return width;
+}
+
 extern int gLayoutButtonsCount;
 extern ToolbarButtonInfo gCustomButtons[kMaxCustomButtons + 1];
 Color TbBgColor();
@@ -43,6 +62,7 @@ struct ZoomHoverLevel {
 };
 void ZoomHoverLevels(Vec<ZoomHoverLevel>& out);
 int ZoomHoverCurrentIdx(MainWindow* win, const Vec<ZoomHoverLevel>& levels);
+TempStr ToolbarZoomTextTemp(MainWindow* win);
 ParsedColor* AnnotPresetColorSetting(int cmdId);
 Str* AnnotPresetColorList(int cmdId);
 Color AnnotColorForCmd(int cmdId);
@@ -51,10 +71,38 @@ bool CanCreateAnnotFromSelection(MainWindow* win, int cmdId);
 bool SameColorAndAlpha(Color a, Color b);
 
 extern ToolbarButtonInfo gLayoutButtons[kMaxLayoutButtons];
+bool ToolbarHasSplitMenu(int cmdId);
 extern bool gLayoutParsed;
 void PopulateToolbarLayout();
 ToolbarButtonInfo& GetToolbarButtonInfoByIdx(int idx);
 void EnsureAnnotPresetColor(int cmdId, Color col);
+
+// the Customize Toolbar dialog's lists. An entry is a command id, PageInfoId
+// or kToolbarSeparatorId.
+constexpr int kToolbarSeparatorId = 0;
+struct CustomizeToolbarModel {
+    Vec<int> available;
+    Vec<int> toolbar;
+    int availSel = -1;
+    int toolbarSel = -1;
+};
+TempStr ToolbarItemTitleTemp(int id);
+const char* ToolbarItemIcon(int id);
+void CustomizeToolbarInit(CustomizeToolbarModel* m);
+bool CustomizeToolbarCanAdd(CustomizeToolbarModel* m);
+bool CustomizeToolbarCanRemove(CustomizeToolbarModel* m);
+bool CustomizeToolbarCanMove(CustomizeToolbarModel* m, int dir);
+void CustomizeToolbarAdd(CustomizeToolbarModel* m);
+void CustomizeToolbarAddSeparator(CustomizeToolbarModel* m);
+void CustomizeToolbarRemove(CustomizeToolbarModel* m);
+void CustomizeToolbarMove(CustomizeToolbarModel* m, int dir);
+void CustomizeToolbarReset(CustomizeToolbarModel* m);
+TempStr CustomizeToolbarLayoutTemp(CustomizeToolbarModel* m);
+// writes ToolbarCustomLayout, saves the settings, rebuilds the toolbars
+void CustomizeToolbarApply(CustomizeToolbarModel* m);
+TempStr CustomizeToolbarStateTemp(CustomizeToolbarModel* m);
+// implemented by each app: every window's toolbar after ToolbarCustomLayout changed
+void RebuildToolbarsForLayout();
 
 // implemented by each app
 void SetPdfAnnotationsToolbarEnabled(MainWindow* win, bool enabled);

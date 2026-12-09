@@ -699,10 +699,15 @@ struct LineRun {
     int rightX;
 };
 
-// Expand a line run without crossing column gutters. leftLimit keeps the
-// left expansion out of a neighboring column (a justified line there can end
-// within the bridged gap of the gutter).
-static LineRun LineRunExtent(WStr text, const Rect* coords, int anchorIdx, int leftLimit = INT_MIN) {
+struct EntryColumn {
+    int left = INT_MIN;
+    int right = INT_MAX;
+
+    bool Contains(int x) const { return x >= left && x < right; }
+};
+
+// Expand within the detected column even when its gutter is narrower than a word gap.
+static LineRun LineRunExtent(WStr text, const Rect* coords, int anchorIdx, EntryColumn column = {}) {
     constexpr int kMaxLineGapPt = 20;
     int sy = coords[anchorIdx].y;
     LineRun run{anchorIdx, coords[anchorIdx].x, coords[anchorIdx].x + coords[anchorIdx].dx};
@@ -717,7 +722,7 @@ static LineRun LineRunExtent(WStr text, const Rect* coords, int anchorIdx, int l
             if (r.y < sy - 3 || r.y > sy + 3) {
                 continue;
             }
-            if (r.x < leftLimit) {
+            if (!column.Contains(r.x)) {
                 continue;
             }
             if (r.x < run.leftX && r.x + r.dx >= run.leftX - kMaxLineGapPt) {
@@ -736,14 +741,8 @@ static LineRun LineRunExtent(WStr text, const Rect* coords, int anchorIdx, int l
 
 static constexpr int kColumnGutterPt = 8;
 
-// Stop at the first gutter empty across the selected band of text lines.
-static int FindColumnRight(WStr text, const Rect* coords, int startX, int top, int bottom, int pageWidth) {
-    int xLo = std::max(startX - 5, 0);
-    if (pageWidth <= xLo + 2) {
-        return INT_MIN;
-    }
-    int n = pageWidth - xLo;
-    char* occ = AllocArrayTemp<char>(n);
+static char* MarkGlyphColumns(WStr text, const Rect* coords, int xLo, int xHi, int top, int bottom) {
+    char* occ = AllocArrayTemp<char>(xHi - xLo);
     for (int i = 0; i < len(text); i++) {
         if (IsGlyphSpace(text.s[i])) {
             continue;
@@ -753,15 +752,95 @@ static int FindColumnRight(WStr text, const Rect* coords, int startX, int top, i
             continue;
         }
         int a = std::max(r.x - xLo, 0);
-        int b = std::min(r.x + r.dx - xLo, n);
+        int b = std::min(r.x + r.dx - xLo, xHi - xLo);
         for (int x = a; x < b; x++) {
             occ[x] = 1;
         }
     }
+    return occ;
+}
+
+// Find a gutter ending at a repeated line start. An empty strip by itself
+// could be a word gap or the space before one justified line's tail.
+static EntryColumn FindEntryColumn(WStr text, const Rect* coords, int pageWidth, int destX, int destY) {
+    constexpr int kMinGutterPt = 2;
+    constexpr int kMinColumnTextPt = 60;
+    constexpr int kAboveDestPt = 30;
+    constexpr int kBelowDestPt = 70;
+    constexpr int kAlignPt = 2;
+    constexpr int kSameLinePt = 3;
+    if (destX < 0 || pageWidth < 2 * kMinColumnTextPt) {
+        return {};
+    }
+
+    int top = destY - kAboveDestPt;
+    int bottom = destY + kBelowDestPt;
+    const char* occ = MarkGlyphColumns(text, coords, 0, pageWidth, top, bottom);
+    int* starts = AllocArrayTemp<int>(pageWidth);
+    std::fill_n(starts, pageWidth, INT_MAX);
+    int prevIdx = -1;
+    for (int i = 0; i < len(text); i++) {
+        WCHAR c = text.s[i];
+        if (IsGlyphSpace(c)) {
+            if (c == L'\n' || c == L'\r') {
+                prevIdx = -1;
+            }
+            continue;
+        }
+        Rect r = coords[i];
+        bool newRun = prevIdx < 0 || abs(coords[prevIdx].y - r.y) > kSameLinePt || r.x < coords[prevIdx].x;
+        prevIdx = i;
+        if (!newRun || r.y < top || r.y > bottom || r.x < 0 || r.x >= pageWidth) {
+            continue;
+        }
+        for (int x = std::max(0, r.x - kAlignPt); x <= std::min(pageWidth - 1, r.x + kAlignPt); x++) {
+            if (starts[x] == INT_MAX) {
+                starts[x] = r.y;
+            } else if (starts[x] != INT_MIN && abs(starts[x] - r.y) > kSameLinePt) {
+                starts[x] = INT_MIN;
+            }
+        }
+    }
+
+    int gutterLeft = 0;
+    int gutterRight = 0;
+    int firstText = -1;
+    int lastText = -1;
+    for (int x = 0; x < pageWidth; x++) {
+        if (!occ[x]) {
+            continue;
+        }
+        if (firstText < 0) {
+            firstText = x;
+        }
+        int left = lastText + 1;
+        lastText = x;
+        if (left < firstText + kMinColumnTextPt || left > 2 * pageWidth / 3 || x < pageWidth / 3 ||
+            starts[x] != INT_MIN || x - left < kMinGutterPt || x - left <= gutterRight - gutterLeft) {
+            continue;
+        }
+        gutterLeft = left;
+        gutterRight = x;
+    }
+    if (gutterRight == 0 || lastText - gutterRight + 1 < kMinColumnTextPt) {
+        return {};
+    }
+    if (destX < gutterLeft + (gutterRight - gutterLeft) / 2) {
+        return {INT_MIN, gutterLeft};
+    }
+    return {gutterRight, INT_MAX};
+}
+
+// Stop at the first gutter empty across the selected band of text lines.
+static int FindColumnRight(WStr text, const Rect* coords, int startX, int top, int bottom, int pageWidth) {
+    int xLo = std::max(startX - 5, 0);
+    if (pageWidth <= xLo + 2) {
+        return INT_MIN;
+    }
+    const char* occ = MarkGlyphColumns(text, coords, xLo, pageWidth, top, bottom);
     int right = startX;
     for (int x = startX; x < pageWidth; x++) {
-        int idx = x - xLo;
-        if (idx >= 0 && idx < n && occ[idx]) {
+        if (x >= xLo && occ[x - xLo]) {
             right = x + 1;
         } else if (x - right >= kColumnGutterPt) {
             break;
@@ -1288,35 +1367,27 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
 
     int dY = (int)destY;
     int dX = (int)destX;
-    // Allow labels slightly left of destX while excluding columns further left.
-    int columnLeft = (destX >= 0.f) ? dX - 15 : INT_MIN;
+    EntryColumn column = FindEntryColumn(text, coords, (int)mediabox.dx, destX >= 0.f ? dX : -1, dY);
+    // Let an outdented label compete on distance within the target column.
+    constexpr int kOutdentTolerancePt = 15;
+    int anchorLeft = destX >= 0.f ? std::max(dX - kOutdentTolerancePt, column.left) : column.left;
 
-    // Pick the line nearest destY, then its leftmost glyph; a higher line may
-    // belong to another column. Glyphs at destX and beyond first: the slack
-    // left of destX is for out-dented labels, and a neighboring column's
-    // justified line can end inside it, nearer to destY than the label line.
     int startIdx = -1;
-    for (int pass = 0; pass < 2 && startIdx < 0; pass++) {
-        int passLeft = (pass == 0 && destX >= 0.f) ? dX - 2 : columnLeft;
-        int bestDistY = INT_MAX;
-        int bestX = INT_MAX;
-        for (int i = 0; i < text.len; i++) {
-            if (IsGlyphSpace(text.s[i])) {
-                continue;
-            }
-            Rect r = coords[i];
-            if (r.y < dY - 5 || r.y > dY + 30) {
-                continue;
-            }
-            if (r.x < passLeft) {
-                continue;
-            }
-            int distY = abs(r.y - dY);
-            if (distY < bestDistY || (distY == bestDistY && r.x < bestX)) {
-                bestDistY = distY;
-                bestX = r.x;
-                startIdx = i;
-            }
+    int bestDistY = INT_MAX;
+    int bestX = INT_MAX;
+    for (int i = 0; i < text.len; i++) {
+        if (IsGlyphSpace(text.s[i])) {
+            continue;
+        }
+        Rect r = coords[i];
+        if (r.y < dY - 5 || r.y > dY + 30 || r.x < anchorLeft || r.x >= column.right) {
+            continue;
+        }
+        int distY = abs(r.y - dY);
+        if (distY < bestDistY || (distY == bestDistY && r.x < bestX)) {
+            bestDistY = distY;
+            bestX = r.x;
+            startIdx = i;
         }
     }
     if (startIdx < 0) {
@@ -1324,7 +1395,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
     }
 
     // Links can point mid-line. Recover its left edge without crossing a column gutter.
-    LineRun run = LineRunExtent(text, coords, startIdx, columnLeft);
+    LineRun run = LineRunExtent(text, coords, startIdx, column);
     int lineRunRightX = run.rightX;
     // Keep an existing bracket label; walking left could cross a narrow gutter.
     if (text.s[startIdx] != L'[') {
@@ -1351,7 +1422,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
             if (r.y <= pickedY + 2 || r.y > dY + 30) {
                 continue;
             }
-            if (r.x < columnLeft || r.x >= run.leftX - kMinOutdentPt || r.x < run.leftX - kMaxOutdentPt) {
+            if (r.x < anchorLeft || r.x >= run.leftX - kMinOutdentPt || r.x < run.leftX - kMaxOutdentPt) {
                 continue;
             }
             if (r.y < headY || (r.y == headY && r.x < headX)) {
@@ -1361,7 +1432,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
             }
         }
         if (headIdx >= 0) {
-            run = LineRunExtent(text, coords, headIdx, columnLeft);
+            run = LineRunExtent(text, coords, headIdx, column);
             startIdx = run.leftIdx;
             lineRunRightX = run.rightX;
         }
@@ -1375,7 +1446,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
         int yTol = sDy > 10 ? sDy : 10;
         int bracketIdx = -1;
         int bracketX = coords[startIdx].x;
-        int minBracketX = coords[startIdx].x - kMaxHangingIndentPt;
+        int minBracketX = std::max(coords[startIdx].x - kMaxHangingIndentPt, column.left);
         for (int i = 0; i < text.len; i++) {
             if (text.s[i] != L'[') {
                 continue;
@@ -1401,6 +1472,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
     int entryBodyLeftX = -1;
 
     int firstLineLeftX = coords[startIdx].x;
+    int entryLeftX = std::max(firstLineLeftX - 20, column.left);
     int firstLineY = coords[startIdx].y;
     int firstLineDy = coords[startIdx].dy;
     if (firstLineDy <= 0) {
@@ -1444,7 +1516,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
             if (r.y < firstLineY - 3 || r.y > bandBot) {
                 continue;
             }
-            if (r.x <= lineRunRightX + 3 || r.x > lineRunRightX + kMaxLabelSepPt) {
+            if (!column.Contains(r.x) || r.x <= lineRunRightX + 3 || r.x > lineRunRightX + kMaxLabelSepPt) {
                 continue;
             }
             if (r.x < bodyX) {
@@ -1453,7 +1525,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
             }
         }
         if (bodyIdx >= 0) {
-            LineRun bodyRun = LineRunExtent(text, coords, bodyIdx, columnLeft);
+            LineRun bodyRun = LineRunExtent(text, coords, bodyIdx, column);
             entryBodyLeftX = bodyRun.leftX;
             columnRightX = std::max(bodyRun.rightX + 40, columnRightX);
         }
@@ -1469,7 +1541,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
                 continue;
             }
             Rect r = coords[i];
-            if (r.x < firstLineLeftX - 20 || r.x > firstLineLeftX + kColWidthMax) {
+            if (r.x < entryLeftX || r.x >= column.right || r.x > firstLineLeftX + kColWidthMax) {
                 continue;
             }
             if (r.y > firstLineY + 2 && r.y < nextTop) {
@@ -1490,6 +1562,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
     if (right > firstLineLeftX) {
         columnRightX = right;
     }
+    columnRightX = std::min(columnRightX, column.right - 1);
 
     // Bracket entries use the next label's y-coordinate because PDF text order can interleave entries.
     if (text.s[startIdx] == L'[') {
@@ -1539,7 +1612,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
                         continue;
                     }
                     Rect r = coords[i];
-                    if (r.x < firstLineLeftX - 20 || r.x > columnRightX) {
+                    if (r.x < entryLeftX || r.x > columnRightX) {
                         continue;
                     }
                     // a glyph on a line strictly below the current block but
@@ -1563,7 +1636,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
                 continue;
             }
             Rect r = coords[i];
-            if (r.x < firstLineLeftX - 20 || r.x > columnRightX) {
+            if (r.x < entryLeftX || r.x > columnRightX) {
                 continue;
             }
             if (r.y < firstLineY - 5) {
@@ -1595,7 +1668,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
                             continue;
                         }
                         Rect r = coords[i];
-                        if (r.x < firstLineLeftX - 20 || r.x > columnRightX) {
+                        if (r.x < entryLeftX || r.x > columnRightX) {
                             continue;
                         }
                         if (r.y <= bMaxY) {
@@ -1633,6 +1706,9 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
     // Indent changes distinguish author-year entries.
     int currentLineLeftX = firstLineLeftX;
     int prevLineLeftX = INT_MAX;
+    // Right edges tell a wrapped line from a sibling in flush-left entries.
+    int currentLineRightX = coords[startIdx].x + coords[startIdx].dx;
+    int prevLineRightX = -1;
     // X of the entry's continuation lines (captured from line 2). -1 = unknown.
     int indentX = -1;
     // An aligned sibling with no hanging indent identifies a description list, even for single-line entries.
@@ -1654,7 +1730,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
             break;
         }
         // Skip glyphs in other columns (left or right of the entry's column).
-        if (r.x < firstLineLeftX - 20 || r.x > columnRightX) {
+        if (r.x < entryLeftX || r.x > columnRightX) {
             continue;
         }
 
@@ -1663,11 +1739,18 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
         bool isNewLine = isMajorGlyph && (r.y > currentLineMaxBottom - 2);
         if (isNewLine) {
             prevLineLeftX = currentLineLeftX;
+            prevLineRightX = currentLineRightX;
             currentLineLeftX = r.x;
+            currentLineRightX = r.x + r.dx;
             // Measure gaps from the immediately preceding line.
             prevBottom = currentLineMaxBottom;
-        } else if (r.x < currentLineLeftX) {
-            currentLineLeftX = r.x;
+        } else {
+            if (r.x < currentLineLeftX) {
+                currentLineLeftX = r.x;
+            }
+            if (r.x + r.dx > currentLineRightX) {
+                currentLineRightX = r.x + r.dx;
+            }
         }
 
         bool pastFirstLine = (r.y > firstLineY + (firstLineDy * 3 / 4) + 2);
@@ -1679,10 +1762,17 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
         }
 
         // Aligned brackets or a return from a hanging indent start a sibling.
-        // An aligned new line with no continuation indent also counts.
+        // An aligned new line with no continuation indent also counts, unless
+        // it wraps a flush-left entry: an aligned line at the regular pitch
+        // after a line that filled the column is a continuation (the next
+        // entry arrives with extra leading).
         bool alignedNewLine = isNewLine && pastFirstLine && atFirstLineLeftX && prevLineLeftX != INT_MAX;
         bool prevIndented = prevLineLeftX < firstLineLeftX - 5 || prevLineLeftX > firstLineLeftX + 5;
-        bool nextEntry = (c == L'[' && atFirstLineLeftX) || (alignedNewLine && (prevIndented || indentX < 0));
+        bool prevLineFull = prevLineRightX >= columnRightX - 15;
+        bool regularPitch = (r.y - currentLineY) * 8 <= linePitch * 9;
+        bool wrappedLine = alignedNewLine && !prevIndented && prevLineFull && regularPitch;
+        bool nextEntry =
+            (c == L'[' && atFirstLineLeftX) || (alignedNewLine && (prevIndented || indentX < 0) && !wrappedLine);
 
         // Paragraph gaps end the entry; an aligned next line identifies a sibling.
         if (nextEntry || r.y > prevBottom + (lineHeight * 5 / 4)) {
@@ -1727,7 +1817,7 @@ RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX,
         }
         Rect r = coords[i];
         // Exclude glyphs that aren't in the entry's column.
-        if (r.x < firstLineLeftX - 20 || r.x > columnRightX) {
+        if (r.x < entryLeftX || r.x > columnRightX) {
             continue;
         }
         if (r.y < firstLineY - 5) {

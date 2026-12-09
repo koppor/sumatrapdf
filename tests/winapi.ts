@@ -248,6 +248,9 @@ const kernel32 = loadDll("kernel32.dll", {
   Process32NextW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
   Module32FirstW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
   Module32NextW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
+  OpenThread: { args: [FFIType.u32, FFIType.bool, FFIType.u32], returns: FFIType.u64 },
+  SuspendThread: { args: [FFIType.u64], returns: FFIType.u32 },
+  ResumeThread: { args: [FFIType.u64], returns: FFIType.u32 },
   OpenProcess: { args: [FFIType.u32, FFIType.bool, FFIType.u32], returns: FFIType.u64 },
   TerminateProcess: { args: [FFIType.u64, FFIType.u32], returns: FFIType.bool },
   WaitForSingleObject: { args: [FFIType.u64, FFIType.u32], returns: FFIType.u32 },
@@ -653,6 +656,23 @@ export function getWindowThreadId(hwnd: number): number {
     return 0;
   }
   return user32.symbols.GetWindowThreadProcessId(hwnd, null);
+}
+
+export async function withWindowThreadSuspended<T>(hwnd: number, run: () => Promise<T>): Promise<T> {
+  const THREAD_SUSPEND_RESUME = 0x0002;
+  const invalidSuspendCount = 0xffffffff;
+  const handle = kernel32.symbols.OpenThread(THREAD_SUSPEND_RESUME, false, getWindowThreadId(hwnd));
+  if (!handle) throw new Error("OpenThread failed");
+  try {
+    if (kernel32.symbols.SuspendThread(handle) === invalidSuspendCount) throw new Error("SuspendThread failed");
+    try {
+      return await run();
+    } finally {
+      if (kernel32.symbols.ResumeThread(handle) === invalidSuspendCount) throw new Error("ResumeThread failed");
+    }
+  } finally {
+    kernel32.symbols.CloseHandle(handle);
+  }
 }
 
 // GetFocus() and GetCapture() only report state for the calling thread.
@@ -2015,8 +2035,10 @@ export function hasInteractiveDesktop(): boolean {
 // ExitFullScreen (issue #5866). Always restore the previous value in a finally.
 const ABM_GETSTATE = 0x4;
 const ABM_SETSTATE = 0xa;
+const ABM_GETAUTOHIDEBAREX = 0xb;
 const ABS_AUTOHIDE = 0x1;
 const ABS_ALWAYSONTOP = 0x2;
+const ABE_BOTTOM = 3;
 
 function appBarData(lParam: number): Uint8Array {
   const buf = new Uint8Array(48); // x64 APPBARDATA
@@ -2032,6 +2054,17 @@ function taskbarState(): number {
 
 export function getTaskbarAutoHide(): boolean {
   return (taskbarState() & ABS_AUTOHIDE) !== 0;
+}
+
+export function hasBottomAutoHideTaskbar(hwnd: number): boolean {
+  const { left, top, right, bottom } = monitorRectOfWindow(hwnd);
+  const buf = appBarData(0);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(20, ABE_BOTTOM, true);
+  for (const [i, edge] of [left, top, right, bottom].entries()) {
+    dv.setInt32(24 + i * 4, edge, true);
+  }
+  return shell32.symbols.SHAppBarMessage(ABM_GETAUTOHIDEBAREX, ptr(buf)) !== 0n;
 }
 
 export function setTaskbarAutoHide(on: boolean): void {
@@ -2982,6 +3015,10 @@ const ddeml = IS_WIN
       },
       DdeGetData: { args: [FFIType.u64, FFIType.ptr, FFIType.u32, FFIType.u32], returns: FFIType.u32 },
       DdeFreeDataHandle: { args: [FFIType.u64], returns: FFIType.i32 },
+      DdeNameService: { args: [FFIType.u32, FFIType.u64, FFIType.u64, FFIType.u32], returns: FFIType.u64 },
+      DdeCmpStringHandles: { args: [FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+      PeekMessageW: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32], returns: FFIType.i32 },
+      DispatchMessageW: { args: [FFIType.ptr], returns: FFIType.i64 },
     })
   : null;
 
@@ -3024,4 +3061,77 @@ export function ddeRequest(item: string, service = "SUMATRA", topic = "control")
   dde.DdeUninitialize(inst[0]!);
   cb.close();
   return answer;
+}
+
+// --- DDE server: an application SumatraPDF tells about selections (DdeNotifyServer) ---
+
+const XTYP_CONNECT = 0x1062;
+const XTYP_EXECUTE = 0x4050;
+const DDE_FACK = 0x8000;
+const DNS_REGISTER = 1;
+const PM_REMOVE = 1;
+
+export type DdeServer = {
+  // the [...] commands executed on it, in order
+  received: string[];
+  // runs this thread's message loop, which DDE needs, for ms
+  pump(ms: number): Promise<void>;
+  close(): void;
+};
+
+// Registers `service` and takes execute transactions on `topic`.
+export function startDdeServer(service: string, topic: string): DdeServer | null {
+  if (!ddeml) {
+    return null;
+  }
+  const dde = ddeml.symbols;
+  const received: string[] = [];
+  const wz = (s: string) => Buffer.from(s + "\0", "utf16le");
+  const inst = new Uint32Array(1);
+  let hszTopic = 0n;
+  const cb = new JSCallback(
+    (type: number, _fmt: number, _conv: bigint, hsz1: bigint, _hsz2: bigint, data: bigint) => {
+      if (type === XTYP_CONNECT) {
+        return dde.DdeCmpStringHandles(hsz1, hszTopic) === 0 ? 1n : 0n;
+      }
+      if (type === XTYP_EXECUTE && data) {
+        const n = dde.DdeGetData(data, null, 0, 0);
+        const buf = Buffer.alloc(n);
+        dde.DdeGetData(data, ptr(buf), n, 0);
+        received.push(buf.toString("utf16le").replace(/\0+$/, ""));
+        return BigInt(DDE_FACK);
+      }
+      return 0n;
+    },
+    {
+      args: [FFIType.u32, FFIType.u32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64],
+      returns: FFIType.u64,
+    },
+  );
+  if (dde.DdeInitializeW(ptr(inst), cb.ptr, 0, 0) !== 0) {
+    cb.close();
+    return null;
+  }
+  const hszService = dde.DdeCreateStringHandleW(inst[0]!, ptr(wz(service)), CP_WINUNICODE);
+  hszTopic = dde.DdeCreateStringHandleW(inst[0]!, ptr(wz(topic)), CP_WINUNICODE);
+  dde.DdeNameService(inst[0]!, hszService, 0n, DNS_REGISTER);
+  const msg = Buffer.alloc(48);
+  return {
+    received,
+    async pump(ms: number) {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        while (dde.PeekMessageW(ptr(msg), null, 0, 0, PM_REMOVE)) {
+          dde.DispatchMessageW(ptr(msg));
+        }
+        await sleep(10);
+      }
+    },
+    close() {
+      dde.DdeFreeStringHandle(inst[0]!, hszService);
+      dde.DdeFreeStringHandle(inst[0]!, hszTopic);
+      dde.DdeUninitialize(inst[0]!);
+      cb.close();
+    },
+  };
 }

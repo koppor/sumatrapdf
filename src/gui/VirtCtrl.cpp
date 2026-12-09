@@ -821,6 +821,12 @@ static bool VirtRootMatches(VirtRoot* root, Str classFilter, Str& clsOut) {
     return len(classFilter) == 0 || str::Eq(clsOut, classFilter);
 }
 
+void HideAllVirtTooltips() {
+    for (VirtRoot* root : gLiveVirtRoots) {
+        root->HideTooltip();
+    }
+}
+
 void AppendVirtTreeDump(str::Builder& out, Str classFilter) {
     for (VirtRoot* root : gLiveVirtRoots) {
         Str cls;
@@ -1643,7 +1649,7 @@ VirtListBox::VirtListBox() {
     onMouseMove = MkMethod1<VirtListBox, VirtMouseEvent*, &VirtListBox::OnMouseMove>(this);
     onMouseWheel = MkMethod1<VirtListBox, VirtMouseEvent*, &VirtListBox::OnMouseWheel>(this);
     onPan = MkMethod1<VirtListBox, VirtMouseEvent*, &VirtListBox::OnPan>(this);
-    // onDoubleClick is the public item-activated Func0; wire the mouse path on VirtCtrl
+    // Wire the mouse hook separately from the list's item-activation callback.
     VirtCtrl::onDoubleClick = MkMethod1<VirtListBox, VirtMouseEvent*, &VirtListBox::OnDoubleClick>(this);
     onKeyDown = MkMethod1<VirtListBox, VirtKeyEvent*, &VirtListBox::OnKeyDown>(this);
     onCaptureLost = MkMethod0<VirtListBox, &VirtListBox::OnCaptureLost>(this);
@@ -2287,7 +2293,7 @@ void VirtListBox::OnDoubleClick(VirtMouseEvent* ev) {
         return;
     }
     SelectAndNotify(idx);
-    onDoubleClick.Call();
+    onDoubleClick.Call(ev->ptWindow);
     ev->didHandle = true;
     return;
 }
@@ -3751,6 +3757,7 @@ bool VirtTreeOnMessage(HWND hwnd, VirtRoot* root, UINT msg, WPARAM wp, LPARAM lp
 // VirtRichText: a virtual control that wraps, paints and hit-tests itself.
 void (*gTipOpenUrl)(Str url) = nullptr;
 TempStr (*gTipCommandShortcutTemp)(Str cmdName) = nullptr;
+TempStr (*gTipLinkTooltipTemp)(Str target) = nullptr;
 void (*gTipRunCommand)(HWND hwnd, Str cmd) = nullptr;
 
 static Kind kindVirtRichText = "virtRichText";
@@ -4520,7 +4527,7 @@ void VirtRichText::OnGetTooltip(VirtTooltipEvent* ev) {
     if (!link) {
         return;
     }
-    ev->tip = str::DupTemp(link->cmd);
+    ev->tip = gTipLinkTooltipTemp ? gTipLinkTooltipTemp(link->cmd) : str::DupTemp(link->cmd);
 }
 
 // runs a link target: "Cmd..." sends the command to hwnd, a url goes to gTipOpenUrl.

@@ -126,6 +126,8 @@ export enum ControlCommand {
   TestQuitProcess = 130,
   // Rename File (F2) to a path, without its dialog
   TestRenameFile = 131,
+  // ng only: open a file through the drop handler.
+  TestOpenFiles = 132,
   // holds background chapter layout (1) or lets it run (0)
   TestChapterLayoutHold = 133,
   // the path the next Save As takes, without its dialog
@@ -212,6 +214,17 @@ export enum ControlCommand {
   TestAIChatSessions = 179,
   // orig: ["force"] paints Windows 10's top frame edge on any Windows; "edge=<rows> color=<rrggbb>"
   TestFrameTopEdge = 180,
+  TestDocumentText = 181,
+  TestPdfAdjustment = 182,
+  TestIssueReport = 183,
+  TestCustomizeToolbar = 184,
+  TestManageStamps = 195,
+  TestCommentEdit = 196,
+  TestCommentHover = 197,
+  TestAnnotMark = 198,
+  TestTocEditBookmark = 189,
+  TestCtrlDoubleClickWords = 199,
+  TestTranslateTip = 200,
 }
 
 export type ControlArg = number | string | Uint8Array | ControlArg[];

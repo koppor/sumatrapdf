@@ -107,7 +107,7 @@ TranslateRun RunTranslateCli(Str cmdLine, Str cwd, str::Builder& output) {
 
 static bool TranslateDlgTestResult(bool ok, Str text);
 
-// backend: 0=Claude, 1=Grok, 2=Codex, 3=AntiGravity; -1: no translation, the
+// backend: 0=Claude, 1=Grok, 2=Codex, 3=AntiGravity, 4=Custom AI; -1: no translation, the
 // open dialog shows `text` as a result (srcLang "error": as a failure)
 TempStr SelectionTranslateResultTemp(int backend, Str srcLang, Str dstLang, Str text, int* exitCode) {
     if (backend < 0) {
@@ -124,6 +124,8 @@ TempStr SelectionTranslateResultTemp(int backend, Str srcLang, Str dstLang, Str 
         chatBackend = AIChatBackend::Codex;
     } else if (backend == 3) {
         chatBackend = AIChatBackend::AntiGravity;
+    } else if (backend == 4) {
+        chatBackend = AIChatBackend::CustomAPI;
     }
     Str msg;
     bool ok = RunTranslation(chatBackend, srcLang, dstLang, text, msg);
@@ -182,6 +184,10 @@ bool IsSelectionTranslateDialogVisible() {
     return gTranslate.visible && !gTranslate.tw;
 }
 
+bool IsSelectionTranslateDialogOpen() {
+    return gTranslate.visible;
+}
+
 static void TranslateOpenToolWindow(MainWindow* win, Str selText);
 static void TranslateToolShowResult();
 
@@ -232,18 +238,13 @@ static TranslateEngine DlgEngine() {
 // SelectionTranslateTaskData / SelectionTranslateDoneData)
 struct TranslateTaskData {
     int generation = 0;
-    AIChatBackend backend = AIChatBackend::Grok;
-    Str srcLang;
-    Str dstLang;
-    Str text;
+    // prepared on the UI thread, which reads gSettings
+    TranslationJob job;
     bool ok = false;
     Str msg;
 };
 
 static void FreeTranslateTask(TranslateTaskData* d) {
-    str::Free(d->srcLang);
-    str::Free(d->dstLang);
-    str::Free(d->text);
     str::Free(d->msg);
     delete d;
 }
@@ -281,7 +282,7 @@ static bool TranslateDlgTestResult(bool ok, Str text) {
 
 static void SelectionTranslateThread(TranslateTaskData* data) {
     Str result;
-    bool ok = RunTranslation(data->backend, data->srcLang, data->dstLang, data->text, result);
+    bool ok = RunTranslationJob(data->job, result);
     if (!ok && len(result) == 0) {
         result = str::Dup(Tr("Translation failed."));
     }
@@ -322,10 +323,12 @@ static void StartTranslation() {
 
     auto* task = new TranslateTaskData();
     task->generation = gTranslate.generation;
-    task->backend = gTranslate.backend;
-    task->srcLang = str::Dup(srcLang);
-    task->dstLang = str::Dup(dstLang);
-    task->text = str::Dup(text);
+    Str error;
+    if (!PrepareTranslation(gTranslate.backend, srcLang, dstLang, text, task->job, error)) {
+        task->msg = error;
+        OnTranslateDone(task);
+        return;
+    }
     RunAsync(MkFunc0(SelectionTranslateThread, task), StrL("SelectionTranslate"));
 }
 
@@ -761,4 +764,22 @@ gp::El* SelectionTranslateDialogBuild(MainWindow* win, gp::Ctx* cx) {
         ->W(560)
         ->OnClose(gp::ListenTo(gTranslateView, &TranslateView::OnClose))
         ->IntoEl(gp::WindowSize(cx->win));
+}
+
+// the Alt+T translation tip is drawn by the canvas (TranslateTipBuild)
+void TranslateTipShowUI(MainWindow* win) {
+    AppShellInvalidate(win);
+}
+
+void TranslateTipHideUI(MainWindow* win) {
+    AppShellInvalidate(win);
+}
+
+TempStr TranslateTipUITextTemp(MainWindow* win) {
+    Str text;
+    Rect anchor;
+    if (!TranslateTipFor(win, text, anchor)) {
+        return {};
+    }
+    return str::DupTemp(text);
 }

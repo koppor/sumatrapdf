@@ -115,6 +115,7 @@ struct Annotation;
 struct AnnotEditToolbar;
 struct AnnotFilterToolbar;
 struct AnnotTextPopup;
+struct CommentHover;
 struct MeasurementToolbar;
 
 // ng: orig's cursors that are bitmaps, which gpui's CursorKind cannot name;
@@ -145,6 +146,8 @@ enum class AnnotPlacementKind {
     Ink,
     // not placed: each text selection made while it's on is highlighted
     Highlighter,
+    // removes the ink strokes it is dragged over
+    Eraser,
 };
 
 struct AnnotPlacement {
@@ -161,6 +164,8 @@ struct AnnotPlacement {
     bool mouseDown = false;
     bool didDrag = false;
     bool constrain = false;
+    // an erase drag is under way, as one undo step
+    bool erasing = false;
 
     void Reset();
 };
@@ -194,6 +199,7 @@ struct CanvasScrollInfo {
 };
 
 struct StressTest;
+struct LaserTrail;
 
 /* Describes information related to one window with (optional) a document
    on the screen */
@@ -363,6 +369,7 @@ struct MainWindow {
     // moving / resizing an existing rectangular selection
     SelectionDragEdge selectionDragEdge = SelectionDragEdge::None;
     Rect selectionEditOrig;
+    bool lockSelectionRatio = false;
     // a drag after a double click extends the selection a word at a time
     bool selectingByWord = false;
     // a long press with a finger selected a word and put a drag handle under
@@ -488,6 +495,7 @@ struct MainWindow {
     bool sidebarOverlayHovered = false;
     // frame pixels SidebarWindowSize = grow added for the sidebar (0: none)
     int sidebarGrewFrameDx = 0;
+    bool sidebarHidden = false;
     // Windows: the frame's last non-maximized rectangle in screen pixels, for
     // settings saved after the frame is gone (AppShellNormalWindowRect)
     Rect normalWindowRc;
@@ -518,6 +526,8 @@ struct MainWindow {
 
     // orig's "Edit PDF" mode: the annotation button row under the toolbar
     bool pdfAnnotationsToolbarEnabled = false;
+    // Add Comment turned Edit PDF on for the comment editor: off when it closes
+    bool leaveEditPdfAfterContentsEdit = false;
     // the property row under the selected annotation, and the annotation list
     AnnotEditToolbar* annotEditToolbar = nullptr;
     AnnotFilterToolbar* annotFilterToolbar = nullptr;
@@ -529,6 +539,8 @@ struct MainWindow {
     bool annotListFloatPosUserSet = false;
     // read-only card with a clicked annotation's whole text
     AnnotTextPopup* annotTextPopup = nullptr;
+    // hovering a commented highlight shows its card (AnnotTextPopup.h)
+    CommentHover* commentHover = nullptr;
     // the canvas' cursor image; canvasCursor is the kind shown without one
     NativeCursor nativeCursor = NativeCursor::None;
     // Edit PDF: the card with the properties of the annotation under the cursor
@@ -569,11 +581,15 @@ struct MainWindow {
     // undo step
     bool pdfEditOperationActive = false;
     AnnotPlacement annotPlacement;
+    // the laser pointer's fading strokes (LaserPointerCursor.h); made on first use
+    LaserTrail* laserTrail = nullptr;
 
     // the page element the open context menu was opened on, highlighted while
     // it is up, and the canvas point every context-menu command works from
     RectF contextMenuHighlightRect;
     int contextMenuHighlightPageNo = 0;
+    // the element is text markup's comment: the marker hugs its lines
+    Annotation* contextMenuHighlightAnnot = nullptr;
     Point contextMenuPt;
     bool contextMenuPtValid = false;
     // contextMenuPt on its page: the view can scroll while the menu is up

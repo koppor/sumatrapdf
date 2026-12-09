@@ -409,9 +409,13 @@ static bool ResolveAPIEndpoint(Str model, APIEndpoint& ep, Str& error) {
     Str env = gSettings->customAI.apiKeyEnv;
     if (len(env) > 0) {
         TempStr value = GetEnvVariableTemp(env);
-        if (len(value) > 0) {
+        if (!str::IsEmptyOrWhiteSpace(value)) {
             key = value;
         }
+    }
+    if (str::IsEmptyOrWhiteSpace(key)) {
+        error = str::Dup(StrL("Set CustomAI.ApiKey or set the environment variable named by CustomAI.ApiKeyEnv."));
+        return false;
     }
     for (int i = 0; i < len(key); i++) {
         char c = key.s[i];
@@ -497,17 +501,19 @@ bool AIChatStartAPI(MainWindow* win, Str input, Str model) {
     return true;
 }
 
-// one-shot request without a panel, for -dbg-control TestAIChat
-bool AIChatRunAPISync(Str message, Str& text, Str& error) {
+// one-shot request without a panel. Reads gSettings, so call it on the UI thread;
+// the request keeps its own copies for AIChatRunAPIRequestSync on any thread.
+AIChatAPIRequest* AIChatNewAPIRequestSync(Str message, Str& error) {
     APIEndpoint ep;
     Str model = gSettings->customAI.model;
     if (!ResolveAPIEndpoint(model, ep, error)) {
-        return false;
+        return nullptr;
     }
-    AIChatAPIRequest* request = NewAPIRequest(ep, model, {}, message, error);
-    if (!request) {
-        return false;
-    }
+    return NewAPIRequest(ep, model, {}, message, error);
+}
+
+// runs and releases a request from AIChatNewAPIRequestSync
+bool AIChatRunAPIRequestSync(AIChatAPIRequest* request, Str& text, Str& error) {
     request->Run();
     bool ok = len(request->error) == 0;
     if (ok) {
@@ -517,6 +523,20 @@ bool AIChatRunAPISync(Str message, Str& text, Str& error) {
     }
     ReleaseAPIRequest(request);
     return ok;
+}
+
+// releases a request from AIChatNewAPIRequestSync that won't be run
+void AIChatReleaseAPIRequest(AIChatAPIRequest* request) {
+    ReleaseAPIRequest(request);
+}
+
+// one-shot request without a panel, for -dbg-control TestAIChat
+bool AIChatRunAPISync(Str message, Str& text, Str& error) {
+    AIChatAPIRequest* request = AIChatNewAPIRequestSync(message, error);
+    if (!request) {
+        return false;
+    }
+    return AIChatRunAPIRequestSync(request, text, error);
 }
 
 struct CustomAIProvider : AIChatProvider {

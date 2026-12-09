@@ -28,6 +28,7 @@
 #include "AnnotFilterToolbar.h"
 #include "AppHelpersCommon.h"
 #include "AnnotFilterToolbarCommon.h"
+#include "AnnotationsExport.h"
 
 WindowTab* FilterTab(AnnotFilterToolbarBase* f) {
     return f && f->win ? f->win->CurrentTab() : nullptr;
@@ -102,9 +103,72 @@ void ToggleFloatingAnnotList(MainWindow* win) {
     if (!win) {
         return;
     }
+    if (WindowTab* tab = win->CurrentTab()) {
+        tab->pendingAutoOpenAnnotList = false;
+    }
     if (IsFloatingAnnotListVisible(win)) {
         HideAnnotFilterWindow(win);
         return;
     }
     ShowAnnotFilterWindow(win);
+}
+
+void StartAutoOpenAnnotList(WindowTab* tab) {
+    tab->pendingAutoOpenAnnotList = false;
+    if (!gSettings->showAnnotationWindowOnOpen) {
+        return;
+    }
+
+    MainWindow* win = tab->win;
+    if (IsFloatingAnnotListVisible(win)) {
+        HideAnnotFilterWindow(win);
+    }
+    if (!EngineSupportsAnnotations(tab->GetEngine())) {
+        return;
+    }
+
+    tab->pendingAutoOpenAnnotList = true;
+    StartLoadingAnnotationsForUi(tab);
+    // The priority pages may already contain an annotation, with no callback pending.
+    PostForTab(tab, MaybeAutoOpenAnnotList, "AutoOpenAnnotList");
+}
+
+void MaybeAutoOpenAnnotList(WindowTab* tab) {
+    MainWindow* win = tab->win;
+    if (!tab->pendingAutoOpenAnnotList || !IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab)) {
+        return;
+    }
+
+    EngineBase* engine = tab->GetEngine();
+    if (!gSettings->showAnnotationWindowOnOpen || !EngineSupportsAnnotations(engine)) {
+        tab->pendingAutoOpenAnnotList = false;
+        return;
+    }
+
+    Vec<Annotation*> annots;
+    EngineMupdfGetLoadedAnnotations(engine, annots);
+    if (len(annots) == 0) {
+        tab->pendingAutoOpenAnnotList = !EngineMupdfAnnotsLoadDone(engine);
+        return;
+    }
+
+    tab->pendingAutoOpenAnnotList = false;
+    if (!IsFloatingAnnotListVisible(win)) {
+        EnablePdfAnnotationsToolbar(win);
+        ShowAnnotFilterWindow(win);
+    }
+}
+
+// for tests: AnnotationsWindowFollowPage, the row at the top of the list and
+// what the first rows show after their type (the comment or the marked text)
+TempStr AnnotFilterFollowStateTemp(AnnotFilterToolbarBase* f, int topRow) {
+    str::Builder out;
+    out.Append(fmt("follow=%d topRow=%d rowText=", gSettings->annotationsWindowFollowPage ? 1 : 0, topRow));
+    int n = f ? std::min(len(f->visibleAnnots), 8) : 0;
+    for (int i = 0; i < n; i++) {
+        TempStr text = str::NormalizeWSTemp(AnnotListRowTextTemp(f->visibleAnnots[i]));
+        out.Append(fmt(i > 0 ? "|%s" : "%s", str::ReplaceTemp(text, StrL("|"), StrL("/"))));
+    }
+    out.Append(StrL("\n"));
+    return ToStrTemp(out);
 }

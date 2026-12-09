@@ -175,6 +175,12 @@ const char* gIconTranslate =
   <path d="M19.1 18h-6.2" />
 </svg>)";
 
+const char* gIconOcr =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3" />
+  <path d="M7 8h10M7 12h10M7 16h6" />
+</svg>)";
+
 const char* gIconSpeak =
     R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
   <path d="M15 8a5 5 0 0 1 0 8" />
@@ -215,6 +221,15 @@ const char* gIconRedo =
     R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
   <path d="M15 13l5 -4l-5 -4" />
   <path d="M20 9h-10a5 5 0 0 0 0 10h6" />
+</svg>)";
+
+// https://github.com/tabler/tabler-icons/blob/main/icons/outline/message-chatbot.svg
+const char* gIconAIChat =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M18 4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5l-5 3v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12z" />
+  <path d="M9.5 9h.01" />
+  <path d="M14.5 9h.01" />
+  <path d="M9.5 13a3.5 3.5 0 0 0 5 0" />
 </svg>)";
 
 // https://github.com/tabler/tabler-icons/blob/main/icons/outline/search.svg
@@ -281,6 +296,12 @@ const char* gIconHomeList =
   <line x1="5" y1="6" x2="5" y2="6.01" />
   <line x1="5" y1="12" x2="5" y2="12.01" />
   <line x1="5" y1="18" x2="5" y2="18.01" />
+</svg>)";
+
+const char* gIconSidebar =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="2" />
+  <path d="M9 4v16m-4-12h2m-2 4h2m-2 4h2" />
 </svg>)";
 
 // https://github.com/tabler/tabler-icons/blob/main/icons/outline/bookmark.svg
@@ -363,6 +384,17 @@ const char* gIconListDetails =
   <path d="M3 14m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
 </svg>)";
 
+// tabler "current-location"
+const char* gIconCurrentLocation =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 12m-3 0a3 3 0 1 0 6 0a3 3 0 1 0 -6 0" />
+  <path d="M12 12m-8 0a8 8 0 1 0 16 0a8 8 0 1 0 -16 0" />
+  <path d="M12 2l0 2" />
+  <path d="M12 20l0 2" />
+  <path d="M20 12l2 0" />
+  <path d="M2 12l2 0" />
+</svg>)";
+
 // tabler "help-circle"
 const char* gIconHelpCircle =
     R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
@@ -418,6 +450,15 @@ const char* gIconAnnotText =
   <path d="M15 20v-4h4" />
   <path d="M8 8h8" />
   <path d="M8 12h6" />
+</svg>)";
+
+// https://github.com/tabler/tabler-icons/blob/main/icons/outline/message.svg
+// a speech bubble: a highlight with a comment
+const char* gIconAnnotComment =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 9h8" />
+  <path d="M8 13h6" />
+  <path d="M18 4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5l-5 3v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12z" />
 </svg>)";
 
 const char* gIconAnnotFreeText =
@@ -499,6 +540,14 @@ const char* gIconAnnotCaret =
 const char* gIconAnnotFileAttachment =
     R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
   <path d="M15 7l-6.5 6.5a1.5 1.5 0 0 0 3 3l6.5 -6.5a3 3 0 0 0 -6 -6l-6.5 6.5a4.5 4.5 0 0 0 9 9l6.5 -6.5" />
+</svg>)";
+
+// the eraser's circle over a wavy stroke
+const char* gIconInkEraser =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="15" cy="9" r="6" />
+  <path d="M13 7l4 4m0 -4l-4 4" />
+  <path d="M3 19c1.500 -3 3.500 -3 5 0s3.500 3 5 0s3.500 -3 5 0" />
 </svg>)";
 
 const char* gIconTrash =

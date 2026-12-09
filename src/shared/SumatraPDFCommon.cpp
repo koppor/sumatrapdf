@@ -17,6 +17,7 @@
 #include "base/Win.h"
 #include "base/Launch.h"
 #include "base/Http.h"
+#include "base/Dict.h"
 #include "base/Archive.h"
 #include "base/Timer.h"
 #include "base/CmdLineArgs.h"
@@ -54,6 +55,7 @@
 #include "AnnotPlacement.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
+#include "PdfToolsCommon.h"
 #include "UpdateCheck.h"
 #include "Commands.h"
 #include "Flags.h"
@@ -306,11 +308,7 @@ bool ShouldSaveThumbnail(FileState* ds) {
 
     // don't create thumbnails for files that won't need them anytime soon
     Vec<FileState*> list;
-    if (gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(list);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(list);
-    }
+    FileHistoryGetHomePageOrder(list);
     int idx = VecFind(list, ds);
     if (idx < 0) {
         return false;
@@ -955,12 +953,14 @@ bool AppendFileFilterForDoc(DocController* ctrl, str::Builder& fileFilter) {
     auto ext = ctrl->GetDefaultFileExt();
     if (str::EqI(ext, StrL(".xps"))) {
         fileFilter.Append(Tr("XPS documents"));
-    } else if (str::EqI(ext, StrL(".docx"))) {
+    } else if (str::EqI(ext, StrL(".docx")) || str::EqI(ext, StrL(".doc")) || str::EqI(ext, StrL(".wps"))) {
         fileFilter.Append(Tr("Word documents"));
     } else if (str::EqI(ext, StrL(".xlsx"))) {
         fileFilter.Append(Tr("Excel workbooks"));
-    } else if (str::EqI(ext, StrL(".pptx"))) {
+    } else if (str::EqI(ext, StrL(".pptx")) || str::EqI(ext, StrL(".ppt")) || str::EqI(ext, StrL(".dps"))) {
         fileFilter.Append(Tr("PowerPoint presentations"));
+    } else if (str::EqI(ext, StrL(".hwpx"))) {
+        fileFilter.Append(Tr("Hancom Word documents"));
     } else if (str::EqI(ext, StrL(".epub"))) { // NOLINT(bugprone-branch-clone): see kindEngineEpub below
         // .epub can be handled by kindEngineMupdf
         fileFilter.Append(Tr("EPUB ebooks"));
@@ -1240,11 +1240,10 @@ static void OnWordCountNotifClosed(NotificationClosedEvent* ev) {
     RemoveNotification(ev->wnd);
 }
 
-static Kind kNotifSelectedText = "notifSelectedText";
-constexpr int kSelectedTextMaxChars = 1000;
-
 // CmdShowSelectedText (#6496): the selection's text exactly as the document
-// has it, to check its text layer without pasting it somewhere
+// has it, to check its text layer without pasting it somewhere. In a text
+// window, not a notification: a page of it scrolls, and a part of it can be
+// selected and copied (#6668)
 void ShowSelectedText(MainWindow* win) {
     WindowTab* tab = win->CurrentTab();
     bool isTextOnly = false;
@@ -1252,28 +1251,7 @@ void ShowSelectedText(MainWindow* win) {
     if (len(text) == 0) {
         return;
     }
-    int nChars = Utf8CodepointCount(text);
-    if (nChars > kSelectedTextMaxChars) {
-        Str start = Utf8SliceByCodepoints(text, 0, kSelectedTextMaxChars);
-        TempStr note =
-            fmt(Tr("(the first %d of %d characters; Copy gets all of them)").s, kSelectedTextMaxChars, nChars);
-        text = fmt("%s\xE2\x80\xA6\n\n%s", start, note);
-    }
-    RemoveNotificationsForGroup(win, kNotifSelectedText);
-    NotificationCreateArgs args;
-    args.win = win;
-    args.tab = tab;
-    args.groupId = kNotifSelectedText;
-    args.timeoutMs = kNotifNoTimeout;
-    // the document's text: shown verbatim, never parsed as markup
-    args.plainText = true;
-    args.msg = text;
-    ShowNotification(args);
-}
-
-TempStr SelectedTextNotifMsgTemp(MainWindow* win) {
-    NotificationWnd* wnd = GetNotificationForGroup(win, kNotifSelectedText);
-    return wnd ? NotificationGetMessageTemp(wnd) : TempStr{};
+    ShowSelectedTextWindow(win, Tr("Selected Text"), text);
 }
 
 // the word count notification's text, for tests
@@ -1703,6 +1681,37 @@ void SetAnnotCreateArgs(AnnotCreateArgs& args, CustomCommand* cmd) {
     }
 }
 
+// Add Comment's highlight: in CommentColor (unset: HighlightColor), unless the
+// command gives a color
+void SetCommentHighlightArgs(AnnotCreateArgs& args, CustomCommand* cmd) {
+    args.annotType = AnnotationType::Highlight;
+    SetAnnotCreateArgs(args, cmd);
+    ParsedColor* col = GetParsedColor(gSettings->annotations.commentColor);
+    if (col && col->parsedOk && !GetCommandArg(cmd, kCmdArgColor)) {
+        args.col = *col;
+    }
+}
+
+// CmdInsertTextSnippet makes a free text box, CmdInsertTextStamp a custom
+// text stamp (Settings > Stamps) in the stamp's color
+void SetInsertTextCreateArgs(AnnotCreateArgs& args, CustomCommand* cmd) {
+    bool isStamp = cmd && cmd->origId == CmdInsertTextStamp;
+    args.annotType = isStamp ? AnnotationType::Stamp : AnnotationType::FreeText;
+    SetAnnotCreateArgs(args, isStamp ? nullptr : cmd);
+    args.content = GetCommandStringArg(cmd, kCmdArgText, {});
+    if (!isStamp) {
+        return;
+    }
+    Str col = GetCommandStringArg(cmd, kCmdArgColor, {});
+    if (!str::IsEmptyOrWhiteSpace(col)) {
+        ParsedColor pc;
+        ParseColor(pc, col);
+        if (pc.parsedOk) {
+            args.col = pc;
+        }
+    }
+}
+
 void TocItemToText(str::Builder& s, TocItem* item, int level) {
     while (item) {
         if (item->title) {
@@ -1741,6 +1750,9 @@ bool ToggleCmdState(MainWindow* win, CustomCommand* cmd, int cmdId, bool& on) {
             return true;
         case CmdToggleCaption:
             on = gSettings->showCaption;
+            return true;
+        case CmdToggleAIChat:
+            on = AIChatGetTabPanelOpen(tab) != AIChatBackend::None;
             return true;
         case CmdToggleSidebarAutoHide:
             on = gSettings->sidebarAutoHide;
@@ -1791,8 +1803,11 @@ bool ToggleCmdState(MainWindow* win, CustomCommand* cmd, int cmdId, bool& on) {
             on = IsKeyboardHelpVisible();
             return true;
         case CmdToggleReadAloud:
-            on = TtsIsSpeaking();
+            on = ReadAloudIsPlaying();
             return true;
+        case CmdToggleAutoOcr:
+            on = tab && tab->autoOcr;
+            return dm != nullptr;
         case CmdFindToggleMatchCase:
             on = win->findMatchCase;
             return true;
@@ -1848,6 +1863,12 @@ bool ToggleCmdState(MainWindow* win, CustomCommand* cmd, int cmdId, bool& on) {
             return true;
         case CmdToggleTrimEmptyMargins:
             on = dm->GetTrimEmptyMargins();
+            return true;
+        case CmdLockSelectionRatio:
+            on = win->lockSelectionRatio;
+            return true;
+        case CmdToggleCropPreview:
+            on = dm->HasUserCrop() && dm->GetCropPreview();
             return true;
         case CmdToggleFreePan:
             on = dm->GetFreePan();
@@ -2274,6 +2295,63 @@ void TrimPagesToSelection(MainWindow* win) {
     dm->GoToPage(pageNo, false);
 }
 
+struct BatchCropInput {
+    WindowTab* tab = nullptr;
+    EngineBase* engine = nullptr;
+    RectF crop;
+    int previewPage = 0;
+    ~BatchCropInput() { SafeEngineRelease(&engine); }
+};
+
+static void ApplyBatchCrop(BatchCropInput* data, Str range) {
+    AutoDelete cleanup(data);
+    WindowTab* tab = data->tab;
+    if (len(range) == 0 || !IsWindowTabValid(tab) || !tab->win || tab != tab->win->CurrentTab() ||
+        tab->GetEngine() != data->engine) {
+        return;
+    }
+    Vec<int> pages;
+    if (!ParseDeletePages(range, data->engine->PageCount(), pages)) {
+        ShowTemporaryNotification(tab->win, Tr("Invalid page range"), kNotif5SecsTimeOut);
+        return;
+    }
+    DisplayModel* dm = tab->AsFixed();
+    if (!dm->SetBatchCrop(pages, data->crop)) {
+        ShowTemporaryNotification(tab->win, Tr("The selection does not fit every page in the range"),
+                                  kNotif5SecsTimeOut);
+        return;
+    }
+    DeleteOldSelectionInfo(tab->win, true);
+    dm->GoToPage(VecContains(pages, data->previewPage) ? data->previewPage : pages[0], false);
+}
+
+void CropPagesToSelection(MainWindow* win, CropSelectionScope scope) {
+    DisplayModel* dm = win->AsFixed();
+    WindowTab* tab = win->CurrentTab();
+    if (!dm || !tab || !EngineMupdfIsPdf(dm->GetEngine()) || !IsDrawnRectSelection(win) || !tab->selectionOnPage ||
+        len(*tab->selectionOnPage) == 0) {
+        return;
+    }
+    const auto& selection = (*tab->selectionOnPage)[0];
+    int page = selection.pageNo;
+    RectF box = dm->GetEngine()->PageMediabox(page);
+    RectF rect = selection.rect.Intersect(box);
+    if (rect.IsEmpty() || box.IsEmpty()) {
+        return;
+    }
+    RectF crop(rect.x - box.x, rect.y - box.y, rect.dx, rect.dy);
+    if (scope == CropSelectionScope::CurrentPage) {
+        DeleteOldSelectionInfo(win, true);
+        dm->SetPageCrop(page, {crop.x / box.dx, crop.y / box.dy, crop.dx / box.dx, crop.dy / box.dy});
+        dm->GoToPage(page, false);
+        return;
+    }
+    auto* data = new BatchCropInput{tab, dm->GetEngine(), crop, page};
+    data->engine->AddRef();
+    ShowDocumentTextDialog(win, Tr("Crop pages to selection"), Tr("Pages"), fmt("1-%d", dm->PageCount()),
+                           MkFunc1(ApplyBatchCrop, data));
+}
+
 // Read Columns reads one page at a time or pages shown continuously; two pages
 // side by side switch to continuous
 void ToggleReadColumns(MainWindow* win) {
@@ -2302,7 +2380,7 @@ bool CanSaveTrimmedPages(MainWindow* win) {
     if (!dm || !EngineMupdfIsPdf(dm->GetEngine())) {
         return false;
     }
-    return !dm->GetUserCrop().IsEmpty() || dm->GetTrimEmptyMargins();
+    return dm->HasUserCrop() || dm->GetTrimEmptyMargins();
 }
 
 // "foo.pdf" => "foo trimmed.pdf", next to it
@@ -2319,13 +2397,15 @@ bool SaveTrimmedPages(MainWindow* win, Str dstPath) {
     }
     DisplayModel* dm = win->AsFixed();
     EngineBase* engine = dm->GetEngine();
-    RectF userCrop = dm->GetUserCrop();
     Vec<RectF> boxes;
     for (int pageNo = 1; pageNo <= engine->PageCount(); pageNo++) {
         RectF mb = engine->PageMediabox(pageNo);
+        RectF userCrop = dm->GetPageCrop(pageNo);
         RectF box;
         if (userCrop.IsEmpty()) {
-            box = engine->PageContentBox(pageNo).Intersect(mb);
+            if (dm->GetTrimEmptyMargins()) {
+                box = engine->PageContentBox(pageNo).Intersect(mb);
+            }
         } else {
             box = {mb.x + userCrop.x * mb.dx, mb.y + userCrop.y * mb.dy, userCrop.dx * mb.dx, userCrop.dy * mb.dy};
         }
@@ -2346,6 +2426,32 @@ void ShowWholePages(MainWindow* win) {
     ScrollState state = dm->GetScrollState();
     dm->SetUserCrop({});
     dm->SetScrollState(state);
+}
+
+void ToggleCropPreview(MainWindow* win) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm || !dm->HasUserCrop()) {
+        return;
+    }
+    ScrollState state = dm->GetScrollState();
+    dm->SetCropPreview(!dm->GetCropPreview());
+    dm->SetScrollState(state);
+}
+
+static Str gTestDocumentText;
+
+void SetTestDocumentText(Str text) {
+    str::ReplaceWithCopy(&gTestDocumentText, text);
+}
+
+bool TakeTestDocumentText(Str& text) {
+    if (len(gTestDocumentText) == 0) {
+        return false;
+    }
+    text = str::DupTemp(gTestDocumentText);
+    str::Free(gTestDocumentText);
+    gTestDocumentText = {};
+    return true;
 }
 
 // what CmdToggleCursorPosition would switch to. The tip cycles pt -> mm -> in
@@ -3152,6 +3258,120 @@ void DeleteCachedFiles(MainWindow* win) {
     ShowTemporaryNotification(win, msg, kNotif5SecsTimeOut);
 }
 
+// Before pages are inserted or removed in place: drop the selection and stop
+// renders and searches, which hold page numbers
+static void StopPageNumberUsers(WindowTab* tab) {
+    MainWindow* win = tab->win;
+    DeleteOldSelectionInfo(win, true);
+    AbortFinding(win, true);
+    if (gRenderCache) {
+        gRenderCache->CancelRenderingBlocking(tab->AsFixed());
+    }
+}
+
+// also finish the edits under way: they write to the pages
+static void PreparePageCountChange(WindowTab* tab) {
+    MainWindow* win = tab->win;
+    EndFreeTextInPlaceEdit(true);
+    CommitFormFieldEdit(true);
+    CancelAnnotationPlacement(win);
+    CancelDrag(win);
+    SetSelectedAnnotation(tab, nullptr);
+    StopPageNumberUsers(tab);
+}
+
+// After: lay out the pages again, scrolled to ss (taken before the change), and
+// show the new numbering everywhere
+static void FinishPageCountChange(WindowTab* tab, const ScrollState& ss) {
+    DisplayModel* dm = tab->AsFixed();
+    if (gRenderCache) {
+        gRenderCache->CancelRenderingBlocking(dm);
+        gRenderCache->FreeForDisplayModel(dm);
+    }
+    dm->ReloadPages(ss);
+    // bookmarks moved with their pages
+    dm->cb->TocChanged(dm);
+    RefreshAnnotationLists(tab);
+    NotifyAnnotationsChanged(tab);
+}
+
+// A blank page after the current one, as big as it. Undo takes it out
+void InsertBlankPageInTab(WindowTab* tab) {
+    DisplayModel* dm = tab && tab->win ? tab->AsFixed() : nullptr;
+    EngineBase* engine = dm ? dm->GetEngine() : nullptr;
+    if (!engine || !EngineMupdfIsPdf(engine) || !EngineSupportsAnnotations(engine)) {
+        return;
+    }
+    MainWindow* win = tab->win;
+    int pageNo = dm->CurrentPageNo();
+    PreparePageCountChange(tab);
+    ScrollState ss = dm->GetScrollState();
+    if (!EngineMupdfInsertBlankPage(engine, pageNo)) {
+        ShowWarningNotification(win, Tr("Failed to insert a page"), kNotif5SecsTimeOut);
+        MainWindowRerender(win);
+        return;
+    }
+    FinishPageCountChange(tab, ss);
+    dm->GoToPage(pageNo + 1, true);
+    ToolbarUpdateStateForWindow(win, true);
+    MainWindowRerender(win, true);
+}
+
+// The pages of the PDF at path, after the current page. Undo takes them out
+void InsertPdfPagesInTab(WindowTab* tab, Str path) {
+    DisplayModel* dm = tab && tab->win ? tab->AsFixed() : nullptr;
+    EngineBase* engine = dm ? dm->GetEngine() : nullptr;
+    if (!engine || !EngineMupdfIsPdf(engine) || !EngineSupportsAnnotations(engine) || len(path) == 0) {
+        return;
+    }
+    MainWindow* win = tab->win;
+    int pageNo = dm->CurrentPageNo();
+    PreparePageCountChange(tab);
+    ScrollState ss = dm->GetScrollState();
+    bool needsPassword = false;
+    int n = EngineMupdfInsertPdfPages(engine, pageNo, path, &needsPassword);
+    if (n == 0) {
+        Str fileName = path::GetBaseNameTemp(path);
+        TempStr msg = needsPassword ? fmt(Tr("Can't insert pages from '%s': it is password protected").s, fileName)
+                                    : fmt(Tr("Can't insert pages from '%s'").s, fileName);
+        ShowWarningNotification(win, msg, kNotif5SecsTimeOut);
+        MainWindowRerender(win);
+        return;
+    }
+    FinishPageCountChange(tab, ss);
+    dm->GoToPage(pageNo + 1, true);
+    ToolbarUpdateStateForWindow(win, true);
+    MainWindowRerender(win, true);
+}
+
+// Turns the current page by degrees (positive: clockwise) in the PDF, not just
+// in the view. Undo turns it back
+void RotatePageInTab(WindowTab* tab, int degrees) {
+    DisplayModel* dm = tab && tab->win ? tab->AsFixed() : nullptr;
+    EngineBase* engine = dm ? dm->GetEngine() : nullptr;
+    if (!engine || !EngineMupdfIsPdf(engine) || !EngineSupportsAnnotations(engine)) {
+        return;
+    }
+    MainWindow* win = tab->win;
+    int pageNo = dm->CurrentPageNo();
+    PreparePageCountChange(tab);
+    ScrollState ss = dm->GetScrollState();
+    Vec<Annotation*> removed;
+    bool ok = EngineMupdfRotatePage(engine, pageNo, degrees, removed);
+    for (Annotation* a : removed) {
+        DeleteAnnotationFromUI(a);
+    }
+    if (!ok) {
+        ShowWarningNotification(win, Tr("Failed to rotate the page"), kNotif5SecsTimeOut);
+        MainWindowRerender(win);
+        return;
+    }
+    FinishPageCountChange(tab, ss);
+    dm->GoToPage(pageNo, true);
+    ToolbarUpdateStateForWindow(win, true);
+    MainWindowRerender(win, true);
+}
+
 void UndoRedoInTab(WindowTab* tab, bool redo) {
     if (!tab) {
         return;
@@ -3179,14 +3399,29 @@ void UndoRedoInTab(WindowTab* tab, bool redo) {
     if (gRenderCache) {
         gRenderCache->AbortRendering(dm);
     }
+    // the step may insert or remove pages
+    bool pagesMayMove = EngineMupdfPageTreeEdited(engine);
+    ScrollState ss = dm->GetScrollState();
+    if (pagesMayMove) {
+        // not PreparePageCountChange(): finishing an edit would add a step to undo
+        StopPageNumberUsers(tab);
+    }
 
     Vec<Annotation*> removed;
     bool ok = EngineUndoRedo(engine, dir, removed);
     for (Annotation* a : removed) {
         DeleteAnnotationFromUI(a);
     }
+    if (pagesMayMove) {
+        // pages may also have turned, which changes their size
+        FinishPageCountChange(tab, ss);
+    }
     // the wrapper deletes above mark the document modified; the journal knows better
     EngineMupdfRefreshModifiedState(engine);
+    if (ok) {
+        auto notify = [](DisplayModel* controller) { controller->cb->TocChanged(controller); };
+        EngineRefreshPdfBookmarks(engine, MkFunc0<DisplayModel>(notify, dm));
+    }
     DeleteOldSelectionInfo(win, true);
     RefreshAnnotationLists(tab);
     NotifyAnnotationsChanged(tab);
@@ -3195,6 +3430,87 @@ void UndoRedoInTab(WindowTab* tab, bool redo) {
     if (!ok) {
         ShowWarningNotification(win, redo ? Tr("Nothing to redo") : Tr("Nothing to undo"), kNotif5SecsTimeOut);
     }
+}
+
+// the tab's document is going away (tab or window closed, another document
+// loaded into the tab, exit): remember when, for HomePageSortBy = closed
+void MarkTabDocumentClosed(WindowTab* tab) {
+    if (!tab || tab->IsNonDocumentTab() || len(tab->filePath) == 0) {
+        return;
+    }
+    FileHistoryMarkFileClosed(tab->filePath);
+}
+
+void MarkAllDocumentsClosed() {
+    for (MainWindow* win : gWindows) {
+        for (WindowTab* tab : win->Tabs()) {
+            MarkTabDocumentClosed(tab);
+        }
+    }
+}
+
+bool HasSettingsFlags(const Flags& flags) {
+    return len(flags.inverseSearchCmdLine) > 0 || flags.invertColors || len(flags.globalPrefArgs) > 0 ||
+           len(flags.lang) > 0;
+}
+
+// the settings options of flags as command-line arguments, for a running
+// instance to parse: ng off Windows hands it these instead of a command line
+void SettingsFlagsToArgs(const Flags& flags, StrVec& args) {
+    if (len(flags.inverseSearchCmdLine) > 0) {
+        args.Append(StrL("-inverse-search"));
+        args.Append(flags.inverseSearchCmdLine);
+    }
+    if (flags.invertColors) {
+        args.Append(StrL("-invert-colors"));
+    }
+    if (len(flags.lang) > 0) {
+        args.Append(StrL("-lang"));
+        args.Append(flags.lang);
+    }
+    // the option names with their values, as given
+    for (Str arg : flags.globalPrefArgs) {
+        args.Append(arg);
+    }
+}
+
+// a launch that handed off to us (ReuseInstance, -reuse-instance) sends its
+// settings options here, so -inverse-search etc. aren't lost with it
+static void ApplySettingsFlags(Flags& flags) {
+    // -pos is for the window the launch would have created, not ours
+    flags.windowPos = {};
+    if (!HasSettingsFlags(flags)) {
+        return;
+    }
+    UpdateSettings(flags);
+    SetCurrentLanguageAndRefreshUI(flags.lang);
+    UpdateDocumentColors();
+    for (MainWindow* win : gWindows) {
+        MainWindowRerender(win, true);
+    }
+    ScheduleSaveSettings();
+}
+
+#if OS_WIN
+void ApplySettingsFlagsFromCmdLine(WStr cmdLine) {
+    logf("ApplySettingsFlagsFromCmdLine: '%s'\n", ToUtf8Temp(cmdLine));
+    Flags flags;
+    ParseFlags(GetTempArena(), cmdLine, flags);
+    ApplySettingsFlags(flags);
+}
+#endif
+
+// args as made by SettingsFlagsToArgs()
+void ApplySettingsFlagsFromArgs(const StrVec& args) {
+    Vec<char*> argv;
+    // argv[0], the executable, is skipped
+    VecAppend(argv, (char*)"SumatraPDF");
+    for (Str arg : args) {
+        VecAppend(argv, (char*)CStrTemp(arg));
+    }
+    Flags flags;
+    ParseFlagsArgv(GetTempArena(), len(argv), argv.els, flags);
+    ApplySettingsFlags(flags);
 }
 
 void UpdateSettings(const Flags& i) {
@@ -3761,20 +4077,32 @@ static bool IsThumbnailBatchStale(int gen) {
 // a network share that's away waits out a network timeout (#6474)
 static RegenerateThumbnailsData* NewRegenerateThumbnailsData(ThumbnailsToMake which) {
     Vec<FileState*> all;
-    if (gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(all);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(all);
-    }
+    LOG_UI_BLOCKING_OP("NewRegenerateThumbnailsData (%d history files)", len(all));
+    FileHistoryGetHomePageOrder(all);
     auto* data = new RegenerateThumbnailsData();
     data->which = which;
+    // an open document's load makes its own thumbnail (CreateThumbnailForFile).
+    // The open paths are compared as strings: tabs and history keep a path as it
+    // was loaded. FindMainWindowByFile would call path::IsSame, which opens both
+    // files, for every history entry and tab: 30 s with 216 tabs and 682 history
+    // entries (#6669)
+    dict::StrToInt openPaths;
+    if (which == ThumbnailsToMake::Missing && gSettings->showStartPage) {
+        for (MainWindow* win : gWindows) {
+            for (WindowTab* tab : win->Tabs()) {
+                if (len(tab->filePath) > 0) {
+                    openPaths.Insert(str::ToLowerInPlace(str::DupTemp(tab->filePath)), 1);
+                }
+            }
+        }
+    }
     for (FileState* fs : all) {
         if (len(fs->filePath) == 0) {
             continue;
         }
-        // an open document's load makes its own thumbnail (CreateThumbnailForFile)
-        bool openElsewhere = which == ThumbnailsToMake::Missing && gSettings->showStartPage &&
-                             FindMainWindowByFile(fs->filePath, false) != nullptr;
+        int unused;
+        bool openElsewhere =
+            openPaths.Count() > 0 && openPaths.Get(str::ToLowerInPlace(str::DupTemp(fs->filePath)), &unused);
         if (openElsewhere) {
             continue;
         }

@@ -311,6 +311,8 @@ TempStr GetWindowsVerTemp();
 bool IsProcessRunningElevated();
 bool IsProcessAdmin();
 bool CanTalkToProcess(DWORD procId);
+// how long ago the process started, -1 if unknown (e.g. it exited)
+i64 ProcessAgeMs(DWORD procId);
 void DisableDataExecution();
 void MaskFpExceptions();
 
@@ -336,6 +338,9 @@ TempStr CpuFeaturesTemp();
 
 TempStr GetLastErrorStrTemp(DWORD& err);
 void LogLastError(DWORD err = 0);
+// why a CreateWindowEx failed; pass GetLastError() taken right after the call
+void LogCreateWindowFailed(Str what, DWORD err, HINSTANCE inst, const WCHAR* className, DWORD style, DWORD exStyle,
+                           HWND parent);
 TempStr GetSpecialFolderTemp(int csidl, bool createIfMissing = false);
 // initialCch is only a starting guess; tests pass a tiny value to force the retry
 TempStr GetTempDirTemp(int initialCch = MAX_PATH);
@@ -347,7 +352,7 @@ void AddPathToRecentDocs(Str path);
 //--- process launch / shell
 
 HANDLE LaunchProcessWithCmdLine(Str exe, Str cmdLine);
-HANDLE LaunchProcessInDir(Str cmdLine, Str currDir = Str(), DWORD flags = 0);
+HANDLE LaunchProcessInDir(Str cmdLine, Str currDir = Str(), DWORD flags = 0, HANDLE parent = nullptr);
 bool CreateProcessHelper(Str exe, Str args);
 // set in test mode (-for-testing): nothing is launched or handed to the
 // desktop, so tests don't open a browser or Finder in front of whoever uses

@@ -101,15 +101,8 @@ struct SelectionTranslateTaskData {
     // translation thread runs, so remember only its HWND, never the object.
     // OnTranslateDone re-validates the HWND against gSelectionTranslateWnd.
     HWND hwndDlg = nullptr;
-    AIChatBackend backend = AIChatBackend::Grok;
-    Str srcLang;
-    Str dstLang;
-    Str text;
-    ~SelectionTranslateTaskData() {
-        str::Free(srcLang);
-        str::Free(dstLang);
-        str::Free(text);
-    }
+    // prepared on the UI thread, which reads gSettings
+    TranslationJob job;
 };
 
 struct SelectionTranslateDoneData {
@@ -198,7 +191,7 @@ TranslateRun RunTranslateCli(Str cmdLine, Str cwd, str::Builder& output) {
     return TranslateRun::Done;
 }
 
-// backend: 0=Claude, 1=Grok, 2=Codex, 3=AntiGravity
+// backend: 0=Claude, 1=Grok, 2=Codex, 3=AntiGravity, 4=Custom AI
 TempStr SelectionTranslateResultTemp(int backend, Str srcLang, Str dstLang, Str text, int* exitCode) {
     AIChatBackend chatBackend = AIChatBackend::Grok;
     if (backend == 0) {
@@ -207,6 +200,8 @@ TempStr SelectionTranslateResultTemp(int backend, Str srcLang, Str dstLang, Str 
         chatBackend = AIChatBackend::Codex;
     } else if (backend == 3) {
         chatBackend = AIChatBackend::AntiGravity;
+    } else if (backend == 4) {
+        chatBackend = AIChatBackend::CustomAPI;
     }
     Str msg;
     bool ok = RunTranslation(chatBackend, srcLang, dstLang, text, msg);
@@ -385,10 +380,13 @@ void SelectionTranslateWnd::StartTranslation(VirtMouseEvent*) {
 
     auto* task = new SelectionTranslateTaskData();
     task->hwndDlg = hwnd;
-    task->backend = backend;
-    task->srcLang = str::Dup(srcLang);
-    task->dstLang = str::Dup(dstLang);
-    task->text = str::Dup(text);
+    Str error;
+    if (!PrepareTranslation(backend, srcLang, dstLang, text, task->job, error)) {
+        delete task;
+        OnTranslationFinished(false, error);
+        str::Free(error);
+        return;
+    }
     RunAsync(MkFunc0(SelectionTranslateThread, task), StrL("SelectionTranslate"));
 }
 
@@ -427,7 +425,7 @@ static void OnTranslateDone(SelectionTranslateDoneData* data) {
 static void SelectionTranslateThread(SelectionTranslateTaskData* data) {
     AutoDelete del(data);
     Str result;
-    bool ok = RunTranslation(data->backend, data->srcLang, data->dstLang, data->text, result);
+    bool ok = RunTranslationJob(data->job, result);
     if (!ok && len(result) == 0) {
         result = str::Dup(Tr("Translation failed."));
     }
@@ -667,4 +665,107 @@ void ShowSelectionTranslateDialog(WindowTab* tab, TranslateEngine engineIn) {
 
     gSelectionTranslateWnd = wnd;
     HwndToForeground(wnd->hwnd);
+}
+
+// --- the translation tip (Alt+T): a tooltip above the selection ---
+
+static Tooltip* gTipCtrl = nullptr;
+static HWND gTipFrame = nullptr;
+static UINT_PTR gTipTimer = 0;
+// how often to check that the frame is still the active window
+constexpr UINT kTipFocusCheckMs = 250;
+// a translation is longer than a link tooltip
+constexpr int kTipMaxLen = 4096;
+constexpr int kTipGap = 6;
+
+static void DestroyTipCtrl() {
+    if (gTipTimer) {
+        KillTimer(nullptr, gTipTimer);
+        gTipTimer = 0;
+    }
+    delete gTipCtrl;
+    gTipCtrl = nullptr;
+    gTipFrame = nullptr;
+}
+
+// the tooltip is a topmost window: it must not stay over another app
+static void CALLBACK TipFocusTimerProc(HWND, UINT, UINT_PTR, DWORD) {
+    if (IsTranslateTipVisible() && GetForegroundWindow() == gTipFrame) {
+        return;
+    }
+    CloseTranslateTip();
+    // also when the frame is gone, so CloseTranslateTip() couldn't hide the tip
+    DestroyTipCtrl();
+}
+
+void TranslateTipShowUI(MainWindow* win) {
+    Str text;
+    Rect anchor;
+    if (!TranslateTipFor(win, text, anchor)) {
+        return;
+    }
+    if (gTipCtrl && gTipFrame != win->hwndFrame) {
+        DestroyTipCtrl();
+    }
+    if (!gTipCtrl) {
+        gTipCtrl = new Tooltip();
+        Tooltip::CreateArgs args;
+        args.parent = win->hwndCanvas;
+        args.font = GetAppFont();
+        gTipCtrl->Create(args);
+        gTipFrame = win->hwndFrame;
+        gTipTimer = SetTimer(nullptr, 0, kTipFocusCheckMs, TipFocusTimerProc);
+    }
+    // below the selection first, to measure the tip
+    int gap = DpiScaleByDpi(DpiGetForHwnd(win->hwndFrame), kTipGap);
+    POINT topLeft = {anchor.x, anchor.y};
+    ClientToScreen(win->hwndCanvas, &topLeft);
+    Point below = {topLeft.x, topLeft.y + anchor.dy + gap};
+    gTipCtrl->SetSingleAt(text, anchor, below, true, 0, kTipMaxLen);
+    // then above it, where it covers the text already read, if it fits there
+    RECT rc;
+    if (!GetWindowRect(gTipCtrl->hwnd, &rc)) {
+        return;
+    }
+    int dy = rc.bottom - rc.top;
+    Rect work = GetWorkAreaRect(Rect(topLeft.x, topLeft.y, anchor.dx, anchor.dy), win->hwndFrame);
+    int y = topLeft.y - gap - dy;
+    if (y >= work.y) {
+        SetWindowPos(gTipCtrl->hwnd, nullptr, rc.left, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void TranslateTipHideUI(MainWindow*) {
+    DestroyTipCtrl();
+}
+
+// Clicks, the wheel and keys anywhere in the app, before their usual handling.
+// They can move the text under the tip, so they close it. Returns true for
+// the Esc that only closed it.
+bool TranslateTipPreTranslate(const MSG& msg) {
+    if (!IsTranslateTipVisible()) {
+        return false;
+    }
+    UINT m = msg.message;
+    if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) {
+        return TranslateTipOnKey((int)msg.wParam, IsCtrlPressed());
+    }
+    bool isClick = m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_XBUTTONDOWN ||
+                   m == WM_NCLBUTTONDOWN || m == WM_NCRBUTTONDOWN || m == WM_NCMBUTTONDOWN;
+    bool isWheel = m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL;
+    if (isClick || isWheel) {
+        CloseTranslateTip();
+    }
+    return false;
+}
+
+TempStr TranslateTipUITextTemp(MainWindow* win) {
+    if (!gTipCtrl || gTipFrame != win->hwndFrame || !IsWindowVisible(gTipCtrl->hwnd)) {
+        return {};
+    }
+    return str::DupTemp(gTipCtrl->lastText);
+}
+
+bool IsSelectionTranslateDialogOpen() {
+    return gSelectionTranslateWnd && IsWindowVisible(gSelectionTranslateWnd->hwnd);
 }

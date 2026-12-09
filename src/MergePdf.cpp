@@ -35,6 +35,7 @@
 #include "DarkMode.h"
 #include "PageThumbnails.h"
 #include "SumatraDialogs.h"
+#include "shared/PdfTools.h"
 #include "shared/PdfToolsCommon.h"
 #include "MergePdf.h"
 
@@ -100,6 +101,7 @@ struct MergeSource {
     // a reference; renders the thumbnails. For the document: its tab's engine
     EngineBase* engine = nullptr;
     int pageCount = 0;
+    int index = 0;
     Color color = 0;
     // by ThumbIdx(); UI thread only
     Vec<Pixmap*> thumbs;
@@ -117,10 +119,15 @@ struct MergeSources {
 struct MergeItem {
     MergeSource* src = nullptr;
     int pageNo = 0;
-    // degrees clockwise: 0, 90, 180 or 270
-    int rotation = 0;
+    PdfPageAdjustment adjustment;
+    int adjustedThumb = -1;
     bool removed = false;
     bool selected = false;
+
+    int SourceIndex() const { return src->index; }
+    bool SamePage(const MergeItem& other) const {
+        return src == other.src && pageNo == other.pageNo && removed == other.removed && adjustment == other.adjustment;
+    }
 };
 
 enum class MergePress {
@@ -144,6 +151,8 @@ struct MergeGrid : VirtListBox {
     MergeSources* sources = nullptr;
     MergeRowsModel* rowsModel = nullptr;
     Vec<MergeItem> items;
+    MergeEditHistory<MergeItem> history;
+    Vec<int> shownSources;
     int cols = 1;
     int thumbDx = 0;
     int thumbDy = 0;
@@ -194,6 +203,8 @@ struct MergeGrid : VirtListBox {
     void ItemsChanged();
     void Changed();
     void StartRendering();
+    MergeEditState<MergeItem> CaptureEdit() const { return {items, focusIdx, anchorIdx}; }
+    void StepHistory(MergeHistoryStep);
     Rect CellRect(int idx);
     Rect CornerBtnRect(int idx);
     int ItemAt(Point ptLocal);
@@ -202,6 +213,7 @@ struct MergeGrid : VirtListBox {
     void MoveSelected(int before);
     void SetRemoved(bool removed);
     void Rotate(int degrees);
+    void AdjustSelected(PdfPageAdjustment);
     void InsertPages(MergeSource*, int at);
     void CopySelected();
     void CutSelected();
@@ -263,13 +275,14 @@ struct MergePdfWnd : WindowBase {
 
     bool Create(MainWindow*, WindowTab*);
     MergeSource* AddSource(Str path, EngineBase* engine);
-    bool AddPdf(Str path, int at);
+    int AddPdfs(const StrVec& paths, int at);
     void UpdateUI();
     PdfToolJob* NewSaveJob(Str destPath, MergeSavePages mode);
     bool SaveTo(Str destPath, MergeSavePages mode);
     void StartSave(Str destPath, MergeSavePages mode);
     void SaveAs(MergeSavePages mode);
     void ShowRangeSelection();
+    void ShowPageAdjustment();
     bool SelectRange(Str range);
     void AfterSave(Str path);
     void Paste();
@@ -297,7 +310,7 @@ struct MergeThumbTask {
     MergeSources* sources = nullptr;
     MergeSource* src = nullptr;
     int pageNo = 0;
-    int rotation = 0;
+    int thumbIdx = 0;
     Pixmap* bitmap = nullptr;
 };
 
@@ -305,17 +318,29 @@ struct MergeRenderBatch {
     MergeSources* sources = nullptr;
     Vec<MergeSource*> srcs;
     Vec<int> pageNos;
-    Vec<int> rotations;
+    Vec<int> thumbIndices;
+    Vec<PdfPageAdjustment> adjustments;
     int thumbDx = 0;
     int thumbDy = 0;
 };
 
-static int ThumbIdx(int pageNo, int rotation) {
-    return ((pageNo - 1) * kRotations) + (rotation / 90);
+static int ThumbIdx(const MergeItem& it) {
+    if (it.adjustedThumb >= 0) {
+        return it.adjustedThumb;
+    }
+    return (it.pageNo - 1) * kRotations + PdfAdjustmentQuarter(it.adjustment);
 }
 
-static int ThumbIdx(const MergeItem& it) {
-    return ThumbIdx(it.pageNo, it.rotation);
+static void SetAdjustment(MergeItem& item, PdfPageAdjustment adjustment) {
+    if (item.adjustment == adjustment) {
+        return;
+    }
+    item.adjustment = adjustment;
+    item.adjustedThumb = -1;
+    if (PdfAdjustmentQuarter(adjustment) < 0) {
+        item.adjustedThumb = len(item.src->thumbs);
+        VecAppend(item.src->thumbs, (Pixmap*)nullptr);
+    }
 }
 
 static void FreeThumb(Pixmap* thumb) {
@@ -343,7 +368,7 @@ static void DeleteMergeSources(MergeSources* sources) {
 static void FinishThumb(MergeThumbTask* task) {
     MergeSources* sources = task->sources;
     MergeSource* src = task->src;
-    int idx = ThumbIdx(task->pageNo, task->rotation);
+    int idx = task->thumbIdx;
     if (sources->grid && idx >= 0 && idx < len(src->thumbs) && !src->thumbs[idx]) {
         src->thumbs[idx] = task->bitmap ? task->bitmap : kRenderFailed;
         task->bitmap = nullptr;
@@ -372,9 +397,17 @@ static void RenderBatchAsync(MergeRenderBatch* batch) {
         task->sources = sources;
         task->src = batch->srcs[i];
         task->pageNo = batch->pageNos[i];
-        task->rotation = batch->rotations[i];
-        task->bitmap = RenderPageThumbnail(task->src->engine, task->pageNo, kInvalidLocation, task->rotation,
-                                           batch->thumbDx, batch->thumbDy);
+        task->thumbIdx = batch->thumbIndices[i];
+        auto adjustment = batch->adjustments[i];
+        int quarter = PdfAdjustmentQuarter(adjustment);
+        if (quarter < 0) {
+            task->bitmap = RenderPdfAdjustment(task->src->engine, task->pageNo, adjustment,
+                                               std::max(batch->thumbDx, batch->thumbDy));
+        } else {
+            // the pages as they will be merged, not as the view recolors them
+            task->bitmap = RenderPageThumbnail(task->src->engine, task->pageNo, kInvalidLocation, quarter * 90,
+                                               batch->thumbDx, batch->thumbDy, false);
+        }
         uitask::Post(MkFunc0<MergeThumbTask>(FinishThumb, task));
     }
     uitask::Post(MkFunc0<MergeSources>(FinishRenderBatch, sources));
@@ -419,6 +452,10 @@ MergeGrid::~MergeGrid() = default;
 
 // the number of rows follows the items; keeps the scroll position
 void MergeGrid::ItemsChanged() {
+    VecClear(shownSources);
+    if (sources) {
+        MergeSourceIndices(items, len(sources->all), shownSources);
+    }
     int oldScrollY = scrollY;
     rowsModel->rows = (len(items) + cols - 1) / cols;
     SetModel(rowsModel);
@@ -436,6 +473,18 @@ void MergeGrid::Changed() {
     if (wnd) {
         wnd->UpdateUI();
     }
+}
+
+void MergeGrid::StepHistory(MergeHistoryStep step) {
+    if (!history.Step(step, items, focusIdx, anchorIdx)) {
+        return;
+    }
+    EndPress();
+    ItemsChanged();
+    if (wnd) {
+        wnd->DoLayout();
+    }
+    EnsureVisible(focusIdx / cols);
 }
 
 void MergeGrid::SetBounds(Rect r) {
@@ -588,14 +637,12 @@ void MergeGrid::DrawCell(Gfx* gfx, int idx) {
         gfx->FillRoundedRect(fr, radius, colBg, AccentColor(colBg, kFocusRingShift));
     }
 
-    // the page is the thumbnail's size once rendered: rotated, it's landscape
+    // Fit rotated and mirrored thumbnails without changing their aspect ratio.
     Pixmap* thumb = item.src->thumbs[ThumbIdx(item)];
     bool hasThumb = thumb && thumb != kRenderFailed;
     Rect page = r;
     if (hasThumb) {
-        int drawDx = std::min(thumb->width, thumbDx);
-        int drawDy = std::min(thumb->height, thumbDy);
-        page = {r.x + ((thumbDx - drawDx) / 2), r.y + ((thumbDy - drawDy) / 2), drawDx, drawDy};
+        page = FitSizeInRect({thumb->width, thumb->height}, r);
     }
     // white pages on a white grid need an edge
     Rect edge = page;
@@ -612,7 +659,7 @@ void MergeGrid::DrawCell(Gfx* gfx, int idx) {
     // the page number; its file's dot when there are more files
     TempStr label = fmt("%d", item.pageNo);
     Size ts = gfx->MeasureText(label, font);
-    bool withDot = len(sources->all) > 1;
+    bool withDot = len(shownSources) > 1;
     int dotDx = DpiScaleByDpi(dpi, kDotDx);
     int dotGap = dotDx;
     int labelDx = ts.dx + (withDot ? dotDx + dotGap : 0);
@@ -730,6 +777,7 @@ void MergeGrid::MoveSelected(int before) {
     if (len(moved) == 0) {
         return;
     }
+    auto beforeEdit = CaptureEdit();
     VecReset(items);
     for (int i = 0; i < at; i++) {
         VecAppend(items, rest[i]);
@@ -740,25 +788,44 @@ void MergeGrid::MoveSelected(int before) {
     }
     focusIdx = at;
     anchorIdx = at;
+    history.Record(beforeEdit, items);
     ItemsChanged();
 }
 
 void MergeGrid::SetRemoved(bool removed) {
+    auto before = CaptureEdit();
     for (MergeItem& it : items) {
         if (it.selected) {
             it.removed = removed;
         }
     }
+    history.Record(before, items);
     Changed();
 }
 
 // degrees: 90 turns the selected pages clockwise, -90 counterclockwise
 void MergeGrid::Rotate(int degrees) {
+    auto before = CaptureEdit();
     for (MergeItem& it : items) {
         if (it.selected) {
-            it.rotation = (((it.rotation + degrees) % 360) + 360) % 360;
+            auto adjustment = it.adjustment;
+            adjustment.angle = RotatePdfAngle(adjustment.angle, degrees);
+            SetAdjustment(it, adjustment);
         }
     }
+    history.Record(before, items);
+    Changed();
+    StartRendering();
+}
+
+void MergeGrid::AdjustSelected(PdfPageAdjustment adjustment) {
+    auto before = CaptureEdit();
+    for (MergeItem& it : items) {
+        if (it.selected) {
+            SetAdjustment(it, adjustment);
+        }
+    }
+    history.Record(before, items);
     Changed();
     StartRendering();
 }
@@ -808,6 +875,7 @@ void MergeGrid::CutSelected() {
     if (len(clip) == 0) {
         return;
     }
+    auto before = CaptureEdit();
     Vec<MergeItem> rest;
     int first = -1;
     for (int i = 0; i < len(items); i++) {
@@ -821,7 +889,9 @@ void MergeGrid::CutSelected() {
     VecAppendVec(items, rest);
     focusIdx = first;
     anchorIdx = first;
+    history.Record(before, items);
     ItemsChanged();
+    wnd->DoLayout();
 }
 
 bool MergeGrid::HasClipPages() {
@@ -830,6 +900,7 @@ bool MergeGrid::HasClipPages() {
 
 // copies of the pages last copied or cut, selected, in front of item `at`
 void MergeGrid::PastePages(int at) {
+    auto before = CaptureEdit();
     for (MergeItem& it : items) {
         it.selected = false;
     }
@@ -841,7 +912,9 @@ void MergeGrid::PastePages(int at) {
     }
     focusIdx = at;
     anchorIdx = at;
+    history.Record(before, items);
     ItemsChanged();
+    wnd->DoLayout();
     EnsureVisible(at / cols);
 }
 
@@ -1042,7 +1115,9 @@ void MergeGrid::OnGridMouseUp(VirtMouseEvent* ev) {
     if (what == MergePress::CornerBtn) {
         // only if released over the button it went down on
         if (ItemAt(pt) == idx && CornerBtnRect(idx).Contains(pt)) {
+            auto beforeEdit = CaptureEdit();
             items[idx].removed = !items[idx].removed;
+            history.Record(beforeEdit, items);
             Changed();
         }
         return;
@@ -1186,9 +1261,12 @@ void MergeGrid::OnGridKeyDown(VirtKeyEvent* ev) {
 
 enum {
     kMenuRemove = 1,
+    kMenuUndo,
+    kMenuRedo,
     kMenuRestore,
     kMenuRotateLeft,
     kMenuRotateRight,
+    kMenuAdjust,
     kMenuSelectAll,
     kMenuSelectRange,
     kMenuSaveSelected,
@@ -1204,12 +1282,18 @@ void MergeGrid::ShowContextMenu() {
     int nSel = SelectedCount();
     int nRemoved = SelectedRemovedCount();
     HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | (history.CanStep(MergeHistoryStep::Undo) ? 0 : MF_GRAYED), kMenuUndo,
+                CWStrTemp(fmt("%s\tCtrl+Z", Tr("Undo"))));
+    AppendMenuW(menu, MF_STRING | (history.CanStep(MergeHistoryStep::Redo) ? 0 : MF_GRAYED), kMenuRedo,
+                CWStrTemp(fmt("%s\tCtrl+Y", Tr("Redo"))));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (nSel > nRemoved ? 0 : MF_GRAYED), kMenuRemove, CWStrTemp(Tr("&Remove")));
     AppendMenuW(menu, MF_STRING | (nRemoved > 0 ? 0 : MF_GRAYED), kMenuRestore, CWStrTemp(Tr("R&estore")));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     UINT rotateFlags = MF_STRING | (nSel > 0 ? 0 : MF_GRAYED);
     AppendMenuW(menu, rotateFlags, kMenuRotateLeft, CWStrTemp(fmt("%s\t[", Tr("Rotate &Left"))));
     AppendMenuW(menu, rotateFlags, kMenuRotateRight, CWStrTemp(fmt("%s\t]", Tr("Rotate &Right"))));
+    AppendMenuW(menu, rotateFlags, kMenuAdjust, CWStrTemp(Tr("Adjust Selected Pages...")));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, rotateFlags, kMenuCut, CWStrTemp(fmt("%s\tCtrl+X", Tr("Cu&t"))));
     AppendMenuW(menu, rotateFlags, kMenuCopy, CWStrTemp(fmt("%s\tCtrl+C", Tr("&Copy"))));
@@ -1226,10 +1310,14 @@ void MergeGrid::ShowContextMenu() {
     GetCursorPos(&pt);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, GetHwnd(), nullptr);
     DestroyMenu(menu);
-    if (cmd == kMenuRemove || cmd == kMenuRestore) {
+    if (cmd == kMenuUndo || cmd == kMenuRedo) {
+        StepHistory(cmd == kMenuUndo ? MergeHistoryStep::Undo : MergeHistoryStep::Redo);
+    } else if (cmd == kMenuRemove || cmd == kMenuRestore) {
         SetRemoved(cmd == kMenuRemove);
     } else if (cmd == kMenuRotateLeft || cmd == kMenuRotateRight) {
         Rotate(cmd == kMenuRotateRight ? 90 : -90);
+    } else if (cmd == kMenuAdjust && wnd) {
+        wnd->ShowPageAdjustment();
     } else if (cmd == kMenuSelectAll) {
         SelectAll();
     } else if (cmd == kMenuSelectRange && wnd) {
@@ -1290,7 +1378,8 @@ void MergeGrid::StartRendering() {
         }
         VecAppend(batch->srcs, it.src);
         VecAppend(batch->pageNos, it.pageNo);
-        VecAppend(batch->rotations, it.rotation);
+        VecAppend(batch->thumbIndices, ThumbIdx(it));
+        VecAppend(batch->adjustments, it.adjustment);
     };
     for (int i = firstVisible; i <= lastVisible; i++) {
         queue(i);
@@ -1357,12 +1446,7 @@ struct AddDroppedPdfs {
 // after Drop() returned, so the drag source isn't kept waiting
 static void AddDroppedPdfsNow(AddDroppedPdfs* d) {
     if (gMergeWnd == d->wnd && !d->wnd->tornDown) {
-        int before = d->before;
-        for (Str path : d->paths) {
-            int n = len(d->wnd->grid->items);
-            d->wnd->AddPdf(path, before);
-            before += len(d->wnd->grid->items) - n;
-        }
+        d->wnd->AddPdfs(d->paths, d->before);
     }
     delete d;
 }
@@ -1461,6 +1545,8 @@ static void TeardownMergeWnd(MergePdfWnd* w) {
     // is active), so nothing in it may point to them
     MergeGrid* grid = w->grid;
     grid->EndPress();
+    grid->history.Reset();
+    VecReset(grid->shownSources);
     VecReset(grid->items);
     VecReset(grid->clip);
     grid->rowsModel->rows = 0;
@@ -1501,27 +1587,44 @@ MergeSource* MergePdfWnd::AddSource(Str path, EngineBase* engine) {
     src->password = str::Dup(EngineMupdfToolPasswordTemp(engine, path));
     src->engine = engine;
     src->pageCount = engine->PageCount();
-    src->color = kSourceColors[len(sources->all) % dimof(kSourceColors)];
+    src->index = len(sources->all);
+    src->color = kSourceColors[src->index % dimof(kSourceColors)];
     VecAppendBlanks(src->thumbs, src->pageCount * kRotations);
     VecAppend(sources->all, src);
     return src;
 }
 
 // its pages go in front of item `at`
-bool MergePdfWnd::AddPdf(Str path, int at) {
-    EngineBase* engine = CreatePdfEngineForDialog(path, hwnd);
-    if (!engine || engine->PageCount() <= 0) {
-        if (engine) {
-            engine->Release();
-        }
-        MessageBoxWarning(hwnd, fmt(Tr("Couldn't open '%s'").s, path::GetBaseNameTemp(path)), Tr("Merge PDF"));
-        return false;
+int MergePdfWnd::AddPdfs(const StrVec& paths, int at) {
+    if (!len(paths)) {
+        return 0;
     }
-    MergeSource* src = AddSource(path, engine);
-    grid->InsertPages(src, at);
-    // the legend may need another row
-    DoLayout();
-    return true;
+    auto before = grid->CaptureEdit();
+    int added = 0;
+    for (Str path : paths) {
+        EngineBase* engine = CreatePdfEngineForDialog(path, hwnd);
+        if (gMergeWnd != this || tornDown) {
+            SafeEngineRelease(&engine);
+            return added;
+        }
+        if (!engine || engine->PageCount() <= 0) {
+            SafeEngineRelease(&engine);
+            MessageBoxWarning(hwnd, fmt(Tr("Couldn't open '%s'").s, path::GetBaseNameTemp(path)), Tr("Merge PDF"));
+            if (gMergeWnd != this || tornDown) {
+                return added;
+            }
+            continue;
+        }
+        MergeSource* src = AddSource(path, engine);
+        grid->InsertPages(src, at);
+        at += src->pageCount;
+        added++;
+    }
+    if (added) {
+        grid->history.Record(before, grid->items);
+        DoLayout();
+    }
+    return added;
 }
 
 // The page count. One control that takes the free space: a longer text needs
@@ -1556,14 +1659,15 @@ TempStr MergePdfWnd::InfoTemp() {
 // dx, so every file is named (issue #6397). Relative to the legend
 void MergePdfWnd::LegendRects(int dx, Vec<Rect>& out) {
     VecReset(out);
-    if (!sources || len(sources->all) < 2) {
+    if (!sources || len(grid->shownSources) < 2) {
         return;
     }
     int gap = fontMeta->averageCharWidth;
     int lineDy = PlatformFontMeasureText(fontMeta, StrL("M")).dy;
     int x = 0;
     int y = DpiScale(kToolDlgFootPadDy);
-    for (MergeSource* src : sources->all) {
+    for (int index : grid->shownSources) {
+        MergeSource* src = sources->all[index];
         int nameDx = PlatformFontMeasureText(fontMeta, path::GetBaseNameTemp(src->path)).dx;
         Rect r{0, 0, DpiScale(kDotDx) + gap + nameDx, lineDy};
         if (x > 0 && x + r.dx > dx) {
@@ -1599,7 +1703,7 @@ void MergePdfWnd::PaintLegend(VirtPaintCtx* ctx) {
     bool rtl = IsUIRtl();
     ctx->gfx->PushClip(ctx->clip.Intersect(ctx->content));
     for (int i = 0; i < len(rects); i++) {
-        MergeSource* src = sources->all[i];
+        MergeSource* src = sources->all[grid->shownSources[i]];
         Rect r = rects[i];
         r.Offset(ctx->content.x, ctx->content.y);
         int dotX = rtl ? r.x + r.dx - dot : r.x;
@@ -1972,6 +2076,26 @@ void MergePdfWnd::ShowRangeSelection() {
     str::Free(range);
 }
 
+void MergePdfWnd::ShowPageAdjustment() {
+    for (const MergeItem& item : grid->items) {
+        if (!item.selected) {
+            continue;
+        }
+        auto adjustment = item.adjustment;
+        if (RunMergeAdjustDialog(hwnd, item.src->engine, item.pageNo, adjustment) && gMergeWnd == this && !tornDown) {
+            grid->AdjustSelected(adjustment);
+            SetFocusTo(grid);
+        }
+        return;
+    }
+}
+
+static void ShowMergeAdjustmentNow(MergePdfWnd* wnd) {
+    if (gMergeWnd == wnd) {
+        wnd->ShowPageAdjustment();
+    }
+}
+
 void MergePdfWnd::OnAdd(VirtMouseEvent*) {
     // a multi-select buffer: the folder, then the file names, then an empty string
     constexpr int kBufSize = 64 * 1024;
@@ -2001,12 +2125,10 @@ void MergePdfWnd::OnAdd(VirtMouseEvent*) {
     if (at < 0 || tornDown) {
         return;
     }
-    for (Str path : paths) {
-        int n = len(grid->items);
-        AddPdf(path, at);
-        at += len(grid->items) - n;
+    AddPdfs(paths, at);
+    if (gMergeWnd == this && !tornDown) {
+        SetFocusTo(grid);
     }
-    SetFocusTo(grid);
 }
 
 // Ctrl+V: the pages last copied or cut, else PDF files copied in a file
@@ -2019,11 +2141,7 @@ void MergePdfWnd::Paste() {
     }
     StrVec paths;
     PdfPathsFromClipboard(hwnd, paths);
-    for (Str path : paths) {
-        int n = len(grid->items);
-        AddPdf(path, at);
-        at += len(grid->items) - n;
-    }
+    AddPdfs(paths, at);
 }
 
 void MergePdfWnd::OnRemove(VirtMouseEvent*) {
@@ -2040,7 +2158,7 @@ PdfToolJob* MergePdfWnd::NewSaveJob(Str destPath, MergeSavePages mode) {
     Vec<PdfMergePage> pages;
     for (MergeItem& it : grid->items) {
         if (!it.removed && (mode == MergeSavePages::Included || it.selected)) {
-            VecAppend(pages, PdfMergePage{VecFind(sources->all, it.src), it.pageNo, it.rotation});
+            VecAppend(pages, PdfMergePage{VecFind(sources->all, it.src), it.pageNo, 0, it.adjustment});
         }
     }
     if (len(pages) == 0) {
@@ -2182,6 +2300,12 @@ void MergePdfWnd::OnCancel(VirtMouseEvent*) {
 
 // Esc ends a drag rather than closing the dialog
 void MergePdfWnd::OnKey(KeyEvent* ev) {
+    if (ev->isCtrl && !ev->isAlt && (ev->vkey == 'Z' || ev->vkey == 'Y')) {
+        auto step = ev->vkey == 'Z' && !ev->isShift ? MergeHistoryStep::Undo : MergeHistoryStep::Redo;
+        grid->StepHistory(step);
+        ev->didHandle = true;
+        return;
+    }
     if (ev->vkey == VK_ESCAPE && grid->press != MergePress::None) {
         grid->EndPress();
         ev->didHandle = true;
@@ -2339,7 +2463,7 @@ static void AskAndAddPdfNow(AskAndAddPdf* d) {
         paths.Append(d->path);
         int at = AskInsertPosition(d->wnd, paths);
         if (at >= 0 && gMergeWnd == d->wnd && !d->wnd->tornDown) {
-            d->wnd->AddPdf(d->path, at);
+            d->wnd->AddPdfs(paths, at);
         }
     }
     str::Free(d->path);
@@ -2395,7 +2519,9 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
     };
     str::Builder out;
     if (str::Eq(action, StrL("add"))) {
-        out.Append(fmt("added=%d ", (int)w->AddPdf(arg, n < 0 ? grid->InsertPosition() : n)));
+        StrVec paths;
+        paths.Append(arg);
+        out.Append(fmt("added=%d ", w->AddPdfs(paths, n < 0 ? grid->InsertPosition() : n)));
     } else if (str::Eq(action, StrL("askpos"))) {
         // the question is modal: asked after this request has been answered
         auto* d = new AskAndAddPdf();
@@ -2415,6 +2541,11 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
     } else if (str::Eq(action, StrL("rotate"))) {
         selectItems();
         grid->Rotate(n);
+    } else if (str::Eq(action, StrL("undo")) || str::Eq(action, StrL("redo"))) {
+        grid->StepHistory(str::Eq(action, StrL("undo")) ? MergeHistoryStep::Undo : MergeHistoryStep::Redo);
+    } else if (str::Eq(action, StrL("adjustdialog"))) {
+        selectItems();
+        uitask::Post(MkFunc0(ShowMergeAdjustmentNow, w));
     } else if (str::Eq(action, StrL("copy"))) {
         selectItems();
         grid->CopySelected();
@@ -2446,23 +2577,27 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         DestroyWindow(hwnd);
         return finish(0, str::DupTemp(StrL("OK closed")));
-    } else if (str::Eq(action, StrL("ctrla"))) {
-        // Ctrl+A through the message loop (and its accelerators), Ctrl held
+    } else if (str::Eq(action, StrL("ctrla")) || str::Eq(action, StrL("ctrlkey"))) {
+        int key = str::Eq(action, StrL("ctrla")) ? 'A' : n;
+        // Send the key through the message loop (and its accelerators), Ctrl held
         // until the key has been processed
         BYTE keys[256];
         GetKeyboardState(keys);
         keys[VK_CONTROL] |= 0x80;
         SetKeyboardState(keys);
-        PostMessageW(w->hwnd, WM_KEYDOWN, 'A', 1);
-        PostMessageW(w->hwnd, WM_KEYUP, 'A', 0xC0000001);
+        PostMessageW(w->hwnd, WM_KEYDOWN, key, 1);
+        PostMessageW(w->hwnd, WM_KEYUP, key, 0xC0000001);
         uitask::Post(MkFunc0Void(ReleaseCtrlKey));
     }
     out.Append(fmt("hwnd=%d focused=%d items=", (int)(intptr_t)w->hwnd, (int)grid->HasFlag(vwfFocused)));
     for (int i = 0; i < len(grid->items); i++) {
         MergeItem& it = grid->items[i];
         out.Append(fmt(i == 0 ? "%d:%d" : ",%d:%d", VecFind(w->sources->all, it.src), it.pageNo));
-        if (it.rotation != 0) {
-            out.Append(fmt("@%d", it.rotation));
+        int quarter = PdfAdjustmentQuarter(it.adjustment);
+        if (quarter > 0) {
+            out.Append(fmt("@%d", quarter * 90));
+        } else if (quarter < 0) {
+            out.Append(fmt("@%g", (double)it.adjustment.angle));
         }
         if (it.removed) {
             out.AppendChar('r');
@@ -2483,7 +2618,7 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
                        b.y + origin.y, b.dx, b.dy));
     }
     out.Append(fmt(" info=\"%s\"", w->InfoTemp()));
-    int nFiles = len(w->sources->all) > 1 ? len(w->sources->all) : 0;
+    int nFiles = len(grid->shownSources) > 1 ? len(grid->shownSources) : 0;
     out.Append(fmt(" legend=%d/%d", w->LegendShownCount(), nFiles));
     return finish(0, fmt("OK %s", ToStrTemp(out)));
 }

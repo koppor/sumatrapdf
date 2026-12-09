@@ -35,6 +35,7 @@
 #include "SumatraPDF.h"
 #include "MainWindow.h"
 #include "AIChatTypes.h"
+#include "AIChatCommon.h"
 #include "WindowTab.h"
 #include "gui/AppShell.h"
 #include "gui/DocCanvas.h"
@@ -42,6 +43,7 @@
 #include "FindBar.h"
 #include "SvgIcons.h"
 #include "Menu.h"
+#include "MenuDefs.h"
 #include "ReadAloud.h"
 #include "Annotation.h"
 #include "AnnotEditToolbar.h"
@@ -76,6 +78,12 @@ static bool IsCmdChecked(MainWindow* win, int cmdId) {
             return dm == DisplayMode::Continuous && zoomVirtual == kZoomFitWidth;
         case CmdZoomFitPageAndSinglePage:
             return dm == DisplayMode::SinglePage && zoomVirtual == kZoomFitPage;
+        case CmdToggleAutoOcr: {
+            auto* tab = win->CurrentTab();
+            return tab && tab->autoOcr;
+        }
+        case CmdToggleAIChat:
+            return AIChatGetTabPanelOpen(win->CurrentTab()) != AIChatBackend::None;
         default:
             return false;
     }
@@ -107,7 +115,15 @@ struct HoverDumpItem {
     Str text;
 };
 
+struct ToolbarSplitState {
+    gp::Entity<gp::PopupMenuState> popup;
+    bool hovered = false;
+    bool hoverOnDropdown = false;
+    bool menuWasOpen = false;
+};
+
 struct ToolbarUI {
+    float pageDigitDx = 0;
     gp::Entity<ToolbarView> view;
     // laid-out rect of each built button, parallel to btnCmds
     Vec<gp::Bounds> btnBounds;
@@ -130,15 +146,8 @@ struct ToolbarUI {
     float hoverLockY = 0;
     gp::SliderState inkThickness;
     bool inkThicknessInit = false;
-    // the Read Aloud button's drop-down, rebuilt every frame
-    MenuModel* ttsMenu = nullptr;
-    gp::Entity<gp::PopupMenuState> ttsPopup;
-    // orig's VirtIconButton::hoverOnDropdown
-    bool ttsHovered = false;
-    bool ttsHoverOnDropdown = false;
-    // orig's ToolbarDropdownJustClosed(): the press that closes the menu
-    // must not also run the button
-    bool ttsMenuWasOpen = false;
+    ToolbarSplitState readAloud;
+    ToolbarSplitState ocr;
 
     ~ToolbarUI();
 };
@@ -158,9 +167,9 @@ struct ToolbarView {
     static void OnBarWheel(ToolbarView* self, gp::Ctx* cx, const gp::ScrollWheelEvent* ev);
     static void OnStripHover(ToolbarView* self, gp::Ctx* cx, const gp::HoverEvent* ev);
     static void OnBarHover(ToolbarView* self, gp::Ctx* cx, const gp::HoverEvent* ev);
-    static void OnTtsItem(ToolbarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t cmdId);
-    static void OnTtsButtonMove(ToolbarView* self, gp::Ctx* cx, const gp::MouseMoveEvent* ev);
-    static void OnTtsButtonDown(ToolbarView* self, gp::Ctx* cx, const gp::MouseDownEvent* ev);
+    static void OnSplitMenuItem(ToolbarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t cmdId);
+    static void OnSplitButtonMove(ToolbarView* self, gp::Ctx* cx, const gp::MouseMoveEvent* ev, int64_t cmdId);
+    static void OnSplitButtonDown(ToolbarView* self, gp::Ctx* cx, const gp::MouseDownEvent* ev, int64_t cmdId);
 };
 
 static void FreeHoverItems(ToolbarUI* ui) {
@@ -184,10 +193,11 @@ static void ResetHoverLock(ToolbarUI* ui) {
 
 ToolbarUI::~ToolbarUI() {
     FreeHoverItems(this);
-    DeleteMenuModel(ttsMenu);
 }
 
 Toolbar::~Toolbar() {
+    str::Free(pageTotalPrefix);
+    str::Free(pageTotalNumber);
     str::Free(pageTotal);
     str::Free(chapterTotal);
     delete pageEdit;
@@ -228,6 +238,18 @@ void ReCreateToolbar(MainWindow* win) {
     gLayoutParsed = false;
     CreateToolbar(win);
     AppShellInvalidate(win);
+}
+
+// ToolbarCustomLayout changed (the Customize Toolbar dialog)
+void RebuildToolbarsForLayout() {
+    for (MainWindow* win : gWindows) {
+        ReCreateToolbar(win);
+        ToolbarUpdateStateForWindow(win, true);
+        UpdateFindbox(win);
+        // force the relayout
+        win->lastViewPortSize = Size{};
+        win->RedrawAll(true);
+    }
 }
 
 void DestroyToolbar(MainWindow* win) {
@@ -406,6 +428,7 @@ TempStr ToolbarButtonsResultTemp(int* exitCodeOut) {
         }
     }
     out.Append(fmt("buttons=%d tooltipTools=%d\n", n, nTools));
+    out.Append(fmt("zoomText=%s\n", ToolbarZoomTextTemp(win)));
 
     int toolIdx = 0;
     for (int i = 0; i < n; i++) {
@@ -486,31 +509,18 @@ static bool ComputePageText(MainWindow* win, int pageCount) {
     Toolbar* tb = Tb(win);
     tb->hasChapters = ShowChapterUi(win->ctrl);
 
-    TempStr txt;
-    if (-1 == pageCount || !pageCount) {
-        txt = StrL(" ");
-    } else if (tb->hasChapters) {
-        int chapter = win->ctrl->CurrentLocation().chapter;
-        txt = fmt(" / %d", win->ctrl->ChapterPageCount(chapter));
+    if (pageCount > 0 && tb->hasChapters) {
         str::ReplaceWithCopy(&tb->chapterTotal, fmt(" / %d", win->ctrl->ChapterCount()));
-    } else if (!win->ctrl || !win->ctrl->HasPageLabels()) {
-        txt = fmt(" / %d", pageCount);
-    } else {
-        int logical = pageCount;
-        DisplayModel* dm = win->ctrl->AsFixed();
-        if (dm) {
-            logical = dm->LogicalPageCount();
-        }
-        if (logical > 0 && logical != pageCount) {
-            txt = fmt(" / %d (%d / %d)", logical, win->ctrl->CurrentPageNo(), pageCount);
-        } else {
-            txt = fmt("%d / %d", win->ctrl->CurrentPageNo(), pageCount);
-        }
     }
-    if (str::Eq(tb->pageTotal, txt)) {
+    ToolbarPageText text = GetToolbarPageText(win->ctrl, pageCount);
+    if (tb->pageTotalDigits == text.digits && str::Eq(tb->pageTotalPrefix, text.prefix) &&
+        str::Eq(tb->pageTotalNumber, text.number) && str::Eq(tb->pageTotal, text.suffix)) {
         return false;
     }
-    str::ReplaceWithCopy(&tb->pageTotal, txt);
+    tb->pageTotalDigits = text.digits;
+    str::ReplaceWithCopy(&tb->pageTotalPrefix, text.prefix);
+    str::ReplaceWithCopy(&tb->pageTotalNumber, text.number);
+    str::ReplaceWithCopy(&tb->pageTotal, text.suffix);
     return true;
 }
 
@@ -1067,9 +1077,11 @@ static gp::El* ToolbarIcon(gp::Ctx* cx, Str svg, int iconSize, Color col) {
         ->IntoEl();
 }
 
-// --- the Read Aloud button's drop-down --------------------------------------
+static ToolbarSplitState& SplitState(ToolbarUI* ui, int cmdId) {
+    return cmdId == CmdToggleAutoOcr ? ui->ocr : ui->readAloud;
+}
 
-static gpc::PopupMenu* TtsPopupFromModel(MainWindow* win, gp::Ctx* cx, MenuModel* model, Str id) {
+static gpc::PopupMenu* SplitPopupFromModel(MainWindow* win, gp::Ctx* cx, MenuModel* model, Str id) {
     gpc::PopupMenu* menu = gpc::PopupMenu::New(cx, GpuiDup(cx->a, id))->MinW(220);
     if (!model) {
         return menu;
@@ -1084,13 +1096,13 @@ static gpc::PopupMenu* TtsPopupFromModel(MainWindow* win, gp::Ctx* cx, MenuModel
         gp::Str label = GpuiDup(cx->a, ParseMenuAccelTextTemp(it.title).display);
         if (it.submenu) {
             TempStr subId = fmt("%s-%d", id, i);
-            menu->Submenu(label, TtsPopupFromModel(win, cx, it.submenu, subId));
+            menu->Submenu(label, SplitPopupFromModel(win, cx, it.submenu, subId));
             menu->Disabled(it.disabled);
             continue;
         }
         // ng: a menu item's action is dispatched from the focused element,
         // which the button is no ancestor of, so the items call back directly
-        menu->Menu(label)->OnClick(gp::ListenTo(Ui(win)->view, &ToolbarView::OnTtsItem, (intptr_t)it.cmdId));
+        menu->Menu(label)->OnClick(gp::ListenTo(Ui(win)->view, &ToolbarView::OnSplitMenuItem, (intptr_t)it.cmdId));
         menu->Disabled(it.disabled);
         menu->Checked(it.checked);
     }
@@ -1100,50 +1112,61 @@ static gpc::PopupMenu* TtsPopupFromModel(MainWindow* win, gp::Ctx* cx, MenuModel
 // orig's VirtIconButton::DropdownDx(): the width of the arrow inside the button
 constexpr int kIconBtnDropdownDx = 12;
 
-// orig's ShowTtsVoiceMenu: the menu drops under the button
-static void ShowTtsVoiceMenu(MainWindow* win, gp::Ctx* cx) {
-    OpenPopupMenuAt(cx, Ui(win)->ttsPopup, 0, (float)Tb(win)->rowDy);
+static void ShowSplitMenu(MainWindow* win, gp::Ctx* cx, int cmdId) {
+    OpenPopupMenuAt(cx, SplitState(Ui(win), cmdId).popup, 0, (float)Tb(win)->rowDy);
     AppShellInvalidate(win);
 }
 
 // orig's VirtIconButton with hasDropdown: the arrow is part of the button, the
 // hover lights up the half the mouse is over and the click's x decides whether
 // the command or the menu runs
-static gp::El* ToolbarReadAloudGroup(MainWindow* win, gp::Ctx* cx, gp::El* b, gp::El* icon, Color fg, bool enabled) {
+static gp::El* ToolbarSplitGroup(MainWindow* win, gp::Ctx* cx, int cmdId, gp::El* b, gp::El* icon, Color fg,
+                                 bool enabled) {
     Toolbar* tb = Tb(win);
     ToolbarUI* ui = Ui(win);
-    // the menu and its voices are built only while it is open
-    gp::PopupMenuState* ttsSt = ui->ttsPopup.Get(cx);
-    DeleteMenuModel(ui->ttsMenu);
-    ui->ttsMenu = nullptr;
-    if (ttsSt && ttsSt->open) {
-        ReadAloudLoadVoices();
-        ui->ttsMenu = new MenuModel();
-        RebuildReadAloudMenu(win, ui->ttsMenu);
+    auto& split = SplitState(ui, cmdId);
+    auto* state = split.popup.Get(cx);
+    bool ocr = cmdId == CmdToggleAutoOcr;
+    MenuModel* menu = nullptr;
+    if (state && state->open) {
+        if (ocr) {
+            auto* ctx = NewBuildMenuCtx(win->CurrentTab(), {});
+            menu = BuildMenuFromDef(menuDefOcr, ctx);
+            DeleteBuildMenuCtx(ctx);
+        } else {
+            ReadAloudLoadVoices();
+            menu = new MenuModel();
+            RebuildReadAloudMenu(win, menu);
+        }
     }
 
     int iconPad = DpiScale(6);
     int dropDx = DpiScale(kIconBtnDropdownDx);
     b->PadX(0)
         ->W((float)(tb->iconSize + 2 * iconPad + dropDx))
-        ->OnMouseMove(gp::ListenTo(ui->view, &ToolbarView::OnTtsButtonMove))
-        ->OnMouseDown(gp::ListenTo(ui->view, &ToolbarView::OnTtsButtonDown));
+        ->OnMouseMove(gp::ListenTo(ui->view, &ToolbarView::OnSplitButtonMove, (intptr_t)cmdId))
+        ->OnMouseDown(gp::ListenTo(ui->view, &ToolbarView::OnSplitButtonDown, (intptr_t)cmdId));
     gp::El* action = gp::Div(cx->a)->FlexRow()->Flex1()->H((float)tb->rowDy)->ItemsCenter()->JustifyCenter();
     action->Child(icon);
     gp::El* drop =
         gp::Div(cx->a)->FlexRow()->W((float)dropDx)->H((float)tb->rowDy)->Shrink0()->ItemsCenter()->JustifyCenter();
     // U+25BE: the same small filled triangle as the Win32 TBSTYLE_EX_DRAWDDARROWS glyph
     drop->Child(gp::TextEl(cx->a, GStrL("\xE2\x96\xBE"))->Font(14)->Fg(ToGpui(fg)));
-    if (enabled && ui->ttsHovered) {
-        (ui->ttsHoverOnDropdown ? drop : action)->Bg(ToGpui(TbHoverColor()));
+    if (enabled && split.hovered) {
+        (split.hoverOnDropdown ? drop : action)->Bg(ToGpui(TbHoverColor()));
     }
     b->Child(action);
     b->Child(drop);
 
-    gpc::PopupMenu* popup = TrackPopup(cx, TtsPopupFromModel(win, cx, ui->ttsMenu, StrL("tb-tts-menu")));
-    ui->ttsPopup = popup->state;
+    Str menuId = ocr ? StrL("tb-ocr-menu") : StrL("tb-tts-menu");
+    gpc::PopupMenu* popup = TrackPopup(cx, SplitPopupFromModel(win, cx, menu, menuId));
+    DeleteMenuModel(menu);
+    split.popup = popup->state;
     gp::El* group = gp::Div(cx->a)->FlexRow()->H((float)tb->rowDy)->Shrink0()->ItemsCenter()->Child(b);
-    return gpc::ContextMenu::New(cx, GStrL("tb-tts-ctx"))->Child(group)->Menu(popup)->IntoEl();
+    return gpc::ContextMenu::New(cx, ocr ? GStrL("tb-ocr-ctx") : GStrL("tb-tts-ctx"))
+        ->Child(group)
+        ->Menu(popup)
+        ->IntoEl();
 }
 
 static gp::El* ToolbarButton(MainWindow* win, gp::Ctx* cx, int idx, const ToolbarButtonInfo& bi, bool enabled,
@@ -1168,7 +1191,7 @@ static gp::El* ToolbarButton(MainWindow* win, gp::Ctx* cx, int idx, const Toolba
     if (checked) {
         b->Bg(ToGpui(TbSelectedColor()));
     }
-    bool hasDropdown = (bi.cmdId == CmdToggleReadAloud);
+    bool hasDropdown = ToolbarHasSplitMenu(bi.cmdId);
     if (enabled) {
         if (!hasDropdown) {
             b->HoverBg(ToGpui(TbHoverColor()));
@@ -1178,6 +1201,15 @@ static gp::El* ToolbarButton(MainWindow* win, gp::Ctx* cx, int idx, const Toolba
             ->OnMouseUp(gp::ListenTo(ui->view, &ToolbarView::OnButtonUp, (intptr_t)idx));
     }
     bool noTranslate = idx >= gLayoutButtonsCount;
+    if (bi.isText && bi.cmdId == CmdZoomCustom && !noTranslate) {
+        // orig's ToolbarZoomButton: as wide as the widest zoom, so the buttons
+        // after it don't move as the zoom changes
+        float widest = gp::MeasureText(&cx->win->paint, ToGpui(StrL("8888%")), 13, 0).w;
+        b->W(widest + (float)(2 * iconPad));
+        TempStr label = ToolbarZoomTextTemp(win);
+        b->Child(gp::TextEl(cx->a, GpuiDup(cx->a, label))->Font(13)->Fg(ToGpui(fg)));
+        return b;
+    }
     if (bi.isText) {
         Str label = noTranslate ? bi.toolTip : trans::GetTranslation(bi.toolTip);
         b->Child(gp::TextEl(cx->a, GpuiDup(cx->a, label))->Font(13)->Fg(ToGpui(fg)));
@@ -1185,11 +1217,11 @@ static gp::El* ToolbarButton(MainWindow* win, gp::Ctx* cx, int idx, const Toolba
     }
     Str svg = bi.svgIcon ? bi.svgIcon : Str(bi.icon);
     // orig swaps the Read Aloud icon while a voice is speaking
-    if (bi.cmdId == CmdToggleReadAloud && TtsIsSpeaking()) {
+    if (bi.cmdId == CmdToggleReadAloud && ReadAloudIsPlaying()) {
         svg = Str(gIconPauseSpeaking);
     }
     if (hasDropdown) {
-        return ToolbarReadAloudGroup(win, cx, b, ToolbarIcon(cx, svg, tb->iconSize, fg), fg, enabled);
+        return ToolbarSplitGroup(win, cx, bi.cmdId, b, ToolbarIcon(cx, svg, tb->iconSize, fg), fg, enabled);
     }
     b->W((float)(tb->iconSize + 2 * iconPad));
     b->Child(ToolbarIcon(cx, svg, tb->iconSize, fg));
@@ -1256,6 +1288,7 @@ static void AddPageInfo(MainWindow* win, gp::Ctx* cx, gp::El* row) {
     float pageGap = (float)(DpiScale(kTextPaddingRight) + DpiScale(kButtonSpacingX));
     float smallGap = (float)DpiScale(4);
     float editDx = (float)DpiScale(52);
+    constexpr float kPageFontSize = 13;
 
     // the group stands in for the page box when a rect is asked for
     int idx = len(ui->btnCmds);
@@ -1264,7 +1297,7 @@ static void AddPageInfo(MainWindow* win, gp::Ctx* cx, gp::El* row) {
         gp::Div(cx->a)->FlexRow()->H((float)tb->rowDy)->Shrink0()->ItemsCenter()->BoundsOut(&ui->btnBounds[idx]);
 
     auto text = [&](Str s, float padL, float padR) {
-        return gp::TextEl(cx->a, GpuiDup(cx->a, s))->Font(13)->Fg(ToGpui(fg))->PadL(padL)->PadR(padR);
+        return gp::TextEl(cx->a, GpuiDup(cx->a, s))->Font(kPageFontSize)->Fg(ToGpui(fg))->PadL(padL)->PadR(padR);
     };
     auto edit = [&](gp::Str id, gp::InputState* st) {
         return EditStyle(cx,
@@ -1283,7 +1316,22 @@ static void AddPageInfo(MainWindow* win, gp::Ctx* cx, gp::El* row) {
         group->Child(text(Tr("Page:"), smallGap, pageGap));
     }
     group->Child(edit(GStrL("tb-page"), tb->pageEdit));
-    group->Child(text(tb->pageTotal, pageGap, smallGap));
+    if (tb->pageTotalDigits == 0) {
+        group->Child(text(tb->pageTotal, pageGap, smallGap));
+    } else {
+        if (ui->pageDigitDx == 0) {
+            ui->pageDigitDx = MaxPageDigitWidth(
+                [&](Str s) { return gp::MeasureText(&cx->win->paint, ToGpui(s), kPageFontSize, 0).w; });
+        }
+        bool hasPrefix = len(tb->pageTotalPrefix) > 0;
+        if (hasPrefix) {
+            group->Child(text(tb->pageTotalPrefix, pageGap, 0));
+        }
+        float numberDx = tb->pageTotalDigits * ui->pageDigitDx;
+        float padL = hasPrefix ? 0 : pageGap;
+        group->Child(text(tb->pageTotalNumber, padL, 0)->W(numberDx + padL)->Shrink0()->TextRight());
+        group->Child(text(tb->pageTotal, 0, smallGap));
+    }
     row->Child(group);
 }
 
@@ -1543,15 +1591,16 @@ void ToolbarView::OnButton(ToolbarView* self, gp::Ctx* cx, const gp::ClickEvent*
         return;
     }
     int cmdId = ui->btnCmds[(int)idx];
-    if (cmdId == CmdToggleReadAloud) {
-        if (ui->ttsMenuWasOpen) {
-            ui->ttsMenuWasOpen = false;
+    if (ToolbarHasSplitMenu(cmdId)) {
+        auto& split = SplitState(ui, cmdId);
+        if (split.menuWasOpen) {
+            split.menuWasOpen = false;
             return;
         }
         // the arrow inside the button opens the menu
         float dropDx = (float)DpiScale(kIconBtnDropdownDx);
         if (ev->el.w > 0 && ev->x >= ev->el.x + ev->el.w - dropDx) {
-            ShowTtsVoiceMenu(win, cx);
+            ShowSplitMenu(win, cx, cmdId);
             return;
         }
     }
@@ -1582,8 +1631,8 @@ void ToolbarView::OnButtonUp(ToolbarView* self, gp::Ctx* cx, const gp::MouseUpEv
     }
     int cmdId = ui->btnCmds[(int)idx];
     // right-click: the drop-down, not the button's command
-    if (context && cmdId == CmdToggleReadAloud) {
-        ShowTtsVoiceMenu(win, cx);
+    if (context && ToolbarHasSplitMenu(cmdId)) {
+        ShowSplitMenu(win, cx, cmdId);
         return;
     }
     if (context && CmdHasHoverDropdown(cmdId)) {
@@ -1621,12 +1670,15 @@ void ToolbarView::OnButtonHover(ToolbarView* self, gp::Ctx* cx, const gp::HoverE
         return;
     }
     int cmdId = ui->btnCmds[(int)idx];
-    if (cmdId == CmdToggleReadAloud && ui->ttsHovered != ev->hovered) {
-        ui->ttsHovered = ev->hovered;
-        if (!ev->hovered) {
-            ui->ttsHoverOnDropdown = false;
+    if (ToolbarHasSplitMenu(cmdId)) {
+        auto& split = SplitState(ui, cmdId);
+        if (split.hovered != ev->hovered) {
+            split.hovered = ev->hovered;
+            if (!ev->hovered) {
+                split.hoverOnDropdown = false;
+            }
+            AppShellInvalidate(win);
         }
-        AppShellInvalidate(win);
     }
     if (!ev->hovered) {
         if (tb->hoverPendingCmdId == cmdId) {
@@ -1668,7 +1720,7 @@ void ToolbarView::OnButtonHover(ToolbarView* self, gp::Ctx* cx, const gp::HoverE
         if (cmdId == CmdToggleReadAloud || cmdId == CmdPauseReadAloud) {
             // tooltip reflects what clicking the button will do
             Str label = Tr("Read Aloud");
-            if (TtsIsSpeaking()) {
+            if (ReadAloudIsPlaying()) {
                 label = Tr("Pause Reading");
             } else if (CanContinueReadAloud(win->CurrentTab())) {
                 label = Tr("Continue Reading");
@@ -1703,41 +1755,41 @@ void ToolbarView::OnButtonHover(ToolbarView* self, gp::Ctx* cx, const gp::HoverE
 
 // ng: a command run from a gpui popup runs while the popup still holds the
 // keyboard and the mouse, so it goes through the ui task queue
-struct TtsMenuCmd {
+struct SplitMenuCmd {
     MainWindow* win;
     int cmdId;
 };
 
-static void RunTtsMenuCmd(TtsMenuCmd* c) {
+static void RunSplitMenuCmd(SplitMenuCmd* c) {
     if (IsMainWindowValidAndNotClosing(c->win)) {
         ExecuteCmd(c->win, c->cmdId);
     }
     delete c;
 }
 
-void ToolbarView::OnTtsItem(ToolbarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t cmdId) {
-    auto* c = new TtsMenuCmd{self->win, (int)cmdId};
-    uitask::Post(MkFunc0<TtsMenuCmd>(RunTtsMenuCmd, c), "TtsMenuCmd");
+void ToolbarView::OnSplitMenuItem(ToolbarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t cmdId) {
+    auto* c = new SplitMenuCmd{self->win, (int)cmdId};
+    uitask::Post(MkFunc0<SplitMenuCmd>(RunSplitMenuCmd, c), "SplitMenuCmd");
     gp::Notify(cx);
 }
 
 // orig's VirtIconButton::OnMouseMove: which half of the button the mouse is on
-void ToolbarView::OnTtsButtonMove(ToolbarView* self, gp::Ctx*, const gp::MouseMoveEvent* ev) {
+void ToolbarView::OnSplitButtonMove(ToolbarView* self, gp::Ctx*, const gp::MouseMoveEvent* ev, int64_t cmdId) {
     MainWindow* win = self->win;
     if (!IsMainWindowValidAndNotClosing(win)) {
         return;
     }
-    ToolbarUI* ui = Ui(win);
+    auto& split = SplitState(Ui(win), (int)cmdId);
     bool onDrop = ev->x >= ev->el.x + ev->el.w - (float)DpiScale(kIconBtnDropdownDx);
-    if (onDrop == ui->ttsHoverOnDropdown && ui->ttsHovered) {
+    if (onDrop == split.hoverOnDropdown && split.hovered) {
         return;
     }
-    ui->ttsHovered = true;
-    ui->ttsHoverOnDropdown = onDrop;
+    split.hovered = true;
+    split.hoverOnDropdown = onDrop;
     AppShellInvalidate(win);
 }
 
-void ToolbarView::OnTtsButtonDown(ToolbarView* self, gp::Ctx* cx, const gp::MouseDownEvent* ev) {
+void ToolbarView::OnSplitButtonDown(ToolbarView* self, gp::Ctx* cx, const gp::MouseDownEvent* ev, int64_t cmdId) {
     MainWindow* win = self->win;
     if (!IsMainWindowValidAndNotClosing(win)) {
         return;
@@ -1747,9 +1799,9 @@ void ToolbarView::OnTtsButtonDown(ToolbarView* self, gp::Ctx* cx, const gp::Mous
         // under the button when the button comes up
         gp::WindowStopPropagation(cx);
     }
-    ToolbarUI* ui = Ui(win);
-    gp::PopupMenuState* st = ui->ttsPopup.Get(cx);
-    ui->ttsMenuWasOpen = st && st->open;
+    auto& split = SplitState(Ui(win), (int)cmdId);
+    gp::PopupMenuState* st = split.popup.Get(cx);
+    split.menuWasOpen = st && st->open;
 }
 
 void ToolbarView::OnStripCell(ToolbarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t cmdId) {

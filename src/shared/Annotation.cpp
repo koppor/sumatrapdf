@@ -10,6 +10,8 @@
 
 extern "C" {
 #include <mupdf/pdf.h>
+// ext/patches/0120-pdf-text-stamp-appearance
+fz_rect pdf_sumatra_text_stamp_size(fz_context* ctx, const char* text, float size);
 }
 
 #include "gui/UIModels.h"
@@ -283,6 +285,10 @@ AnnotationType Type(Annotation* annot) {
     return annot->type;
 }
 
+EngineBase* AnnotationEngine(Annotation* annot) {
+    return annot ? annot->engine : nullptr;
+}
+
 int PageNo(Annotation* annot) {
     if (!annot) {
         return -1;
@@ -490,26 +496,95 @@ bool SetQuadding(Annotation* annot, int newQuadding) {
     });
 }
 
-void SetQuadPointsAsRect(Annotation* annot, const Vec<RectF>& rects) {
-    if (!AnnotationIsLive(annot)) {
+static void SetQuadPoints(Annotation* annot, const Vec<fz_quad>& quads) {
+    int n = len(quads);
+    if (!AnnotationIsLive(annot) || n == 0) {
         return;
     }
-    int n = len(rects);
-    if (n == 0) {
-        return;
-    }
-    fz_quad* quads = AllocArray<fz_quad>(n);
-    if (!quads) {
-        return;
-    }
-    AutoFree<fz_quad> freeQuads(quads);
-    for (int i = 0; i < n; i++) {
-        quads[i] = fz_quad_from_rect(ToFzRect(rects[i]));
-    }
-    UpdateAnnot(annot, [n, quads](fz_context* ctx, pdf_annot* a) {
+    const fz_quad* els = quads.els;
+    UpdateAnnot(annot, [n, els](fz_context* ctx, pdf_annot* a) {
         pdf_clear_annot_quad_points(ctx, a);
-        pdf_set_annot_quad_points(ctx, a, n, quads);
+        pdf_set_annot_quad_points(ctx, a, n, els);
     });
+}
+
+// A glyph box, not a line of text: about as wide as it is tall, or narrower
+static bool IsGlyphLikeRect(const RectF& r) {
+    return r.dx > 0 && r.dy > 0 && r.dx <= r.dy * 1.5f;
+}
+
+// Is glyph box `next` the next glyph down a column of vertical text that
+// ends in `col`: under it, touching, and lined up with it.
+static bool ContinuesColumn(const RectF& col, const RectF& next) {
+    if (!IsGlyphLikeRect(next)) {
+        return false;
+    }
+    float overlap = std::min(col.x + col.dx, next.x + next.dx) - std::max(col.x, next.x);
+    if (overlap < 0.5f * std::min(col.dx, next.dx)) {
+        return false;
+    }
+    float bottom = col.y + col.dy;
+    float tolerance = 0.5f * std::max(next.dx, next.dy);
+    return next.y >= bottom - tolerance && next.y <= bottom + tolerance;
+}
+
+// Vertical text is selected one glyph box per glyph. Each box made a
+// highlight with its own rounded ends, so a column looked like a string of
+// beads, and underline drew a dash under every glyph. Stacked glyph boxes
+// become one quad that runs down the column: its baseline (ll to lr) points
+// down the page and its top (ul, ur) is on the right, like text turned 90
+// degrees clockwise. Highlight caps then go at the column's ends and
+// underline runs along its left side.
+static void QuadsFromSelectionRects(const Vec<RectF>& rects, Vec<fz_quad>& out) {
+    int n = len(rects);
+    for (int i = 0; i < n;) {
+        RectF col = rects[i];
+        int end = i + 1;
+        if (IsGlyphLikeRect(col)) {
+            while (end < n && ContinuesColumn(col, rects[end])) {
+                col = col.Union(rects[end]);
+                end++;
+            }
+        }
+        if (end - i < 2) {
+            VecAppend(out, fz_quad_from_rect(ToFzRect(rects[i])));
+            i++;
+            continue;
+        }
+        float x0 = col.x, y0 = col.y, x1 = col.x + col.dx, y1 = col.y + col.dy;
+        fz_quad q;
+        q.ll = fz_make_point(x0, y0);
+        q.lr = fz_make_point(x0, y1);
+        q.ul = fz_make_point(x1, y0);
+        q.ur = fz_make_point(x1, y1);
+        VecAppend(out, q);
+        i = end;
+    }
+}
+
+// rects are a text selection's boxes, in reading order
+void SetQuadPointsAsRect(Annotation* annot, const Vec<RectF>& rects) {
+    Vec<fz_quad> quads;
+    QuadsFromSelectionRects(rects, quads);
+    SetQuadPoints(annot, quads);
+}
+
+static Vec<fz_quad> GetQuadPoints(Annotation* annot) {
+    Vec<fz_quad> res;
+    if (!AnnotationIsLive(annot)) {
+        return res;
+    }
+    AnnotAccess access(annot);
+    fz_try(access.ctx) {
+        int n = pdf_annot_quad_point_count(access.ctx, access.annot);
+        for (int i = 0; i < n; i++) {
+            VecAppend(res, pdf_annot_quad_point(access.ctx, access.annot, i));
+        }
+    }
+    fz_catch(access.ctx) {
+        fz_report_error(access.ctx);
+    }
+    return res;
 }
 
 Vec<RectF> GetQuadPointsAsRect(Annotation* annot) {
@@ -1849,6 +1924,27 @@ bool AnnotationSupportsOpacity(AnnotationType tp) {
     return HasAnnotationCapability(tp, AnnotOpacity);
 }
 
+// a custom stamp's text with ${date}, ${time} and ${user} filled in
+static TempStr ExpandStampTextTemp(Str text) {
+    if (!str::Contains(text, StrL("${"))) {
+        return str::DupTemp(text);
+    }
+    char date[32]{};
+    char tim[32]{};
+    struct tm tm;
+    if (LocalTime(time(nullptr), &tm)) {
+        strftime(date, sizeof date, "%Y-%m-%d", &tm);
+        strftime(tim, sizeof tim, "%H:%M", &tm);
+    }
+    Str user = gSettings->annotations.defaultAuthor;
+    if (str::IsEmptyOrWhiteSpace(user) || str::Eq(user, StrL("(none)"))) {
+        user = GetUserTemp();
+    }
+    TempStr res = str::ReplaceTemp(text, StrL("${date}"), Str(date));
+    res = str::ReplaceTemp(res, StrL("${time}"), Str(tim));
+    return str::ReplaceTemp(res, StrL("${user}"), user);
+}
+
 Annotation* EngineMupdfCreateAnnotation(EngineBase* engine, int pageNo, PointF pos, AnnotCreateArgs* args) {
     static const float black[3] = {0, 0, 0};
 
@@ -2078,6 +2174,17 @@ Annotation* EngineMupdfCreateAnnotation(EngineBase* engine, int pageNo, PointF p
                     fz_rethrow(ctx);
                 }
             }
+            if (typ == AnnotationType::Stamp && !args->stampImage && !str::IsEmptyOrWhiteSpace(args->content)) {
+                // custom text stamp: MuPDF draws /Contents for /Name /SumatraText
+                // (ext/patches/0120); size the rect to the text at kTextStampFontSize
+                constexpr float kTextStampFontSize = 18.f;
+                const char* text = CStrTemp(ExpandStampTextTemp(args->content));
+                pdf_set_annot_icon_name(ctx, annot, "SumatraText");
+                pdf_set_annot_contents(ctx, annot, text);
+                fz_rect sz = pdf_sumatra_text_stamp_size(ctx, text, kTextStampFontSize);
+                fz_rect r = {pos.x, pos.y, pos.x + sz.x1, pos.y + sz.y1};
+                pdf_set_annot_rect(ctx, annot, r);
+            }
             // e.g. [CmdCreateAnnotPolyLine borderwidth=2] (#6208)
             if (args->borderWidth >= 0 && AnnotationSupportsBorder(typ)) {
                 pdf_set_annot_border_width(ctx, annot, (float)args->borderWidth);
@@ -2207,7 +2314,8 @@ struct AnnotationClipboard {
     PointF lineStart{};
     PointF lineEnd{};
     Vec<PointF> vertices;
-    Vec<RectF> quads;
+    // as is, not as rects: a column of vertical text runs down the page
+    Vec<fz_quad> quads;
     Vec<int> inkStrokeCounts;
     Vec<PointF> inkPoints;
     Pixmap* stampImage = nullptr;
@@ -2454,7 +2562,7 @@ bool CopyAnnotation(Annotation* annot) {
     GetLineEndingStyles(annot, &gAnnotClipboard.lineStartStyle, &gAnnotClipboard.lineEndStyle);
     gAnnotClipboard.hasLine = GetLinePoints(annot, gAnnotClipboard.lineStart, gAnnotClipboard.lineEnd);
     gAnnotClipboard.vertices = GetVertices(annot);
-    gAnnotClipboard.quads = GetQuadPointsAsRect(annot);
+    gAnnotClipboard.quads = GetQuadPoints(annot);
     GetInkList(annot, gAnnotClipboard.inkStrokeCounts, gAnnotClipboard.inkPoints);
     gAnnotClipboard.stampImage = GetStampImage(annot);
     return true;
@@ -2467,10 +2575,10 @@ static void OffsetPoints(Vec<PointF>& pts, float dx, float dy) {
     }
 }
 
-static void OffsetRects(Vec<RectF>& rects, float dx, float dy) {
-    for (int i = 0; i < len(rects); i++) {
-        rects[i].x += dx;
-        rects[i].y += dy;
+static void OffsetQuads(Vec<fz_quad>& quads, float dx, float dy) {
+    fz_matrix m = fz_translate(dx, dy);
+    for (int i = 0; i < len(quads); i++) {
+        quads[i] = fz_transform_quad(quads[i], m);
     }
 }
 
@@ -2489,8 +2597,8 @@ Annotation* PasteCopiedAnnotation(EngineBase* engine, int pageNo, PointF topLeft
     OffsetPoints(vertices, dx, dy);
     Vec<PointF> inkPoints = clip.inkPoints;
     OffsetPoints(inkPoints, dx, dy);
-    Vec<RectF> quads = clip.quads;
-    OffsetRects(quads, dx, dy);
+    Vec<fz_quad> quads = clip.quads;
+    OffsetQuads(quads, dx, dy);
 
     AnnotCreateArgs args{clip.type};
     args.content = clip.contents;
@@ -2576,7 +2684,7 @@ Annotation* PasteCopiedAnnotation(EngineBase* engine, int pageNo, PointF topLeft
         SetRectAndDiff(annot, newRect, clip.rectDiff);
     }
     if (len(quads) > 0) {
-        SetQuadPointsAsRect(annot, quads);
+        SetQuadPoints(annot, quads);
     }
     switch (clip.type) {
         case AnnotationType::Text:

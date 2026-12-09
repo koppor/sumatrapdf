@@ -239,6 +239,8 @@ bool IsVirtCtrlOfKind(VirtCtrl*, Kind);
 // and hit-tests those itself. A tree of only HWND controls yields none
 void CollectVirtCtrls(ILayout* root, Vec<VirtCtrl*>& out);
 void AppendVirtTreeDump(str::Builder& out, Str classFilter);
+// the app lost activation: no WM_MOUSELEAVE comes then, so a tip would stay up
+void HideAllVirtTooltips();
 
 // One stop in a window's Tab ring: exactly one of the two is set. The ring is
 // the layout order, so an Edit and a virtual button sitting in the same VBox
@@ -391,7 +393,7 @@ struct VirtListBox : VirtCtrl {
     };
 
     using SelectionChangedHandler = Func0;
-    using DoubleClickHandler = Func0;
+    using DoubleClickHandler = Func1<Point>;
     using DrawItemHandler = Func1<DrawItemEvent*>;
     using MeasureItemsHandler = Func1<MeasureItemsEvent*>;
 
@@ -470,6 +472,9 @@ struct VirtListBox : VirtCtrl {
     bool ScrollBy(int dy);
     // re-asks onMeasureItems; call after the data or its rendering changed
     void RemeasureItems();
+    // a row's offset in the scrolled content, and the row at such an offset
+    int RowTop(int idx);
+    int RowFromY(int y);
 
   private:
     int selIdx = -1;
@@ -481,9 +486,7 @@ struct VirtListBox : VirtCtrl {
     int measuredDx = 0;
     bool HasVarRows();
     int ContentDy();
-    int RowTop(int idx);
     int RowDy(int idx);
-    int RowFromY(int y);
     // EnsureVisible() called before the first layout; applied by SetBounds()
     int pendingVisibleIdx = -1;
     bool draggingThumb = false;
@@ -834,6 +837,9 @@ extern TempStr (*gTipCommandShortcutTemp)(Str cmdName);
 
 // Runs a command link, which can include arguments such as "CmdFixDefaultApp .pdf".
 extern void (*gTipRunCommand)(HWND hwnd, Str cmd);
+
+// a link's tooltip, from its target; without it, the target itself
+extern TempStr (*gTipLinkTooltipTemp)(Str target);
 
 // how the app opens a url link; without it, url links do nothing
 extern void (*gTipOpenUrl)(Str url);

@@ -286,11 +286,7 @@ void AboutSourceRow(Str* text, Str* url) {
 // the history files the home page shows, in its sort order, matching searchQuery
 void CollectHomePageFiles(Str searchQuery, Vec<FileState*>& fileStates, StrVec& filterWords) {
     Vec<FileState*> allFileStates;
-    if (gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(allFileStates);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(allFileStates);
-    }
+    FileHistoryGetHomePageOrder(allFileStates);
 
     bool hasFilter = len(searchQuery) > 0;
     if (hasFilter) {
@@ -314,11 +310,7 @@ void CollectHomePageFiles(Str searchQuery, Vec<FileState*>& fileStates, StrVec& 
 
 int CountHomePageFiles() {
     Vec<FileState*> all;
-    if (gSettings && gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(all);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(all);
-    }
+    FileHistoryGetHomePageOrder(all);
     int n = 0;
     for (FileState* fs : all) {
         if (fs && len(fs->filePath) > 0) {
@@ -616,21 +608,12 @@ TempStr GetAppVersionTemp() {
     return s;
 }
 
-// "3.7 64-bit, built Oct 14 2026 01:46"
+// "3.7 pre-release debug 64-bit, built Oct 14 2026 01:46"
 TempStr AboutVersionLineTemp() {
     Str built = StrL(__DATE__ " " __TIME__);
     // without the seconds
     built.len = std::max(0, len(built) - 3);
-    return fmt("%s %s, built %s", currentVersion, BitnessStr(), built);
-}
-
-// the line under the rows that says this isn't a release build
-Str AboutNoteText() {
-#if defined(PRE_RELEASE_VER)
-    return StrL("pre-release build");
-#elif IS_DEBUG
-    return StrL("debug build, for testing only");
-#else
-    return {};
-#endif
+    Str channel = gIsPreReleaseBuild ? StrL(" pre-release") : StrL("");
+    Str debug = gIsDebugBuild ? StrL(" debug") : StrL("");
+    return fmt("%s%s%s %s, built %s", currentVersion, channel, debug, BitnessStr(), built);
 }

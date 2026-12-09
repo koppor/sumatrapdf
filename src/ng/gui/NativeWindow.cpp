@@ -37,6 +37,7 @@
 #include "RefHover.h"
 #include "gui/DocCanvas.h"
 #include "AnnotEditToolbar.h"
+#include "AnnotPlacement.h"
 #include "Settings.h"
 #include "Theme.h"
 #include "AppSettings.h"
@@ -45,6 +46,9 @@
 #if OS_WIN
 
 #include <commctrl.h>
+
+// SumatraPDFCommon.cpp (its header needs most of the app)
+void MarkAllDocumentsClosed();
 
 // gpui's win32 window class (ext/gpui/gpui.cpp)
 static const WCHAR* kGpuiWndClass = L"GpuiSystemMonitor";
@@ -600,6 +604,12 @@ static LRESULT CALLBACK ShellSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         case WM_DROPFILES:
             OnDropFiles(hwnd, (HDROP)wp);
             return 0;
+        case kWmTabletQuerySystemGestureStatus:
+            // gpui has no say in it: orig's canvas answers the same
+            if (PlacementPenDraws(WinOf(hwnd))) {
+                return kTabletDrawingGestureStatus;
+            }
+            break;
         case WM_HOTKEY:
             if (HandleGlobalHotkey((int)wp)) {
                 return 0;
@@ -813,6 +823,9 @@ static LRESULT CALLBACK ShellSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             ShutdownBlockReasonCreate(hwnd, ToWStrTemp(Tr("Printing in progress.")).s);
             return FALSE;
         case WM_ENDSESSION:
+            if (wp == TRUE) {
+                MarkAllDocumentsClosed();
+            }
             // CloseWindow below aborts any print job still running
             ScheduleSaveSettings();
             FlushScheduledSaveSettings();

@@ -29,6 +29,8 @@ gpui::App* AppShellGetApp();
 void AppShellSetApp(gpui::App*);
 // a system setting changed (orig's WM_SETTINGCHANGE)
 void AppShellSettingChanged();
+// bind the keymap again from the accelerators, after a settings reload
+void AppShellRebindKeys();
 gpui::component::PopupMenu* AppShellMenuPopup(gpui::Ctx* cx, MenuModel* model, Str id, bool cues);
 // runs the event loop until the last window closes
 int AppShellRun(gpui::App* app);
@@ -170,6 +172,17 @@ void AppShellToggleDpiOverride();
 #if OS_DARWIN
 void AppShellHandleOpenDocs(gpui::App* app);
 void AppShellOpenDocsReady();
+// macOS full screen entered with the green button: hide AppKit's title bar
+// window, which would cover the tabs
+void AppShellHandleFullScreen();
+enum class FullScreenTest {
+    State,
+    Toggle,
+    ShowTitleBar,
+    HideTitleBar
+};
+void AppShellTestFullScreen(MainWindow* win, FullScreenTest op);
+TempStr AppShellFullScreenStateTemp(MainWindow* win);
 #endif
 // presentation mode's auto-hidden cursor (orig hides it with SetCursor(null))
 void AppShellShowCursor(MainWindow* win, bool show);

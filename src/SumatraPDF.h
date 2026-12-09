@@ -61,6 +61,7 @@ void ShowWinScrollBar(HWND hwnd, int bar, BOOL show);
 void CancelDrag(MainWindow* win);
 void NotifySessionRestoreFinished();
 bool IsSessionRestoreFinished();
+void LogFirstPageBitmap();
 bool HasPendingDocumentLoads();
 bool AreLoadThreadsActive();
 // tells the frame's virtual tree which splitters exist (they are created
@@ -69,6 +70,8 @@ void FrameSyncSplitters(MainWindow*);
 void UpdateSidebarOverlay(MainWindow*, SidebarOverlayUpdate);
 void SetSidebarTestCursor(Point pt);
 void SetAnnotCreateArgs(AnnotCreateArgs&, CustomCommand*);
+void SetInsertTextCreateArgs(AnnotCreateArgs&, CustomCommand*);
+void SetCommentHighlightArgs(AnnotCreateArgs&, CustomCommand*);
 void BeginPdfEditOperation(MainWindow*, const char* name);
 void EndPdfEditOperation(MainWindow*);
 struct NotificationWnd;
@@ -143,6 +146,10 @@ void SetTocVisibility(MainWindow* win, bool tocVisible, SidebarResizeFrame = Sid
 void RememberFavTreeExpansionState(MainWindow* win);
 void AdvanceFocus(MainWindow* win);
 void SetCurrentLanguageAndRefreshUI(Str langCode);
+#if OS_WIN
+// SumatraPDFCommon.cpp: a reused instance gets the launch's settings options
+void ApplySettingsFlagsFromCmdLine(WStr cmdLine);
+#endif
 void UpdateDocumentColors();
 void MaybeRedrawHomePage();
 Str NextCursorPositionUnitName(MainWindow*);

@@ -8,7 +8,7 @@
 import { join } from "node:path";
 import { ControlCommand, type ControlClient } from "./control.ts";
 import { IS_WIN } from "./host.ts";
-import { ROOT, runStandalone, USE_NG } from "./util.ts";
+import { ROOT, runStandalone, USE_NG, writeAppdata } from "./util.ts";
 import { findCanvas, killAndWait, launchControlled, readContextMenuTree } from "./win-automation.ts";
 import type { MenuItem } from "./winapi.ts";
 
@@ -54,23 +54,23 @@ async function contextMenuRows(client: ControlClient, frame: number): Promise<Ro
   return rowsFromNg(String((await client.request(ControlCommand.TestContextMenuAt, [x, y]))[1] ?? ""));
 }
 
-// the rows of the top-level submenu `title`
-function submenu(rows: Row[], title: string): string[] {
+function submenu(rows: Row[], title: string): Row[] {
   const i = rows.findIndex((r) => r.depth === 0 && r.title === title);
   if (i < 0) {
     return [];
   }
-  const out: string[] = [];
+  const out: Row[] = [];
   for (let j = i + 1; j < rows.length && rows[j]!.depth > 0; j++) {
     if (rows[j]!.depth === 1) {
-      out.push(rows[j]!.title);
+      out.push(rows[j]!);
     }
   }
   return out;
 }
 
 export async function testit(): Promise<void> {
-  const { proc, client, frame } = await launchControlled([PDF]);
+  const appdata = writeAppdata("context-menu-parity", "CitationHoverDelay = -1");
+  const { proc, client, frame } = await launchControlled(["-appdata", appdata, PDF]);
   try {
     await client.request(ControlCommand.WaitRenderIdle, []);
     const rows = await contextMenuRows(client, frame);
@@ -79,7 +79,7 @@ export async function testit(): Promise<void> {
       throw new Error(`context-menu-parity: ${why}\n${dump}`);
     };
 
-    const sel = submenu(rows, "Selection");
+    const sel = submenu(rows, "Selection").map((r) => r.title);
     if (sel.filter((t) => t === "Select All").length !== 1) {
       fail("Selection should list Select All once");
     }
@@ -91,30 +91,82 @@ export async function testit(): Promise<void> {
         fail(`Selection shows '${t}' without a selection`);
       }
     }
-    if (!submenu(rows, "Show").includes("Thumbnails")) {
+    const show = submenu(rows, "Show").map((r) => r.title);
+    if (!show.includes("Thumbnails")) {
       fail("no Show > Thumbnails");
     }
-    if (submenu(rows, "Annotations").includes("Create from Selection")) {
+    if (show.includes("Find Annotation")) {
+      fail("the context menu should only offer annotation search under Annotations");
+    }
+    const annotations = submenu(rows, "Annotations").map((r) => r.title);
+    if (!annotations.includes("Find")) {
+      fail("no Annotations > Find");
+    }
+    if (annotations.includes("Create from Selection")) {
       fail("Annotations shows Create from Selection without a selection");
     }
 
-    // the settings toggles show their state: the caption is shown by default
-    // an item of the top-level Show submenu
-    const isChecked = (rs: Row[], title: string) => {
-      const i = rs.findIndex((r) => r.depth === 0 && r.title === "Show");
-      for (let j = i + 1; i >= 0 && j < rs.length && rs[j]!.depth > 0; j++) {
-        if (rs[j]!.depth === 1 && rs[j]!.title === title) {
-          return rs[j]!.checked;
-        }
+    const ocrTitle = "Recognize Text (OCR)";
+    const ocrItems = [
+      "Auto OCR",
+      "Search Scanned Pages",
+      "Recognize Text on This Page",
+      "Recognize Text on Pages...",
+      "Redo OCR on This Page",
+      "Save as Searchable PDF...",
+      "Choose OCR Language...",
+      "Choose OCR Engine...",
+      "OCR Language Setup...",
+    ];
+    const top = rows.filter((r) => r.depth === 0).map((r) => r.title);
+    const docIdx = top.indexOf("Document");
+    if (docIdx < 0 || top[docIdx + 1] !== ocrTitle) {
+      fail("Recognize Text (OCR) should be immediately after Document");
+    }
+    if (submenu(rows, "Document").some((r) => r.title === ocrTitle || ocrItems.includes(r.title))) {
+      fail("Document still contains OCR commands");
+    }
+    const ocr = submenu(rows, ocrTitle);
+    if (ocr.map((r) => r.title).join("\n") !== ocrItems.join("\n")) {
+      fail("Recognize Text (OCR) should list commands in the toolbar's order");
+    }
+    if (ocr[0]?.checked || ocr[1]?.checked) {
+      fail("Auto OCR and Search Scanned Pages should start unchecked");
+    }
+    await client.request(ControlCommand.TestInvokeCommand, ["CmdToggleAutoOcr"]);
+    await client.request(ControlCommand.TestInvokeCommand, ["CmdSearchScannedPages"]);
+    try {
+      const activeOcr = submenu(await contextMenuRows(client, frame), ocrTitle);
+      if (!activeOcr[0]?.checked || !activeOcr[1]?.checked) {
+        fail("The OCR submenu should show the current tab's OCR toggles");
       }
-      return undefined;
-    };
+    } finally {
+      await client.request(ControlCommand.TestInvokeCommand, ["CmdSearchScannedPages"]);
+      await client.request(ControlCommand.TestInvokeCommand, ["CmdToggleAutoOcr"]);
+    }
+
+    const isChecked = (rs: Row[], title: string) => submenu(rs, "Show").find((r) => r.title === title)?.checked;
     // no client title bar off Windows, so CmdToggleCaption is not in the menu
     if (IS_WIN && isChecked(rows, "Caption") !== true) {
       fail("Show > Caption should be checked");
     }
     if (isChecked(rows, "Auto-Hide Sidebar") !== false) {
       fail("Show > Auto-Hide Sidebar should start unchecked");
+    }
+    if (isChecked(rows, "Citation Hover") !== false) {
+      fail("Show > Citation Hover should start unchecked");
+    }
+    await client.request(ControlCommand.TestInvokeCommand, ["CmdToggleHoverPreview"]);
+    try {
+      const citationOn = await contextMenuRows(client, frame);
+      if (isChecked(citationOn, "Citation Hover") !== true) {
+        fail("Show > Citation Hover should be checked when enabled");
+      }
+    } finally {
+      await client.request(ControlCommand.TestInvokeCommand, ["CmdToggleHoverPreview"]);
+    }
+    if (isChecked(await contextMenuRows(client, frame), "Citation Hover") !== false) {
+      fail("Show > Citation Hover should be unchecked after toggling off");
     }
     await client.request(ControlCommand.TestInvokeCommand, ["CmdToggleSidebarAutoHide"]);
     try {
@@ -128,6 +180,22 @@ export async function testit(): Promise<void> {
   } finally {
     client.close();
     await killAndWait(proc);
+  }
+
+  const comic = await launchControlled(["-appdata", appdata, join(ROOT, "tests", "issue-1201.cbz")]);
+  try {
+    await comic.client.waitForRenderIdle();
+    const rows = await contextMenuRows(comic.client, comic.frame);
+    const show = submenu(rows, "Show");
+    if (show.some((r) => r.title === "Citation Hover")) {
+      throw new Error("context-menu-parity: Show > Citation Hover should be limited to PDFs");
+    }
+    if (submenu(rows, "Annotations").some((r) => r.title === "Find")) {
+      throw new Error("context-menu-parity: Annotations > Find should be hidden for comics");
+    }
+  } finally {
+    comic.client.close();
+    await killAndWait(comic.proc);
   }
 }
 

@@ -18,11 +18,16 @@
 #include "TextSelection.h"
 #include "Selection.h"
 #include "AIChatCommon.h"
+#include "AIChatAPI.h"
 #include "AIChatPanel.h"
 #include "Translations.h"
 #include "Theme.h"
 #include "SelectionTranslate.h"
 #include "SelectionTranslateCommon.h"
+#include "CommandAvailability.h"
+#include "SelectionToolbarCommon.h"
+#include "SelectionToolbar.h"
+#include "VirtKeys.h"
 
 // maps the language names offered in the From/To dropdowns to ISO 639 codes
 // used in Google / DeepL urls (name, code pairs)
@@ -122,6 +127,9 @@ static Str BackendLogName(AIChatBackend backend) {
     }
     if (backend == AIChatBackend::AntiGravity) {
         return StrL("antigravity");
+    }
+    if (backend == AIChatBackend::CustomAPI) {
+        return StrL("customai");
     }
     return StrL("ai");
 }
@@ -367,20 +375,21 @@ static TempStr BuildGrokTranslateCmdLineTemp(Str exePath, Str prompt, Str cwd) {
     Str permsFlag = gSettings->grokBuild.alwaysApprove ? StrL("--always-approve") : Str{};
     // QuoteCmdLineArgTemp: full Windows argv quoting (not just " -> \") so
     // prompt text ending in \" cannot inject extra CLI flags (CWE-88 / GHSA).
-    return fmt("%s -p %s --cwd %s --output-format streaming-json --model %s --effort low %s",
-               QuoteCmdLineArgTemp(exePath), QuoteCmdLineArgTemp(prompt), QuoteCmdLineArgTemp(cwd),
+    return fmt("%s --no-auto-update -p %s --cwd %s --output-format streaming-json --model %s --effort low %s",
+               AIChatExeCmdTemp(exePath), QuoteCmdLineArgTemp(prompt), QuoteCmdLineArgTemp(cwd),
                QuoteCmdLineArgTemp(model), permsFlag);
 }
 
 static TempStr BuildClaudeTranslateCmdLineTemp(Str exePath, Str prompt) {
-    Str model = gSettings->claudeCode.model;
+    // translation has its own model: a word does not need the chat panel's model
+    Str model = gSettings->translateClaudeModel;
     if (str::IsEmptyOrWhiteSpace(model)) {
-        model = StrL("claude-sonnet-4-20250514");
+        model = StrL("haiku");
     }
     Str permsFlag = gSettings->claudeCode.skipPermissions ? StrL("--dangerously-skip-permissions") : Str{};
     TempStr sessionId = AIChatGenerateSessionIdTemp();
     return fmt("%s -p --verbose --output-format stream-json --model %s %s --session-id %s %s",
-               QuoteCmdLineArgTemp(exePath), QuoteCmdLineArgTemp(model), permsFlag, sessionId,
+               AIChatExeCmdTemp(exePath), QuoteCmdLineArgTemp(model), permsFlag, sessionId,
                QuoteCmdLineArgTemp(prompt));
 }
 
@@ -390,18 +399,17 @@ static TempStr BuildCodexTranslateCmdLineTemp(Str exePath, Str prompt, Str cwd) 
     Str skipFlag = gSettings->codexBuild.skipSandbox ? StrL("--dangerously-bypass-approvals-and-sandbox") : Str{};
     if (skipFlag) {
         if (hasModel) {
-            return fmt("%s exec --json -C %s --skip-git-repo-check -m %s -s read-only %s %s",
-                       QuoteCmdLineArgTemp(exePath), QuoteCmdLineArgTemp(cwd), QuoteCmdLineArgTemp(model), skipFlag,
-                       QuoteCmdLineArgTemp(prompt));
+            return fmt("%s exec --json -C %s --skip-git-repo-check -m %s -s read-only %s %s", AIChatExeCmdTemp(exePath),
+                       QuoteCmdLineArgTemp(cwd), QuoteCmdLineArgTemp(model), skipFlag, QuoteCmdLineArgTemp(prompt));
         }
-        return fmt("%s exec --json -C %s --skip-git-repo-check -s read-only %s %s", QuoteCmdLineArgTemp(exePath),
+        return fmt("%s exec --json -C %s --skip-git-repo-check -s read-only %s %s", AIChatExeCmdTemp(exePath),
                    QuoteCmdLineArgTemp(cwd), skipFlag, QuoteCmdLineArgTemp(prompt));
     }
     if (hasModel) {
-        return fmt("%s exec --json -C %s --skip-git-repo-check -m %s -s read-only %s", QuoteCmdLineArgTemp(exePath),
+        return fmt("%s exec --json -C %s --skip-git-repo-check -m %s -s read-only %s", AIChatExeCmdTemp(exePath),
                    QuoteCmdLineArgTemp(cwd), QuoteCmdLineArgTemp(model), QuoteCmdLineArgTemp(prompt));
     }
-    return fmt("%s exec --json -C %s --skip-git-repo-check -s read-only %s", QuoteCmdLineArgTemp(exePath),
+    return fmt("%s exec --json -C %s --skip-git-repo-check -s read-only %s", AIChatExeCmdTemp(exePath),
                QuoteCmdLineArgTemp(cwd), QuoteCmdLineArgTemp(prompt));
 }
 
@@ -414,7 +422,7 @@ static TempStr BuildAntiGravityTranslateCmdLineTemp(Str exePath, Str prompt) {
     // after it (see AIAntiGravity.cpp). Putting -p first made the prompt
     // "--model", so the model answered with its own name instead of translating.
     Str permsFlag = gSettings->antiGravity.autoApprove ? StrL("--dangerously-skip-permissions") : Str{};
-    return fmt("%s --model %s --effort low --output-format stream-json %s -p %s", QuoteCmdLineArgTemp(exePath),
+    return fmt("%s --model %s --effort low --output-format stream-json %s -p %s", AIChatExeCmdTemp(exePath),
                QuoteCmdLineArgTemp(model), permsFlag, QuoteCmdLineArgTemp(prompt));
 }
 
@@ -467,6 +475,9 @@ Str BackendDisplayName(AIChatBackend backend) {
     if (backend == AIChatBackend::AntiGravity) {
         return StrL("Antigravity");
     }
+    if (backend == AIChatBackend::CustomAPI) {
+        return StrL("Custom AI");
+    }
     return StrL("AI");
 }
 
@@ -474,11 +485,33 @@ static void LogTranslation(AIChatBackend backend, Str direction, Str text) {
     logf("selection-translate %s %s: %s\n", BackendLogName(backend), direction, text);
 }
 
-// Runs the backend's CLI on `text` and returns the translation, or an error message, in msgOut.
-bool RunTranslation(AIChatBackend backend, Str srcLang, Str dstLang, Str text, Str& msgOut) {
+TranslationJob::~TranslationJob() {
+    str::Free(cmdLine);
+    str::Free(cwd);
+    if (apiRequest) {
+        AIChatReleaseAPIRequest(apiRequest);
+    }
+}
+
+// Builds the backend's command line for translating `text`. Reads gSettings, so
+// call it on the UI thread; RunTranslationJob can then run on any thread.
+bool PrepareTranslation(AIChatBackend backend, Str srcLang, Str dstLang, Str text, TranslationJob& job, Str& errorOut) {
+    job.backend = backend;
+    if (backend == AIChatBackend::CustomAPI) {
+        // the selected text goes to an external service: honor the admin restrictions
+        if (!IsAIChatAllowed()) {
+            errorOut = str::Dup(Tr("AI features are disabled by the administrator."));
+            return false;
+        }
+        TempStr prompt = BuildTranslationPromptTemp(srcLang, dstLang, text);
+        LogTranslation(backend, StrL(">>> dstLang"), dstLang);
+        LogTranslation(backend, StrL(">>> prompt"), prompt);
+        job.apiRequest = AIChatNewAPIRequestSync(prompt, errorOut);
+        return job.apiRequest != nullptr;
+    }
     TempStr exePath = FindBackendExecutableTemp(backend);
     if (len(exePath) == 0) {
-        msgOut = str::Dup(Tr("The selected AI CLI is not installed."));
+        errorOut = str::Dup(Tr("The selected AI CLI is not installed."));
         return false;
     }
 
@@ -500,10 +533,40 @@ bool RunTranslation(AIChatBackend backend, Str srcLang, Str dstLang, Str text, S
     LogTranslation(backend, StrL(">>> dstLang"), dstLang);
     LogTranslation(backend, StrL(">>> prompt"), prompt);
     LogTranslation(backend, StrL(">>> cmd"), cmdLine);
+    job.cmdLine = str::Dup(cmdLine);
+    job.cwd = str::Dup(cwd);
+    return true;
+}
 
+static bool RunCustomAIJob(TranslationJob& job, Str& msgOut) {
+    AIChatAPIRequest* request = job.apiRequest;
+    job.apiRequest = nullptr;
+    Str reply;
+    Str error;
+    if (!AIChatRunAPIRequestSync(request, reply, error)) {
+        msgOut = error;
+        LogTranslation(job.backend, StrL("<<< error"), msgOut);
+        return false;
+    }
+    Str trimmed = reply;
+    str::TrimWSInPlace(trimmed, str::TrimOpt::Both);
+    bool ok = len(trimmed) > 0;
+    msgOut = ok ? str::Dup(trimmed) : str::Dup(Tr("Translation response did not contain text."));
+    str::Free(reply);
+    LogTranslation(job.backend, ok ? StrL("<<< parsed") : StrL("<<< error"), msgOut);
+    return ok;
+}
+
+// Runs a job from PrepareTranslation and returns the translation, or an error
+// message, in msgOut. Doesn't read gSettings, so it can run on a worker thread.
+bool RunTranslationJob(TranslationJob& job, Str& msgOut) {
+    AIChatBackend backend = job.backend;
+    if (backend == AIChatBackend::CustomAPI) {
+        return RunCustomAIJob(job, msgOut);
+    }
     str::Builder output;
     str::BuilderReserve(output, 4096);
-    TranslateRun run = RunTranslateCli(cmdLine, cwd, output);
+    TranslateRun run = RunTranslateCli(job.cmdLine, job.cwd, output);
     if (run == TranslateRun::LaunchFailed) {
         msgOut = str::Dup(Tr("Failed to launch the AI CLI."));
         LogTranslation(backend, StrL("<<< error"), msgOut);
@@ -535,9 +598,151 @@ bool RunTranslation(AIChatBackend backend, Str srcLang, Str dstLang, Str text, S
     return true;
 }
 
+// Prepares and runs a translation on the calling thread, which must be the UI thread.
+bool RunTranslation(AIChatBackend backend, Str srcLang, Str dstLang, Str text, Str& msgOut) {
+    TranslationJob job;
+    if (!PrepareTranslation(backend, srcLang, dstLang, text, job, msgOut)) {
+        return false;
+    }
+    return RunTranslationJob(job, msgOut);
+}
+
+// --- the translation tip of CmdTranslateSelectionPopup (Alt+T) ---
+
+struct TranslateTipState {
+    MainWindow* win = nullptr;
+    // the tip belongs to this tab; compared, never dereferenced
+    WindowTab* tab = nullptr;
+    // the selection, in canvas coordinates
+    Rect anchor;
+    Str text;
+    // a newer tip or a close makes an older translation's result stale
+    int requestId = 0;
+};
+
+static TranslateTipState gTranslateTip;
+
+struct TranslateTipTask {
+    int requestId = 0;
+    TranslationJob job;
+    bool ok = false;
+    Str msg;
+    ~TranslateTipTask() { str::Free(msg); }
+};
+
+static void TranslateTipSetText(Str text) {
+    str::ReplaceWithCopy(&gTranslateTip.text, text);
+    TranslateTipShowUI(gTranslateTip.win);
+}
+
+bool IsTranslateTipVisible() {
+    return gTranslateTip.win && IsMainWindowValid(gTranslateTip.win);
+}
+
+void CloseTranslateTip() {
+    gTranslateTip.requestId++;
+    MainWindow* win = gTranslateTip.win;
+    gTranslateTip.win = nullptr;
+    gTranslateTip.tab = nullptr;
+    str::FreePtr(&gTranslateTip.text);
+    if (win && IsMainWindowValid(win)) {
+        TranslateTipHideUI(win);
+    }
+}
+
+Str TranslateTipText() {
+    return IsTranslateTipVisible() ? gTranslateTip.text : Str{};
+}
+
+bool TranslateTipFor(MainWindow* win, Str& text, Rect& anchor) {
+    if (!IsTranslateTipVisible() || win != gTranslateTip.win || win->CurrentTab() != gTranslateTip.tab) {
+        return false;
+    }
+    text = gTranslateTip.text;
+    anchor = gTranslateTip.anchor;
+    return true;
+}
+
+static bool IsModifierKey(int vk) {
+    return vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN || vk == VK_LSHIFT ||
+           vk == VK_RSHIFT || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_LMENU || vk == VK_RMENU;
+}
+
+// a key can scroll or change what the tip points at, so it closes the tip
+bool TranslateTipOnKey(int vk, bool isCtrl) {
+    if (!IsTranslateTipVisible() || IsModifierKey(vk)) {
+        return false;
+    }
+    if (isCtrl && vk == 'C') {
+        // the copy command copies the translation
+        return false;
+    }
+    CloseTranslateTip();
+    return vk == VK_ESCAPE;
+}
+
+static void OnTranslateTipDone(TranslateTipTask* task) {
+    if (task->requestId == gTranslateTip.requestId && IsTranslateTipVisible()) {
+        TempStr text =
+            task->ok ? str::DupTemp(task->msg) : FormatTranslationErrorForDisplayTemp(task->job.backend, task->msg);
+        TranslateTipSetText(text);
+    }
+    delete task;
+}
+
+static void TranslateTipThread(TranslateTipTask* task) {
+    task->ok = RunTranslationJob(task->job, task->msg);
+    if (!task->ok && len(task->msg) == 0) {
+        task->msg = str::Dup(Tr("Translation failed."));
+    }
+    uitask::Post(MkFunc0(OnTranslateTipDone, task), "TranslateTipDone");
+}
+
+void ShowTranslateTip(WindowTab* tab) {
+    if (!tab || !tab->win || !HasPermission(Perm::CopySelection)) {
+        return;
+    }
+    MainWindow* win = tab->win;
+    TranslateEngine engine = ResolveEngine(TranslateEngine::Default);
+    if (!EngineIsAI(engine)) {
+        // the reader picked a web translator: it opens a browser, and the
+        // dialog shows where the text goes and offers the other engines
+        ShowSelectionTranslateDialog(tab, TranslateEngine::Default);
+        return;
+    }
+    bool isTextOnlySelection = false;
+    TempStr text = GetSelectedTextTemp(tab, StrL("\n"), isTextOnlySelection);
+    Rect anchor;
+    if (str::IsEmptyOrWhiteSpace(text) || !GetSelectionBounds(win, anchor)) {
+        return;
+    }
+
+    CloseTranslateTip();
+    // it sits above the selection too, and the reader has picked an action
+    HideSelectionToolbar(win);
+    gTranslateTip.win = win;
+    gTranslateTip.tab = tab;
+    gTranslateTip.anchor = anchor;
+    auto* task = new TranslateTipTask();
+    task->requestId = gTranslateTip.requestId;
+    AIChatBackend backend = BackendFromEngine(engine);
+    TempStr srcLang = DefaultSourceLanguageTemp();
+    TempStr dstLang = DefaultDestinationLanguageTemp();
+    Str error;
+    if (!PrepareTranslation(backend, srcLang, dstLang, text, task->job, error)) {
+        TranslateTipSetText(FormatTranslationErrorForDisplayTemp(backend, error));
+        str::Free(error);
+        delete task;
+        return;
+    }
+    // the engine is named, so the reader knows where the text went
+    TranslateTipSetText(fmt(Tr("Translating with %s...").s, BackendDisplayName(backend)));
+    RunAsync(MkFunc0(TranslateTipThread, task), StrL("TranslateTip"));
+}
+
 bool EngineIsAI(TranslateEngine engine) {
     return engine == TranslateEngine::Grok || engine == TranslateEngine::Claude || engine == TranslateEngine::Codex ||
-           engine == TranslateEngine::AntiGravity;
+           engine == TranslateEngine::AntiGravity || engine == TranslateEngine::CustomAI;
 }
 
 AIChatBackend BackendFromEngine(TranslateEngine engine) {
@@ -550,6 +755,9 @@ AIChatBackend BackendFromEngine(TranslateEngine engine) {
     if (engine == TranslateEngine::AntiGravity) {
         return AIChatBackend::AntiGravity;
     }
+    if (engine == TranslateEngine::CustomAI) {
+        return AIChatBackend::CustomAPI;
+    }
     return AIChatBackend::Grok;
 }
 
@@ -561,6 +769,7 @@ Str EngineDisplayName(TranslateEngine engine) {
         case TranslateEngine::Claude:
         case TranslateEngine::Codex:
         case TranslateEngine::AntiGravity:
+        case TranslateEngine::CustomAI:
             return BackendDisplayName(BackendFromEngine(engine));
         default:
             return StrL("Google");
@@ -568,6 +777,10 @@ Str EngineDisplayName(TranslateEngine engine) {
 }
 
 bool IsEngineAvailable(TranslateEngine engine) {
+    // offered once a provider is set; a missing key or model is reported when translating
+    if (engine == TranslateEngine::CustomAI) {
+        return IsAIChatAllowed() && gSettings && !str::IsEmptyOrWhiteSpace(gSettings->customAI.baseURL);
+    }
     if (EngineIsAI(engine)) {
         return IsBackendInstalled(BackendFromEngine(engine));
     }

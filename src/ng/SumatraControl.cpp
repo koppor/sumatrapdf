@@ -94,6 +94,8 @@
 #include "gui/PlatformFont.h"
 #endif
 #include "SumatraDialogs.h"
+#include "SumatraConfig.h"
+#include "IssueReport.h"
 #include "PageGridDialogCommon.h"
 #include "DocumentProperties.h"
 #include "NavFilesInFolder.h"
@@ -155,10 +157,10 @@ void ControlToggleFullScreen(MainWindow* win) {
 void GoToTocItem(MainWindow*, TocItem*);
 
 // orig's TocNavigateResultTemp: follow one outline dest and report the page
-// Drag-selects `word` on page 1 from its first glyph's outer edge to its last
+// Drag-selects `word` from its first glyph's outer edge to its last
 // glyph's (issue #6488): in right-to-left text the first glyph's outer edge is
 // its right one. Reports the selected text and the glyph range.
-TempStr SelectWordEdgesResultTemp(Str word, int* exitCodeOut) {
+TempStr SelectWordEdgesResultTemp(Str word, int pageNo, int* exitCodeOut) {
     str::Builder out;
     auto fail = [&](Str msg) -> Str {
         out.Append(msg);
@@ -176,7 +178,9 @@ TempStr SelectWordEdgesResultTemp(Str word, int* exitCodeOut) {
     if (!dm || !dm->textSelection) {
         return fail(StrL("NOTREADY no-doc"));
     }
-    const int pageNo = 1;
+    if (!dm->ValidPageNo(pageNo)) {
+        return fail(StrL("ERROR invalid page"));
+    }
     Rect* coords = nullptr;
     int textLen = 0;
     Str text = dm->GetEngine()->GetTextForPage(pageNo, &textLen, &coords);
@@ -1076,6 +1080,10 @@ TempStr PageInfoResultTemp(int* exitCodeOut) {
     PageInfo* cur = dm->GetPageInfo(dm->CurrentPageNo());
     Rect onScreen = cur ? cur->pageOnScreen : Rect{};
     out.Append(fmt(" screen=%d,%d", onScreen.dx, onScreen.dy));
+    // where the top of the view is on the current page, in page coordinates
+    // (tests/issue-6678.ts)
+    PointF viewTop = dm->CvtFromScreen(Point(0, 0), dm->CurrentPageNo());
+    out.Append(fmt(" page=%d viewTop=%d", dm->CurrentPageNo(), (int)lroundf(viewTop.y)));
     if (exitCodeOut) {
         *exitCodeOut = 0;
     }
@@ -1370,7 +1378,18 @@ static TempStr DpiResultTemp(Str action, int* exitCodeOut) {
 
 // Mouse-drag text selection of rotated glyphs (issue #4839). Finds `word`,
 // presses the first glyph and drags to the last.
-TempStr RotatedTextMouseDragResultTemp(Str word, int* exitCodeOut) {
+// what gpui does for a double-click: a press, and a second press counted
+// as a double-click. On macOS Command is the canvas's Ctrl (CanvasCtrlPressed).
+void TestDoubleClickAt(MainWindow* win, Point pt, bool ctrl) {
+    CanvasSetKeyModifiers(false, ctrl && !OS_DARWIN, ctrl && OS_DARWIN);
+    DocCanvasMouseDown(win, pt.x, pt.y);
+    DocCanvasMouseUp(win, pt.x, pt.y);
+    DocCanvasDoubleClick(win, pt.x, pt.y);
+    DocCanvasMouseUp(win, pt.x, pt.y);
+    CanvasSetKeyModifiers(false, false, false);
+}
+
+TempStr RotatedTextMouseDragResultTemp(Str word, int* exitCodeOut, bool anyText) {
     str::Builder out;
     auto fail = [&](Str msg) -> TempStr {
         out.Append(msg);
@@ -1472,8 +1491,8 @@ TempStr RotatedTextMouseDragResultTemp(Str word, int* exitCodeOut) {
     out.Append(fmt("actionDown=%d actionUp=%d isTextOnly=%d nrects=%d nQuads=%d nTilted=%d selected=%s\n", actionDown,
                    actionUp, isTextOnly ? 1 : 0, nrects, nQuads, nTilted, selected));
 
-    bool ok =
-        (actionDown == (int)MouseAction::SelectingText) && isTextOnly && nTilted > 0 && str::ContainsI(selected, word);
+    bool ok = (actionDown == (int)MouseAction::SelectingText) && isTextOnly && (anyText || nTilted > 0) &&
+              str::ContainsI(selected, word);
     if (!ok) {
         if (exitCodeOut) {
             *exitCodeOut = 1;
@@ -1518,6 +1537,18 @@ static void ExecuteControlRequest(ControlRequest* req) {
             }
             SetNotificationsEnabled(enabled != 0);
             AppendTestResult(req, 0, enabled ? StrL("OK enabled") : StrL("OK disabled"));
+            break;
+        }
+
+        case ControlCmd::TestSynctex: {
+            i32 line = 0;
+            Str pdf = StringArg(req, 0);
+            Str src = StringArg(req, 1);
+            if (len(pdf) == 0 || len(src) == 0 || !IntArg(req, 2, line)) {
+                AppendError(req, StrL("TestSynctex expects string pdf, string source, int line"));
+                break;
+            }
+            AppendTestResult(req, 0, SynctexResultTemp(pdf, src, line));
             break;
         }
 
@@ -1789,8 +1820,10 @@ static void ExecuteControlRequest(ControlRequest* req) {
         }
 
         case ControlCmd::TestSelectWordEdges: {
+            int pageNo = 1;
+            IntArg(req, 1, pageNo);
             int exitCode = 0;
-            Str res = SelectWordEdgesResultTemp(StringArg(req, 0), &exitCode);
+            Str res = SelectWordEdgesResultTemp(StringArg(req, 0), pageNo, &exitCode);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -1899,6 +1932,13 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestTocEditBookmark: {
+            int exitCode = 0;
+            Str res = TocEditBookmarkResultTemp(StringArg(req, 0), StringArg(req, 1), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestTocRows: {
             int exitCode = 0;
             Str res = TocRowsResultTemp(&exitCode);
@@ -1935,6 +1975,47 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 TabsSelect(win, a);
             }
             AppendTestResult(req, 0, StripGroupsStateTemp(win));
+            break;
+        }
+
+        case ControlCmd::TestIssueReport: {
+            Str res;
+            if (gForTesting) {
+                res = IssueReportDialogTestTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2),
+                                                StringArg(req, 3));
+            }
+            AppendTestResult(req, gForTesting ? 0 : 1, res);
+            break;
+        }
+
+        case ControlCmd::TestCustomizeToolbar: {
+            i32 arg = -1;
+            IntArg(req, 1, arg);
+            AppendTestResult(req, 0, CustomizeToolbarDialogTestTemp(StringArg(req, 0), arg));
+            break;
+        }
+
+        case ControlCmd::TestCommentEdit: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, CommentEditTestTemp(win, StringArg(req, 0), StringArg(req, 1)));
+            break;
+        }
+
+        case ControlCmd::TestCommentHover: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, CommentHoverTestTemp(win, StringArg(req, 0), StringArg(req, 1)));
+            break;
+        }
+
+        case ControlCmd::TestAnnotMark: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, AnnotMarkTestTemp(win, StringArg(req, 0)));
+            break;
+        }
+
+        case ControlCmd::TestManageStamps: {
+            AppendTestResult(req, 0,
+                             ManageStampsDialogTestTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2)));
             break;
         }
 
@@ -2158,6 +2239,13 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestPdfAdjustment:
+            TestPdfAdjustment(req);
+            break;
+        case ControlCmd::TestDocumentText:
+            SetTestDocumentText(StringArg(req, 0));
+            AppendTestResult(req, 0, StrL("OK"));
+            break;
         case ControlCmd::TestSaveFileName: {
 #if OS_WIN
             SetTestSaveFileName(StringArg(req, 0));
@@ -3068,6 +3156,10 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 res = PropertiesDialogButtonsTemp(&exitCode);
             } else if (str::Eq(action, StrL("text"))) {
                 res = PropertiesDialogTextTemp(&exitCode);
+            } else if (str::Eq(action, StrL("update-eutl"))) {
+                res = PropertiesDialogClickUpdateEutlTemp(&exitCode);
+            } else if (str::Eq(action, StrL("cancel-eutl"))) {
+                res = PropertiesDialogClickCancelEutlTemp(&exitCode);
             }
             AppendTestResult(req, exitCode, res);
             break;
@@ -3172,6 +3264,14 @@ static void ExecuteControlRequest(ControlRequest* req) {
                     AppendTestResult(req, 0, StrL("ok"));
                     break;
                 }
+#if OS_DARWIN
+                // arg: FullScreenTest (0 state, 1 toggle, 2 show / 3 hide the title bar)
+                if (str::Eq(op, StrL("macfullscreen"))) {
+                    AppShellTestFullScreen(FirstWindow(), (FullScreenTest)arg);
+                    AppendTestResult(req, 0, AppShellFullScreenStateTemp(FirstWindow()));
+                    break;
+                }
+#endif
                 // mac has no HWND to MoveWindow. x,y,dx,dy then the window index.
                 if (str::Eq(op, StrL("place"))) {
                     i32 y = 0, dx = 0, dy = 0, winIdx = 0;
@@ -3387,14 +3487,31 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestCtrlDoubleClickWords: {
+            int exitCode = 0;
+            Str res = CtrlDoubleClickWordsResultTemp(StringArg(req, 0), StringArg(req, 1), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestTranslateTip: {
+            int exitCode = 0;
+            Str res = TranslateTipTestResultTemp(StringArg(req, 0), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestRotatedTextMouseDrag: {
             Str word = StringArg(req, 0);
             if (len(word) == 0) {
                 AppendError(req, StrL("TestRotatedTextMouseDrag expects string word"));
                 break;
             }
+            // 1: any text, not only rotated
+            int anyText = 0;
+            IntArg(req, 1, anyText);
             int exitCode = 0;
-            Str res = RotatedTextMouseDragResultTemp(word, &exitCode);
+            Str res = RotatedTextMouseDragResultTemp(word, &exitCode, anyText != 0);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -3550,6 +3667,18 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestScrollToLink: {
+            i32 minDelta = 50;
+            IntArg(req, 0, minDelta);
+            // optional zoom in percent; -1 for Fit Page
+            i32 zoom = 200;
+            IntArg(req, 1, zoom);
+            int exitCode = 0;
+            Str res = ScrollToLinkResultTemp(minDelta, &exitCode, zoom == -1 ? kZoomFitPage : (float)zoom);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         default:
             // ng: orig answers the rest through SumatraTest.cpp and the win32
             // layout probes; neither is in this port (step 18)
@@ -3594,6 +3723,15 @@ void SnapshotRenderIdle(ControlRequest* req) {
     }
 #endif
     uitask::DrainQueue();
+    // a drained task can swap the document (a background reload's finish),
+    // which frees the DisplayModel taken above
+    win = FirstWindow();
+    dm = win && win->IsDocLoaded() ? win->AsFixed() : nullptr;
+    if (!dm) {
+        str::BufSet(Str(req->idleInfo, dimofi(req->idleInfo)), StrL("doc-changed"));
+        req->done.Set();
+        return;
+    }
 
     float zoomV = dm->GetZoomVirtual(true);
     int pageNo = dm->FirstVisiblePageNo();

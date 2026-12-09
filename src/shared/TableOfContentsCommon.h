@@ -6,6 +6,8 @@
 IPageDestination* SnapshotDestForDeferredNav(IPageDestination* dest, int tocPageNo);
 TocTree* LoadTocWithFavorites(WindowTab*);
 bool FollowTocFavorite(MainWindow*, IPageDestination*);
+IPageDestination* NewTocFavoriteDest(Str storedPage, PointF scrollPos, int page);
+bool IsTocFavoriteDest(IPageDestination*);
 TocItem* FindTocItemByTitlePage(TocItem* item, Str title, int pageNo);
 struct GoToTocLinkData {
     WindowTab* tab = nullptr;
@@ -38,6 +40,11 @@ TocItem* FilterTocItemRec(TocItem* item, const StrVec& words);
 
 // implemented by each app
 void GoToTocLink(GoToTocLinkData* d);
+bool IsSidebarVisible(MainWindow* win);
+void ShowSidebarForToggle(MainWindow* win);
+
+void ToggleSidebar(MainWindow* win);
+bool RestoreHiddenSidebar(MainWindow* win);
 
 TocItem* TreeItemForPageNo(TreeModel* tm, int pageNo);
 TocItem* TreeItemForChapter(TreeModel* tm, int chapter, int pageNo);

@@ -59,9 +59,12 @@
 #include "Notifications.h"
 #include "AIChatCommon.h"
 #include "SumatraDialogs.h"
+#include "SumatraConfig.h"
+#include "IssueReport.h"
 #include "TabGroupsManage.h"
 #include "PageGridDialogCommon.h"
 #include "AnnotEditToolbar.h"
+#include "AnnotTextPopup.h"
 #include "AnnotFilterToolbar.h"
 #include "Annotation.h"
 #include "Menu.h"
@@ -1009,8 +1012,11 @@ static void ExecuteControlRequest(ControlRequest* req) {
         case ControlCmd::TestScrollToLink: {
             i32 minDelta = 50;
             IntArg(req, 0, minDelta);
+            // optional zoom in percent; -1 for Fit Page
+            i32 zoom = 200;
+            IntArg(req, 1, zoom);
             int exitCode = 0;
-            Str res = ScrollToLinkResultTemp(minDelta, &exitCode);
+            Str res = ScrollToLinkResultTemp(minDelta, &exitCode, zoom == -1 ? kZoomFitPage : (float)zoom);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -1250,6 +1256,13 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestTocEditBookmark: {
+            int exitCode = 0;
+            Str res = TocEditBookmarkResultTemp(StringArg(req, 0), StringArg(req, 1), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestTocRows: {
             int exitCode = 0;
             Str res = TocRowsResultTemp(&exitCode);
@@ -1261,6 +1274,47 @@ static void ExecuteControlRequest(ControlRequest* req) {
             int exitCode = 0;
             Str res = SelectedTextResultTemp(&exitCode);
             AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestIssueReport: {
+            Str res;
+            if (gForTesting) {
+                res = IssueReportDialogTestTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2),
+                                                StringArg(req, 3));
+            }
+            AppendTestResult(req, gForTesting ? 0 : 1, res);
+            break;
+        }
+
+        case ControlCmd::TestCustomizeToolbar: {
+            i32 arg = -1;
+            IntArg(req, 1, arg);
+            AppendTestResult(req, 0, CustomizeToolbarDialogTestTemp(StringArg(req, 0), arg));
+            break;
+        }
+
+        case ControlCmd::TestCommentEdit: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, CommentEditTestTemp(win, StringArg(req, 0), StringArg(req, 1)));
+            break;
+        }
+
+        case ControlCmd::TestCommentHover: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, CommentHoverTestTemp(win, StringArg(req, 0), StringArg(req, 1)));
+            break;
+        }
+
+        case ControlCmd::TestAnnotMark: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, AnnotMarkTestTemp(win, StringArg(req, 0)));
+            break;
+        }
+
+        case ControlCmd::TestManageStamps: {
+            AppendTestResult(req, 0,
+                             ManageStampsDialogTestTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2)));
             break;
         }
 
@@ -1421,8 +1475,16 @@ static void ExecuteControlRequest(ControlRequest* req) {
         case ControlCmd::TestDocumentProperties: {
             int exitCode = 0;
             Str action = StringArg(req, 0);
-            Str res = str::Eq(action, StrL("buttons")) ? PropertiesDialogButtonsTemp(&exitCode)
-                                                       : DocumentPropertiesResultTemp(&exitCode);
+            Str res;
+            if (str::Eq(action, StrL("buttons"))) {
+                res = PropertiesDialogButtonsTemp(&exitCode);
+            } else if (str::Eq(action, StrL("update-eutl"))) {
+                res = PropertiesDialogClickUpdateEutlTemp(&exitCode);
+            } else if (str::Eq(action, StrL("cancel-eutl"))) {
+                res = PropertiesDialogClickCancelEutlTemp(&exitCode);
+            } else {
+                res = DocumentPropertiesResultTemp(&exitCode);
+            }
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -1502,8 +1564,24 @@ static void ExecuteControlRequest(ControlRequest* req) {
         }
 
         case ControlCmd::TestSelectWordEdges: {
+            int pageNo = 1;
+            IntArg(req, 1, pageNo);
             int exitCode = 0;
-            Str res = SelectWordEdgesResultTemp(StringArg(req, 0), &exitCode);
+            Str res = SelectWordEdgesResultTemp(StringArg(req, 0), pageNo, &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestCtrlDoubleClickWords: {
+            int exitCode = 0;
+            Str res = CtrlDoubleClickWordsResultTemp(StringArg(req, 0), StringArg(req, 1), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestTranslateTip: {
+            int exitCode = 0;
+            Str res = TranslateTipTestResultTemp(StringArg(req, 0), &exitCode);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -1514,8 +1592,11 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 AppendError(req, StrL("TestRotatedTextMouseDrag expects string word"));
                 break;
             }
+            // 1: any text, not only rotated
+            int anyText = 0;
+            IntArg(req, 1, anyText);
             int exitCode = 0;
-            Str res = RotatedTextMouseDragResultTemp(word, &exitCode);
+            Str res = RotatedTextMouseDragResultTemp(word, &exitCode, anyText != 0);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -1811,6 +1892,13 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestPdfAdjustment:
+            TestPdfAdjustment(req);
+            break;
+        case ControlCmd::TestDocumentText:
+            SetTestDocumentText(StringArg(req, 0));
+            AppendTestResult(req, 0, StrL("OK"));
+            break;
         case ControlCmd::TestSaveFileName: {
             SetTestSaveFileName(StringArg(req, 0));
             AppendTestResult(req, 0, StrL("OK"));
@@ -1967,6 +2055,8 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 ToggleAnnotFilterNote(win);
             } else if (str::EqI(action, StrL("expand"))) {
                 ToggleAnnotFilterExpanded(win);
+            } else if (str::EqI(action, StrL("follow"))) {
+                ToggleAnnotFilterFollow(win);
             } else if (str::EqI(action, StrL("editfield"))) {
                 i32 field = 0;
                 IntArg(req, 1, field);
@@ -2368,6 +2458,15 @@ void SnapshotRenderIdle(ControlRequest* req) {
         UpdateWindow(win->hwndCanvas);
     }
     uitask::DrainQueue();
+    // a drained task can swap the document (ReloadDocumentAsyncFinish) or
+    // close the window, which frees the DisplayModel taken above
+    win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+    dm = win && win->IsDocLoaded() ? win->AsFixed() : nullptr;
+    if (!dm) {
+        str::BufSet(Str(req->idleInfo, dimof(req->idleInfo)), StrL("doc-changed"));
+        req->done.Set();
+        return;
+    }
     if (win->hwndCanvas) {
         InvalidateRect(win->hwndCanvas, nullptr, FALSE);
         UpdateWindow(win->hwndCanvas);

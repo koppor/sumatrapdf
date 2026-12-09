@@ -18,6 +18,7 @@ void HideAnnotFilterWindow(MainWindow* win);
 WindowTab* FilterTab(AnnotFilterToolbarBase* f);
 void LoadAnnotations(AnnotFilterToolbarBase* f);
 Annotation* VisibleAnnotAt(AnnotFilterToolbarBase* f, int idx);
+TempStr AnnotFilterFollowStateTemp(AnnotFilterToolbarBase* f, int topRow);
 
 // the context menu of a row in the list
 enum class AnnotListMenu {
@@ -45,4 +46,4 @@ constexpr int kFloatWinGap = 6;
 
 // the note preview under the list, and where the "?" sends for the filter syntax
 constexpr int kAnnotNotePreviewLines = 6;
-constexpr const char* kAnnotSearchSyntaxDocUri = "/Editing-annotations#search-syntax";
+constexpr char kAnnotSearchSyntaxDocUri[] = "/Editing-annotations#search-syntax";

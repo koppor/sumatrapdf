@@ -257,7 +257,7 @@ void UpdateAnnotEditToolbar(MainWindow* win) {
         (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot) || annot != tb->annot)) {
         EndAnnotContentsEdit(true);
     }
-    if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot)) {
+    if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot) || tab->selectedFromList) {
         HideAnnotEditToolbar(win);
         return;
     }
@@ -319,6 +319,13 @@ static void OnAttachPicked(MainWindow* win, Str path) {
 
 // --- the contents editor ----------------------------------------------------
 
+void SetAnnotContentsEditTextForTest(MainWindow* win, Str text) {
+    AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
+    if (tb && tb->editingContents && tb->contentsEdit) {
+        gp::InputSetValue(tb->contentsEdit, ToGpui(text));
+    }
+}
+
 bool IsEditingAnnotContents(MainWindow* win) {
     AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
     return tb && tb->editingContents;
@@ -348,6 +355,7 @@ void EndAnnotContentsEdit(bool accept) {
     tb->editingContents = false;
     gEditingTb = nullptr;
     gContentsEditJustEnded = true;
+    AnnotContentsEditEnded(tb->win);
     Annotation* annot = LiveToolbarAnnot(tb);
     if (accept && annot && tb->contentsEdit) {
         Str now = FromGpui(gp::InputValue(tb->contentsEdit));
@@ -1976,6 +1984,7 @@ void CloseAnnotationUiForTab(WindowTab* tab) {
     if (!tab) {
         return;
     }
+    tab->pendingAutoOpenAnnotList = false;
     tab->selectedAnnotation = nullptr;
     MainWindow* win = tab->win;
     if (win) {
@@ -1997,11 +2006,12 @@ void CloseAnnotationUiForTab(WindowTab* tab) {
     ClearAnnotFilterAnnotations(win);
 }
 
-void SetSelectedAnnotation(WindowTab* tab, Annotation* annot) {
+void SetSelectedAnnotation(WindowTab* tab, Annotation* annot, bool fromList) {
     if (!tab) {
         return;
     }
     MainWindow* win = tab->win;
+    tab->selectedFromList = fromList && annot;
     if (annot == tab->selectedAnnotation) {
         if (IsMainWindowValidAndNotClosing(win)) {
             MainWindowRerender(win);
@@ -2105,6 +2115,11 @@ void UpdateAnnotationHoverOverlay(MainWindow* win, Point mousePos) {
     WindowTab* tab = win ? win->CurrentTab() : nullptr;
     if (!win || !win->pdfAnnotationsToolbarEnabled || win->mouseAction != MouseAction::None ||
         !AnnotationIsLive(annot) || (tab && annot == tab->selectedAnnotation)) {
+        HideAnnotationHoverOverlay(win);
+        return;
+    }
+    // commented text markup gets its comment's card instead (CommentHoverTick)
+    if (IsCommentHoverTarget(win, annot)) {
         HideAnnotationHoverOverlay(win);
         return;
     }

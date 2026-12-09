@@ -700,6 +700,18 @@ struct Vec {
         return *this;
     }
 
+    Vec(Vec&& other GPUI_VEC_DBG_ARGS) noexcept GPUI_VEC_DBG_INIT('V') {
+        MoveFrom(other);
+    }
+
+    Vec& operator=(Vec&& other) noexcept {
+        if (this != &other) {
+            VecReset(*this);
+            MoveFrom(other);
+        }
+        return *this;
+    }
+
     ~Vec() {
 #if defined(DEBUG)
         VecDbgDeath(dbgId, len, VecAbsCap(cap));
@@ -715,6 +727,21 @@ struct Vec {
     const_iterator begin() const { return els; }
     iterator end() { return els ? els + len : nullptr; }
     const_iterator end() const { return els ? els + len : nullptr; }
+
+    void MoveFrom(Vec& other) noexcept {
+        if (other.cap < 0) {
+            VecCopyFromNT(VecNT(*this), (int)sizeof(T), other.len,
+                          (const void*)other.els, false);
+            other.len = 0;
+            return;
+        }
+        len = other.len;
+        cap = other.cap;
+        els = other.els;
+        other.len = 0;
+        other.cap = 0;
+        other.els = nullptr;
+    }
 };
 
 static_assert(offsetof(Vec<char>, len) == offsetof(VecNonTemplated, len));
@@ -4631,6 +4658,8 @@ struct KeyEvent {
     bool imeInProgress = false;
 
     bool propagate = true;
+
+    bool keepChar = false;
 };
 
 enum class CursorKind : uint8_t {
@@ -4953,6 +4982,9 @@ float ScrollbarSlideOffset(float trackWidth, float position);
 
 void WindowScrollFadeSweep(Window* win);
 void WindowScrollFadeFree(Window* win);
+
+void WindowListPaintedInput(Window* win, InputState* input);
+void WindowsForgetInput(InputState* input);
 
 enum class IconName : uint8_t {
     None = 0,
@@ -5913,6 +5945,8 @@ struct ElLifecycle {
     bool inlineTextGroup = false;
     bool inlineCodeBox = false;
 
+    float inlineCodeDrop = 0;
+
     Listener onPinch;
 
     Listener onGesture;
@@ -6793,6 +6827,9 @@ struct TextHit {
     Bounds contentMask = {};
     Str text;
     float font = 14;
+
+    uint16_t weight = 0;
+    float lineH = 0;
     float maxW = 0;
     bool wrap = false;
 
@@ -8556,10 +8593,16 @@ enum class InputAction : uint8_t {
     MoveToNextWord,
     MovePageUp,
     MovePageDown,
+
+    ScrollLineUp,
+    ScrollLineDown,
     SelectLeft,
     SelectRight,
     SelectUp,
     SelectDown,
+
+    SelectPageUp,
+    SelectPageDown,
     SelectAll,
     SelectToStart,
     SelectToEnd,
@@ -8586,9 +8629,13 @@ enum class InputAction : uint8_t {
     Outdent,
     Copy,
     Cut,
+
+    CutOrDelete,
     Paste,
     Undo,
     Redo,
+
+    ShowContextMenu,
 
     Search,
     Replace,
@@ -9059,7 +9106,7 @@ bool TextMultiClickRangeIn(PaintCtx* ctx, float x, float y, int clickCount,
 int HashClickId(Str s);
 
 const uint32_t kFnv1aBasis32 = 2166136261u;
-const uint64_t kFnv1aBasis64 = 1469598103934665603ull;
+const uint64_t kFnv1aBasis64 = 14695981039346656037ull;
 uint32_t Fnv1a32(uint32_t h, const void* p, size_t n);
 uint64_t Fnv1a64(uint64_t h, const void* p, size_t n);
 
@@ -9336,6 +9383,8 @@ struct Window {
     App* app = nullptr;
     PlatWindow* plat = nullptr;
     PaintCtx paint = {};
+
+    bool listsInputs = false;
     Arena* frameArena = nullptr;
 
     LayoutCache* layout = nullptr;
@@ -16554,6 +16603,7 @@ struct InputDisplayMapRef {
 InputDisplayMapRef InputDisplayMap(const InputState* s);
 
 int InputWrapRowCount(InputDisplayMapRef map);
+void InputAutoGrowCatchUp(InputState* s, PaintCtx* ctx);
 
 uint64_t InputDisplayMapVersion(InputDisplayMapRef map);
 int InputDisplayRowCount(InputDisplayMapRef map);
@@ -16733,6 +16783,8 @@ uint32_t ReplaceNext();
 uint32_t Search();
 uint32_t SelectAll();
 uint32_t SelectDown();
+uint32_t SelectPageDown();
+uint32_t SelectPageUp();
 uint32_t SelectLeft();
 uint32_t SelectRight();
 uint32_t SelectToEnd();
@@ -16745,6 +16797,10 @@ uint32_t SelectToStart();
 uint32_t SelectToStartOfLine();
 uint32_t SelectUp();
 uint32_t Undo();
+uint32_t CutOrDelete();
+uint32_t ScrollLineDown();
+uint32_t ScrollLineUp();
+uint32_t ShowContextMenu();
 uint32_t Enter();
 uint32_t ToggleCodeActions();
 uint32_t ShowCompletions();
@@ -19313,7 +19369,7 @@ struct PathCaches {
 };
 
 struct ShapeKey {
-    uint64_t value = 1469598103934665603ull;
+    uint64_t value = 14695981039346656037ull;
 
     static ShapeKey New(uint64_t extra = 0) {
         ShapeKey key;
@@ -30752,6 +30808,8 @@ struct PopupMenuState;
 struct PopupMenuRow {
     bool clickable = false;
     bool submenu = false;
+
+    bool checkable = false;
     bool link = false;
     Str href = {};
 
@@ -30800,6 +30858,9 @@ struct PopupMenuState {
 
     Vec<PopupMenuRow> rows;
 
+    char filter[64] = {};
+    int filterLen = 0;
+
     static void OnAction(PopupMenuState* self, Ctx* cx, const ActionEvent* ev);
 
     static void OnItemClick(PopupMenuState* self, Ctx* cx, const ClickEvent* ev,
@@ -30811,6 +30872,8 @@ struct PopupMenuState {
     static void OnSubmenuHover(PopupMenuState* self, Ctx* cx,
                                const HoverEvent* ev, int64_t ix);
     static void OnScroll(PopupMenuState* self, Ctx* cx, const ScrollEvent* ev);
+
+    static void OnFilterKey(PopupMenuState* self, Ctx* cx, const KeyEvent* ev);
 
     static void OnTriggerClick(PopupMenuState* self, Ctx* cx,
                                const ClickEvent* ev, int64_t wasOpen);
@@ -30841,6 +30904,10 @@ void PopupMenuEnterSubmenu(PopupMenuState* s, Ctx* cx, int ix);
 
 void PopupMenuBeginRows(PopupMenuState* s);
 void PopupMenuAddRow(PopupMenuState* s, const PopupMenuRow& row);
+
+Str PopupMenuFilter(const PopupMenuState* s);
+
+void PopupMenuSetFilter(PopupMenuState* s, Ctx* cx, Str filter);
 
 void PopupMenuConfirm(PopupMenuState* s, Ctx* cx, int ix,
                       const ClickEvent* ev = nullptr);
@@ -30929,6 +30996,9 @@ struct PopupMenu {
 
     const char* actionContext = nullptr;
 
+    bool filterable = false;
+    Str filter = {};
+
     static PopupMenu* New(Ctx* cx, Str id);
     static PopupMenu* New(Ctx* cx, Str id, Entity<PopupMenuState> state);
     PopupMenu* Menu(Str label, IconName icon = IconName::None);
@@ -30960,6 +31030,7 @@ struct PopupMenu {
     PopupMenu* CheckSide(Side s);
     PopupMenu* ActionContext(const char* ctx);
     PopupMenu* ExternalLinkIcon(bool v);
+    PopupMenu* Filterable(bool v = true);
     El* IntoEl();
 };
 
@@ -46245,11 +46316,14 @@ Str Utf8CarryFinish(Utf8Carry* carry);
 
 struct LineCarry {
     StrBuilder partial;
+    int maxBytes = kProcessMaxLineBytes;
+    bool skipLong = false;
+    bool skipping = false;
 };
 
-void LineCarryInit(LineCarry* carry);
+void LineCarryInit(LineCarry* carry, int maxBytes = 0, bool skipLong = false);
 void LineCarryFree(LineCarry* carry);
-bool LineCarryPush(LineCarry* carry, Str text, Vec<Str>* lines, Str* error);
+int LineCarryPush(LineCarry* carry, Str text, Vec<Str>* lines);
 Str LineCarryFinish(LineCarry* carry);
 
 struct ProcessSpawnOptions {
@@ -46257,6 +46331,9 @@ struct ProcessSpawnOptions {
     bool stdinPipe = false;
     bool lines = false;
     double timeoutSeconds = 0;
+
+    int maxLineBytes = 0;
+    bool skipLongLines = false;
 };
 
 struct ProcessStreamEvent {
@@ -46325,7 +46402,8 @@ void ProcessStdinFail(ProcessEventBox* box);
 
 bool ProcessStdinTake(ProcessEventBox* box, Vec<char>* out, bool* ended);
 
-void ProcessDecodeInit(ProcessDecodeState* state, bool lines);
+void ProcessDecodeInit(ProcessDecodeState* state, bool lines,
+                       int maxLineBytes = 0, bool skipLongLines = false);
 void ProcessDecodeFree(ProcessDecodeState* state);
 bool ProcessDecodeFeed(ProcessDecodeState* state, ProcessEventBox* box,
                        ProcessStreamEvent::Kind kind, const uint8_t* bytes,

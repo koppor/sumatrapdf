@@ -56,6 +56,7 @@ extern "C" {
 
 #include "AnnotEditToolbar.h"
 #include "AnnotEditToolbarCommon.h"
+#include "AnnotationsExport.h"
 #include "AnnotTextPopup.h"
 
 // Compact property row under the selected annotation in Edit PDF mode.
@@ -1286,6 +1287,7 @@ static void EndContentsEdit(AnnotEditToolbar* tb, bool accept) {
     if (!tb || !tb->editingContents) {
         return;
     }
+    AnnotContentsEditEnded(tb->win);
     WindowTab* tab = tb->tab;
     Annotation* annot = LiveToolbarAnnot(tb);
     TempStr newText{};
@@ -1549,6 +1551,13 @@ static void LayoutContentsEditor(AnnotEditToolbar* tb) {
 }
 
 // Contents editor on the property row (openedit after create, Contents chip).
+void SetAnnotContentsEditTextForTest(MainWindow* win, Str text) {
+    AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
+    if (tb && tb->editingContents && tb->contentsEdit) {
+        tb->contentsEdit->SetText(text);
+    }
+}
+
 void StartSelectedAnnotContentsEdit(MainWindow* win) {
     AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
     if (!tb) {
@@ -2211,7 +2220,7 @@ void UpdateAnnotEditToolbar(MainWindow* win) {
             return;
         }
     }
-    if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot)) {
+    if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot) || tab->selectedFromList) {
         HideAnnotEditToolbar(win);
         return;
     }
@@ -2334,6 +2343,7 @@ void CloseAnnotationUiForTab(WindowTab* tab) {
     if (!tab) {
         return;
     }
+    tab->pendingAutoOpenAnnotList = false;
     MainWindow* win = tab->win;
     AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
     // a deleted tab is no longer current but the row can still be bound to it
@@ -2389,7 +2399,7 @@ void DrawAnnotationListRow(Gfx* gfx, PlatformFont* font, Rect rc, Annotation* an
         gfx->DrawText(typeName, rcType, gfxTextEllipsis | gfxTextVCenter | gfxTextLeft, font, colText);
     }
 
-    Str contents = Contents(annot);
+    Str contents = AnnotListRowTextTemp(annot);
     if (contents && rcType.dx > 0) {
         TempStr oneLine = str::NormalizeWSTemp(contents);
         if (oneLine) {
@@ -2471,7 +2481,7 @@ static TempStr AnnotDateTemp(Annotation* annot) {
 }
 
 static void WrapAnnotContents(PlatformFont* font, Annotation* annot, int dx, StrVec& out) {
-    Str contents = Contents(annot);
+    Str contents = AnnotListRowTextTemp(annot);
     if (len(contents) == 0 || dx <= 0) {
         return;
     }
@@ -2748,6 +2758,11 @@ void UpdateAnnotationHoverOverlay(MainWindow* win) {
         HideAnnotationHoverOverlay(win);
         return;
     }
+    // commented text markup gets its comment's card instead (CommentHoverTick)
+    if (IsCommentHoverTarget(win, annot)) {
+        HideAnnotationHoverOverlay(win);
+        return;
+    }
     AnnotationHoverOverlay* overlay = GetOrCreateAnnotationHoverOverlay(win);
     if (!overlay) {
         return;
@@ -2776,6 +2791,11 @@ void UpdateAnnotationHoverOverlay(MainWindow* win) {
     if (rebuild) {
         overlay->host->Invalidate(false);
     }
+}
+
+bool IsAnnotationHoverOverlayVisible(MainWindow* win) {
+    AnnotationHoverOverlay* overlay = win ? win->annotationHoverOverlay : nullptr;
+    return overlay && overlay->host->IsVisible();
 }
 
 void RepositionAnnotationHoverOverlay(MainWindow* win) {
@@ -2821,8 +2841,9 @@ TempStr AnnotationHoverOverlayStateTemp(MainWindow* win) {
     return ToStrTemp(out);
 }
 
-void SetSelectedAnnotation(WindowTab* tab, Annotation* annot) {
+void SetSelectedAnnotation(WindowTab* tab, Annotation* annot, bool fromList) {
     MainWindow* win = tab->win;
+    tab->selectedFromList = fromList && annot;
     if (annot == tab->selectedAnnotation) {
         MainWindowRerender(win);
         ToolbarUpdateStateForWindow(win, false);

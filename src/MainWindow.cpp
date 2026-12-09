@@ -44,6 +44,7 @@
 #include "AIChatPanel.h"
 #include "SelectionToolbar.h"
 #include "AnnotEditToolbar.h"
+#include "Toolbar.h"
 #include "AnnotTextPopup.h"
 #include "AnnotFilterToolbar.h"
 #include "FindBar.h"
@@ -71,6 +72,7 @@
 #include "SignatureUI.h"
 #include "LayersUI.h"
 #include "PageInfoBar.h"
+#include "LaserPointerCursor.h"
 
 static void SafeDeleteTabsCtrl(TabsCtrl* tabsCtrl) {
     logf("SafeDeleteTabsCtrl: 0x%p\n", tabsCtrl);
@@ -124,6 +126,7 @@ void CreateMovePatternLazy(MainWindow* win) {
 }
 
 MainWindow::~MainWindow() {
+    delete laserTrail;
     CancelAnnotationResizeRerender(this);
     KillTimer(hwndCanvas, kSmoothScrollTimerID);
     KillTimer(hwndCanvas, kReadingAutoScrollTimerID);
@@ -345,6 +348,8 @@ void MainWindow::UpdateCanvasSize() {
     if (IsDocLoaded()) {
         // the display model needs to know the full size (including scroll bars)
         ctrl->SetViewPortSize(GetViewPortSize());
+        // a fit mode's zoom follows the window size
+        UpdateToolbarZoomText(this);
     }
     if (CurrentTab()) {
         CurrentTab()->canvasRc = canvasRc;

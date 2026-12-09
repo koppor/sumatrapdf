@@ -18,6 +18,57 @@ HttpRsp::~HttpRsp() {
     str::Free(url);
 }
 
+// each platform's request: fills rspOut, returns what goes in HttpRsp.ok
+bool HttpGetInto(Str url, HttpRsp* rspOut, i64 maxBytes);
+bool HttpPostUrlInto(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut);
+bool HttpGetWithHeadersInto(Str url, Str extraHeaders, HttpRsp* rspOut);
+bool HttpDeleteWithHeadersInto(Str url, Str extraHeaders, HttpRsp* rspOut);
+bool HttpPostUrlNoRedirectInto(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut,
+                               HttpPostTarget target);
+bool HttpDownloadWithHeadersInto(Str url, Str extraHeaders, Str destPath, HttpRsp* rspOut);
+
+static HttpRsp* NewHttpRsp(Str url) {
+    auto* rsp = new HttpRsp;
+    rsp->url = str::Dup(url);
+    return rsp;
+}
+
+HttpRsp* HttpGet(Str url, i64 maxBytes) {
+    HttpRsp* rsp = NewHttpRsp(url);
+    rsp->ok = HttpGetInto(url, rsp, maxBytes);
+    return rsp;
+}
+
+HttpRsp* HttpPostUrl(Str url, Str contentType, Str extraHeaders, Str body) {
+    HttpRsp* rsp = NewHttpRsp(url);
+    rsp->ok = HttpPostUrlInto(url, contentType, extraHeaders, body, rsp);
+    return rsp;
+}
+
+HttpRsp* HttpGetWithHeaders(Str url, Str extraHeaders) {
+    HttpRsp* rsp = NewHttpRsp(url);
+    rsp->ok = HttpGetWithHeadersInto(url, extraHeaders, rsp);
+    return rsp;
+}
+
+HttpRsp* HttpDeleteWithHeaders(Str url, Str extraHeaders) {
+    HttpRsp* rsp = NewHttpRsp(url);
+    rsp->ok = HttpDeleteWithHeadersInto(url, extraHeaders, rsp);
+    return rsp;
+}
+
+HttpRsp* HttpPostUrlNoRedirect(Str url, Str contentType, Str extraHeaders, Str body, HttpPostTarget target) {
+    HttpRsp* rsp = NewHttpRsp(url);
+    rsp->ok = HttpPostUrlNoRedirectInto(url, contentType, extraHeaders, body, rsp, target);
+    return rsp;
+}
+
+HttpRsp* HttpDownloadWithHeaders(Str url, Str extraHeaders, Str destPath) {
+    HttpRsp* rsp = NewHttpRsp(url);
+    rsp->ok = HttpDownloadWithHeadersInto(url, extraHeaders, destPath, rsp);
+    return rsp;
+}
+
 bool IsHttpRspOk(const HttpRsp* rsp) {
     if (rsp->error != 0) {
         logf("HttpRspOk: rsp->error %d, should be 0\n", (int)rsp->error);
@@ -232,7 +283,7 @@ TempStr HttpNormalizeHeadersTemp(Str headers) {
 // Blocking, so call it off the ui thread. Returns true on a 2xx; rspOut always
 // carries the status code, the body and the win32 error.
 // extraHeaders is "Name: value" per line (\n or \r\n separated)
-bool HttpPostUrl(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut) {
+bool HttpPostUrlInto(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut) {
     bool ok = false;
     DWORD sc = 0;
     HINTERNET hSession = nullptr, hConnect = nullptr, hRequest = nullptr;
@@ -348,14 +399,15 @@ Exit2:
 }
 
 // A 3xx is an error; redirects are not followed.
-bool HttpPostUrlNoRedirect(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut) {
+bool HttpPostUrlNoRedirectInto(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut,
+                               HttpPostTarget target) {
     bool ok = false;
     DWORD sc = 0;
     HINTERNET hSession = nullptr, hConnect = nullptr, hRequest = nullptr;
     rspOut->error = ERROR_SUCCESS;
     rspOut->httpStatusCode = (DWORD)-1;
 
-    if (!OnlineURLAllowed(url)) {
+    if (target == HttpPostTarget::SumatraWeb && !OnlineURLAllowed(url)) {
         rspOut->error = ERROR_INVALID_PARAMETER;
         logf("HttpPostUrlNoRedirect: url: '%s' status: %d\n", url, -1);
         return false;
@@ -515,10 +567,10 @@ bool OnlineURLAllowed(Str url) {
     return false;
 }
 
-// The list / key check. Blocks; call it off the UI thread. Keeps at most 1 MiB
-// of body and does not follow redirects. Logs the URL and the status only, so
+// The list / key check. Blocks; call it off the UI thread. Fails on a body over
+// 1 MiB and does not follow redirects. Logs the URL and the status only, so
 // the URL must not contain the key. A rejected URL never reaches WinHttpOpen.
-constexpr int kHttpMemBodyCap = 1024 * 1024;
+constexpr i64 kHttpMemBodyCap = 1024LL * 1024;
 
 // verb: "GET" or "DELETE"; what: the name logged
 // SumatraWeb: only the SumatraPDF Web server (OnlineURLAllowed), redirects not
@@ -528,8 +580,9 @@ enum class HttpTarget {
     AnyUrl,
 };
 
+// maxBytes < 0: no limit; a longer body is an error, not a truncated success
 static bool InMemoryRequest(const WCHAR* verb, const char* what, Str url, Str extraHeaders, HttpRsp* rspOut,
-                            HttpTarget target) {
+                            HttpTarget target, i64 maxBytes) {
     bool ok = false;
     HINTERNET hSession = nullptr;
     HINTERNET hConnect = nullptr;
@@ -615,10 +668,6 @@ static bool InMemoryRequest(const WCHAR* verb, const char* what, Str url, Str ex
 
         char buf[8192];
         for (;;) {
-            int room = kHttpMemBodyCap - len(rspOut->data);
-            if (room <= 0) {
-                break;
-            }
             DWORD avail = 0;
             if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
                 rspOut->error = GetLastError();
@@ -627,7 +676,7 @@ static bool InMemoryRequest(const WCHAR* verb, const char* what, Str url, Str ex
             if (avail == 0) {
                 break;
             }
-            DWORD toRead = std::min<DWORD>(avail, (DWORD)std::min<int>(room, sizeofi(buf)));
+            DWORD toRead = std::min<DWORD>(avail, (DWORD)sizeof(buf));
             DWORD read = 0;
             if (!WinHttpReadData(hRequest, buf, toRead, &read)) {
                 rspOut->error = GetLastError();
@@ -636,7 +685,14 @@ static bool InMemoryRequest(const WCHAR* verb, const char* what, Str url, Str ex
             if (read == 0) {
                 break;
             }
-            rspOut->data.Append(Str(buf, (int)read));
+            if (maxBytes >= 0 && (i64)len(rspOut->data) + (i64)read > maxBytes) {
+                rspOut->error = ERROR_FILE_TOO_LARGE;
+                break;
+            }
+            if (!rspOut->data.Append(Str(buf, (int)read))) {
+                rspOut->error = ERROR_NOT_ENOUGH_MEMORY;
+                break;
+            }
         }
         // a transfer cut short after the status line is a failure
         ok = rspOut->error == ERROR_SUCCESS && sc == 200;
@@ -673,19 +729,22 @@ static bool WriteAllBytes(HANDLE h, const void* data, DWORD n) {
     return true;
 }
 
-bool HttpGetWithHeaders(Str url, Str extraHeaders, HttpRsp* rspOut) {
-    return InMemoryRequest(L"GET", "HttpGetWithHeaders", url, extraHeaders, rspOut, HttpTarget::SumatraWeb);
+bool HttpGetWithHeadersInto(Str url, Str extraHeaders, HttpRsp* rspOut) {
+    return InMemoryRequest(L"GET", "HttpGetWithHeaders", url, extraHeaders, rspOut, HttpTarget::SumatraWeb,
+                           kHttpMemBodyCap);
 }
 
 // Ok: 200
-bool HttpDeleteWithHeaders(Str url, Str extraHeaders, HttpRsp* rspOut) {
-    return InMemoryRequest(L"DELETE", "HttpDeleteWithHeaders", url, extraHeaders, rspOut, HttpTarget::SumatraWeb);
+bool HttpDeleteWithHeadersInto(Str url, Str extraHeaders, HttpRsp* rspOut) {
+    return InMemoryRequest(L"DELETE", "HttpDeleteWithHeaders", url, extraHeaders, rspOut, HttpTarget::SumatraWeb,
+                           kHttpMemBodyCap);
 }
 
 // Writes url's body to destPath through destPath.part, so a failed transfer
 // keeps the last good copy. A body over maxBytes deletes the partial file.
 static bool DownloadToFile(const char* what, Str url, Str extraHeaders, Str destPath, HttpRsp* rspOut,
-                           HttpTarget target, i64 maxBytes, const Func1<HttpProgress*>* progressCb) {
+                           HttpTarget target, i64 maxBytes, const Func1<HttpProgress*>* progressCb,
+                           AtomicBool* cancel = nullptr) {
     bool ok = false;
     bool created = false;
     TempStr partPath;
@@ -799,6 +858,10 @@ static bool DownloadToFile(const char* what, Str url, Str extraHeaders, Str dest
         i64 got = 0;
         char buf[32 * 1024];
         for (;;) {
+            if (cancel && AtomicBoolGet(cancel)) {
+                rspOut->error = ERROR_CANCELLED;
+                goto ExitDl;
+            }
             DWORD avail = 0;
             if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
                 rspOut->error = GetLastError();
@@ -863,21 +926,22 @@ ExitDl:
 }
 
 // Does not follow redirects. A body over 50 MiB deletes the partial file.
-bool HttpDownloadWithHeaders(Str url, Str extraHeaders, Str destPath, HttpRsp* rspOut) {
+bool HttpDownloadWithHeadersInto(Str url, Str extraHeaders, Str destPath, HttpRsp* rspOut) {
     return DownloadToFile("HttpDownloadWithHeaders", url, extraHeaders, destPath, rspOut, HttpTarget::SumatraWeb,
                           kHttpDownloadMaxBytes, nullptr);
 }
 
 // returns false if failed to download or status code is not 200
-bool HttpGet(Str url, HttpRsp* rspOut) {
-    return InMemoryRequest(L"GET", "HttpGet", url, Str(), rspOut, HttpTarget::AnyUrl);
+bool HttpGetInto(Str url, HttpRsp* rspOut, i64 maxBytes) {
+    return InMemoryRequest(L"GET", "HttpGet", url, Str(), rspOut, HttpTarget::AnyUrl, maxBytes);
 }
 
 // Download content of a url to a file; maxSize < 0: no limit
-bool HttpGetToFile(Str url, Str destFilePath, const Func1<HttpProgress*>& cbProgress, i64 maxSize) {
+bool HttpGetToFile(Str url, Str destFilePath, const Func1<HttpProgress*>& cbProgress, i64 maxSize, AtomicBool* cancel) {
     HttpRsp rsp;
     i64 maxBytes = maxSize < 0 ? INT64_MAX : maxSize;
-    return DownloadToFile("HttpGetToFile", url, Str(), destFilePath, &rsp, HttpTarget::AnyUrl, maxBytes, &cbProgress);
+    return DownloadToFile("HttpGetToFile", url, Str(), destFilePath, &rsp, HttpTarget::AnyUrl, maxBytes, &cbProgress,
+                          cancel);
 }
 
 #endif

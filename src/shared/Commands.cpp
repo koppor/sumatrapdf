@@ -9,6 +9,7 @@
 #include "Accelerators.h"
 #include "AppSettings.h"
 #include "Commands.h"
+#include "Translations.h"
 
 void MaybeDelayedWarningNotification(Str msg);
 
@@ -414,6 +415,49 @@ const CommandInfo gCommands[] = {
     {CmdImagesToPdf, "CmdImagesToPdf\0", StrL("Make PDF From Images...")},
     {CmdExportAnnotations, "CmdExportAnnotations\0", StrL("Export Annotations...")},
     {CmdLocateFile, "CmdLocateFile\0", StrL("Locate File...")},
+    {CmdBatchCropPages, "CmdBatchCropPages\0", StrL("Crop Pages To Selection...")},
+    {CmdCropCurrentPage, "CmdCropCurrentPage\0", StrL("Crop This Page To Selection")},
+    {CmdLockSelectionRatio, "CmdLockSelectionRatio\0", StrL("Lock Selection Aspect Ratio")},
+    {CmdAddPdfBookmark, "CmdAddPdfBookmark\0", StrL("Add PDF Bookmark...")},
+    {CmdAddPdfBookmarkChild, "CmdAddPdfBookmarkChild\0", StrL("Add Child Bookmark...")},
+    {CmdRenamePdfBookmark, "CmdRenamePdfBookmark\0", StrL("Rename Bookmark...")},
+    {CmdDeletePdfBookmark, "CmdDeletePdfBookmark\0", StrL("Delete Bookmark")},
+    {CmdSetPdfBookmarkPage, "CmdSetPdfBookmarkPage\0", StrL("Set Bookmark To Current Page")},
+    {CmdMovePdfBookmarkUp, "CmdMovePdfBookmarkUp\0", StrL("Move Bookmark Up")},
+    {CmdMovePdfBookmarkDown, "CmdMovePdfBookmarkDown\0", StrL("Move Bookmark Down")},
+    {CmdToggleCropPreview, "CmdToggleCropPreview\0", StrL("Preview Crops")},
+    {CmdAdjustPdfPages, "CmdAdjustPdfPages\0", StrL("Adjust PDF Pages...")},
+    {CmdSaveSearchablePdf, "CmdSaveSearchablePdf\0", StrL("Save as Searchable PDF...")},
+    {CmdCopyTextFromScannedRegion, "CmdCopyTextFromScannedRegion\0", StrL("Copy Text from Scanned Region")},
+    {CmdRecognizeTextOnPage, "CmdRecognizeTextOnPage\0", StrL("Recognize Text on This Page")},
+    {CmdRecognizeTextRange, "CmdRecognizeTextRange\0", StrL("Recognize Text on Pages...")},
+    {CmdSearchScannedPages, "CmdSearchScannedPages\0", StrL("Search Scanned Pages")},
+    {CmdCancelPageOcr, "CmdCancelPageOcr\0", StrL("Cancel Page OCR")},
+    {CmdChooseOcrLanguage, "CmdChooseOcrLanguage\0", StrL("Choose OCR Language...")},
+    {CmdRedoPageOcr, "CmdRedoPageOcr\0", StrL("Redo OCR on This Page")},
+    {CmdShowOcrResults, "CmdShowOcrResults\0", StrL("View OCR Results...")},
+    {CmdOcrLanguageSetup, "CmdOcrLanguageSetup\0", StrL("OCR Language Setup...")},
+    {CmdChooseOcrEngine, "CmdChooseOcrEngine\0", StrL("Choose OCR Engine...")},
+    {CmdToggleAutoOcr, "CmdToggleAutoOcr\0", StrL("Auto OCR")},
+    {CmdToggleSidebar, "CmdToggleSidebar\0", StrL("Toggle Sidebar")},
+    {CmdReportBug, "CmdReportBug\0", StrL("Report Bug")},
+    {CmdRequestFeature, "CmdRequestFeature\0", StrL("Request Feature")},
+    {CmdInstallPortable, "CmdInstallPortable\0", StrL("Install...")},
+    {CmdFileAssociations, "CmdFileAssociations\0", StrL("File Associations...")},
+    {CmdShowScannedRegionText, "CmdShowScannedRegionText\0", StrL("View Recognized Region Text")},
+    {CmdInkEraser, "CmdInkEraser\0", StrL("Ink Eraser")},
+    {CmdInsertBlankPage, "CmdInsertBlankPage\0", StrL("Insert Blank Page")},
+    {CmdRotatePdfPageLeft, "CmdRotatePdfPageLeft\0", StrL("Rotate Page Left in PDF")},
+    {CmdRotatePdfPageRight, "CmdRotatePdfPageRight\0", StrL("Rotate Page Right in PDF")},
+    {CmdInsertPdfPages, "CmdInsertPdfPages\0", StrL("Insert Pages From PDF...")},
+    {CmdIndentPdfBookmark, "CmdIndentPdfBookmark\0", StrL("Indent Bookmark")},
+    {CmdOutdentPdfBookmark, "CmdOutdentPdfBookmark\0", StrL("Outdent Bookmark")},
+    {CmdCustomizeToolbar, "CmdCustomizeToolbar\0", StrL("Customize Toolbar...")},
+    {CmdInsertTextStamp, "CmdInsertTextStamp\0", StrL("Insert Text Stamp")},
+    {CmdManageStamps, "CmdManageStamps\0", StrL("Manage Stamps...")},
+    {CmdAddComment, "CmdAddComment\0", StrL("Add Comment...")},
+    {CmdToggleAIChat, "CmdToggleAIChat\0", StrL("Toggle AI Chat")},
+    {CmdTranslateSelectionTooltip, "CmdTranslateSelectionTooltip\0", StrL("Translate Selection in Tooltip")},
     {CmdRefHoverPushToJabRef, "CmdRefHoverPushToJabRef\0", StrL("Push Reference to JabRef")},
 };
 const int gCommandsCount = dimofi(gCommands);
@@ -421,6 +465,7 @@ const int gCommandsCount = dimofi(gCommands);
 const CommandInfo gCommandAltDescs[] = {
     {CmdNavigateFilesInFolder, "CmdNavigateFilesInFolder\0", StrL("Browse Files In Folder...")},
     {CmdAdvancedSettings, "CmdAdvancedSettings\0", StrL("Advanced Options...")},
+    {CmdRecognizeTextOnPage, "CmdRecognizeTextOnPage\0", StrL("OCR This Page")},
 };
 const int gCommandAltDescsCount = dimofi(gCommandAltDescs);
 // clang-format on
@@ -531,6 +576,10 @@ static const ArgSpec argSpecs[] = {
     {CmdToggleColumnsWholePage, kCmdArgState, CommandArg::Type::Bool}, // default
     {CmdToggleLineWeights, kCmdArgState, CommandArg::Type::Bool}, // default
     {CmdToggleTextSelecting, kCmdArgState, CommandArg::Type::Bool}, // default
+    {CmdToggleCropPreview, kCmdArgState, CommandArg::Type::Bool}, // default
+    {CmdToggleAutoOcr, kCmdArgState, CommandArg::Type::Bool}, // default
+    {CmdToggleSidebar, kCmdArgState, CommandArg::Type::Bool}, // default
+    {CmdToggleAIChat, kCmdArgState, CommandArg::Type::Bool}, // default
     {CmdFavoriteToggle, kCmdArgState, CommandArg::Type::Bool}, // default
     {CmdFindToggleMatchCase, kCmdArgState, CommandArg::Type::Bool}, // default
     {CmdFindToggleMatchWholeWord, kCmdArgState, CommandArg::Type::Bool}, // default
@@ -553,10 +602,22 @@ static const ArgSpec argSpecs[] = {
     {CmdFavorite, kCmdArgFilePath, CommandArg::Type::String}, // default
     {CmdFavorite, kCmdArgPage, CommandArg::Type::String},
 
+    // the PDF whose pages go after the current page; without it, asks for one,
+    // e.g. [CmdInsertPdfPages C:\dir\cover.pdf]
+    {CmdInsertPdfPages, kCmdArgFilePath, CommandArg::Type::String}, // default
+
     // 1-based position of the group in the tab strip, e.g. [CmdStripGroupAddTab 2]
     {CmdStripGroupAddTab, kCmdArgN, CommandArg::Type::Int}, // default
     // without a color it moves to the next one, e.g. [CmdStripGroupColor #1a73e8]
     {CmdStripGroupColor, kCmdArgColor, CommandArg::Type::Color}, // default
+
+    {CmdCopyTextFromScannedRegion, kCmdArgOcrLanguage, CommandArg::Type::String}, // default
+    {CmdRecognizeTextOnPage, kCmdArgOcrLanguage, CommandArg::Type::String},       // default
+    {CmdRecognizeTextRange, kCmdArgOcrPages, CommandArg::Type::String},           // default
+    {CmdRecognizeTextRange, kCmdArgOcrLanguage, CommandArg::Type::String},
+    {CmdRedoPageOcr, kCmdArgOcrPages, CommandArg::Type::String}, // default
+    {CmdRedoPageOcr, kCmdArgOcrLanguage, CommandArg::Type::String},
+    {CmdOcrLanguageSetup, kCmdArgOcrLanguage, CommandArg::Type::String}, // default
 
     {CmdNone, StrL(""), CommandArg::Type::None}, // sentinel
 };
@@ -599,6 +660,24 @@ static int FindCommandIndex(int commandId) {
 Str GetCommandName(int commandId) {
     int idx = FindCommandIndex(commandId);
     return idx < 0 ? Str{} : Str(gCommands[idx].name);
+}
+
+// the tooltip of a link in a notification or a tip: a command link
+// ("CmdInstallPreReleaseUpdate", "CmdFixDefaultApp .pdf") says what the command
+// does, as the command palette does, not its name; a url shows the url.
+// Empty when a command has no description.
+TempStr LinkTooltipTemp(Str target) {
+    if (!str::StartsWith(target, StrL("Cmd"))) {
+        return str::DupTemp(target);
+    }
+    int n = str::IndexOfChar(target, ' ');
+    Str name = n < 0 ? target : Str(target.s, n);
+    int cmdId = GetCommandIdByName(name);
+    Str desc = cmdId > 0 ? GetCommandDescription(cmdId) : Str{};
+    if (len(desc) == 0) {
+        return {};
+    }
+    return str::DupTemp(trans::GetTranslation(desc));
 }
 
 Str GetCommandDescription(int commandId) {
@@ -1012,6 +1091,9 @@ CustomCommand* CreateCommandFromDefinition(Str definition) {
     // Annotation and navigation commands share argument specifications.
     int argCmdId = cmdId;
     if (cmdId >= CmdCreateAnnotFirst && cmdId <= CmdCreateAnnotLast) {
+        argCmdId = CmdCreateAnnotText;
+    } else if (cmdId == CmdAddComment) {
+        // its highlight takes the CmdCreateAnnot* arguments: [CmdAddComment #00ff00]
         argCmdId = CmdCreateAnnotText;
     } else if (cmdId == CmdScrollUp || cmdId == CmdScrollDown || cmdId == CmdScrollLeft || cmdId == CmdScrollRight ||
                cmdId == CmdGoToNextPage || cmdId == CmdGoToPrevPage) {

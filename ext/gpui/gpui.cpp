@@ -13211,7 +13211,8 @@ Bounds ElTextContentBounds(const El* e) {
         const Style& s = e->style;
         float left = s.pad.left + std::max(s.border, s.borderL);
         float right = s.pad.right + std::max(s.border, s.borderR);
-        float top = s.pad.top + std::max(s.border, s.borderT);
+        float top = s.pad.top + std::max(s.border, s.borderT) +
+                    e->lifecycle->inlineCodeDrop;
         float bottom = s.pad.bottom + std::max(s.border, s.borderB);
         box.x += left;
         box.y += top;
@@ -14153,7 +14154,11 @@ static void PaintElNodeInner(PaintCtx* ctx, El* e, bool skipOverlay) {
                 ctx->scrolls[scrollSlot].scrollY = (float)e->input->scrollY;
                 ctx->scrolls[scrollSlot].viewportH = e->input->viewH;
             }
-            VecAppend(ctx->inputs, e->input);
+            if (ctx->window && ctx == &ctx->window->paint) {
+                WindowListPaintedInput(ctx->window, e->input);
+            } else {
+                VecAppend(ctx->inputs, e->input);
+            }
         }
     }
 
@@ -14200,6 +14205,8 @@ static void PaintElNodeInner(PaintCtx* ctx, El* e, bool skipOverlay) {
             TextHit th = ElTextHit(ctx, e, docOff);
             th.text = e->text;
             th.font = font;
+            th.weight = ElTextWeight(e);
+            th.lineH = e->style.lineHeight;
             th.maxW = e->laidMaxW > 0 ? e->laidMaxW : e->w;
             th.wrap = e->style.wrap;
             th.align = ElTextAlign(e);
@@ -14894,7 +14901,8 @@ static const TextHit* TextHitFind(PaintCtx* ctx, float x, float y, bool nearest,
         if (!TextHitInCell(h, cell)) {
             continue;
         }
-        if (h.bounds.Contains({x, y})) {
+
+        if (h.bounds.Contains({x, y}) && h.contentMask.Contains({x, y})) {
             best = &h;
             nearest = false;
             break;
@@ -14945,7 +14953,7 @@ static int TextHitLocal(PaintCtx* ctx, const TextHit* h, Point rel) {
     }
     int local =
         TextIndexAt(ctx, h->text, h->font, h->maxW > 0 ? h->maxW : h->bounds.w,
-                    h->wrap, rel.x, rel.y, false, 0, h->align);
+                    h->wrap, rel.x, rel.y, h->weight, h->lineH, h->align);
     local = ClampI(local, 0, len(h->text));
     return local;
 }
@@ -14957,7 +14965,8 @@ Bounds TextHitCaretBounds(PaintCtx* ctx, const TextHit& hit, int offset,
             ? ElTextLayout(ctx, hit.highlightedElement)
             : TextMeasLayout(ctx, hit.text, hit.font,
                              hit.maxW > 0 ? hit.maxW : hit.bounds.w, hit.wrap,
-                             0, 0, nullptr, nullptr, hit.align);
+                             hit.weight, hit.lineH, nullptr, nullptr,
+                             hit.align);
     float x = 0, y = 0, height = 0;
     bool measured =
         layout && TextLayoutPointAt(layout, hit.text, hit.wrap, offset, &x, &y,
@@ -15062,8 +15071,8 @@ bool TextMultiClickRangeIn(PaintCtx* ctx, float x, float y, int clickCount,
         h->highlightedElement
             ? ElTextLayout(ctx, h->highlightedElement)
             : TextMeasLayout(ctx, h->text, h->font,
-                             h->maxW > 0 ? h->maxW : h->bounds.w, h->wrap, 0, 0,
-                             nullptr, nullptr, h->align);
+                             h->maxW > 0 ? h->maxW : h->bounds.w, h->wrap,
+                             h->weight, h->lineH, nullptr, nullptr, h->align);
     if (layout) {
 
         if (clickCount == 2) {
@@ -24682,7 +24691,7 @@ static bool WindowKeyDownDispatch(Window* win, int key, bool shift, bool ctrl,
         kd.imeInProgress = flags.imeInProgress;
         if (WindowDispatchKeyEvent(win, &kd)) {
 
-            win->eatChar = true;
+            win->eatChar = !kd.keepChar;
             AppInvalidate(win);
             return true;
         }
@@ -28244,7 +28253,35 @@ Window* AppFirstOpenWindow(App* app) {
 
 static void ReapForget(Window* w);
 
+static Vec<Window*> gWindowsListingInputs;
+
+void WindowListPaintedInput(Window* win, InputState* input) {
+    if (!win->listsInputs) {
+        win->listsInputs = true;
+        VecAppend(gWindowsListingInputs, win);
+    }
+    VecAppend(win->paint.inputs, input);
+}
+
+void WindowsForgetInput(InputState* input) {
+    for (Window* win : gWindowsListingInputs) {
+        Vec<InputState*>& painted = win->paint.inputs;
+        for (int i = len(painted) - 1; i >= 0; i--) {
+            if (painted[i] == input) {
+                VecRemoveAt(painted, i);
+            }
+        }
+    }
+}
+
 Window::~Window() {
+    if (listsInputs) {
+        for (int i = len(gWindowsListingInputs) - 1; i >= 0; i--) {
+            if (gWindowsListingInputs[i] == this) {
+                VecRemoveAt(gWindowsListingInputs, i);
+            }
+        }
+    }
     if (input && input->focusWin == this) {
         input->focusWin = nullptr;
         input->focused = false;
@@ -41878,7 +41915,7 @@ int InputLayoutGutterMarks(const InputState* s, float originX, double originY,
 }
 
 static uint64_t FoldSignature(const InputState* s) {
-    uint64_t hash = 1469598103934665603ull;
+    uint64_t hash = 14695981039346656037ull;
     if (!s) {
         return hash;
     }
@@ -43067,6 +43104,8 @@ GPUI_INPUT_ACTION(ReplaceNext, "input::ReplaceNext")
 GPUI_INPUT_ACTION(Search, "input::Search")
 GPUI_INPUT_ACTION(SelectAll, "input::SelectAll")
 GPUI_INPUT_ACTION(SelectDown, "input::SelectDown")
+GPUI_INPUT_ACTION(SelectPageDown, "input::SelectPageDown")
+GPUI_INPUT_ACTION(SelectPageUp, "input::SelectPageUp")
 GPUI_INPUT_ACTION(SelectLeft, "input::SelectLeft")
 GPUI_INPUT_ACTION(SelectRight, "input::SelectRight")
 GPUI_INPUT_ACTION(SelectToEnd, "input::SelectToEnd")
@@ -43080,6 +43119,11 @@ GPUI_INPUT_ACTION(Undo, "input::Undo")
 GPUI_INPUT_ACTION(Enter, "input::Enter")
 GPUI_INPUT_ACTION(ToggleCodeActions, "input::ToggleCodeActions")
 GPUI_INPUT_ACTION(ShowCompletions, "input::ShowCompletions")
+
+GPUI_INPUT_ACTION(CutOrDelete, "input::CutOrDelete")
+GPUI_INPUT_ACTION(ScrollLineDown, "input::ScrollLineDown")
+GPUI_INPUT_ACTION(ScrollLineUp, "input::ScrollLineUp")
+GPUI_INPUT_ACTION(ShowContextMenu, "input::ShowContextMenu")
 #undef GPUI_INPUT_ACTION
 
 }
@@ -43093,6 +43137,16 @@ void InputBindKeysNonMac(const char* ctx, const KeyBinding* extra, int nExtra) {
         KeymapBind(extra, nExtra);
     }
     KeyBinding bindings[] = {
+
+        {"ctrl-insert", input::Copy(), ctx},
+        {"shift-insert", input::Paste(), ctx},
+        {"shift-delete", input::CutOrDelete(), ctx},
+        {"ctrl-up", input::ScrollLineUp(), ctx},
+        {"ctrl-down", input::ScrollLineDown(), ctx},
+        {"ctrl-shift-backspace", input::DeleteToBeginningOfLine(), ctx},
+        {"ctrl-shift-delete", input::DeleteToEndOfLine(), ctx},
+        {"shift-f10", input::ShowContextMenu(), ctx},
+        {"menu", input::ShowContextMenu(), ctx},
         {"ctrl-backspace", input::DeleteToPreviousWordStart(), ctx},
         {"ctrl-delete", input::DeleteToNextWordEnd(), ctx},
         {"ctrl-]", input::Indent(), ctx},
@@ -43158,6 +43212,9 @@ void InputInitKeys() {
         {"shift-right", input::SelectRight(), ctx},
         {"shift-up", input::SelectUp(), ctx},
         {"shift-down", input::SelectDown(), ctx},
+
+        {"shift-pageup", input::SelectPageUp(), ctx},
+        {"shift-pagedown", input::SelectPageDown(), ctx},
         {"home", input::MoveHome(), ctx},
         {"end", input::MoveEnd(), ctx},
         {"shift-home", input::SelectToStartOfLine(), ctx},
@@ -43275,6 +43332,12 @@ InputAction InputActionOf(uint32_t id, int64_t arg) {
     if (id == input::SelectDown()) {
         return InputAction::SelectDown;
     }
+    if (id == input::SelectPageDown()) {
+        return InputAction::SelectPageDown;
+    }
+    if (id == input::SelectPageUp()) {
+        return InputAction::SelectPageUp;
+    }
     if (id == input::SelectLeft()) {
         return InputAction::SelectLeft;
     }
@@ -43313,6 +43376,18 @@ InputAction InputActionOf(uint32_t id, int64_t arg) {
     }
     if (id == input::Enter()) {
         return InputAction::Enter;
+    }
+    if (id == input::CutOrDelete()) {
+        return InputAction::CutOrDelete;
+    }
+    if (id == input::ScrollLineDown()) {
+        return InputAction::ScrollLineDown;
+    }
+    if (id == input::ScrollLineUp()) {
+        return InputAction::ScrollLineUp;
+    }
+    if (id == input::ShowContextMenu()) {
+        return InputAction::ShowContextMenu;
     }
     return InputAction::None;
 }
@@ -48196,6 +48271,22 @@ static bool UpdateAutoGrowRows(InputState* s) {
     return s->mode.rows != before;
 }
 
+void InputAutoGrowCatchUp(InputState* s, PaintCtx* ctx) {
+    if (!s || !s->softWrap || s->mode.kind != LayoutModeKind::AutoGrow) {
+        return;
+    }
+    const InputWrapMap& wrap = s->wrap;
+    if (!wrap.valid || wrap.width <= 0 ||
+        (wrap.docVersion == s->docVersion && len(wrap.dirtyLines) == 0)) {
+        return;
+    }
+    WrapMapOf(s, ctx);
+    UpdateAutoGrowRows(s);
+    if (s->lastLineH > 0) {
+        s->contentH = DisplayRowDocY(s, InputLinesLen(s), s->lastLineH);
+    }
+}
+
 El* Textarea::New(Ctx* cx, InputState* state, const InputEditorStyle& projected,
                   bool lineNumbers) {
     Arena* a = cx->a;
@@ -48230,7 +48321,9 @@ El* Textarea::New(Ctx* cx, InputState* state, const InputEditorStyle& projected,
     bool showPreview = state->focused && InputHasInlineCompletion(state);
     bool layoutSpacers = state->spacers && (state->spacers->provider.query ||
                                             state->spacers->total > 0);
-    if (len(text) == 0 && !layoutSpacers && !showPreview) {
+
+    if (state->mode.kind != LayoutModeKind::CodeEditor && len(text) == 0 &&
+        !layoutSpacers && !showPreview) {
         state->inlineCompletion.layoutRows = 0;
         if (UpdateAutoGrowRows(state) && cx->win && !LayoutInScratchPass()) {
             AppInvalidate(cx->win);
@@ -48360,8 +48453,9 @@ El* Textarea::New(Ctx* cx, InputState* state, const InputEditorStyle& projected,
 
         MeasureTokenWidths(cx, state, style, font, lineH, textW);
         if (state->softWrap) {
+
             InputUpdateWrapMap(state, cx->win ? &cx->win->paint : nullptr,
-                               textW, font, InputFontWord(style));
+                               textW, font, bodyWord);
             state->wrap.measuredWidth = colW;
             wrap = WrapMapOf(state, cx->win ? &cx->win->paint : nullptr) !=
                    nullptr;
@@ -49425,6 +49519,7 @@ InputState::~InputState() {
         scrollbarRendererDrop(scrollbarRendererUser);
     }
     InputSyntaxCacheFree(this);
+    WindowsForgetInput(this);
 
     if (focusWin) {
         if (focusWin->input == this) {
@@ -52395,6 +52490,10 @@ bool InputReplaceTextInRange(InputState* s, App* app, Window* win,
     InputUpdateSearch(s);
     InputDismissTouchSelection(s, app, win);
     UpdateAutoGrowRows(s);
+
+    if (win) {
+        InputAutoGrowCatchUp(s, &win->paint);
+    }
 
     s->documentColorsDirty = true;
     s->semanticTokensDirty = true;
@@ -55470,6 +55569,17 @@ bool InputPerform(InputState* s, App* app, Window* win, InputAction action,
             }
             MoveVertical(s, app, win, InputPageLines(s), false);
             return true;
+        case InputAction::ScrollLineUp:
+        case InputAction::ScrollLineDown: {
+            if (InputIsSingleLine(s)) {
+                return false;
+            }
+            double lineH = s->lastLineH > 0 ? s->lastLineH : kInputLineH;
+            InputScrollByYF64(
+                s, app, win,
+                action == InputAction::ScrollLineUp ? -lineH : lineH);
+            return true;
+        }
         case InputAction::MoveHome:
             PauseBlink(s, app, win);
             AllCursorsWith(s, app, win, false,
@@ -55515,6 +55625,18 @@ bool InputPerform(InputState* s, App* app, Window* win, InputAction action,
         case InputAction::SelectDown:
             SelectVertical(s, app, win, 1);
             return InputIsMultiLine(s);
+        case InputAction::SelectPageUp:
+            if (InputIsSingleLine(s)) {
+                return false;
+            }
+            SelectVertical(s, app, win, -InputPageLines(s));
+            return true;
+        case InputAction::SelectPageDown:
+            if (InputIsSingleLine(s)) {
+                return false;
+            }
+            SelectVertical(s, app, win, InputPageLines(s));
+            return true;
         case InputAction::SelectAll:
             InputSelectAll(s, app, win);
             return true;
@@ -55747,6 +55869,28 @@ bool InputPerform(InputState* s, App* app, Window* win, InputAction action,
             s->undo.pendingIntent = EditIntent::Atomic;
             InputReplaceTextInRange(s, app, win, nullptr, Str{});
             return true;
+        case InputAction::CutOrDelete:
+            return InputPerform(
+                s, app, win,
+                InputHasSelection(s) ? InputAction::Cut : InputAction::Delete,
+                shift, secondary);
+        case InputAction::ShowContextMenu: {
+            if (!win || s->disabled || !s->enableContextMenu ||
+                !s->contextMenuHandler) {
+                return false;
+            }
+
+            int offset = s->selectedRange.IsEmpty() ? InputCursor(s)
+                                                    : s->selectedRange.start;
+            Point at = {};
+            if (InputLastCaretPoint(s, win, InputCursor(s), &at)) {
+                at.y += s->lastLineH > 0 ? s->lastLineH : kInputLineH;
+            } else {
+                at = {s->inputBounds.x, s->inputBounds.y};
+            }
+            InputHandleRightClickMenu(s, app, win, at, offset, nullptr);
+            return true;
+        }
         case InputAction::Paste: {
             if (!win || !InputIsEditable(s)) {
                 return true;
@@ -63006,6 +63150,8 @@ void PopupMenuOpen(PopupMenuState* s, Ctx* cx) {
     }
     s->open = true;
     s->selected = -1;
+    s->filterLen = 0;
+    s->filter[0] = 0;
     PopupMenuCloseSubmenu(s, cx);
     Notify(cx);
 }
@@ -63019,6 +63165,8 @@ void PopupMenuDismiss(PopupMenuState* s, Ctx* cx) {
     s->previousFocus = {};
     s->open = false;
     s->selected = -1;
+    s->filterLen = 0;
+    s->filter[0] = 0;
     PopupMenuCloseSubmenu(s, cx);
     Notify(cx);
 }
@@ -63036,8 +63184,8 @@ void PopupMenuDismissAll(PopupMenuState* s, Ctx* cx) {
     }
 }
 
-void PopupMenuConfirm(PopupMenuState* s, Ctx* cx, int ix,
-                      const ClickEvent* ev) {
+static void PopupMenuRunRow(PopupMenuState* s, Ctx* cx, int ix,
+                            const ClickEvent* ev) {
 
     PopupMenuRow row = {};
     bool have = ix >= 0 && ix < len(s->rows);
@@ -63062,6 +63210,11 @@ void PopupMenuConfirm(PopupMenuState* s, Ctx* cx, int ix,
             WindowDispatchAction(cx->win, row.action, row.actionArg);
         }
     }
+}
+
+void PopupMenuConfirm(PopupMenuState* s, Ctx* cx, int ix,
+                      const ClickEvent* ev) {
+    PopupMenuRunRow(s, cx, ix, ev);
 
     PopupMenuDismissAll(s, cx);
 }
@@ -63309,6 +63462,120 @@ void PopupMenuState::OnSubmenuHover(PopupMenuState* self, Ctx* cx,
         self->openSubmenu = (int)ix;
         Notify(cx);
     }
+}
+
+Str PopupMenuFilter(const PopupMenuState* s) {
+    if (!s || s->filterLen <= 0) {
+        return {};
+    }
+    return Str(s->filter, s->filterLen);
+}
+
+void PopupMenuSetFilter(PopupMenuState* s, Ctx* cx, Str filter) {
+    if (!s) {
+        return;
+    }
+    int n = len(filter);
+    int cap = (int)sizeof(s->filter) - 1;
+    if (n > cap) {
+
+        n = cap;
+        while (n > 0 && ((uint8_t)filter.s[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
+    if (n > 0) {
+        memcpy(s->filter, filter.s, n);
+    }
+    s->filter[n] = 0;
+    s->filterLen = n;
+
+    s->selected = -1;
+    s->scrollY = 0;
+    s->scrollToCheckedFrames = 0;
+    PopupMenuCloseSubmenu(s, cx);
+    if (cx && cx->win && s->focus.IsValid()) {
+        FocusHandleFocus(cx->win, s->focus);
+    }
+    Notify(cx);
+}
+
+void PopupMenuState::OnFilterKey(PopupMenuState* self, Ctx* cx,
+                                 const KeyEvent* ev) {
+    KeyEvent* e = const_cast<KeyEvent*>(ev);
+    if (!self || !self->open || !ev->down) {
+        return;
+    }
+    if (ev->ch) {
+        if (ev->ch < 32 || ev->ch == 127) {
+            return;
+        }
+
+        if (ev->ch == ' ' && self->filterLen == 0) {
+            return;
+        }
+        char buf[8];
+        int n = Utf8Encode(buf, ev->ch);
+        if (n > 0 && self->filterLen + n < (int)sizeof(self->filter)) {
+            char tmp[sizeof(self->filter)];
+            memcpy(tmp, self->filter, self->filterLen);
+            memcpy(tmp + self->filterLen, buf, n);
+            PopupMenuSetFilter(self, cx, Str(tmp, self->filterLen + n));
+        }
+        e->propagate = false;
+        return;
+    }
+    bool chord = (ev->ctrl || ev->alt || ev->platform || ev->function) &&
+                 !ev->preferCharacterInput;
+    if (chord) {
+        return;
+    }
+    if (ev->vk == KeyBack) {
+        if (self->filterLen > 0) {
+            int n = self->filterLen - 1;
+            while (n > 0 && ((uint8_t)self->filter[n] & 0xC0) == 0x80) {
+                n--;
+            }
+            PopupMenuSetFilter(self, cx, Str(self->filter, n));
+        }
+        e->propagate = false;
+        return;
+    }
+    if (ev->vk == KeyEscape) {
+
+        if (self->filterLen > 0) {
+            PopupMenuSetFilter(self, cx, {});
+            e->propagate = false;
+        }
+        return;
+    }
+    if (ev->vk == KeyReturn || ev->vk == KeyTab || ev->vk == KeyApps ||
+        !KeyIsPrintable(ev->vk)) {
+        return;
+    }
+
+    if (ev->vk == KeySpace && self->filterLen == 0) {
+        PopupMenuState* t = self;
+        while (t->openSubmenu >= 0 && t->openSubmenu < len(t->rows)) {
+            PopupMenuState* child = t->rows[t->openSubmenu]
+                                        .submenuState.Get(cx);
+            if (!child || !child->open || child->selected < 0) {
+                break;
+            }
+            t = child;
+        }
+        int sel = t->selected;
+        if (sel >= 0 && sel < len(t->rows) && t->rows[sel].clickable &&
+            t->rows[sel].checkable) {
+            PopupMenuRunRow(t, cx, sel, nullptr);
+            e->propagate = false;
+            Notify(cx);
+        }
+        return;
+    }
+
+    e->propagate = false;
+    e->keepChar = true;
 }
 
 void PopupMenuState::OnScroll(PopupMenuState* self, Ctx* cx,
@@ -78951,6 +79218,57 @@ static void DecorateObjectProse(El* word, bool strike) {
     }
 }
 
+static float ElFirstBaseline(PaintCtx* ctx, const El* e) {
+    TextLayout* tl = ElTextLayout(ctx, e);
+    if (!tl) return -1.f;
+    float baseline = ElTextContentBounds(e).y + TextLayoutBaseline(tl);
+    TextLayoutRelease(tl);
+    return baseline;
+}
+
+static void CollectRowWords(El* e, ArenaVec<El*>* words) {
+    for (El* c = e->first; c; c = c->next) {
+        if (c->first) {
+            CollectRowWords(c, words);
+        } else if (len(c->text) > 0) {
+            words->Append(e->arena, c);
+        }
+    }
+}
+
+static void AlignInlineCodeRow(PaintCtx* ctx, El* row, void*) {
+    ArenaVec<El*> words;
+    CollectRowWords(row, &words);
+    for (int i = 0; i < words.len; i++) {
+        El* code = words[i];
+        if (!code->lifecycle || !code->lifecycle->inlineCodeBox) continue;
+        const El* word = nullptr;
+        for (int j = 0; j < words.len && !word; j++) {
+            const El* w = words[j];
+            bool isCode = w->lifecycle && w->lifecycle->inlineCodeBox;
+            if (!isCode && std::abs(w->Bounds().y - code->Bounds().y) < 0.5f) {
+                word = w;
+            }
+        }
+        if (!word) continue;
+        code->lifecycle->inlineCodeDrop = 0;
+        float target = ElFirstBaseline(ctx, word);
+        float own = ElFirstBaseline(ctx, code);
+        float drop = target - own;
+        if (target >= 0 && own >= 0 && drop > 0 &&
+            drop < ElTextContentBounds(code).h) {
+            code->lifecycle->inlineCodeDrop = drop;
+        }
+    }
+}
+
+static void ShapeInlineObjectRows(PaintCtx*, El* row, void*);
+
+static void ShapeObjectsAndAlignCode(PaintCtx* ctx, El* row, void* user) {
+    ShapeInlineObjectRows(ctx, row, user);
+    AlignInlineCodeRow(ctx, row, user);
+}
+
 static void ShapeInlineObjectRows(PaintCtx*, El* row, void*) {
 
     for (El** link = &row->first; *link;) {
@@ -79374,6 +79692,8 @@ El* TextView::Inline(MdNode* n, float font, Rgba color, int weight,
         if (code) {
             if (!w->lifecycle) w->lifecycle = ArenaNew<ElLifecycle>(a);
             w->lifecycle->inlineCodeBox = true;
+            row->prePaint = shapeAroundObjects ? &ShapeObjectsAndAlignCode
+                                               : &AlignInlineCodeRow;
         }
         if (wordRun) {
             SrcMark(w, wordRun->marks, wordRun->href);
@@ -82405,7 +82725,7 @@ static void SurfaceCustomPainted(PaintCtx* ctx, El* element, void* data) {
     Bounds bounds = element->Bounds();
     WinSize size = ctx->window ? WindowSize(ctx->window) : WinSize{};
     Bounds visible = managed->reveal.hasMask ? managed->reveal.mask
-                     : ctx->hasHitMask ? ctx->hitMask
+                     : ctx->hasHitMask       ? ctx->hitMask
                                        : Bounds{0, 0, size.dipW, size.dipH};
     float slack = 0.5f;
     bool inside = bounds.y >= visible.y - slack &&
@@ -93005,7 +93325,7 @@ plot::Tooltip* ChartTooltipApply(const ChartTooltipContent& content,
 }
 
 void ChartAppear::SetKey(Str key) {
-    generation = Fnv1a64(14695981039346656037ull, key.s, (size_t)len(key));
+    generation = Fnv1a64(kFnv1aBasis64, key.s, (size_t)len(key));
 }
 
 uint32_t ChartCallerId(const Ctx* cx, const char* file, int line) {
@@ -96031,7 +96351,7 @@ static bool LayoutHashItem(uint64_t* h, const CommandItem& it) {
 
 static uint64_t ModelLayoutKey(const CommandEntry* entries, int n,
                                bool searchable, bool filterable) {
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = kFnv1aBasis64;
     uint8_t flags = (uint8_t)((searchable ? 1 : 0) | (filterable ? 2 : 0));
     LayoutHashBytes(&h, &flags, 1);
     LayoutHashBytes(&h, &n, (int)sizeof(n));
@@ -109062,6 +109382,9 @@ El* Textarea::IntoEl() {
         if (rows > 0 && state->mode.kind != LayoutModeKind::AutoGrow) {
             LayoutModeSetRows(&state->mode, rows);
         }
+        if (cx->win && !LayoutInScratchPass()) {
+            InputAutoGrowCatchUp(state, &cx->win->paint);
+        }
     }
 
     int shownRows = rows;
@@ -113503,6 +113826,10 @@ PopupMenu* PopupMenu::CheckSide(Side s) {
     checkSide = s;
     return this;
 }
+PopupMenu* PopupMenu::Filterable(bool v) {
+    filterable = v;
+    return this;
+}
 PopupMenu* PopupMenu::ExternalLinkIcon(bool v) {
     externalLinkIcon = v;
     return this;
@@ -113537,6 +113864,55 @@ static void OnPopupLinkClick(PopupMenuState* state, Ctx* cx, const ClickEvent*,
     }
 
     PopupMenuDismissAll(state, cx);
+}
+
+static bool MenuItemMatches(const MenuItem& it, Str f) {
+    if (it.kind == MenuItemKind::Separator || it.kind == MenuItemKind::Label) {
+        return false;
+    }
+    if (it.label.s && StrContainsI(it.label, f)) {
+        return true;
+    }
+    if (it.submenu) {
+        for (const MenuItem& child : it.submenu->items) {
+            if (MenuItemMatches(child, f)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static Str MenuSubmenuFilter(const MenuItem& it, Str f) {
+    if (len(f) == 0 || (it.label.s && StrContainsI(it.label, f))) {
+        return {};
+    }
+    return f;
+}
+
+static El* PopupMenuFilterRow(Ctx* cx, Arena* a, Str f) {
+    const Theme& th = ThemeNow(cx->app);
+    float icon = UiIconPx(cx, UiSize::XSmall);
+    El* text = Div(a)->FlexRowDir(cx->app)->Flex1()->MinW(0)->ItemsCenter();
+    if (len(f) == 0) {
+        text->Child(
+            TextEl(a, StrL("Type to filter"))->Font(12)->Fg(th.mutedFg));
+    } else {
+        text->Child(TextEl(a, f)->Font(12)->Fg(th.foreground)->Truncate());
+        text->Child(
+            Div(a)->W(1)->H(Rems(cx, 0.875f))->Shrink0()->Bg(th.foreground));
+    }
+    El* row = Div(a)
+                  ->FlexRowDir(cx->app)
+                  ->W(kFill)
+                  ->H(Rems(cx, 1.5f))
+                  ->PadX(Rems(cx, 0.75f))
+                  ->Gap(Rems(cx, 0.375f))
+                  ->ItemsCenter()
+                  ->Child(IconEl(a, IconName::Search, icon)->Fg(th.mutedFg))
+                  ->Child(text);
+    return Div(a)->FlexCol()->W(kFill)->Child(row)->Child(
+        Div(a)->W(kFill)->H(1)->Bg(th.border));
 }
 
 static bool PopupMenuHasIcon(const MenuItem& item) {
@@ -113656,7 +114032,16 @@ static void PopupMenuScrollToChecked(PopupMenuState* s, Ctx* cx,
 El* PopupMenu::IntoEl() {
     const Theme& th = ThemeNow(cx->app);
     PopupMenuState* s = state.Get(cx);
-    int selected = s ? s->selected : -1;
+    bool rootFilter = filterable && s && !s->parent.IsValid();
+    Str f = rootFilter ? PopupMenuFilter(s) : filter;
+    bool filtering = len(f) > 0;
+    int nItems = len(items);
+    bool* shown = (bool*)Alloc(a, nItems + 1);
+    bool anyShown = false;
+    for (int k = 0; k < nItems; k++) {
+        shown[k] = !filtering || MenuItemMatches(items[k], f);
+        anyShown |= shown[k];
+    }
     int openSubmenu = s ? s->openSubmenu : -1;
 
     if (s) {
@@ -113733,18 +114118,30 @@ El* PopupMenu::IntoEl() {
 
     FocusHandle actionFocus = MenuActionFocus(s, cx, actionContext);
     PopupMenuBeginRows(s);
-    for (const MenuItem& it : items) {
+    int firstShown = -1;
+    for (int ri = 0; ri < nItems; ri++) {
+        const MenuItem& it = items[ri];
         PopupMenuRow row;
         row.clickable = it.kind != PopupMenuItem::Separator &&
-                        it.kind != PopupMenuItem::Label && !it.disabled;
+                        it.kind != PopupMenuItem::Label && !it.disabled &&
+                        shown[ri];
+        if (row.clickable && firstShown < 0) {
+            firstShown = ri;
+        }
         row.submenu = it.submenu != nullptr;
+        row.checkable = it.checkable && !it.submenu;
         if (it.submenu) {
             row.submenuState = it.submenu->state;
             row.submenuSelect = -1;
+            Str childFilter = MenuSubmenuFilter(it, f);
             for (int k = 0; k < len(it.submenu->items); k++) {
                 const MenuItem& child = it.submenu->items[k];
                 if (child.kind == MenuItemKind::Separator ||
                     child.kind == MenuItemKind::Label || child.disabled) {
+                    continue;
+                }
+                if (len(childFilter) > 0 &&
+                    !MenuItemMatches(child, childFilter)) {
                     continue;
                 }
                 row.submenuSelect = k;
@@ -113764,6 +114161,14 @@ El* PopupMenu::IntoEl() {
         PopupMenuAddRow(s, row);
     }
 
+    if (s && filtering) {
+        int sel = s->selected;
+        if (sel < 0 || sel >= len(s->rows) || !s->rows[sel].clickable) {
+            s->selected = firstShown;
+        }
+    }
+    int selected = s ? s->selected : -1;
+
     El* rows = Div(a)
                    ->Id(StrL("items"))
                    ->FlexCol()
@@ -113775,11 +114180,13 @@ El* PopupMenu::IntoEl() {
         if (maxH <= 0 && cx->win && cx->win->paint.viewH > 0) {
             heightCap = std::min(heightCap, cx->win->paint.viewH * 0.5f);
         }
-        PopupMenuScrollToChecked(s, cx, items);
+        if (!filtering) {
+            PopupMenuScrollToChecked(s, cx, items);
+        }
         int nRendered = 0;
         for (int k = 0; k < len(items); k++) {
-            if (items[k].kind == MenuItemKind::Separator && k + 1 == items
-                                                                         .len) {
+            if (!shown[k] || (items[k].kind == MenuItemKind::Separator &&
+                              k + 1 == items.len)) {
                 continue;
             }
             nRendered++;
@@ -113805,6 +114212,9 @@ El* PopupMenu::IntoEl() {
     int rendered = 0;
     for (const MenuItem& it : items) {
         i++;
+        if (!shown[i]) {
+            continue;
+        }
         if (it.kind == MenuItemKind::Separator) {
             if (i + 1 == len(items)) {
                 continue;
@@ -113950,6 +114360,7 @@ El* PopupMenu::IntoEl() {
             if (!it.submenu->actionContext && actionContext) {
                 it.submenu->actionContext = actionContext;
             }
+            it.submenu->filter = MenuSubmenuFilter(it, f);
             PopupMenuState* subState = it.submenu->state.Get(cx);
             if (subState && s) {
                 subState->parent = state;
@@ -113976,6 +114387,20 @@ El* PopupMenu::IntoEl() {
         }
         rendered++;
         rows->Child(row);
+    }
+    if (rootFilter) {
+        root->OnKeyDown(ListenTo(state, &PopupMenuState::OnFilterKey));
+        root->Child(PopupMenuFilterRow(cx, a, f));
+        if (!anyShown) {
+            rows->Child(Div(a)
+                            ->W(kFill)
+                            ->MinH(itemH)
+                            ->PadX(Rems(cx, 0.5f))
+                            ->ItemsCenter()
+                            ->Child(TextEl(a, StrL("No matches"))
+                                        ->Font(14)
+                                        ->Fg(th.mutedFg)));
+        }
     }
     root->Child(rows);
     return root;
@@ -130182,7 +130607,7 @@ El* DataTable::BuildEl() {
         scrollPane->Child(
             delegateEmpty ? delegateEmpty
             : empty       ? empty
-                    : Div(a)
+                          : Div(a)
                           ->FlexCol()
                           ->W(kFill)
                           ->H(viewH > 0 ? viewH : 160)
@@ -155231,7 +155656,7 @@ static void HashBool(uint64_t* h, bool v) {
 }
 
 static TempStr RevisionTemp(MenuSpec* const* specs, int count) {
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = kFnv1aBasis64;
     uint64_t n = (uint64_t)count;
     component_shell_lifecycle_menu_HashBytes(&h, &n, sizeof(n));
     for (int i = 0; i < count; i++) {
@@ -158027,7 +158452,7 @@ static El* component_shell_questionnaire_mod_MaterializeItem(MaterializeRequest*
 }
 
 struct Hasher {
-    uint64_t h = 1469598103934665603ull;
+    uint64_t h = kFnv1aBasis64;
 
     void Bytes(const void* data, size_t n) { h = Fnv1a64(h, data, n); }
     void U64(uint64_t v) { Bytes(&v, sizeof(v)); }
@@ -159802,7 +160227,7 @@ static bool component_shell_settings_mod_ConstructText(PayloadBuild* build, cons
         len(StrTrim(args[0].string)) == 0) {
         return build
             ->Fail(Which == 0   ? StrL("SettingItem expects non-empty "
-                                       "title")
+                                         "title")
                    : Which == 1 ? StrL("SettingPage expects non-empty "
                                        "title")
                                 : StrL("Settings expects non-empty id"));
@@ -188190,50 +188615,69 @@ Str Utf8CarryFinish(Utf8Carry* carry) {
     return DecodeBytes(carry, nullptr, 0, true);
 }
 
-void LineCarryInit(LineCarry* carry) {
-    (void)carry;
+void LineCarryInit(LineCarry* carry, int maxBytes, bool skipLong) {
+    if (!carry) return;
+    carry->maxBytes = maxBytes > 0 ? maxBytes : kProcessMaxLineBytes;
+    carry->skipLong = skipLong;
+    carry->skipping = false;
 }
 
 void LineCarryFree(LineCarry* carry) {
     if (carry) VecReset(carry->partial);
 }
 
-bool LineCarryPush(LineCarry* carry, Str text, Vec<Str>* lines, Str* error) {
-    if (!carry) return false;
+int LineCarryPush(LineCarry* carry, Str text, Vec<Str>* lines) {
+    if (!carry) return 0;
+    int maxBytes = carry->maxBytes > 0 ? carry->maxBytes : kProcessMaxLineBytes;
+    int skipped = 0;
     int at = 0;
     while (at < len(text)) {
         int newline = at;
         while (newline < len(text) && text.s[newline] != '\n') newline++;
         if (newline >= len(text)) break;
-        carry->partial.Append(Str(text.s + at, newline - at));
-        if (len(carry->partial) > 0 &&
-            carry->partial.els[len(carry->partial) - 1] == '\r') {
+        int n = newline - at;
+        if (n > 0 && text.s[newline - 1] == '\r') {
+            n--;
+        } else if (n == 0 && len(carry->partial) > 0 &&
+                   carry->partial.els[len(carry->partial) - 1] == '\r') {
             carry->partial.len--;
         }
-        Str line = carry->partial.TakeStr();
-        if (lines) {
-            if (!VecAppend(*lines, line)) StrFree(line);
+        if (carry->skipping) {
+            carry->skipping = false;
+        } else if (len(carry->partial) + n > maxBytes) {
+            if (!carry->skipLong) return -1;
+            VecReset(carry->partial);
+            skipped++;
         } else {
-            StrFree(line);
+            carry->partial.Append(Str(text.s + at, n));
+            Str line = carry->partial.TakeStr();
+            if (lines) {
+                if (!VecAppend(*lines, line)) StrFree(line);
+            } else {
+                StrFree(line);
+            }
         }
         at = newline + 1;
     }
-    if (at < len(text)) carry->partial.Append(Str(text.s + at, len(text) - at));
-    if (len(carry->partial) > kProcessMaxLineBytes) {
-        if (error) {
-            StrFree(*error);
-            *error =
-                StrDup(fmt("a line of output exceeded %d MiB without a "
-                           "newline",
-                           kProcessMaxLineBytes >> 20));
+    if (at < len(text) && !carry->skipping) {
+        int rest = len(text) - at;
+
+        if (len(carry->partial) + rest > maxBytes + 1) {
+            if (!carry->skipLong) return -1;
+            VecReset(carry->partial);
+            carry->skipping = true;
+            skipped++;
+        } else {
+            carry->partial.Append(Str(text.s + at, rest));
         }
-        return false;
     }
-    return true;
+    return skipped;
 }
 
 Str LineCarryFinish(LineCarry* carry) {
-    if (!carry || len(carry->partial) <= 0) return {};
+    if (!carry) return {};
+    carry->skipping = false;
+    if (len(carry->partial) <= 0) return {};
     return carry->partial.TakeStr();
 }
 
@@ -188399,10 +188843,11 @@ bool ProcessStdinTake(ProcessEventBox* box, Vec<char>* out, bool* ended) {
     return false;
 }
 
-void ProcessDecodeInit(ProcessDecodeState* state, bool lines) {
+void ProcessDecodeInit(ProcessDecodeState* state, bool lines, int maxLineBytes,
+                       bool skipLongLines) {
     if (!state) return;
     Utf8CarryInit(&state->utf8);
-    LineCarryInit(&state->lines);
+    LineCarryInit(&state->lines, maxLineBytes, skipLongLines);
     state->lineMode = lines;
 }
 
@@ -188419,6 +188864,20 @@ static void PushText(ProcessEventBox* box, ProcessStreamEvent::Kind kind,
     ProcessEventPush(box, event);
 }
 
+static Str LineLimitText(const LineCarry* carry) {
+    int maxBytes = carry->maxBytes;
+    if (maxBytes % (1 << 20) == 0) return fmt("%d MiB", maxBytes >> 20);
+    return fmt("%d bytes", maxBytes);
+}
+
+static void PushSkippedLines(ProcessDecodeState* state, ProcessEventBox* box,
+                             int skipped) {
+    if (skipped <= 0) return;
+    Str text = StrDup(fmt("dropped %d line(s) of output longer than %s",
+                          skipped, LineLimitText(&state->lines)));
+    PushText(box, ProcessStreamEvent::Kind::Err, text);
+}
+
 bool ProcessDecodeFeed(ProcessDecodeState* state, ProcessEventBox* box,
                        ProcessStreamEvent::Kind kind, const uint8_t* bytes,
                        int count, Str* error) {
@@ -188429,16 +188888,26 @@ bool ProcessDecodeFeed(ProcessDecodeState* state, ProcessEventBox* box,
         return true;
     }
     Vec<Str> lines;
-    bool ok = LineCarryPush(&state->lines, text, &lines, error);
+    int skipped = LineCarryPush(&state->lines, text, &lines);
     StrFree(text);
     for (int i = 0; i < len(lines); i++) {
-        if (ok)
+        if (skipped >= 0)
             PushText(box, kind, lines[i]);
         else
             StrFree(lines[i]);
     }
     VecReset(lines);
-    return ok;
+    if (skipped < 0) {
+        if (error) {
+            StrFree(*error);
+            *error =
+                StrDup(fmt("a line of output exceeded %s without a newline",
+                           LineLimitText(&state->lines)));
+        }
+        return false;
+    }
+    PushSkippedLines(state, box, skipped);
+    return true;
 }
 
 void ProcessDecodeFinish(ProcessDecodeState* state, ProcessEventBox* box,
@@ -188450,12 +188919,11 @@ void ProcessDecodeFinish(ProcessDecodeState* state, ProcessEventBox* box,
         return;
     }
     Vec<Str> lines;
-    Str ignored;
-    LineCarryPush(&state->lines, rest, &lines, &ignored);
+    int skipped = LineCarryPush(&state->lines, rest, &lines);
     StrFree(rest);
-    StrFree(ignored);
     for (int i = 0; i < len(lines); i++) PushText(box, kind, lines[i]);
     VecReset(lines);
+    PushSkippedLines(state, box, skipped);
     Str tail = LineCarryFinish(&state->lines);
     PushText(box, kind, tail);
 }
@@ -188467,8 +188935,10 @@ void ProcessStreamCoreInit(ProcessStreamCore* stream, Str command,
     stream->timeoutSeconds = options ? options->timeoutSeconds : 0;
     if (options && options->cwd) stream->cwd = StrDup(options->cwd);
     bool lines = options && options->lines;
-    ProcessDecodeInit(&stream->outDecode, lines);
-    ProcessDecodeInit(&stream->errDecode, lines);
+    int maxLineBytes = options ? options->maxLineBytes : 0;
+    bool skipLong = options && options->skipLongLines;
+    ProcessDecodeInit(&stream->outDecode, lines, maxLineBytes, skipLong);
+    ProcessDecodeInit(&stream->errDecode, lines, maxLineBytes, skipLong);
 }
 
 void ProcessStreamCoreFree(ProcessStreamCore* stream) {
@@ -253862,7 +254332,7 @@ static uint64_t HashPixbuf(GdkPixbuf* pix) {
     int h = gdk_pixbuf_get_height(pix);
     int stride = gdk_pixbuf_get_rowstride(pix);
     const guint8* src = gdk_pixbuf_get_pixels(pix);
-    uint64_t hash = 1469598103934665603ull;
+    uint64_t hash = kFnv1aBasis64;
     hash ^= (uint64_t)w;
     hash *= 1099511628211ull;
     hash ^= (uint64_t)h;
@@ -255514,8 +255984,16 @@ TextLayout* TextLayoutShape(PaintCtx* ctx, Str s, float fontSize, float maxW,
                     count = fits;
                 }
             }
-            CTLineRef line =
-                CTTypesetterCreateLine(ts, CFRangeMake(lineStart, count));
+
+            CTLineRef line = nullptr;
+            if (count > 0) {
+                line =
+                    CTTypesetterCreateLine(ts, CFRangeMake(lineStart, count));
+            } else if (CFAttributedStringRef empty = CFAttributedStringCreate(
+                           nullptr, CFSTR(""), nullptr)) {
+                line = CTLineCreateWithAttributedString(empty);
+                CFRelease(empty);
+            }
             if (line) {
                 CGFloat asc = 0, desc = 0, lead = 0;
                 double w = CTLineGetTypographicBounds(line, &asc, &desc, &lead);
@@ -255635,6 +256113,10 @@ int TextLayoutHitPoint(TextLayout* tl, Str s, float relX, float relY) {
         row = tl->nLines - 1;
     }
     const MacLine& ml = tl->lines[row];
+
+    if (ml.len == 0) {
+        return Utf16OffsetToUtf8(s, ml.start);
+    }
     CFIndex idx =
         CTLineGetStringIndexForPosition(ml.line, CGPointMake(relX - ml.dx, 0));
     if (idx == kCFNotFound) {
@@ -274516,6 +274998,9 @@ void InputBindPlatformKeys(const char* ctx) {
         {"shift-alt-right", input::SelectRight(), ctx},
         {"ctrl-alt-up", input::AddCursorAbove(), ctx},
         {"ctrl-alt-down", input::AddCursorBelow(), ctx},
+
+        {"alt-backspace", input::Undo(), ctx},
+        {"shift-alt-backspace", input::Redo(), ctx},
     };
     InputBindKeysNonMac(ctx, extra, (int)(sizeof(extra) / sizeof(extra[0])));
 }

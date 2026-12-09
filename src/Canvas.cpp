@@ -135,10 +135,212 @@ static void SetCanvasCursor(MainWindow* win, LPWSTR cursorId) {
     SetCursorCached(cursorId);
 }
 
+static void ClearLaserTrail(MainWindow* win);
+
 void ToggleLaserPointer(MainWindow* win) {
     gLaserPointer = !gLaserPointer;
+    if (!gLaserPointer) {
+        ClearLaserTrail(win);
+    }
     // change the cursor now rather than on the next mouse move
     SendMessageW(win->hwndCanvas, WM_SETCURSOR, 0, 0);
+}
+
+//--- laser trail (LaserPointerCursor.h): with the laser pointer on, a drag
+// draws a fading line instead of selecting or panning. A press that doesn't
+// move is still a click: it follows a link or turns a presentation's page.
+
+constexpr UINT kLaserTrailTickMs = 30;
+
+// set while a still press is replayed as a normal click
+static bool gLaserReplayingClick = false;
+
+static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key);
+static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key);
+
+static int LaserTrailCoreWidth() {
+    return std::max(DpiScale(4), 2);
+}
+
+static void InvalidateLaserTrail(MainWindow* win) {
+    if (!win->laserTrail) {
+        return;
+    }
+    Rect r = LaserTrailBounds(*win->laserTrail, LaserTrailCoreWidth() * 2);
+    if (!r.IsEmpty()) {
+        RECT rc = ToRECT(r);
+        InvalidateRect(win->hwndCanvas, &rc, FALSE);
+    }
+}
+
+static void ClearLaserTrail(MainWindow* win) {
+    LaserTrail* t = win->laserTrail;
+    if (!t) {
+        return;
+    }
+    InvalidateLaserTrail(win);
+    LaserTrailClear(*t);
+    if (t->pressed) {
+        t->pressed = false;
+        ReleaseCapture();
+    }
+    KillTimer(win->hwndCanvas, kLaserTrailTimerID);
+}
+
+// true if it cleared a trail the page moved under
+static bool SyncLaserTrailView(MainWindow* win, LaserTrail* t) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm) {
+        bool had = !LaserTrailIsEmpty(*t);
+        LaserTrailClear(*t);
+        return had;
+    }
+    return LaserTrailSyncView(*t, win->CurrentTab(), dm->CurrentPageNo(), dm->GetViewPort(), dm->GetZoomVirtual(),
+                              dm->GetRotation());
+}
+
+static bool LaserTrailOnLeftDown(MainWindow* win, int x, int y) {
+    if (gLaserReplayingClick || !gLaserPointer || win->InBlankPresentation() || !win->AsFixed()) {
+        return false;
+    }
+    if (!win->laserTrail) {
+        win->laserTrail = new LaserTrail();
+    }
+    LaserTrail* t = win->laserTrail;
+    t->pressed = true;
+    t->drawing = false;
+    t->downPt = Point{x, y};
+    SetCapture(win->hwndCanvas);
+    return true;
+}
+
+static void EndLaserStroke(MainWindow* win, LaserTrail* t) {
+    LaserTrailEndStroke(*t, GetTickCount64());
+    InvalidateLaserTrail(win);
+    SetTimer(win->hwndCanvas, kLaserTrailTimerID, kLaserTrailTickMs, nullptr);
+}
+
+// another window took the mouse mid-press: we won't see the button go up
+static void LaserTrailOnCaptureChanged(MainWindow* win, HWND newCapture) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || !t->pressed || newCapture == win->hwndCanvas) {
+        return;
+    }
+    t->pressed = false;
+    if (t->drawing) {
+        EndLaserStroke(win, t);
+    }
+}
+
+static bool LaserTrailOnMouseMove(MainWindow* win, int x, int y) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || !t->pressed) {
+        return false;
+    }
+    Point pt{x, y};
+    if (!t->drawing) {
+        if (!IsDragDistance(t->downPt.x, x, t->downPt.y, y)) {
+            return true;
+        }
+        SyncLaserTrailView(win, t);
+        LaserTrailBeginStroke(*t, pt);
+    } else if (!LaserTrailAddPoint(*t, pt)) {
+        return true;
+    }
+    InvalidateLaserTrail(win);
+    return true;
+}
+
+static bool LaserTrailOnLeftUp(MainWindow* win, int x, int y, WPARAM key) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || !t->pressed) {
+        return false;
+    }
+    t->pressed = false;
+    ReleaseCapture();
+    if (t->drawing) {
+        LaserTrailAddPoint(*t, Point{x, y});
+        EndLaserStroke(win, t);
+        return true;
+    }
+    // a press that didn't move: do what the click does without the laser
+    gLaserReplayingClick = true;
+    OnMouseLeftButtonDown(win, x, y, key | MK_LBUTTON);
+    OnMouseLeftButtonUp(win, x, y, key);
+    gLaserReplayingClick = false;
+    return true;
+}
+
+static void LaserTrailOnTimer(MainWindow* win) {
+    LaserTrail* t = win->laserTrail;
+    if (!t) {
+        KillTimer(win->hwndCanvas, kLaserTrailTimerID);
+        return;
+    }
+    u64 now = GetTickCount64();
+    // repaint only while a stroke fades; a held one looks the same each tick
+    bool fading = false;
+    for (int i = 0; i < len(t->strokeCounts); i++) {
+        if (LaserTrailStrokeAlpha(*t, i, now) < 255) {
+            fading = true;
+            break;
+        }
+    }
+    if (fading) {
+        // before Expire, so the strokes that go are repainted away too
+        InvalidateLaserTrail(win);
+    }
+    if (!LaserTrailExpire(*t, now)) {
+        KillTimer(win->hwndCanvas, kLaserTrailTimerID);
+    }
+}
+
+// a glow, a red core and a white-hot center, like the laser dot
+static void PaintLaserTrail(MainWindow* win, HDC hdc) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || SyncLaserTrailView(win, t) || LaserTrailIsEmpty(*t) || win->InBlankPresentation()) {
+        return;
+    }
+    Gdiplus::Graphics gs(hdc);
+    gs.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    float core = (float)LaserTrailCoreWidth();
+    struct Layer {
+        Color col;
+        float width;
+        float opacity;
+    };
+    const Layer layers[] = {
+        {kLaserTrailGlowColor, core * 3.f, 0.3f},
+        {kLaserTrailCoreColor, core, 1.f},
+        {kLaserTrailHotColor, core * 0.4f, 1.f},
+    };
+    u64 now = GetTickCount64();
+    // a temp array, not a Vec: Gdiplus::Point isn't trivially copyable
+    Gdiplus::Point* pts = AllocArrayTemp<Gdiplus::Point>(len(t->points));
+    int idx = 0;
+    for (int s = 0; s < len(t->strokeCounts); s++) {
+        int n = t->strokeCounts[s];
+        for (int i = 0; i < n; i++) {
+            Point p = t->points[idx + i];
+            pts[i] = Gdiplus::Point(p.x, p.y);
+        }
+        idx += n;
+        u8 alpha = LaserTrailStrokeAlpha(*t, s, now);
+        if (alpha == 0 || n < 2) {
+            continue;
+        }
+        for (const Layer& l : layers) {
+            u8 r, g, b;
+            UnpackColor(l.col, r, g, b);
+            Gdiplus::Pen pen(Gdiplus::Color((BYTE)((float)alpha * l.opacity), r, g, b), l.width);
+            pen.SetStartCap(Gdiplus::LineCapRound);
+            pen.SetEndCap(Gdiplus::LineCapRound);
+            // one polyline per stroke: a translucent glow drawn segment by
+            // segment would darken at every vertex
+            pen.SetLineJoin(Gdiplus::LineJoinRound);
+            gs.DrawLines(&pen, pts, n);
+        }
+    }
 }
 
 static void StartTextDragDrop(MainWindow* win) {
@@ -1037,6 +1239,9 @@ static void UpdateDraggedLineOrVertex(MainWindow* win, DisplayModel* dm, int x, 
 }
 
 static void OnMouseMove(MainWindow* win, int x, int y, WPARAM key) {
+    if (LaserTrailOnMouseMove(win, x, y)) {
+        return;
+    }
     if (!(key & (MK_RBUTTON | MK_MBUTTON)) && MeasurementOnMove(win, Point{x, y})) {
         return;
     }
@@ -1192,6 +1397,9 @@ static void OnMouseMove(MainWindow* win, int x, int y, WPARAM key) {
             }
             RemoveNotificationsForGroup(win, kNotifAnnotation);
             win->annotationUnderCursor = annot;
+            if (IsCommentHoverTarget(win, annot)) {
+                CommentHoverArmTimer(win);
+            }
             if (editPdf) {
                 UpdateAnnotationHoverOverlay(win);
             } else {
@@ -1447,6 +1655,9 @@ static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key) {
     }
 
     if (AnnotationPlacementOnLeftDown(win, Point{x, y}, key)) {
+        return;
+    }
+    if (LaserTrailOnLeftDown(win, x, y)) {
         return;
     }
 
@@ -1730,6 +1941,9 @@ static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key) {
 }
 
 static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key) {
+    if (LaserTrailOnLeftUp(win, x, y, key)) {
+        return;
+    }
     if (win->measurementToolbar) {
         return;
     }
@@ -1845,6 +2059,7 @@ static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key) {
         win->ChangePresentationMode(WindowMode::Presentation);
         return;
     }
+    DdeNotifyPageClicked(win, pageNo, ptPage);
 
     // Hit-test the click, not annotationUnderCursor: that is last-move hover
     // and is stale when WM_MOUSEMOVE did not run (or returned early because
@@ -2047,6 +2262,10 @@ static void OnMouseLeftButtonDblClk(MainWindow* win, int x, int y, WPARAM key) {
         int pageNo = dm->GetPageNoByPoint(mousePos);
         if (win->ctrl->ValidPageNo(pageNo)) {
             PointF pt = dm->CvtFromScreen(mousePos, pageNo);
+            // Ctrl+double-click adds the word to what was selected
+            if (MouseHasCtrl(key)) {
+                RestoreSelectionToAddTo(win);
+            }
             dm->textSelection->SelectWordAt(pageNo, pt.x, pt.y);
             UpdateTextSelection(win, false);
             // remember this double-click so a quick 3rd click nearby is detected
@@ -2659,6 +2878,21 @@ static void GetGradientColor(Color a, Color b, float perc, TRIVERTEX* tv) {
 // Draw a border around selected annotation
 static bool gDrawOldStyleAnnotationRect = false;
 
+// a box per rect, or for several (a highlight's lines) the outline of their
+// union (AnnotMarkOutline)
+static void DrawMarkRects(Gdiplus::Graphics& gs, Gdiplus::Pen& pen, const Vec<Rect>& rects) {
+    Vec<Rect> segs;
+    if (!AnnotMarkOutline(rects, segs)) {
+        for (Rect r : rects) {
+            gs.DrawRectangle(&pen, r.x, r.y, r.dx, r.dy);
+        }
+        return;
+    }
+    for (Rect sg : segs) {
+        gs.DrawLine(&pen, sg.x, sg.y, sg.x + sg.dx, sg.y + sg.dy);
+    }
+}
+
 static void PaintHoveredAnnotationMark(MainWindow* win, HDC hdc, DisplayModel* dm) {
     WindowTab* tab = win ? win->CurrentTab() : nullptr;
     Annotation* annot = win ? win->annotationUnderCursor : nullptr;
@@ -2669,13 +2903,14 @@ static void PaintHoveredAnnotationMark(MainWindow* win, HDC hdc, DisplayModel* d
     if (!dm->PageVisible(pageNo)) {
         return;
     }
-    Rect rect = dm->CvtToScreen(pageNo, GetRect(annot));
-    rect.Inflate(DisplayModel::kAnnotMarkPadding, DisplayModel::kAnnotMarkPadding);
+    // text markup: its lines, else its rect
+    Vec<Rect> rects;
+    AnnotMarkRects(dm, annot, rects);
     Gdiplus::Graphics gs(hdc);
     Gdiplus::Color blue(200, 0, 80, 200);
     Gdiplus::Pen pen(blue, 2);
     pen.SetDashStyle(Gdiplus::DashStyleDot);
-    gs.DrawRectangle(&pen, rect.x, rect.y, rect.dx, rect.dy);
+    DrawMarkRects(gs, pen, rects);
 }
 
 NO_INLINE static void PaintCurrentEditAnnotationMark(WindowTab* tab, HDC hdc, DisplayModel* dm) {
@@ -2765,6 +3000,16 @@ NO_INLINE static void PaintCurrentEditAnnotationMark(WindowTab* tab, HDC hdc, Di
         bool closed = annot->type == AnnotationType::Polygon;
         drawVertexPath(win->annotationVertexPreview, closed);
         drawVertexHandles(win->annotationVertexPreview);
+        return;
+    }
+
+    // a highlight (underline, ...) has no handles; its marker hugs its lines
+    if (AnnotationIsTextMarkup(annot->type) && !draggingOutline && !gDrawOldStyleAnnotationRect) {
+        Vec<Rect> lines;
+        AnnotMarkRects(dm, annot, lines);
+        Gdiplus::Pen pen(Gdiplus::Color(255, 0, 80, 200), 2);
+        pen.SetDashStyle(Gdiplus::DashStyleDot);
+        DrawMarkRects(gs, pen, lines);
         return;
     }
 
@@ -3016,7 +3261,9 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
         colPlaceholder = colDocBg;
     }
 
-    bool shouldPaint = false;
+    // at startup there is no earlier page to keep on screen while the first
+    // tiles render: paint the placeholder instead of leaving the bits unpainted
+    bool shouldPaint = gIsStartup && curTab && !curTab->everPaintedPage;
     auto* gcols = gSettings->fixedPageUI.gradientColors;
     auto nGCols = len(*gcols);
     auto paintBgOrCheckerboard = [&](Color col, Rect rc) {
@@ -3155,6 +3402,12 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
         int renderDelay = PaintPageBitmap(hdc, bounds, dm, pageNo, pi, &renderOutOfDateCue);
         if (renderDelay == 0) {
             shouldPaint = true;
+            static bool loggedFirstPage = false;
+            if (!loggedFirstPage && !renderOutOfDateCue && !bounds.IsEmpty() && HwndIsVisible(win->hwndCanvas) &&
+                !IsIconic(win->hwndFrame)) {
+                loggedFirstPage = true;
+                LogFirstPageBitmap();
+            }
             if (curTab) {
                 curTab->everPaintedPage = true;
             }
@@ -3230,11 +3483,16 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
 
     // draw highlight rectangle around element under cursor during context menu
     if (win->contextMenuHighlightPageNo > 0 && dm->PageVisible(win->contextMenuHighlightPageNo)) {
-        Rect rc = dm->CvtToScreen(win->contextMenuHighlightPageNo, win->contextMenuHighlightRect);
+        Vec<Rect> rects;
+        // a highlight's comment: its lines, padded like its hover marker
+        AnnotMarkRects(dm, win->contextMenuHighlightAnnot, rects);
+        if (len(rects) == 0) {
+            VecAppend(rects, dm->CvtToScreen(win->contextMenuHighlightPageNo, win->contextMenuHighlightRect));
+        }
         Gdiplus::Graphics gs(hdc);
         Gdiplus::Color col(128, 0, 100, 255);
         Gdiplus::Pen pen(col, 2);
-        gs.DrawRectangle(&pen, rc.x, rc.y, rc.dx, rc.dy);
+        DrawMarkRects(gs, pen, rects);
     }
 
     // find-match highlighting and text selection are independent: paint both.
@@ -3285,6 +3543,8 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
         gfx.DrawText(msg, label, flags, font, ThemeWindowTextColor());
         shouldPaint = true;
     }
+    // on top of everything: the presenter is pointing at it
+    PaintLaserTrail(win, hdc);
     // Empty viewport (narrow page on a canvas sized by a wider one): the last
     // frame is stale after a reload or jump. Flush the background. Issue #6136.
     if (!anyPageVisible) {
@@ -3439,7 +3699,8 @@ static LRESULT OnSetCursorMouseNone(MainWindow* win, HWND hwnd) {
     }
     // The Edit PDF hover card and the text popup have the annotation's contents.
     // Do not put the old one-line comment tooltip on top of them.
-    bool annotCardShown = win->pdfAnnotationsToolbarEnabled || IsAnnotationTextPopupShownFor(win, annot);
+    bool annotCardShown = win->pdfAnnotationsToolbarEnabled || IsAnnotationTextPopupShownFor(win, annot) ||
+                          IsCommentHoverTarget(win, annot);
     if (annotCardShown && annot && pageEl->Is(kindPageElementComment)) {
         win->DeleteToolTip();
         SetCursorCached(IDC_HAND);
@@ -4482,11 +4743,13 @@ static bool OnPointerMessage(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, LP
     SumatraPointerPenInfo penInfo{};
     bool eraser = DynGetPointerPenInfo && DynGetPointerPenInfo(pointerId, &penInfo) &&
                   (penInfo.penFlags & (kSumatraPenFlagInverted | kSumatraPenFlagEraser)) != 0;
-    if (eraser && IsPlacingInkAnnotation(win)) {
+    if (eraser && (IsPlacingInkAnnotation(win) || IsPlacingEraser(win))) {
         WORD flags = HIWORD(wp);
         bool inContact = (flags & kSumatraPointerMessageFlagInContact) != 0;
         if (msg == WM_POINTERDOWN || (msg == WM_POINTERUPDATE && inContact)) {
-            AnnotationPlacementEraseAt(win, pt);
+            AnnotationPlacementEraseDown(win, pt);
+        } else {
+            AnnotationPlacementEraseEnd(win);
         }
         return true;
     }
@@ -4785,6 +5048,9 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
 
         case WM_MOUSELEAVE:
             win->annotationUnderCursor = nullptr;
+            // the link tip is topmost and doesn't hide itself: a window that
+            // comes up under the pointer would leave it on top (#6687)
+            win->DeleteToolTip();
             HideAnnotationHoverOverlay(win);
             ReadingBarOnMouseLeave(win);
             ScheduleRepaint(win, 0);
@@ -4801,6 +5067,8 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
 
         case WM_CAPTURECHANGED:
             ReadingBarCancelDrag(win);
+            LaserTrailOnCaptureChanged(win, (HWND)lp);
+            AnnotationPlacementEraseEnd(win);
             return 0;
 
         case WM_LBUTTONDBLCLK:
@@ -4903,6 +5171,12 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
         case WM_POINTERUP:
             if (OnPointerMessage(win, hwnd, msg, wp, lp)) {
                 return 0;
+            }
+            return DefWindowProc(hwnd, msg, wp, lp);
+
+        case kWmTabletQuerySystemGestureStatus:
+            if (PlacementPenDraws(win)) {
+                return kTabletDrawingGestureStatus;
             }
             return DefWindowProc(hwnd, msg, wp, lp);
 
@@ -5153,6 +5427,10 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
             UpdateSidebarOverlay(win, SidebarOverlayUpdate::Mouse);
             break;
 
+        case kCommentHoverTimerID:
+            CommentHoverOnTimer(win);
+            break;
+
         case kTouchLongPressTimerID: {
             KillTimer(hwnd, kTouchLongPressTimerID);
             if (win->touchState.panDidScroll || win->touchState.longPressFired) {
@@ -5216,6 +5494,10 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
             }
             break;
 
+        case kLaserTrailTimerID:
+            LaserTrailOnTimer(win);
+            break;
+
         case kHideCursorTimerID:
             // logf("got kHideCursorTimerID\n");
             KillTimer(hwnd, kHideCursorTimerID);
@@ -5269,6 +5551,9 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
             break;
 
         case kReadAloudHighlightTimerID:
+            if (ReadAloudNarrationTick(win)) {
+                break;
+            }
             if (GetReadAloudSourceTab()) {
                 TtsProcessEvents();
                 ReadAloudAfterTtsEvents();
@@ -5579,7 +5864,8 @@ LRESULT CALLBACK WndProcCanvas(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_NCHITTEST: {
             // return HTTRANSPARENT near frame edges so the parent frame
             // can handle resize hit-testing beyond kFrameBorderSize
-            if (win && win->tabsInTitlebar && !IsZoomed(GetParent(hwnd))) {
+            // (the frame has no resize border when maximized or full screen)
+            if (win && win->tabsInTitlebar && !IsZoomed(GetParent(hwnd)) && !win->IsFullScreenOrPresentation()) {
                 int x = GET_X_LPARAM(lp);
                 int y = GET_Y_LPARAM(lp);
                 Rect wrc = HwndWindowRect(GetParent(hwnd));

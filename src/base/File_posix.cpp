@@ -31,6 +31,7 @@
 #endif
 #endif
 
+#include "base/UITask.h"
 #include "base/File.h"
 
 static bool StatPath(Str path, struct stat& st) {
@@ -128,6 +129,16 @@ TempStr ShortPathTemp(Str path) {
 
 bool IsSame(Str path1, Str path2) {
     if (str::IsNull(path1) || str::IsNull(path2)) {
+        return false;
+    }
+    if (str::Eq(path1, path2)) {
+        return true;
+    }
+    // different file names are different files, without a stat of each:
+    // callers compare one path to every open tab (#6669). A symlinked folder
+    // still matches below; only a hard link under another name is missed.
+    // Ignoring case: macOS volumes usually do; on Linux stat decides.
+    if (!str::EqI(GetBaseNameTemp(path1), GetBaseNameTemp(path2))) {
         return false;
     }
 
@@ -594,6 +605,7 @@ bool WriteFileAtomic(Str path, Str data) {
     if (len(path) == 0) {
         return false;
     }
+    LOG_UI_BLOCKING_OP("file::WriteFileAtomic '%s'", path);
     TempStr dir = path::GetDirTemp(path);
     char* tempPath = CStrTemp(path::JoinTemp(len(dir) ? dir : StrL("."), StrL(".tmp.XXXXXX")));
     int fd = mkstemp(tempPath);

@@ -491,7 +491,29 @@ void UpdateRectangularSelectionEdit(MainWindow* win, int x, int y) {
     }
     int dx = x - win->dragStart.x;
     int dy = y - win->dragStart.y;
-    win->selectionRect = ApplySelectionEdgeDrag(win->selectionEditOrig, win->selectionDragEdge, dx, dy);
+    auto edge = win->selectionDragEdge;
+    Rect orig = win->selectionEditOrig;
+    bool left = edge == SelectionDragEdge::TopLeft || edge == SelectionDragEdge::BottomLeft;
+    bool right = edge == SelectionDragEdge::TopRight || edge == SelectionDragEdge::BottomRight;
+    left = left || edge == SelectionDragEdge::Left;
+    right = right || edge == SelectionDragEdge::Right;
+    bool top =
+        edge == SelectionDragEdge::TopLeft || edge == SelectionDragEdge::TopRight || edge == SelectionDragEdge::Top;
+    bool bottom = edge == SelectionDragEdge::BottomLeft || edge == SelectionDragEdge::BottomRight ||
+                  edge == SelectionDragEdge::Bottom;
+    Rect resized = ApplySelectionEdgeDrag(orig, edge, dx, dy);
+    if (win->lockSelectionRatio && edge != SelectionDragEdge::Move && !orig.IsEmpty()) {
+        double scaleX = resized.dx / (double)orig.dx;
+        double scaleY = resized.dy / (double)orig.dy;
+        double scale = fabs(scaleX - 1) > fabs(scaleY - 1) ? scaleX : scaleY;
+        scale = std::max(scale, 1.0 / std::min(orig.dx, orig.dy));
+        int width = (int)lround(orig.dx * scale);
+        int height = (int)lround(orig.dy * scale);
+        int x0 = left ? orig.x + orig.dx - width : right ? orig.x : orig.x + (orig.dx - width) / 2;
+        int y0 = top ? orig.y + orig.dy - height : bottom ? orig.y : orig.y + (orig.dy - height) / 2;
+        resized = {x0, y0, width, height};
+    }
+    win->selectionRect = resized;
     win->selectionMeasure = win->AsFixed() ? win->AsFixed()->CvtFromScreen(win->selectionRect).Size() : SizeF();
 }
 
@@ -868,7 +890,7 @@ TempStr GetSelectedTextTemp(WindowTab* tab, Str lineSep, bool& isTextOnlySelecti
     if (!dm) {
         return {};
     }
-    if (dm->GetEngine()->isImageCollection) {
+    if (!dm->GetEngine()->CanSelectPageText()) {
         return {};
     }
 
@@ -1244,12 +1266,45 @@ void OnSelectionEdgeAutoscroll(MainWindow* win, int x, int y) {
     }
 }
 
+// Ctrl+double-click adds a word to the text selection. Its first click is
+// a Ctrl+click, which starts a rectangle selection and drops the text
+// selection, so that keeps the text selection's ranges here until the
+// double-click puts them back.
+static WindowTab* gAddToSelectionTab = nullptr;
+static Vec<TextRange> gAddToSelectionRanges;
+
+bool RestoreSelectionToAddTo(MainWindow* win) {
+    WindowTab* tab = win->CurrentTab();
+    DisplayModel* dm = win->AsFixed();
+    bool ok = tab && dm && tab == gAddToSelectionTab && len(gAddToSelectionRanges) > 0;
+    if (ok) {
+        dm->textSelection->added = gAddToSelectionRanges;
+    }
+    gAddToSelectionTab = nullptr;
+    VecReset(gAddToSelectionRanges);
+    return ok;
+}
+
 #if defined(SUMATRA_NG)
 void OnSelectionStart(MainWindow* win, int x, int y, bool forceRect) {
 #else
 void OnSelectionStart(MainWindow* win, int x, int y, WPARAM /*key*/, bool forceRect) {
 #endif
     ReportIf(!win->AsFixed());
+#if defined(SUMATRA_NG)
+    bool isShift = CanvasShiftPressed();
+    bool isCtrl = CanvasCtrlPressed();
+#else
+    bool isShift = IsShiftPressed();
+    bool isCtrl = IsCtrlPressed();
+#endif
+    VecReset(gAddToSelectionRanges);
+    gAddToSelectionTab = nullptr;
+    DisplayModel* dmSel = win->AsFixed();
+    if (isCtrl && !isShift && dmSel && win->showSelection && len(dmSel->textSelection->result) > 0) {
+        gAddToSelectionTab = win->CurrentTab();
+        gAddToSelectionRanges = dmSel->textSelection->Ranges();
+    }
     // selecting with the mouse takes over: leave keyboard selection mode so its
     // caret and help bar don't linger over a mouse selection
     StopSelectTextWithKeyboard(win);
@@ -1260,14 +1315,6 @@ void OnSelectionStart(MainWindow* win, int x, int y, WPARAM /*key*/, bool forceR
     win->showSelection = true;
     win->selectingByWord = false;
     win->mouseAction = MouseAction::Selecting;
-
-#if defined(SUMATRA_NG)
-    bool isShift = CanvasShiftPressed();
-    bool isCtrl = CanvasCtrlPressed();
-#else
-    bool isShift = IsShiftPressed();
-    bool isCtrl = IsCtrlPressed();
-#endif
 
     // Ctrl+drag or forceRect starts a rectangular selection.
     if (!forceRect && (!isCtrl || isShift)) {
@@ -1348,5 +1395,6 @@ void OnSelectionStop(MainWindow* win, int x, int y, bool aborted) {
     // (self-guards: needs a non-empty on-screen text selection)
     if (!aborted || editingRect) {
         ShowSelectionToolbar(win, SelToolbarShow::Now);
+        DdeNotifyTextSelected(win);
     }
 }

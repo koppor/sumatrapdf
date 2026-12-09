@@ -96,6 +96,18 @@ struct TextSnippet {
     Str key;
 };
 
+// custom text stamps, placed from the context menu or the command
+// palette. Edit them with Manage Stamps
+struct Stamp {
+    // text of the stamp; \n starts a new line. ${date}, ${time} and
+    // ${user} are replaced when the stamp is placed
+    Str text;
+    // color of the stamp's text and frame. If not set, red
+    ParsedColor color;
+    // keyboard shortcut
+    Str key;
+};
+
 // list of additional external viewers for various file types. See [docs
 // for more
 // information](https://www.sumatrapdfreader.org/docs/Customize-external-viewers)
@@ -315,6 +327,8 @@ struct FileState {
     // Frequently Read list reflects what's relevant now instead of what
     // used to be opened a lot
     int openCount;
+    // when this document was last closed; zero if never
+    FILETIME lastClosedTime;
     // number of the last read page, or `bm:<bookmark>` for documents with
     // chapters (folds in ReparseIdx; see PagePosition.cpp)
     Str pageNo;
@@ -598,10 +612,11 @@ struct CustomAI {
     Str name;
     // OpenAI-compatible API base URL, such as https://api.deepseek.com/v1
     Str baseURL;
-    // environment variable holding the API key; takes precedence over
-    // ApiKey
+    // name of the environment variable holding the API key. A non-empty
+    // value takes precedence over ApiKey
     Str apiKeyEnv;
-    // API key; prefer ApiKeyEnv, which keeps it out of this file
+    // API key stored in this file. Provide a key here or in the variable
+    // named by ApiKeyEnv. Crash report settings omit this field
     Str apiKey;
     // model ID accepted by the provider
     Str model;
@@ -807,6 +822,9 @@ struct Annotations {
     // to set default opacity (00 = transparent, FF = opaque); #rrggbb is
     // fully opaque
     ParsedColor highlightColor;
+    // color of the highlight Add Comment makes. #aarrggbb sets its opacity
+    // as in HighlightColor. If not set, HighlightColor is used
+    ParsedColor commentColor;
     // color of newly created underline annotations. #aarrggbb sets default
     // opacity the same way as HighlightColor
     ParsedColor underlineColor;
@@ -943,6 +961,12 @@ struct HtmlUI {
 
 // Preferences are persisted in SumatraPDF-settings.txt
 struct Settings {
+    // DDE server of an application to tell about text you select and pages
+    // you click, with TextSelected and PageClicked DDE commands. Empty:
+    // none
+    Str ddeNotifyServer;
+    // DDE topic of DdeNotifyServer
+    Str ddeNotifyTopic;
     // if true, show the current page as n/N after the file name on tabs
     bool showPageNumberInTabs;
     // height in points of a thin bar along the bottom of the document that
@@ -955,9 +979,30 @@ struct Settings {
     // document notification. Show Errors stays in the context menu
     bool showDocumentErrors;
     // if true, a PDF without an outline gets a table of contents built
-    // from numbered headings in its text (Generate Table Of Contents
-    // command does it on demand)
+    // from numbered headings in its text, and an EPUB without one from the
+    // headings of its chapters (Generate Table Of Contents command does it
+    // on demand)
     bool autoGenerateTOC;
+    // on Windows, allow Office automation to open DOC, WPS, PPT and DPS
+    // files and to preserve slide layout when opening PPTX files. Uses
+    // installed Microsoft Office or WPS Office. PPTX still opens with
+    // MuPDF if conversion is unavailable.
+    bool officeUseExternalConverter;
+    // OCR engine for pages, rectangular selections and searchable PDF
+    // copies. Auto uses the system engine when it supports the requested
+    // language, and Tesseract otherwise. Windows and mac require their
+    // respective platforms. RapidOCR and PaddleOCR use an installed Python
+    // environment.
+    Str ocrEngine;
+    // default language for OCR on pages, rectangular selections, Find and
+    // searchable PDF copies. Choose an installed language from the OCR
+    // language picker or enter a code. Join codes with + for engines that
+    // support multiple languages.
+    Str ocrLanguage;
+    // on Windows, use an EPUB book's recorded narration when available.
+    // Set to false to use text-to-speech for the whole book. Reading a
+    // selection always uses text-to-speech.
+    bool readAloudUseEpubNarration;
     // if false, lines in documents are drawn one pixel wide, whatever
     // their width, like Acrobat's Line Weights turned off. Only on screen.
     // Toggle with CmdToggleLineWeights
@@ -969,12 +1014,21 @@ struct Settings {
     // predefined text inserted as a free text annotation from the context
     // menu or the command palette
     Vec<TextSnippet*>* textSnippets;
+    // custom text stamps, placed from the context menu or the command
+    // palette. Edit them with Manage Stamps
+    Vec<Stamp*>* stamps;
+    // on Windows pre-releases, log a stack trace when the interface stops
+    // responding. Restart to apply.
+    bool debugDetectBlockedUI;
     // if true, the Annotations window shows the selected annotation's note
     // under the list
     bool annotationsWindowShowNote;
     // if true, the Annotations window shows every annotation expanded:
     // author, date and the full comment
     bool annotationsWindowExpanded;
+    // if true, the Annotations window scrolls its list to the annotations
+    // of the page being read
+    bool annotationsWindowFollowPage;
     // height of the note preview under the Annotations window's list, in
     // text lines; drag its top edge to change it
     int annotationsWindowNoteLines;
@@ -1023,6 +1077,11 @@ struct Settings {
     // re-creates the thumbnails of the files that still exist in a
     // background process
     Str thumbnailsType;
+    // directory for the home page thumbnails. Empty uses sumatrapdfcache
+    // in the directory of the settings file. A relative path is relative
+    // to that directory. Clearing the cache deletes only thumbnail files
+    // from it
+    Str thumbnailCacheDir;
     // if true, show reading progress on home page thumbnails and list
     // rows. Ebooks show chapter and page when ShowChaptersInEbooks is
     // enabled or whole-book pagination is unavailable
@@ -1097,15 +1156,20 @@ struct Settings {
     // default) is the standard set. SelectionHandlers with
     // SelectToolbarNameOrSvg still come last
     Str selectionToolbarLayout;
-    // remembered destination language for selection translation; empty
-    // uses OS UI language
+    // target language of Translate Selection, as an English language name
+    // such as Korean. Translate Selection also saves the language picked
+    // in its dialog here
     Str translateToLang;
     // remembered source language for selection translation; empty means
     // Auto
     Str translateFromLang;
     // remembered engine for Translate Selection: Google, DeepL, Grok
-    // Build, Claude Code, OpenAI Codex or Antigravity
+    // Build, Claude Code, OpenAI Codex, Antigravity or Custom AI. Custom
+    // AI sends the selected text to the provider set in CustomAI
     Str translateEngine;
+    // model that Claude Code uses for Translate Selection. The AI chat
+    // panel uses ClaudeCode.Model
+    Str translateClaudeModel;
     // ISO code of the current UI language
     Str uiLanguage;
     // SumatraPDF won't offer to update to this version again
@@ -1171,9 +1235,8 @@ struct Settings {
     // (citation entry, figure, footnote) appears. -1 (the default)
     // disables the popup; set a positive value like 300 to enable it
     int citationHoverDelay;
-    // playback speed multiplier for Read Aloud text-to-speech (0.5 ..
-    // 3.0), 1 is normal speed; can also be changed from the Read Aloud
-    // playback bar
+    // playback speed multiplier for Read Aloud (0.5 to 3.5), 1 is normal
+    // speed; can also be changed from the Read Aloud playback bar
     float readAloudSpeed;
     // color of the line Read Aloud draws under the sentence being read
     // (beside it in vertical text)
@@ -1250,6 +1313,8 @@ struct Settings {
     Rect searchUIWindowPos;
     // position/size of the in-app Help: Manual window
     Rect helpWindowPos;
+    // position/size of the floating Annotations window
+    Rect annotationsWindowPos;
     // if true, JavaScript in PDF documents is disabled (e.g. form-field
     // calculations won't run)
     bool disableJavaScript;
@@ -1277,6 +1342,10 @@ struct Settings {
     // opened (the pre-3.6 behavior); if false, the most recently opened
     // come first
     bool homePageSortByFrequentlyRead;
+    // the order of the home page's documents: opened (the most recently
+    // opened first) or closed (the most recently closed first).
+    // HomePageSortByFrequentlyRead takes precedence
+    Str homePageSortBy;
     // if true, a document will be reloaded automatically whenever it's
     // changed (currently doesn't work for documents shown in the ebook UI)
     bool reloadModifiedDocuments;
@@ -1428,6 +1497,9 @@ struct Settings {
     // if true, show a tip when hovering an annotation (e.g. "Highlight
     // annotation. Ctrl+click to edit.")
     bool showAnnotationNotification;
+    // if true, open the Find Annotation window when opening a PDF that has
+    // annotations to list
+    bool showAnnotationWindowOnOpen;
     // if true, going on at the end of a document (next page, Page Down,
     // Space) offers the next file in the folder, and going on again opens
     // it. Closing the hint sets it to false
@@ -1538,7 +1610,7 @@ struct FieldInfo;
 struct StructInfo;
 extern const StructInfo gFavoriteInfo;
 extern const StructInfo gFileEBookUIInfo;
-extern const FieldInfo gFileStateFields[38];
+extern const FieldInfo gFileStateFields[39];
 extern StructInfo gFileStateInfo;
 extern const StructInfo gTabStateInfo;
 extern const StructInfo gSessionDataInfo;

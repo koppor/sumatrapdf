@@ -2,6 +2,7 @@
    License: GPLv3 */
 
 struct DoubleBuffer;
+struct LaserTrail;
 struct TabGroup;
 struct StripGroup;
 struct Edit;
@@ -27,6 +28,7 @@ struct Splitter;
 struct Tooltip;
 struct AnnotationHoverOverlay;
 struct AnnotTextPopup;
+struct CommentHover;
 struct TreeView;
 struct SelectionToolbar;
 struct AnnotEditToolbar;
@@ -195,6 +197,8 @@ enum class AnnotPlacementKind {
     Ink,
     // not placed: each text selection made while it's on is highlighted
     Highlighter,
+    // removes the ink strokes it is dragged over
+    Eraser,
 };
 
 struct AnnotPlacement {
@@ -211,6 +215,8 @@ struct AnnotPlacement {
     bool mouseDown = false;
     bool didDrag = false;
     bool constrain = false;
+    // an erase drag is under way, as one undo step
+    bool erasing = false;
 
     void Reset();
 };
@@ -321,6 +327,7 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     int sidebarDx = 0;
     // extra frame width added so showing the sidebar does not shrink the canvas
     int sidebarGrewFrameDx = 0;
+    bool sidebarHidden = false;
 
     // the Favorites view: VBox(filter edit, tree), owns them
     ILayout* favViewLayout = nullptr;
@@ -505,6 +512,7 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     SelectionDragEdge selectionDragEdge = SelectionDragEdge::None;
     // screen rect when the move/resize started (normalized)
     Rect selectionEditOrig;
+    bool lockSelectionRatio = false;
 
     // virtual controls of the home page (header, view buttons, links, ...)
     struct VirtRoot* homeRoot = nullptr;
@@ -569,7 +577,11 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
 
     bool isToolbarVisible = false;
     bool pdfAnnotationsToolbarEnabled = false;
+    // Add Comment turned Edit PDF on for the comment editor: off when it closes
+    bool leaveEditPdfAfterContentsEdit = false;
     AnnotPlacement annotPlacement;
+    // the laser pointer's fading strokes (LaserPointerCursor.h); made on first use
+    LaserTrail* laserTrail = nullptr;
     // overlay toolbar mode: the toolbar floats over the page (doesn't reserve
     // space) and is only revealed when the mouse is near the top
     bool isToolbarOverlay = false;
@@ -743,6 +755,8 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     // highlight rectangle for element under cursor during context menu (in page coordinates)
     RectF contextMenuHighlightRect;
     int contextMenuHighlightPageNo = 0;
+    // the element is text markup's comment: the marker hugs its lines
+    Annotation* contextMenuHighlightAnnot = nullptr;
     Point contextMenuPt;
     bool contextMenuPtValid = false;
     HBRUSH brControlBgColor = nullptr;
@@ -819,6 +833,8 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
 
     // read-only card with a clicked annotation's whole text
     AnnotTextPopup* annotTextPopup = nullptr;
+    // hovering a commented highlight shows its card (AnnotTextPopup.h)
+    CommentHover* commentHover = nullptr;
 
     // set at the beginning of CloseWindow() to prevent
     // processing commands while closing (e.g. reentrancy

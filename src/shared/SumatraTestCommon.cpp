@@ -42,14 +42,48 @@ extern "C" {
 #include "Translations.h"
 #include "MarkdownModel.h"
 #include "TableOfContents.h"
+#include "Commands.h"
 #include "Tabs.h"
 #include "SumatraTest.h"
+#include "SelectionTranslate.h"
+#include "Accelerators.h"
 
 #include "SumatraLog.h"
 
 // Answers to -dbg-control test commands that orig and ng compute the same way.
 // ng has no listener thread on wasm, so nothing calls them there.
 #if !OS_WASM
+
+// Headless synctex forward-search test for issue #5633. Loads the pdf, builds
+// the synctex index (decompressing .synctex/.synctex.gz as needed) and runs a
+// SourceToDoc query, returning a machine-readable result line.
+TempStr SynctexResultTemp(Str pdfPath, Str srcPath, int line) {
+    str::Builder out;
+    EngineBase* engine = CreateEngineFromFile(pdfPath, nullptr, false);
+    if (!engine) {
+        out.Append(fmt("ERROR engine-create-failed pdf=%s\n", pdfPath));
+    } else {
+        Synchronizer* sync = nullptr;
+        int err = Synchronizer::Create(pdfPath, engine, &sync);
+        if (err != PDFSYNCERR_SUCCESS || !sync) {
+            out.Append(fmt("ERROR sync-create-failed err=%d\n", err));
+        } else {
+            int page = 0;
+            Vec<Rect> rects;
+            int ret = sync->SourceToDoc(srcPath, line, 0, &page, rects);
+            out.Append(fmt("ret=%d page=%d nrects=%d src=%s line=%d", ret, page, len(rects), srcPath, line));
+            if (len(rects) > 0) {
+                Rect r = rects[0];
+                out.Append(fmt(" rect_x=%d rect_y=%d rect_dx=%d rect_dy=%d", r.x, r.y, r.dx, r.dy));
+            }
+            out.Append(StrL("\n"));
+            delete sync;
+        }
+        SafeEngineRelease(&engine);
+    }
+
+    return ToStrTemp(out);
+}
 
 // Headless inverse-search test for issue #5702. Loads the pdf, creates a
 // Synchronizer, and resolves (page, point) -> (srcfile, line, col) via
@@ -555,8 +589,7 @@ TempStr GoToFindMatchResultTemp(Str word, Str typed, int* exitCodeOut) {
     return ToStrTemp(out);
 }
 
-// Draws a rectangle around `word` through the Ctrl+drag code path, for tests:
-// a real Ctrl key state can't be injected.
+// Simulates Ctrl+drag around a word or at explicit page coordinates.
 TempStr DrawRectSelectionResultTemp(Str word, int* exitCodeOut) {
     auto finish = [&](Str msg, int code) -> TempStr {
         if (exitCodeOut) {
@@ -570,20 +603,24 @@ TempStr DrawRectSelectionResultTemp(Str word, int* exitCodeOut) {
         return finish(StrL("NOTREADY no-doc"), 1);
     }
     const int pageNo = 1;
-    double wx = 0, wy = 0;
-    if (!FindWordCenter(dm->GetEngine(), pageNo, word, &wx, &wy)) {
-        return finish(StrL("ERROR word-not-found"), 1);
+    Rect bounds{};
+    if (!str::IsNull(str::Parse(word, "rect %d %d %d %d%$", &bounds.x, &bounds.y, &bounds.dx, &bounds.dy))) {
+        bounds = dm->CvtToScreen(pageNo, ToRectF(bounds));
+    } else {
+        double wx = 0, wy = 0;
+        if (!FindWordCenter(dm->GetEngine(), pageNo, word, &wx, &wy)) {
+            return finish(StrL("ERROR word-not-found"), 1);
+        }
+        Point center = dm->CvtToScreen(pageNo, PointF((float)wx, (float)wy));
+        const int half = 40;
+        bounds = {center.x - half, center.y - half / 2, 2 * half, half};
     }
-    Point center = dm->CvtToScreen(pageNo, PointF((float)wx, (float)wy));
-    const int half = 40;
-    int x = center.x - half;
-    int y = center.y - (half / 2);
 #if defined(SUMATRA_NG)
-    OnSelectionStart(win, x, y, true);
+    OnSelectionStart(win, bounds.x, bounds.y, true);
 #else
-    OnSelectionStart(win, x, y, 0, true);
+    OnSelectionStart(win, bounds.x, bounds.y, 0, true);
 #endif
-    OnSelectionStop(win, center.x + half, center.y + (half / 2), false);
+    OnSelectionStop(win, bounds.Right(), bounds.Bottom(), false);
     win->mouseAction = MouseAction::None;
     if (!IsDrawnRectSelection(win)) {
         return finish(StrL("ERROR not-drawn-rect"), 1);
@@ -860,6 +897,50 @@ static void AppendTocItems(str::Builder& out, TocItem* item, int depth = 0) {
         }
         AppendTocItems(out, item->child, depth + 1);
     }
+}
+
+static TocItem* FindTocItemByTitle(TocItem* item, Str title) {
+    for (; item; item = item->next) {
+        if (item->title && str::Eq(item->title, title)) {
+            return item;
+        }
+        if (TocItem* found = FindTocItemByTitle(item->child, title)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+// Runs the bookmarks pane's command cmdName (CmdIndentPdfBookmark, ...) on the
+// bookmark titled title in the open PDF, as its context menu does. Returns the
+// bookmarks after it, in GetTocResultTemp's format. Used by
+// tests/pdf-bookmark-indent.ts
+TempStr TocEditBookmarkResultTemp(Str title, Str cmdName, int* exitCodeOut) {
+    *exitCodeOut = 1;
+    MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    EngineBase* engine = tab ? tab->GetEngine() : nullptr;
+    TocTree* toc = engine ? engine->GetToc() : nullptr;
+    if (!toc || !toc->root) {
+        return str::DupTemp(StrL("ERROR no-toc"));
+    }
+    int cmd = GetCommandIdByName(cmdName);
+    TocItem* item = FindTocItemByTitle(toc->root->child, title);
+    if (!item || !IsPdfBookmarkCommand(cmd)) {
+        return fmt("ERROR no bookmark '%s' or command '%s'", title, cmdName);
+    }
+    str::Builder out;
+    if (CanEditPdfBookmark(win, item, cmd)) {
+        RunPdfBookmarkCommand(win, item, cmd);
+    } else {
+        out.Append(StrL("not-applicable\n"));
+    }
+    toc = engine->GetToc();
+    if (toc && toc->root) {
+        AppendTocItems(out, toc->root->child);
+    }
+    *exitCodeOut = 0;
+    return ToStrTemp(out);
 }
 
 // Headless test for document TOC (e.g. ComicInfo.xml bookmarks in CBZ). Returns
@@ -2121,4 +2202,154 @@ TempStr HiddenTabGoToPageResultTemp(int* exitCodeOut) {
     return ToStrTemp(out);
 }
 
+bool WordCenterOnScreen(DisplayModel* dm, Str word, Point* ptOut) {
+    const int pageNo = 1;
+    Rect* coords = nullptr;
+    int textLen = 0;
+    Str text = dm->GetEngine()->GetTextForPage(pageNo, &textLen, &coords);
+    int n = Utf8CodepointCount(word);
+    if (len(text) == 0 || !coords || n == 0) {
+        return false;
+    }
+    for (int i = 0; i + n <= textLen; i++) {
+        if (!str::Eq(Utf8SliceByCodepoints(text, i, n), word)) {
+            continue;
+        }
+        Rect box;
+        for (int k = i; k < i + n; k++) {
+            box = box.IsEmpty() ? coords[k] : box.Union(coords[k]);
+        }
+        if (box.IsEmpty()) {
+            return false;
+        }
+        PointF center{(float)box.x + ((float)box.dx / 2.f), (float)box.y + ((float)box.dy / 2.f)};
+        *ptOut = dm->CvtToScreen(pageNo, center);
+        return true;
+    }
+    return false;
+}
+
+TempStr CtrlDoubleClickWordsResultTemp(Str word1, Str word2, int* exitCodeOut) {
+    auto finish = [&](Str msg, int code) -> TempStr {
+        if (exitCodeOut) {
+            *exitCodeOut = code;
+        }
+        return str::DupTemp(msg);
+    };
+    if (len(gWindows) == 0) {
+        return finish(StrL("NOTREADY no-window"), 2);
+    }
+    MainWindow* win = gWindows[0];
+    DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    if (!dm || !tab || !dm->GetEngine()->TryGetTextForPage(1)) {
+        return finish(StrL("NOTREADY no-doc"), 2);
+    }
+    Point p1, p2;
+    if (!WordCenterOnScreen(dm, word1, &p1) || !WordCenterOnScreen(dm, word2, &p2)) {
+        return finish(StrL("ERROR word-not-found"), 1);
+    }
+    TestDoubleClickAt(win, p1, false);
+    TestDoubleClickAt(win, p2, true);
+    bool isTextOnly = false;
+    TempStr text = GetSelectedTextTemp(tab, StrL("|"), isTextOnly);
+    int ranges = len(dm->textSelection->Ranges());
+    return finish(fmt("ranges=%d text=%s", ranges, text), 0);
+}
+
 #endif // !OS_WASM
+
+// "state": tip=<0|1> dialog=<0|1> text=<what the tip shows>
+// "accel": the command that Alt+T runs
+TempStr TranslateTipTestResultTemp(Str action, int* exitCodeOut) {
+    *exitCodeOut = 0;
+    if (str::Eq(action, StrL("accel"))) {
+        int cmd = AcceleratorCmd('T', false, false, true, false);
+        return fmt("cmd=%d", cmd);
+    }
+    MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+    if (!str::Eq(action, StrL("state")) || !win) {
+        *exitCodeOut = 1;
+        return str::DupTemp(StrL("expected action state or accel, and a window"));
+    }
+    TempStr text = TranslateTipUITextTemp(win);
+    bool dialog = IsSelectionTranslateDialogOpen();
+    return fmt("tip=%d dialog=%d text=%s", len(text) > 0 ? 1 : 0, dialog ? 1 : 0, text);
+}
+
+static IPageDestination* FirstLinkDestOnPage(EngineBase* engine, int pageNo) {
+    if (!engine) {
+        return nullptr;
+    }
+    Vec<IPageElement*> els = engine->GetElements(pageNo);
+    for (IPageElement* el : els) {
+        if (!el || !el->Is(kindPageElementDest)) {
+            continue;
+        }
+        IPageDestination* dest = el->AsLink();
+        if (dest) {
+            return dest;
+        }
+    }
+    return nullptr;
+}
+
+// Follow the first internal link on page 1 after pinning the viewport to the
+// left; used by tests/issue-5064.ts (issue #5064).
+TempStr ScrollToLinkResultTemp(int minViewportDelta, int* exitCodeOut, float zoom) {
+    str::Builder out;
+    auto fail = [&](Str msg) -> Str {
+        out.Append(msg);
+        out.AppendChar('\n');
+        if (exitCodeOut) {
+            *exitCodeOut = 1;
+        }
+        return ToStrTemp(out);
+    };
+
+    if (len(gWindows) == 0) {
+        return fail(StrL("NOTREADY no-window"));
+    }
+    MainWindow* win = gWindows[0];
+    DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    if (!dm) {
+        return fail(StrL("NOTREADY no-doc"));
+    }
+
+    dm->SetZoomVirtual(zoom, nullptr);
+    dm->Relayout(zoom, dm->rotation);
+    dm->viewPort.x = 0;
+    dm->RecalcVisibleParts();
+    dm->RenderVisibleParts();
+
+    int before = dm->viewPort.x;
+    IPageDestination* dest = FirstLinkDestOnPage(dm->GetEngine(), 1);
+    if (!dest) {
+        return fail(StrL("ERROR no-link"));
+    }
+
+    win->ctrl->HandleLink(dest, win->linkHandler);
+
+    int after = dm->viewPort.x;
+    int delta = after - before;
+    bool ok = delta >= minViewportDelta;
+    // where the destination's top-left ended up in the canvas, for vertical checks
+    TempStr where = TempStr{};
+    RectF destRc = dest->GetRect();
+    int destPage = dest->pageNo;
+    if (destPage > 0 && destRc.x != kDestUseDefault && destRc.y != kDestUseDefault) {
+        Point pt = dm->CvtToScreen(destPage, destRc.TL());
+        where = fmt(" dest_rect=%g,%g,%g,%g dest_screen=%d,%d viewport=%d,%d,%d,%d", destRc.x, destRc.y, destRc.dx,
+                    destRc.dy, pt.x, pt.y, dm->viewPort.x, dm->viewPort.y, dm->viewPort.dx, dm->viewPort.dy);
+    }
+    if (ok) {
+        out.Append(fmt("OK viewport_before=%d viewport_after=%d delta=%d%s\n", before, after, delta, where));
+    } else {
+        out.Append(fmt("FAIL viewport_before=%d viewport_after=%d delta=%d min=%d%s\n", before, after, delta,
+                       minViewportDelta, where));
+    }
+    if (exitCodeOut) {
+        *exitCodeOut = ok ? 0 : 1;
+    }
+    return ToStrTemp(out);
+}

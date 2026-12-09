@@ -52,6 +52,8 @@ struct Flags {
     Str logFile;
     Str updateSelfTo;
     Str deleteFile;
+    Str sendMeAFileUrl;
+    Str sendMeAFileApiKey;
     StrVec fileNames;
     // pathsToBenchmark contain 2 strings per each file to benchmark:
     // - name of the file to benchmark
@@ -113,6 +115,9 @@ struct Flags {
     // related to installer
     bool showHelp = false;
     bool install = false;
+    bool installFromPortable = false;
+    Str applyShellOptions;
+    Str crashFiles;
     bool uninstall = false;
     bool withFilter = false;
     bool withPreview = false;

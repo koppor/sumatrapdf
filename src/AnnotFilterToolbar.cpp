@@ -85,6 +85,8 @@ struct AnnotFilterWindow : WindowBase {
     VirtIconButton* btnHelp = nullptr;
     // expands the rows to author, date and the full comment
     VirtIconButton* btnExpand = nullptr;
+    // keeps the list scrolled to the page being read (AnnotationsWindowFollowPage)
+    VirtIconButton* btnFollow = nullptr;
     // the in-place editor over an expanded row (double-click): the comment,
     // or the author / date on their line
     Edit* inlineEdit = nullptr;
@@ -133,6 +135,10 @@ struct AnnotFilterToolbar : AnnotFilterToolbarBase {
     // bumped on each list caret change / cancel so a late uitask apply is dropped
     int selEpoch = 0;
     int applyEpoch = 0;
+    // the page the list was last scrolled to by AnnotationsWindowFollowPage,
+    // and the scroll position that left (-1: none)
+    int followedPage = 0;
+    int followedScrollY = -1;
 };
 
 static Edit* ActiveEdit(AnnotFilterToolbar* f) {
@@ -284,7 +290,7 @@ static void ApplySelectionNow(AnnotFilterToolbar* f) {
     if (!annot || annot == tab->selectedAnnotation) {
         return;
     }
-    SetSelectedAnnotation(tab, annot);
+    SetSelectedAnnotation(tab, annot, true);
 }
 
 static void PostedApplySelection(MainWindow* win) {
@@ -341,6 +347,46 @@ static void OnListSelectionChanged(AnnotFilterToolbar* f) {
     ScheduleSelection(f);
 }
 
+// AnnotationsWindowFollowPage: when the page being read changes, scroll the
+// list so the first annotation on that page (or the next one after it) is at
+// the top. The selection stays: selecting would also select on the page. A
+// selected row on the current page (e.g. the one just clicked) isn't moved.
+static void FollowCurrentPage(AnnotFilterToolbar* f, bool force) {
+    AnnotFilterWindow* w = f ? f->floatWnd : nullptr;
+    VirtListBox* lb = ActiveList(f);
+    if (!gSettings->annotationsWindowFollowPage || !w || !lb || !HwndIsVisible(w->hwnd) || w->inlineEdit) {
+        return;
+    }
+    WindowTab* tab = FilterTab(f);
+    DocController* ctrl = tab ? tab->ctrl : nullptr;
+    int pageNo = ctrl ? ctrl->CurrentPageNo() : 0;
+    if (pageNo <= 0 || (pageNo == f->followedPage && !force)) {
+        return;
+    }
+    f->followedPage = pageNo;
+    int n = len(f->visibleAnnots);
+    if (n == 0) {
+        return;
+    }
+    Annotation* caret = VisibleAnnotAt(f, lb->GetCurrentSelection());
+    if (caret && caret->pageNo == pageNo) {
+        lb->EnsureVisible(lb->GetCurrentSelection());
+        f->followedScrollY = lb->scrollY;
+        return;
+    }
+    int idx = n - 1;
+    for (int i = 0; i < n; i++) {
+        if (f->visibleAnnots[i]->pageNo >= pageNo) {
+            idx = i;
+            break;
+        }
+    }
+    if (lb->ScrollTo(lb->RowTop(idx))) {
+        lb->Invalidate();
+    }
+    f->followedScrollY = lb->scrollY;
+}
+
 // "author — date" for the line under the note preview; empty parts drop out
 static TempStr AnnotAuthorDateLineTemp(Annotation* annot) {
     Str author = Author(annot);
@@ -362,7 +408,7 @@ static void PostedStartInlineEdit(MainWindow* win) {
 // editor: on the author / date line that field, elsewhere the comment
 // (posted: creating a focused child mid mouse-handling misroutes the click's
 // remaining messages)
-static void OnListDoubleClick(AnnotFilterToolbar* f) {
+static void OnListDoubleClick(AnnotFilterToolbar* f, Point pt) {
     ApplySelectionNow(f);
     if (!f || !f->win || !gSettings->annotationsWindowExpanded) {
         return;
@@ -371,7 +417,6 @@ static void OnListDoubleClick(AnnotFilterToolbar* f) {
     VirtListBox* lb = ActiveList(f);
     AnnotRowField field = AnnotRowField::Contents;
     if (w && lb) {
-        Point pt = HwndGetCursorPos(w->hwnd);
         int idx = lb->GetCurrentSelection();
         Rect rc = lb->ItemRect(idx);
         Annotation* annot = VisibleAnnotAt(f, idx);
@@ -435,7 +480,7 @@ static void WireListBox(AnnotFilterToolbar* f, VirtListBox* lb, int dpi) {
     lb->idealSizeLines = 1;
     lb->SetModel(new ListBoxModelStrings());
     lb->onSelectionChanged = MkFunc0(OnListSelectionChanged, f);
-    lb->onDoubleClick = MkFunc0(OnListDoubleClick, f);
+    lb->onDoubleClick = MkFunc1(OnListDoubleClick, f);
     lb->onDrawItem = MkFunc1(OnListDrawItem, f);
     lb->onMeasureItems = MkFunc1(OnListMeasureItems, f);
     lb->onScrolled = MkFunc0(OnListScrolled, f);
@@ -624,6 +669,14 @@ static Rect AnnotFilterWindowPlacementRect(MainWindow* win, Size minSize) {
     int dpi = DpiGetForHwnd(win->hwndFrame);
     int dx = DpiScaleByDpi(dpi, 360);
     int dy = DpiScaleByDpi(dpi, 540);
+    // where the user last moved / resized it, in this window or, for a new
+    // window or session, in any window (AnnotationsWindowPos, #6675)
+    Rect userPos = win->annotListFloatPosUserSet ? win->annotListFloatPos : gSettings->annotationsWindowPos;
+    if (!userPos.IsEmpty()) {
+        userPos.dx = std::max(userPos.dx, minSize.dx);
+        userPos.dy = std::max(userPos.dy, minSize.dy);
+        return ShiftRectToWorkArea(userPos, nullptr, true);
+    }
     Rect saved = win->annotListFloatPos;
     if (saved.dx > 0) {
         dx = saved.dx;
@@ -637,9 +690,6 @@ static Rect AnnotFilterWindowPlacementRect(MainWindow* win, Size minSize) {
     if (!saved.IsEmpty()) {
         saved.dx = std::max(saved.dx, minSize.dx);
         saved.dy = std::max(saved.dy, minSize.dy);
-    }
-    if (win->annotListFloatPosUserSet && !saved.IsEmpty()) {
-        return ShiftRectToWorkArea(saved, nullptr, true);
     }
     if (FrameIsMaxOrFullscreen(win) || saved.IsEmpty()) {
         return AnnotFilterDefaultRect(win, dx, dy);
@@ -701,7 +751,7 @@ static void DeleteFloatSelected(AnnotFilterWindow* w) {
         DeleteAnnotationFromUI(annot);
     }
     RefreshAnnotationLists(tab);
-    SetSelectedAnnotation(tab, keepSelected);
+    SetSelectedAnnotation(tab, keepSelected, tab->selectedFromList);
     if (IsMainWindowValidAndNotClosing(w->win)) {
         MainWindowRerender(w->win);
     }
@@ -1074,6 +1124,10 @@ static void OnFloatToggleExpanded(AnnotFilterWindow* w, VirtMouseEvent*) {
     ApplyExpanded(w);
 }
 
+static void OnFloatToggleFollow(AnnotFilterWindow* w, VirtMouseEvent*) {
+    ToggleAnnotFilterFollow(w ? w->win : nullptr);
+}
+
 static void OnFloatSyntaxHelp(AnnotFilterWindow*, VirtMouseEvent*) {
     LaunchDocumentation(StrL(kAnnotSearchSyntaxDocUri));
 }
@@ -1131,6 +1185,9 @@ void AnnotFilterWindow::UpdateIcons(int dpi) {
     if (btnExpand) {
         btnExpand->pixmap = GetCachedPixmapForSvg(Str(gIconListDetails), isz, isz);
     }
+    if (btnFollow) {
+        btnFollow->pixmap = GetCachedPixmapForSvg(Str(gIconCurrentLocation), isz, isz);
+    }
     if (btnNote) {
         btnNote->pixmap = GetCachedPixmapForSvg(Str(gIconEye), isz, isz);
     }
@@ -1166,6 +1223,7 @@ void AnnotFilterWindow::BuildLayout() {
     header->gap = gap;
     header->rtl = IsUIRtl();
     header->AddChild(edit, 1);
+    header->AddChild(btnFollow);
     header->AddChild(btnExpand);
     header->AddChild(btnNote);
     header->AddChild(btnHelp);
@@ -1257,6 +1315,8 @@ bool AnnotFilterWindow::Create(MainWindow* mainWin) {
 
     btnExpand = NewFloatIconButton(this, Tr("Show author, date and the whole comment"), OnFloatToggleExpanded);
     btnExpand->isSelected = gSettings->annotationsWindowExpanded;
+    btnFollow = NewFloatIconButton(this, Tr("Scroll to the annotations of the current page"), OnFloatToggleFollow);
+    btnFollow->isSelected = gSettings->annotationsWindowFollowPage;
     btnNote = NewFloatIconButton(this, Tr("Show the selected annotation's note"), OnFloatToggleNote);
     btnHelp = NewFloatIconButton(this, Tr("Search syntax"), OnFloatSyntaxHelp);
     UpdateIcons(GetDpi());
@@ -1379,8 +1439,10 @@ void AnnotFilterWindow::OnSize(WindowBase::SizeEvent* ev) {
     if (ev->msg == WM_EXITSIZEMOVE) {
         HwndInvalidate(hwnd, true);
         SavePos();
-        if (win) {
+        if (win && !win->annotListFloatPos.IsEmpty()) {
             win->annotListFloatPosUserSet = true;
+            // remembered across sessions; SaveSettings() writes it out
+            gSettings->annotationsWindowPos = win->annotListFloatPos;
         }
     }
 }
@@ -1487,9 +1549,30 @@ void ShowAnnotFilterWindow(MainWindow* win) {
     f->floatWnd->closeOnCtrlW = true;
     f->floatWnd->closeOnEsc = gSettings->escToExit;
     ShowWindow(f->floatWnd->hwnd, SW_SHOW);
+    FollowCurrentPage(f, true);
     if (f->floatWnd->edit) {
         f->floatWnd->edit->SetFocus();
     }
+}
+
+// what the follow button does (AnnotationsWindowFollowPage); turning it on
+// scrolls to the current page right away. Tests call it over -dbg-control
+void ToggleAnnotFilterFollow(MainWindow* win) {
+    if (!win) {
+        return;
+    }
+    gSettings->annotationsWindowFollowPage = !gSettings->annotationsWindowFollowPage;
+    ScheduleSaveSettings();
+    AnnotFilterToolbar* f = win->annotFilterToolbar;
+    AnnotFilterWindow* w = f ? f->floatWnd : nullptr;
+    if (!w) {
+        return;
+    }
+    if (w->btnFollow) {
+        w->btnFollow->isSelected = gSettings->annotationsWindowFollowPage;
+    }
+    FollowCurrentPage(f, true);
+    HwndInvalidate(w->hwnd, true);
 }
 
 // what the eye button does; tests call it over -dbg-control
@@ -1588,6 +1671,9 @@ void ClearAnnotFilterAnnotations(MainWindow* win) {
     if (VirtListBox* lb = ActiveList(f)) {
         lb->SetModel(NewAnnotListModel(f));
         lb->Invalidate();
+        // another document's list: the refresh follows its page
+        f->followedPage = 0;
+        f->followedScrollY = lb->scrollY;
     }
     UpdateCue(f);
     UpdateFloatButtons(f);
@@ -1602,6 +1688,16 @@ void RefreshAnnotFilterAnnotations(MainWindow* win) {
     LoadAnnotations(f);
     RebuildList(f);
     UpdateFloatButtons(f);
+    // more annotations loaded (or one changed): follow again unless the user
+    // has scrolled the list away from where following left it
+    VirtListBox* lb = ActiveList(f);
+    if (lb && lb->scrollY == f->followedScrollY) {
+        FollowCurrentPage(f, true);
+    }
+}
+
+void AnnotFilterPageChanged(MainWindow* win) {
+    FollowCurrentPage(win ? win->annotFilterToolbar : nullptr, false);
 }
 
 void DeleteAnnotFilterToolbar(MainWindow* win) {
@@ -1721,5 +1817,7 @@ TempStr AnnotFilterToolbarStateTemp(MainWindow* win) {
         out.Append(fmt(i > 0 ? ",%d" : "%d", lb->ItemRect(i).dy));
     }
     out.Append(StrL("\n"));
+    int topRow = lb && lb->ItemsCount() > 0 ? lb->RowFromY(lb->scrollY) : -1;
+    out.Append(AnnotFilterFollowStateTemp(f, topRow));
     return ToStrTemp(out);
 }

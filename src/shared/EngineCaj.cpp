@@ -39,6 +39,8 @@ TempStr GetConverterDataDirTemp();
 
 constexpr const char* kCaj2pdfBaseUrl = "https://files.sumatrapdfreader.org/software/caj2pdf/rel/x64";
 constexpr i64 kMaxCaj2pdfSize = 256LL * 1024 * 1024;
+// latestver.json: a version and a hash
+constexpr i64 kMaxLatestVerSize = 64LL * 1024;
 constexpr i64 kUpdateCheckAgeSec = 24LL * 60 * 60;
 constexpr i64 kCajCacheMaxAgeSec = 7LL * 24 * 60 * 60;
 constexpr i64 kCajTmpMaxAgeSec = 24LL * 60 * 60;
@@ -214,12 +216,15 @@ static bool UpdateCaj2pdfLocked() {
     }
 
     TempStr url = fmt("%s/latestver.json", Caj2pdfBaseUrlTemp());
-    HttpRsp rsp;
-    if (!HttpGet(url, &rsp) || !IsHttpRspOk(&rsp)) {
+    HttpRsp* rsp = HttpGet(url, kMaxLatestVerSize);
+    defer {
+        delete rsp;
+    };
+    if (!rsp->ok) {
         logf("caj2pdf: downloading '%s' failed\n", url);
         return false;
     }
-    Str json = ToStr(rsp.data);
+    Str json = ToStr(rsp->data);
     Caj2pdfVer v;
     if (!ParseLatestVer(json, &v)) {
         logf("caj2pdf: invalid '%s'\n", url);

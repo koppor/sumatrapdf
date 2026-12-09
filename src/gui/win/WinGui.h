@@ -612,7 +612,8 @@ struct Tooltip : ControlBase {
     int SetSingle(Str s, const Rect& rc, bool multiline);
     // Track-mode tip at an absolute screen position (e.g. keyboard nav), not the cursor.
     // If maxRightScreen > 0, shifts left so the bubble stays left of that x.
-    int SetSingleAt(Str s, const Rect& rc, Point screenPos, bool multiline, int maxRightScreen = 0);
+    // Text longer than maxLen is shortened in the middle.
+    int SetSingleAt(Str s, const Rect& rc, Point screenPos, bool multiline, int maxRightScreen = 0, int maxLen = 256);
 
     int Count();
 
@@ -989,6 +990,8 @@ struct TreeView : ControlBase {
 
     // for WM_NOTIFY wiht NM_CUSTOMDRAW
     CustomDrawHandler onCustomDraw;
+    // horizontal scroll position at the last custom-drawn paint
+    int customDrawScrollX = 0;
 
     // for WM_NOTIFY with TVN_SELCHANGED
     SelectionChangedHandler onSelectionChanged;

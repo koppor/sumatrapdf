@@ -31,6 +31,8 @@ function makelzsa_files()
     "ByteReaderWriter.*",
     "CmdLineArgs.h",
     "CmdLineArgs.cpp",
+    "DbgHelpDyn.h",
+    "DbgHelpDyn.cpp",
     "DirScan.h",
     "DirScan.cpp",
     "File.h",
@@ -40,6 +42,7 @@ function makelzsa_files()
     "LzmaSimpleArchive.*",
     "Pixmap.*",
     "StrQueue.*",
+    "UITask.*",
     "WinDynCalls.h",
     "WinDynCalls.cpp",
     "Win.*",
@@ -275,9 +278,13 @@ function sumatrapdf_files()
     "AvifReader.*",
     "DarkMode.*",
     "AddFavoriteDialog.*",
+    "CustomizeToolbarDialog.cpp",
+    "ManageStampsDialog.cpp",
     "OpenFromUrlDialog.*",
     "AdvancedSettingsDialog.*",
     "PDFScriptDialog.*",
+    "IssueReport.*",
+    "IssueReportDialog.cpp",
     "PDFScript.*",
     "PDFScriptCommon.*",
     "AdvancedSettingsDialogCommon.*",
@@ -341,6 +348,7 @@ function sumatrapdf_files()
     "MarkdownToc.*",
     "EmbeddedResources.*",
     "AIChatCommon.*",
+    "AIChatEnv.cpp",
     "AIChatAPI.*",
     "AIChatTypes.h",
     "AIChatPanel.*",
@@ -394,6 +402,7 @@ function sumatrapdf_files()
     "Cli.*",
     "AnnotationsExport.*",
     "AppHelpersCommon.*",
+    "PdfScriptEvents.*",
     "SessionStateCommon.*",
     "BrowserViewCommon.*",
     "Installer.*",
@@ -414,6 +423,10 @@ function sumatrapdf_files()
     "NavFilesInFolderCommon.*",
     "Notifications.*",
     "NotificationsCommon.*",
+    "Ocr.h",
+    "OcrCache.*",
+    "OcrExternal.cpp",
+    "Ocr_win.cpp",
     "PdfSync.*",
     "PdfTools.*",
     "PdfToolsCommon.*",
@@ -646,6 +659,7 @@ function engines_files()
     "EngineBase.*",
     "CachedObjects.*",
     "EngineCreate.*",
+    "OfficeConvert_win.cpp",
     "EngineDjvuDec.*",
     "EngineEbook.*",
     "EngineImages.*",
@@ -1189,6 +1203,7 @@ function tesseract_files()
 end
 
 function leptonica_files()
+  files { "src/mupdf/ocr-orientation.c" }
   files { "ext/leptonica/src/*.h" }
   files { "ext/mupdf/source/fitz/leptonica-wrap.c" }
   files_in_dir("ext/leptonica/src", {
@@ -1248,6 +1263,7 @@ function leptonica_files()
     "fhmtauto.c",
     "fhmtgenlow.1.c",
     "fmorphauto.c",
+    "flipdetect.c",
     "fmorphgen.1.c",
     "fmorphgenlow.1.c",
     "fpix1.c",

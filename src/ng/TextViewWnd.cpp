@@ -31,6 +31,8 @@ struct TextViewView {
 static gp::Entity<TextViewView> gTextViewView;
 static gp::Window* gTextViewWin = nullptr;
 static Str gTextViewTitle;
+// it shows Show Selected Text's text
+static bool gTextViewIsSelectedText = false;
 
 enum class TextViewReset {
     KeepWindow,
@@ -41,6 +43,7 @@ static void ResetTextView(TextViewReset reset) {
     gp::Window* window = gTextViewWin;
     gp::App* app = window ? window->app : AppShellGetApp();
     gTextViewWin = nullptr;
+    gTextViewIsSelectedText = false;
     str::FreePtr(&gTextViewTitle);
     if (reset == TextViewReset::CloseWindow && window && window->running) {
         gp::AppQuit(window);
@@ -89,7 +92,8 @@ gp::El* TextViewView::Render(TextViewView* self, gp::Ctx* cx) {
     gp::El* editor =
         EditStyle(
             cx,
-            gpc::Textarea::New(cx, GStrL("text-view"), &self->text)->H(editorDy)->SoftWrap(false)->Readonly()->IntoEl(),
+            // wrapped, as orig's edit does
+            gpc::Textarea::New(cx, GStrL("text-view"), &self->text)->H(editorDy)->SoftWrap(true)->Readonly()->IntoEl(),
             &self->text, EditLook::Frame)
             ->Mono();
     gp::El* root = gp::Div(cx->a)->SizeFull()->FlexCol()->Bg(theme.tokens.background)->Child(editor);
@@ -135,7 +139,7 @@ void ShowTextInWindow(MainWindow* win, Str title, Str text, const TextWindowOpti
     view->text.kind = gp::InputKind::Textarea;
     view->text.mode.kind = gp::LayoutModeKind::PlainText;
     view->text.mode.tabSize = 4;
-    view->text.softWrap = false;
+    view->text.softWrap = true;
     view->text.readonly = true;
     gp::InputSetValue(&view->text, ToGpui(text));
     if (option) {
@@ -157,4 +161,25 @@ void ShowTextInWindow(MainWindow* win, Str title, Str text, const TextWindowOpti
 
 void ShowTextInWindowDialog(Str title, Str text) {
     ShowTextInWindow(nullptr, title, text);
+}
+
+void ShowSelectedTextWindow(MainWindow* win, Str title, Str text) {
+    if (gTextViewIsSelectedText && IsTextViewWindowVisible()) {
+        SetTextViewWindowText(text);
+        // the same window shows selected and recognized text
+        gp::AppSetTitle(gTextViewWin, ToGpui(title));
+        str::ReplaceWithCopy(&gTextViewTitle, title);
+        gp::WindowActivateInApp(gTextViewWin);
+        return;
+    }
+    ShowTextInWindow(win, title, text);
+    gTextViewIsSelectedText = gTextViewWin != nullptr;
+}
+
+TempStr SelectedTextWindowTextTemp() {
+    if (!gTextViewIsSelectedText || !IsTextViewWindowVisible()) {
+        return {};
+    }
+    TextViewView* view = gTextViewView.Get(gTextViewWin->app);
+    return view ? str::DupTemp(FromGpui(gp::InputValue(&view->text))) : TempStr{};
 }

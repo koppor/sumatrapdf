@@ -3,13 +3,13 @@
 # toolchain, the GUI library headers and bun, then runs cmd/ng-<format>.ts.
 # .github/workflows/ng-linux-release.yml runs it with the checkout mounted.
 #
-#   bash cmd/ng-linux-ci.sh deb|rpm|arch|tar
+#   bash cmd/ng-linux-ci.sh deb|rpm|arch|tar|appimage
 #
 # Env: SUMATRA_NG_VER pins the version, NG_LINUX_OUT the output dir,
 # RUN_TESTS=1 runs the unit tests first.
 set -euo pipefail
 
-fmt="${1:?usage: ng-linux-ci.sh deb|rpm|arch|tar}"
+fmt="${1:?usage: ng-linux-ci.sh deb|rpm|arch|tar|appimage}"
 bun_version="bun-v1.4.0"
 
 run() { printf '> %s\n' "$*"; "$@"; }
@@ -21,7 +21,7 @@ if command -v apt-get >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   run apt-get update
   run apt-get install -y --no-install-recommends \
-    build-essential pkg-config git unzip curl ca-certificates xz-utils binutils dpkg-dev \
+    build-essential pkg-config git unzip curl ca-certificates xz-utils binutils dpkg-dev file \
     libx11-dev libxi-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev libglib2.0-dev \
     libfontconfig1-dev libssl-dev libcurl4-openssl-dev
 elif command -v dnf >/dev/null; then
@@ -52,3 +52,13 @@ if [ "${RUN_TESTS:-}" = 1 ]; then
   run bun cmd/ng-build.ts -dbg test_util -run -- -for-ai
 fi
 run bun "cmd/ng-$fmt.ts"
+
+# glibc refuses to start a binary whose ELF note asks for a newer x86-64
+# level than the CPU has (a toolchain built for x86-64-v3 marks it so)
+exe="out/${NG_LINUX_OUT:-linux}/rel/SumatraPDF"
+isa=$(readelf -n "$exe" | grep 'ISA needed' || true)
+echo "$exe: $isa"
+if echo "$isa" | grep -q 'x86-64-v[234]'; then
+  echo "$exe needs more than x86-64 baseline: $isa" >&2
+  exit 1
+fi

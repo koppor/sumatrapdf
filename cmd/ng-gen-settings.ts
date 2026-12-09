@@ -782,9 +782,14 @@ const customAI: Field[] = [
     "ApiKeyEnv",
     Str,
     "CUSTOM_AI_API_KEY",
-    "environment variable holding the API key; takes precedence over ApiKey",
+    "name of the environment variable holding the API key. A non-empty value takes precedence over ApiKey",
   ),
-  field("ApiKey", Str, "", "API key; prefer ApiKeyEnv, which keeps it out of this file").secret(),
+  field(
+    "ApiKey",
+    Str,
+    "",
+    "API key stored in this file. Provide a key here or in the variable named by ApiKeyEnv. Crash report settings omit this field",
+  ).secret(),
   field("Model", Str, "", "model ID accepted by the provider"),
   field("Models", Str, "", "additional model IDs, comma-separated"),
   field(
@@ -902,6 +907,17 @@ const textSnippet: Field[] = [
   field("Key", Str, null, "keyboard shortcut"),
 ];
 
+const stamp: Field[] = [
+  field(
+    "Text",
+    Str,
+    null,
+    "text of the stamp; \\n starts a new line. ${date}, ${time} and ${user} are replaced when the stamp is placed",
+  ),
+  field("Color", Color, "", "color of the stamp's text and frame. If not set, red"),
+  field("Key", Str, null, "keyboard shortcut"),
+];
+
 const selectionHandler: Field[] = [
   field(
     "URL",
@@ -980,6 +996,13 @@ const annotations: Field[] = [
     "color of newly created highlight annotations. Use an #aarrggbb value to set " +
       "default opacity (00 = transparent, FF = opaque); #rrggbb is fully opaque",
   ),
+  field(
+    "CommentColor",
+    Color,
+    "",
+    "color of the highlight Add Comment makes. #aarrggbb sets its opacity as in HighlightColor. " +
+      "If not set, HighlightColor is used",
+  ).ver("3.7"),
   field(
     "UnderlineColor",
     Color,
@@ -1219,6 +1242,9 @@ const fileState: Field[] = [
     "how often the document was opened, halved every week so that the Frequently Read " +
       "list reflects what's relevant now instead of what used to be opened a lot",
   ).doc("number of times this document has been opened recently"),
+  compactStruct("LastClosedTime", fileTime, "when this document was last closed; zero if never")
+    .structName("FILETIME")
+    .ver("3.7"),
   field(
     "DecryptionKey",
     Str,
@@ -1398,6 +1424,7 @@ const fileStateLayout = [
   "ContentSha1",
   "MeasurementScale",
   "OpenCount",
+  "LastClosedTime",
   "PageNo",
   "PageCount",
   "FlatPageNo",
@@ -1517,6 +1544,13 @@ const globalPrefs: Field[] = [
   ),
   field("EscToExit", Bool, false, "if true, Esc key closes SumatraPDF"),
   field("FullPathInTitle", Bool, false, "if true, show the full path to the document in the title bar").ver("3.0"),
+  field(
+    "DdeNotifyServer",
+    Str,
+    null,
+    "DDE server of an application to tell about text you select and pages you click, with TextSelected and PageClicked DDE commands. Empty: none",
+  ).ver("3.7"),
+  field("DdeNotifyTopic", Str, "control", "DDE topic of DdeNotifyServer").ver("3.7"),
   field("InverseSearchCmdLine", Str, null, "pattern used to launch the LaTeX editor when doing inverse search"),
   field(
     "LazyLoading",
@@ -1547,6 +1581,15 @@ const globalPrefs: Field[] = [
       "behavior); if false, the most recently opened come first",
   ),
   field(
+    "HomePageSortBy",
+    Str,
+    "opened",
+    "the order of the home page's documents: opened (the most recently opened first) or closed " +
+      "(the most recently closed first). HomePageSortByFrequentlyRead takes precedence",
+  )
+    .enum(["opened", "closed"])
+    .ver("3.7"),
+  field(
     "HomePageViewMode",
     Str,
     "thumbnails",
@@ -1564,6 +1607,14 @@ const globalPrefs: Field[] = [
   )
     .enum(["legacy", "full"])
     .ver("3.7"),
+  field(
+    "ThumbnailCacheDir",
+    Str,
+    null,
+    "directory for the home page thumbnails. Empty uses sumatrapdfcache in the directory of the " +
+      "settings file. A relative path is relative to that directory. Clearing the cache deletes " +
+      "only thumbnail files from it",
+  ).ver("3.7"),
   field(
     "FilePicker",
     Str,
@@ -1923,6 +1974,12 @@ const globalPrefs: Field[] = [
     'if true, show a tip when hovering an annotation (e.g. "Highlight annotation. Ctrl+click to edit.")',
   ).ver("3.7"),
   field(
+    "ShowAnnotationWindowOnOpen",
+    Bool,
+    false,
+    "if true, open the Find Annotation window when opening a PDF that has annotations to list",
+  ).ver("3.7"),
+  field(
     "ShowFileNavigateHint",
     Bool,
     true,
@@ -1950,7 +2007,7 @@ const globalPrefs: Field[] = [
     "AutoGenerateTOC",
     Bool,
     false,
-    "if true, a PDF without an outline gets a table of contents built from numbered headings in its text (Generate Table Of Contents command does it on demand)",
+    "if true, a PDF without an outline gets a table of contents built from numbered headings in its text, and an EPUB without one from the headings of its chapters (Generate Table Of Contents command does it on demand)",
   ).ver("3.7"),
   field("ShowStartPage", Bool, true, "if true, show a list of frequently read documents when no document is loaded"),
   field("DisableCrashReports", Bool, false, "keep crash reports local and disable automatic diagnostic uploads").ver(
@@ -2035,6 +2092,26 @@ const globalPrefs: Field[] = [
       "default) disables the popup; set a positive value like 300 to enable it",
   ).ver("3.7"),
   field(
+    "OfficeUseExternalConverter",
+    Bool,
+    false,
+    "on Windows, allow Office automation to open DOC, WPS, PPT and DPS files and to preserve slide layout when opening PPTX files. Uses installed Microsoft Office or WPS Office. PPTX still opens with MuPDF if conversion is unavailable.",
+  ).ver("3.7"),
+  field(
+    "OcrEngine",
+    Str,
+    "auto",
+    "OCR engine for pages, rectangular selections and searchable PDF copies. Auto uses the system engine when it supports the requested language, and Tesseract otherwise. Windows and mac require their respective platforms. RapidOCR and PaddleOCR use an installed Python environment.",
+  )
+    .enum(["auto", "tesseract", "windows", "mac", "rapidocr", "paddleocr"])
+    .ver("3.7"),
+  field(
+    "OcrLanguage",
+    Str,
+    "eng",
+    "default language for OCR on pages, rectangular selections, Find and searchable PDF copies. Choose an installed language from the OCR language picker or enter a code. Join codes with + for engines that support multiple languages.",
+  ).ver("3.7"),
+  field(
     "ReadAloudVoiceId",
     Str,
     null,
@@ -2044,7 +2121,13 @@ const globalPrefs: Field[] = [
     "ReadAloudSpeed",
     Float,
     1,
-    "playback speed multiplier for Read Aloud text-to-speech (0.5 .. 3.0), 1 is normal speed; can also be changed from the Read Aloud playback bar",
+    "playback speed multiplier for Read Aloud (0.5 to 3.5), 1 is normal speed; can also be changed from the Read Aloud playback bar",
+  ).ver("3.7"),
+  field(
+    "ReadAloudUseEpubNarration",
+    Bool,
+    true,
+    "on Windows, use an EPUB book's recorded narration when available. Set to false to use text-to-speech for the whole book. Reading a selection always uses text-to-speech.",
   ).ver("3.7"),
   field(
     "ReadAloudSentenceColor",
@@ -2356,9 +2439,9 @@ const globalPrefs: Field[] = [
     "TranslateToLang",
     Str,
     "",
-    "remembered destination language for selection translation; empty uses OS UI language",
+    "target language of Translate Selection, as an English language name such as Korean. Translate Selection also saves the language picked in its dialog here",
   )
-    .internal()
+    .emptyMeans("the OS UI language")
     .ver("3.7"),
   field("TranslateFromLang", Str, "", "remembered source language for selection translation; empty means Auto")
     .internal()
@@ -2367,11 +2450,19 @@ const globalPrefs: Field[] = [
     "TranslateEngine",
     Str,
     "",
-    "remembered engine for Translate Selection: Google, DeepL, Grok Build, Claude Code, OpenAI Codex or Antigravity",
+    "remembered engine for Translate Selection: Google, DeepL, Grok Build, Claude Code, OpenAI Codex, Antigravity or Custom AI. Custom AI sends the selected text to the provider set in CustomAI",
   )
-    .enum(["Google", "DeepL", "Grok Build", "Claude Code", "OpenAI Codex", "Antigravity"])
+    .enum(["Google", "DeepL", "Grok Build", "Claude Code", "OpenAI Codex", "Antigravity", "Custom AI"])
     .emptyMeans("the first available engine")
     .internal()
+    .ver("3.7"),
+  field(
+    "TranslateClaudeModel",
+    Str,
+    "haiku",
+    "model that Claude Code uses for Translate Selection. The AI chat panel uses ClaudeCode.Model",
+  )
+    .emptyMeans("haiku")
     .ver("3.7"),
   emptyLine(),
   struct("Annotations", annotations, "default values for annotations in PDF documents").ver("3.3"),
@@ -2405,6 +2496,12 @@ const globalPrefs: Field[] = [
     "predefined text inserted as a free text annotation from the context menu or the command palette",
   ).ver("3.7"),
   emptyLine(),
+  array(
+    "Stamps",
+    stamp,
+    "custom text stamps, placed from the context menu or the command palette. Edit them with Manage Stamps",
+  ).ver("3.7"),
+  emptyLine(),
   array("Shortcuts", keyboardShortcut, "custom keyboard shortcuts"),
   emptyLine(),
   array("Themes", theme, "color themes").ver("3.6"),
@@ -2419,6 +2516,14 @@ const globalPrefs: Field[] = [
     "actual resolution of the main screen in DPI, used to show documents at their physical " +
       "size; if 0 or negative, the resolution reported by Windows is used",
   ).ver("2.5"),
+  emptyLine(),
+
+  field(
+    "DebugDetectBlockedUI",
+    Bool,
+    false,
+    "on Windows pre-releases, log a stack trace when the interface stops responding. Restart to apply.",
+  ).ver("3.7"),
   emptyLine(),
 
   comment("You're not expected to change those manually"),
@@ -2457,12 +2562,22 @@ const globalPrefs: Field[] = [
     "if true, the Annotations window shows every annotation expanded: author, date and the full comment",
   ).ver("3.7"),
   field(
+    "AnnotationsWindowFollowPage",
+    Bool,
+    false,
+    "if true, the Annotations window scrolls its list to the annotations of the page being read",
+  ).ver("3.7"),
+  field(
     "AnnotationsWindowNoteLines",
     Int,
     6,
     "height of the note preview under the Annotations window's list, in text lines; drag its top edge to change it",
   ).ver("3.7"),
   compactStruct("HelpWindowPos", windowPos, "position/size of the in-app Help: Manual window")
+    .structName("Rect")
+    .ver("3.7")
+    .internal(),
+  compactStruct("AnnotationsWindowPos", windowPos, "position/size of the floating Annotations window")
     .structName("Rect")
     .ver("3.7")
     .internal(),
@@ -2535,6 +2650,7 @@ const globalPrefsLayout = [
   "InverseSearchCmdLine",
   "HomePageViewMode",
   "ThumbnailsType",
+  "ThumbnailCacheDir",
   "ShowHomePageReadingProgress",
   "FilePicker",
   "CustomColors",
@@ -2555,6 +2671,7 @@ const globalPrefsLayout = [
   "TranslateToLang",
   "TranslateFromLang",
   "TranslateEngine",
+  "TranslateClaudeModel",
   "UiLanguage",
   "VersionToSkip",
   "ChmUI",
@@ -2605,6 +2722,7 @@ const globalPrefsLayout = [
   "WindowPos",
   "SearchUIWindowPos",
   "HelpWindowPos",
+  "AnnotationsWindowPos",
   "DisableJavaScript",
   "AllowExternalImages",
   "EnableTeXEnhancements",
@@ -2614,6 +2732,7 @@ const globalPrefsLayout = [
   "NoHomeTab",
   "NoCaj2pdfConverterDownload",
   "HomePageSortByFrequentlyRead",
+  "HomePageSortBy",
   "ReloadModifiedDocuments",
   "ShowSignatureStatus",
   "OfdTrustedCertificates",
@@ -2655,6 +2774,7 @@ const globalPrefsLayout = [
   "ScrollEdgeTurnsPage",
   "ShowDocumentFocusIndicator",
   "ShowAnnotationNotification",
+  "ShowAnnotationWindowOnOpen",
   "ShowFileNavigateHint",
   "ShowAnnotationAuthorInTooltip",
   "ShowTocPageNumbers",
@@ -2928,6 +3048,8 @@ function metadataStorage(name: string): string {
 // here (docs/wasm-browser-plan.md, 3.3).
 const desktopOnlySettings = new Set([
   "EnableTeXEnhancements",
+  "DdeNotifyServer",
+  "DdeNotifyTopic",
   "InverseSearchCmdLine",
   "NoCaj2pdfConverterDownload",
   "FilePicker",

@@ -30,6 +30,9 @@ import { setTestWindowLayout } from "./winapi.ts";
 import { beginSharedControlledSession, endSharedControlledSession } from "./win-automation.ts";
 import { testit as customAIUI } from "./custom-ai-ui.ts";
 import { testit as customAI } from "./custom-ai.ts";
+import { testit as customAITranslate } from "./custom-ai-translate.ts";
+import { testit as translateTargetLanguage } from "./translate-target-language.ts";
+import { testit as translateTooltip } from "./translate-tooltip.ts";
 import { testit as issue1909 } from "./issue-1909.ts";
 import { testit as issue6468 } from "./issue-6468.ts";
 import { testit as ngEmbedded } from "./ng-embedded.ts";
@@ -88,6 +91,11 @@ import { testit as issue4705 } from "./issue-4705.ts";
 import { testit as ghsaJf4vRw66J4w2 } from "./security-ghsa-jf4v-rw66-j4w2.ts";
 import { testit as issue3731 } from "./issue-3731.ts";
 import { testit as issue5095 } from "./issue-5095.ts";
+import { testit as customizeToolbar } from "./customize-toolbar.ts";
+import { testit as customStamps } from "./custom-stamps.ts";
+import { testit as addComment } from "./add-comment.ts";
+import { testit as commentHover } from "./comment-hover.ts";
+import { testit as annotMarkLines } from "./annot-mark-lines.ts";
 import { testit as issue5751 } from "./issue-5751.ts";
 import { testit as issue5780 } from "./issue-5780.ts";
 import { testit as issue2254 } from "./issue-2254.ts";
@@ -143,6 +151,7 @@ import { testit as issue3755 } from "./issue-3755.ts";
 import { testit as precisionTouchpadScroll } from "./precision-touchpad-scroll.ts";
 import { testit as issue3862 } from "./issue-3862.ts";
 import { testit as issue6248 } from "./issue-6248.ts";
+import { testit as officeViewing } from "./office-viewing.ts";
 import { testit as issue6256 } from "./issue-6256.ts";
 import { testit as annotNudge } from "./annot-nudge.ts";
 import { testit as textSnippets } from "./text-snippets.ts";
@@ -231,8 +240,27 @@ import { testit as issue6630 } from "./issue-6630.ts";
 import { testit as issue6631 } from "./issue-6631.ts";
 import { testit as issue6639 } from "./issue-6639.ts";
 import { testit as issue6640 } from "./issue-6640.ts";
+import { testit as issue6644 } from "./issue-6644.ts";
+import { testit as issue4305 } from "./issue-4305.ts";
+import { testit as issue6677 } from "./issue-6677.ts";
+import { testit as issue6678 } from "./issue-6678.ts";
+import { testit as issue6683 } from "./issue-6683.ts";
+import { testit as issue6684 } from "./issue-6684.ts";
+import { testit as issue6687 } from "./issue-6687.ts";
+import { testit as issue6645 } from "./issue-6645.ts";
+import { testit as issue6647 } from "./issue-6647.ts";
+import { testit as issue6650 } from "./issue-6650.ts";
+import { testit as issue6651 } from "./issue-6651.ts";
+import { testit as issue6653 } from "./issue-6653.ts";
+import { testit as issue6654 } from "./issue-6654.ts";
+import { testit as issue6655 } from "./issue-6655.ts";
+import { testit as issue6656 } from "./issue-6656.ts";
+import { testit as issue6658 } from "./issue-6658.ts";
+import { testit as issue6660 } from "./issue-6660.ts";
+import { testit as issue6663 } from "./issue-6663.ts";
 import { testit as issue6632 } from "./issue-6632.ts";
 import { testit as issue6633 } from "./issue-6633.ts";
+import { testit as issue6689 } from "./issue-6689.ts";
 import { testit as issue6635 } from "./issue-6635.ts";
 import { testit as issue6636 } from "./issue-6636.ts";
 import { testit as issue6492 } from "./issue-6492.ts";
@@ -260,6 +288,7 @@ import { testit as backgroundTabReload } from "./background-tab-reload.ts";
 import { testit as refhoverLineno } from "./refhover-lineno.ts";
 import { testit as refhoverFootnote } from "./refhover-footnote.ts";
 import { testit as refhoverColumn } from "./refhover-column.ts";
+import { testit as refhoverFlushleft } from "./refhover-flushleft.ts";
 import { testit as autoReloadBackground } from "./auto-reload-background.ts";
 import { testit as sessionRestoreBrokenFile } from "./session-restore-broken-file.ts";
 import { testit as tabSwitchPresentation } from "./tab-switch-presentation.ts";
@@ -275,6 +304,9 @@ import { testit as issue6509 } from "./issue-6509.ts";
 import { testit as issue6517 } from "./issue-6517.ts";
 import { testit as issue3940 } from "./issue-3940.ts";
 import { testit as issue6520 } from "./issue-6520.ts";
+import { testit as pdfPageAndBookmarkEditing } from "./pdf-page-and-bookmark-editing.ts";
+import { testit as pdfPageAdjustment } from "./pdf-page-adjustment.ts";
+import { testit as pdfSearchable } from "./pdf-searchable.ts";
 import { testit as issue6522 } from "./issue-6522.ts";
 import { testit as issue6537 } from "./issue-6537.ts";
 import { testit as issue6539 } from "./issue-6539.ts";
@@ -323,6 +355,7 @@ import { testit as readAloudCloseDuringSpeak } from "./read-aloud-close-during-s
 import { testit as readAloudRestyleStalePage } from "./read-aloud-restyle-stale-page.ts";
 import { testit as readAloudLazyChapters } from "./read-aloud-lazy-chapters.ts";
 import { testit as readAloudLazyVoices } from "./read-aloud-lazy-voices.ts";
+import { testit as readAloudEpubNarration } from "./read-aloud-epub-narration.ts";
 import { testit as lazyTabStateAfterSave } from "./lazy-tab-state-after-save.ts";
 import { testit as sessionRestoreEmptyWindow } from "./session-restore-empty-window.ts";
 import { testit as lazyTabSelectPaint } from "./lazy-tab-select-paint.ts";
@@ -429,6 +462,18 @@ import { testit as issue6198 } from "./issue-6198.ts";
 import { testit as createAnnotEntersEditMode } from "./create-annot-enters-edit-mode.ts";
 import { testit as issue6111 } from "./issue-6111.ts";
 import { testit as annotListPlacement } from "./annot-list-placement.ts";
+import { testit as issue6675 } from "./issue-6675.ts";
+import { testit as duplicateTabView } from "./duplicate-tab-view.ts";
+import { testit as thumbnailCacheDir } from "./thumbnail-cache-dir.ts";
+import { testit as reuseInstanceSettingsFlags } from "./reuse-instance-settings-flags.ts";
+import { testit as toolbarTooltipDeactivate } from "./toolbar-tooltip-deactivate.ts";
+import { testit as homeSortByClosed } from "./home-sort-by-closed.ts";
+import { testit as synctexPageBreak } from "./synctex-page-break.ts";
+import { testit as discussion3446Fitr } from "./discussion-3446-fitr.ts";
+import { testit as discussion3446Eplan } from "./discussion-3446-eplan.ts";
+import { testit as shortcutsReload } from "./shortcuts-reload.ts";
+import { testit as shortcutTab } from "./shortcut-tab.ts";
+import { testit as shortcutInFindBox } from "./shortcut-in-find-box.ts";
 import { testit as exitEditPdfDeselects } from "./exit-edit-pdf-deselects.ts";
 import { testit as freeTextInPlaceEdit } from "./free-text-in-place-edit.ts";
 import { testit as issue6387 } from "./issue-6387.ts";
@@ -443,6 +488,17 @@ import { testit as polylineAnnotationPlacement } from "./polyline-annotation-pla
 import { testit as shapeAnnotationPlacement } from "./shape-annotation-placement.ts";
 import { testit as redactAnnotations } from "./redact-annotations.ts";
 import { testit as inkAnnotationPlacement } from "./ink-annotation-placement.ts";
+import { testit as inkEraser } from "./ink-eraser.ts";
+import { testit as penDrawGestures } from "./pen-draw-gestures.ts";
+import { testit as insertBlankPage } from "./insert-blank-page.ts";
+import { testit as insertPdfPages } from "./insert-pdf-pages.ts";
+import { testit as rotatePdfPage } from "./rotate-pdf-page.ts";
+import { testit as toolbarZoomText } from "./toolbar-zoom-text.ts";
+import { testit as pdfBookmarkIndent } from "./pdf-bookmark-indent.ts";
+import { testit as laserTrail } from "./laser-trail.ts";
+import { testit as pdfScriptEvents } from "./pdf-script-events.ts";
+import { testit as ctrlTabResize } from "./ctrl-tab-resize.ts";
+import { testit as epubHeadingToc } from "./epub-heading-toc.ts";
 import { testit as issue5956 } from "./issue-5956.ts";
 import { testit as issue6113 } from "./issue-6113.ts";
 import { testit as imageOnlyPaletteItems } from "./image-only-palette-items.ts";
@@ -487,6 +543,7 @@ import { testit as tabTooltipSize } from "./tab-tooltip-size.ts";
 import { testit as endSessionSaves } from "./end-session-saves.ts";
 import { testit as quicklookForward } from "./quicklook-forward.ts";
 import { testit as ddeGetMousePos } from "./dde-get-mouse-pos.ts";
+import { testit as ddeNotify } from "./dde-notify.ts";
 import { testit as copyRectSelectionImage } from "./copy-rect-selection-image.ts";
 import { testit as staleCacheCleanup } from "./stale-cache-cleanup.ts";
 import { testit as browserDocTheme } from "./browser-doc-theme.ts";
@@ -586,6 +643,7 @@ import { testit as trackpadDiagonalScroll } from "./trackpad-diagonal-scroll.ts"
 import { testit as trackpadPinchZoom } from "./trackpad-pinch-zoom.ts";
 import { testit as hexView } from "./hex-view.ts";
 import { testit as codexProvider } from "./codex-provider.ts";
+import { testit as agyProvider } from "./agy-provider.ts";
 import { testit as advSettingsFreshDefaults } from "./adv-settings-fresh-defaults.ts";
 import { testit as issue6137AdvSettings } from "./issue-6137-adv-settings.ts";
 import { testit as advSettingsHomeReload } from "./adv-settings-home-reload.ts";
@@ -620,6 +678,7 @@ import { testit as issue6312 } from "./issue-6312.ts";
 import { testit as insertImageReload } from "./insert-image-reload.ts";
 import { testit as appdataInvalidDir } from "./appdata-invalid-dir.ts";
 import { testit as mergeClosePaint } from "./merge-close-paint.ts";
+import { testit as mergeHistory } from "./merge-history.ts";
 import { testit as mergeStructParents } from "./merge-struct-parents.ts";
 import { testit as reuseInstanceFullscreen } from "./reuse-instance-fullscreen.ts";
 import { testit as attachmentOpenExternal } from "./attachment-open-external.ts";
@@ -680,18 +739,43 @@ export const tests: NamedTest[] = orderForReuse([
   // first: it drives the home page, whose thumbnail selection follows the
   // mouse, so it is the one test that cares what the machine was doing before
   ["issue-5978", issue5978],
+  ["issue-6645", issue6645],
+  ["issue-6663", issue6663],
+  ["issue-6660", issue6660],
+  ["issue-6656", issue6656],
+  ["issue-6658", issue6658],
+  ["issue-6651", issue6651],
+  ["issue-6650", issue6650],
+  ["issue-6647", issue6647],
+  ["issue-6644", issue6644],
+  ["issue-4305", issue4305],
+  ["issue-6677", issue6677],
+  ["issue-6678", issue6678],
+  ["issue-6683", issue6683],
+  ["issue-6684", issue6684],
+  ["issue-6687", issue6687],
+  ["toc-expand-chapter", tocExpandChapter],
+  ["issue-6431", issue6431],
+  ["issue-6581", issue6581],
+  ["annot-list-expanded", annotListExpanded],
+  ["issue-6133", issue6133],
+  parallelTest("build-cli"),
   ["issue-6640", issue6640],
   ["issue-6636", issue6636],
   ["issue-6144", issue6144],
   ["issue-6635", issue6635],
   ["issue-6633", issue6633],
+  ["issue-6689", issue6689],
   ["issue-6632", issue6632],
   ["issue-6631", issue6631],
   ["issue-6639", issue6639],
+  ["issue-6653", issue6653],
   ["issue-6630", issue6630],
   ["refhover-lineno", refhoverLineno],
   ["refhover-footnote", refhoverFootnote],
+  ["issue-6655", issue6655],
   ["refhover-column", refhoverColumn],
+  ["refhover-flushleft", refhoverFlushleft],
   ["issue-6624", issue6624],
   parallelTest("issue-6625"),
   ["issue-6623", issue6623],
@@ -704,6 +788,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6609", issue6609],
   ["issue-6608", issue6608],
   ["issue-6259", issue6259],
+  ["issue-6654", issue6654],
   ["background-tab-reload", backgroundTabReload],
   ["auto-reload-background", autoReloadBackground],
   ["open-slow-drive", openSlowDrive],
@@ -762,6 +847,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["ng-dialog-keys-other-window", ngDialogKeysOtherWindow],
   ["issue-5736", issue5736],
   ["codex-provider", codexProvider],
+  ["agy-provider", agyProvider],
   ["issue-6405", issue6405],
   ["issue-6236", issue6236],
   ["issue-6169", issue6169],
@@ -785,7 +871,6 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-5819", issue5819],
   ["issue-6252", issue6252],
   ["ng-embedded", ngEmbedded],
-  ["issue-6431", issue6431],
   ["issue-5924", issue5924],
   ["issue-6388", issue6388],
   ["pdf-script", pdfScript],
@@ -797,6 +882,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["epub-restyle-fit-content", epubRestyleFitContent],
   ["annot-text-popup-reload", annotTextPopupReload],
   ["read-aloud-lazy-chapters", readAloudLazyChapters],
+  ["read-aloud-epub-narration", readAloudEpubNarration],
   ["selection-toolbar-move", selectionToolbarMove],
   ["issue-6070", issue6070],
   ["issue-6372", issue6372],
@@ -862,6 +948,17 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-2799", issue2799],
   ["ink-thickness", inkThickness],
   ["ink-annotation-placement", inkAnnotationPlacement],
+  ["ink-eraser", inkEraser],
+  ["pen-draw-gestures", penDrawGestures],
+  ["insert-blank-page", insertBlankPage],
+  ["rotate-pdf-page", rotatePdfPage],
+  ["insert-pdf-pages", insertPdfPages],
+  ["toolbar-zoom-text", toolbarZoomText],
+  ["pdf-bookmark-indent", pdfBookmarkIndent],
+  ["laser-trail", laserTrail],
+  ["pdf-script-events", pdfScriptEvents],
+  ["ctrl-tab-resize", ctrlTabResize],
+  ["epub-heading-toc", epubHeadingToc],
   ["annot-moveable-types", annotMoveableTypes],
   ["move-polygon-polyline-ink", movePolygonPolylineInk],
   ["issue-5918", issue5918],
@@ -884,11 +981,11 @@ export const tests: NamedTest[] = orderForReuse([
   parallelTest("issue-5803"),
   ["issue-3862", issue3862],
   ["issue-6248", issue6248],
+  ["office-viewing", officeViewing],
   ["issue-6256", issue6256],
   ["annot-nudge", annotNudge],
   ["sign-with-image", signWithImage],
   ["always-show-sidebar", alwaysShowSidebar],
-  ["issue-6133", issue6133],
   ["issue-6184", issue6184],
   ["image-only-palette-items", imageOnlyPaletteItems],
   ["issue-6151", issue6151],
@@ -949,8 +1046,8 @@ export const tests: NamedTest[] = orderForReuse([
   // --- no Sumatra process -------------------------------------------------
   parallelTest("lint-command-ids"),
   parallelTest("lint-control-ids"),
+  parallelTest("lint-repo-rules"),
   parallelTest("font-map-current"),
-  parallelTest("build-cli"),
   parallelTest("combining-mark-first"),
   ["issue-5844", issue5844],
   parallelTest("issue-3434"),
@@ -971,6 +1068,18 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-5771", issue5771],
   ["issue-6111", issue6111],
   ["annot-list-placement", annotListPlacement],
+  ["issue-6675", issue6675],
+  ["duplicate-tab-view", duplicateTabView],
+  ["thumbnail-cache-dir", thumbnailCacheDir],
+  ["reuse-instance-settings-flags", reuseInstanceSettingsFlags],
+  ["toolbar-tooltip-deactivate", toolbarTooltipDeactivate],
+  ["home-sort-by-closed", homeSortByClosed],
+  ["synctex-page-break", synctexPageBreak],
+  ["discussion-3446-fitr", discussion3446Fitr],
+  ["discussion-3446-eplan", discussion3446Eplan],
+  ["shortcuts-reload", shortcutsReload],
+  ["shortcut-tab", shortcutTab],
+  ["shortcut-in-find-box", shortcutInFindBox],
   ["stamp-caret-annotation-placement", stampCaretAnnotationPlacement],
   ["issue-6112", issue6112],
   ["redact-annotations", redactAnnotations],
@@ -1063,12 +1172,16 @@ export const tests: NamedTest[] = orderForReuse([
   // --- isolated session: -appdata, saveSettings, or own window placement -
   ["favorites-menu", favoritesMenu],
   ["edit-favorites", editFavorites],
-  ["toc-expand-chapter", tocExpandChapter],
   ["file-menu-send-by-email", fileMenuSendByEmail],
   ["favorites-tab-after-document-close", favoritesTabAfterDocumentClose],
   ["issue-3744", issue3744],
   ["issue-4986", issue4986],
   ["issue-5095", issue5095],
+  ["customize-toolbar", customizeToolbar],
+  ["custom-stamps", customStamps],
+  ["add-comment", addComment],
+  ["comment-hover", commentHover],
+  ["annot-mark-lines", annotMarkLines],
   ["issue-3731", issue3731],
   ["issue-5751", issue5751],
   ["issue-4753", issue4753],
@@ -1106,7 +1219,6 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6120", issue6120],
   ["issue-6123", issue6123],
   ["annot-filter-syntax", annotFilterSyntax],
-  ["annot-list-expanded", annotListExpanded],
   ["annot-note-splitter", annotNoteSplitter],
   ["annot-filter-close-tab", annotFilterCloseTab],
   ["annot-filter-close-window", annotFilterCloseWindow],
@@ -1182,6 +1294,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["end-session-saves", endSessionSaves],
   ["quicklook-forward", quicklookForward],
   ["dde-get-mouse-pos", ddeGetMousePos],
+  ["dde-notify", ddeNotify],
   ["copy-rect-selection-image", copyRectSelectionImage],
   ["stale-cache-cleanup", staleCacheCleanup],
   ["browser-doc-theme", browserDocTheme],
@@ -1235,7 +1348,6 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6025", issue6025],
   ["issue-5946", issue5946],
   ["issue-6012", issue6012],
-  ["issue-6581", issue6581],
   ["issue-6080", issue6080],
   ["issue-6203", issue6203],
   ["issue-6205", issue6205],
@@ -1263,6 +1375,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["insert-image-reload", insertImageReload],
   ["appdata-invalid-dir", appdataInvalidDir],
   ["merge-close-paint", mergeClosePaint],
+  ["merge-history", mergeHistory],
   ["merge-struct-parents", mergeStructParents],
   ["reuse-instance-fullscreen", reuseInstanceFullscreen],
   ["attachment-open-external", attachmentOpenExternal],
@@ -1300,6 +1413,8 @@ export const tests: NamedTest[] = orderForReuse([
   ["export-markdown", exportMarkdown],
   parallelTest("free-text-valign"),
   parallelTest("cli-annotate"),
+  parallelTest("vertical-text-markup"),
+  parallelTest("ctrl-double-click-add-word"),
   parallelTest("cli-sign"),
   ["startup-window-shown", startupWindowShown],
   ["no-external-launch", noExternalLaunch],
@@ -1344,6 +1459,9 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6517", issue6517],
   ["issue-3940", issue3940],
   ["issue-6520", issue6520],
+  ["pdf-page-and-bookmark-editing", pdfPageAndBookmarkEditing],
+  ["pdf-page-adjustment", pdfPageAdjustment],
+  ["pdf-searchable", pdfSearchable],
   ["issue-6522", issue6522],
   ["issue-6537", issue6537],
   ["issue-6539", issue6539],
@@ -1372,6 +1490,9 @@ export const tests: NamedTest[] = orderForReuse([
   ["find-ui-one-at-a-time", findUiOneAtATime],
   ["custom-ai", customAI],
   ["custom-ai-ui", customAIUI],
+  ["custom-ai-translate", customAITranslate],
+  ["translate-target-language", translateTargetLanguage],
+  ["translate-tooltip", translateTooltip],
   ["aichat-close-hides-webview", aichatCloseHidesWebview],
   ["aichat-sessions", aichatSessions],
   ["trackpad-diagonal-scroll", trackpadDiagonalScroll],

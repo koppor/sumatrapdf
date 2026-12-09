@@ -429,15 +429,54 @@ static void measure_string_h(fz_context *ctx, fz_html_flow *node)
 }
 
 
+/* SumatraPDF: how far an image reaches above and below the baseline, matching
+ * where layout_line puts it for its vertical-align. top / bottom are placed
+ * against the line box, not the baseline, so they only add their height. */
+static void image_ascent_descent(fz_html_flow *node, float *a, float *d)
+{
+	float em = node->box->s.layout.em;
+	float h = node->h;
+	float r;
+	switch (node->box->style->vertical_align)
+	{
+	default:
+	case VA_BASELINE: *a = h; *d = 0; break;
+	case VA_SUB: *a = h - em / 5; *d = em / 5; break;
+	case VA_SUPER: *a = h + em / 3; *d = 0; break;
+	case VA_MIDDLE: *a = h * 0.5f + em * 0.25f; *d = h * 0.5f - em * 0.25f; break;
+	case VA_TEXT_TOP: *a = em * 0.8f; *d = h - em * 0.8f; break;
+	case VA_TEXT_BOTTOM: *a = h - em * 0.2f; *d = em * 0.2f; break;
+	case VA_TOP:
+	case VA_BOTTOM: *a = 0; *d = 0; break;
+	case VA_PERCENT:
+	case VA_LENGTH:
+		r = fz_from_css_number(node->box->style->vertical_align_number, em,
+			fz_from_css_number_scale(node->box->style->line_height, em), 0);
+		*a = h + r;
+		*d = -r;
+		break;
+	}
+}
+
 static float measure_line(fz_html_flow *node, fz_html_flow *end, float *baseline)
 {
 	float max_a = 0, max_d = 0, h = node->h;
+	int shifted_image = 0;
 	while (node != end)
 	{
 		if (node->type == FLOW_IMAGE)
 		{
-			if (node->h > max_a)
-				max_a = node->h;
+			/* SumatraPDF: an image off the baseline (e.g. vertical-align: middle)
+			 * hangs below it; measuring it as all ascent made the line too short
+			 * and the image overflowed it, down the page (#6677) */
+			float a, d;
+			image_ascent_descent(node, &a, &d);
+			if (node->box->style->vertical_align != VA_BASELINE)
+				shifted_image = 1;
+			if (a > max_a)
+				max_a = a;
+			if (d > max_d)
+				max_d = d;
 		}
 		else if (node->type != FLOW_SBREAK && node->type != FLOW_BREAK && node->type != FLOW_ANCHOR)
 		{
@@ -453,6 +492,11 @@ static float measure_line(fz_html_flow *node, fz_html_flow *end, float *baseline
 			h = node->h;
 		node = node->next;
 	}
+	/* SumatraPDF: room for what reaches above and below the baseline. Only
+	 * with a shifted image, so baseline images keep their line height and a
+	 * page-tall one still fits its page */
+	if (shifted_image && max_a + max_d > h)
+		h = max_a + max_d;
 	*baseline = max_a + (h - max_a - max_d) / 2;
 	return h;
 }
@@ -3503,6 +3547,41 @@ fz_layout_html(fz_context *ctx, fz_html *html, float w, float h, float em)
 	if (fz_atoi(getenv("FZ_DEBUG_HTML")))
 		fz_debug_html(ctx, html->tree.root);
 #endif
+}
+
+/* SumatraPDF: the bottom of what a page shows: lines of text and images, and
+ * the padding, border and background of blocks. Not trailing margins: a body
+ * margin after a page-filling image made a blank last page (#6677), and
+ * paged media drops margins at a page end anyway. */
+static float content_bottom(fz_html_box *box)
+{
+	float b = 0;
+	for (; box; box = box->next)
+	{
+		if (box->type == BOX_FLOW)
+			b = fz_max(b, box->s.layout.b);
+		else if (fz_html_box_has_boxes(box))
+		{
+			float pad = box->u.block.padding[B] + box->u.block.border[B];
+			int visible = pad > 0 || box->style->background_color.a > 0 || box->background_image;
+			if (visible)
+				b = fz_max(b, box->s.layout.b + pad);
+		}
+		if (box->down)
+			b = fz_max(b, content_bottom(box->down));
+	}
+	return b;
+}
+
+int fz_html_count_laid_out_pages(fz_html *html)
+{
+	float b = content_bottom(html->tree.root);
+	int n;
+	if (html->page_h <= 0 || b <= 0)
+		return 1;
+	/* a hair over a page boundary is float error, not another page */
+	n = (int)ceilf((b - 0.01f) / html->page_h);
+	return n > 0 ? n : 1;
 }
 
 /* === DRAW === */

@@ -12,6 +12,13 @@
 #endif
 #include "SumatraLog.h"
 
+Str CommandLineForLog(Str cmdLine) {
+    if (str::ContainsI(cmdLine, StrL("sendmeafile-api-key"))) {
+        return StrL("(command line contains an upload key)");
+    }
+    return cmdLine;
+}
+
 #if OS_WIN
 constexpr const WCHAR* kPipeName = L"\\\\.\\pipe\\LOCAL\\ArsLexis-Logger";
 #endif
@@ -240,18 +247,18 @@ void StartLogToFile(Str path, bool removeIfExists) {
     }
 }
 
+Str CopyCurrentLog(Arena* arena) {
+    ScopedMutex lock(&gLogMutex);
+    if (!gLogBuf || len(*gLogBuf) == 0) {
+        return {};
+    }
+    return str::Dup(arena, ToStr(*gLogBuf));
+}
+
 bool WriteCurrentLogToFile(Str path) {
-    Str slice;
-    {
-        ScopedMutex lock(&gLogMutex);
-        if (!gLogBuf) {
-            return false;
-        }
-        Str current = ToStr(*gLogBuf);
-        if (len(current) == 0) {
-            return false;
-        }
-        slice = str::Dup(current);
+    Str slice = CopyCurrentLog(nullptr);
+    if (len(slice) == 0) {
+        return false;
     }
     AutoCall freeSlice((void (*)(Str))str::Free, slice);
     bool ok = dir::CreateForFile(path);
@@ -437,7 +444,7 @@ void LogParentProcessChain() {
         seen[nSeen++] = parentPid;
 
         TempStr path = GetProcessImagePathTemp(parentPid);
-        TempStr cmd = GetProcessCommandLineTemp(parentPid);
+        Str cmd = CommandLineForLog(GetProcessCommandLineTemp(parentPid));
         if (path && cmd) {
             logf("  [%d] pid=%u path='%s'\n      cmdline='%s'\n", depth, parentPid, path, cmd);
         } else if (path) {

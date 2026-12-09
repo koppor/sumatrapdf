@@ -79,6 +79,10 @@ bool ExtractLibsumatrapdfToDir(Str destDir);
 TempStr GetExistingInstallationDirTemp();
 void GetPreviousInstallInfo(PreviousInstallationInfo* info);
 bool IsOurExeInstalled();
+bool CanInstallPortable();
+bool LaunchPortableInstaller();
+bool CanConfigureFileAssociations();
+bool ApplyShellOptions(Str changes);
 
 bool IsPathUnderProgramFiles(Str path);
 bool InstallNeedsElevation(Str installDir, bool allUsers);
@@ -127,8 +131,8 @@ enum class InstallRegResult {
     AssociationsFailed,
     CommitFailed
 };
-// for tests: transacted registry functions fail like Wine's stubs
-extern bool gTestNoRegTransactions;
+// for tests: when not ERROR_SUCCESS, transacted registry functions fail with it
+extern LSTATUS gTestRegTransactionError;
 InstallRegResult InstallRegistryInfo(HKEY root, Str installDir, DesktopShortcut shortcut);
 bool CanWriteInstallRegistry(HKEY root);
 Str InstallRegError(InstallRegResult result);
@@ -137,9 +141,11 @@ bool RemoveUninstallerRegistryInfo(HKEY hkey);
 void RemoveInstallRegistryKeys(HKEY hkey);
 int GetInstallerWinDx();
 
+bool RepairFileAssociations(HKEY root, Str exePath);
 void ReRegisterFileAssociations();
 void LogNonDefaultRegisteredExtensions();
 void CollectNonDefaultRegisteredExtensions(StrVec& out);
+void CollectAvailableFileTypes(StrVec& out);
 void LaunchDefaultAppDialogForExtension(HWND hwnd, Str ext);
 bool InstallerWmCommand(WPARAM wp, void (*onExit)());
 int RunInstaller();

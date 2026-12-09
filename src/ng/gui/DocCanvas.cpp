@@ -38,6 +38,7 @@
 #include "gui/AppShell.h"
 #include "Selection.h"
 #include "SelectionToolbar.h"
+#include "SelectionTranslate.h"
 #include "LinkFollow.h"
 #include "ProgressUpdateUI.h"
 #include "TextSearch.h"
@@ -69,6 +70,7 @@
 #include "MainWindowCommon.h"
 #include "SignatureUI.h"
 #include "SignatureUICommon.h"
+#include "LaserPointerCursor.h"
 
 #include "SumatraLog.h"
 
@@ -1981,9 +1983,14 @@ void StartAutoScrollAtCursor(MainWindow* win) {
 
 static void OnSetCursor(MainWindow* win, Point pt);
 
+static void ClearLaserTrail(MainWindow* win);
+
 void ToggleLaserPointer(MainWindow* win) {
     gLaserPointer = !gLaserPointer;
     logf("ToggleLaserPointer: %d\n", (int)gLaserPointer);
+    if (!gLaserPointer) {
+        ClearLaserTrail(win);
+    }
     // change the cursor now rather than on the next mouse move
     if (win->AsFixed()) {
         OnSetCursor(win, win->dragPrevPos);
@@ -2545,6 +2552,25 @@ static void UpdateAnnotationResize(MainWindow* win, int x, int y, bool isShift) 
 constexpr Color kAnnotMarkBlue = MkRgb(0, 80, 200);
 constexpr int kAnnotHandleSize = 6;
 
+// a box per rect, or for several (a highlight's lines) the outline of their
+// union (AnnotMarkOutline)
+static void PaintMarkRects(gp::PaintCtx* ctx, const Vec<Rect>& rects, Color col) {
+    Vec<Rect> segs;
+    if (!AnnotMarkOutline(rects, segs)) {
+        for (Rect r : rects) {
+            CanvasDrawRect(ctx, r, col, 2);
+        }
+        return;
+    }
+    // each end grows by half the stroke, so corners close as a box's do
+    constexpr int kHalfStroke = 1;
+    for (Rect sg : segs) {
+        int ex = sg.dx > 0 ? kHalfStroke : 0;
+        int ey = sg.dy > 0 ? kHalfStroke : 0;
+        CanvasDrawLine(ctx, Point{sg.x - ex, sg.y - ey}, Point{sg.Right() + ex, sg.Bottom() + ey}, col, 2);
+    }
+}
+
 static void PaintHoveredAnnotationMark(MainWindow* win, gp::PaintCtx* ctx, DisplayModel* dm) {
     WindowTab* tab = win ? win->CurrentTab() : nullptr;
     Annotation* annot = win ? win->annotationUnderCursor : nullptr;
@@ -2554,9 +2580,10 @@ static void PaintHoveredAnnotationMark(MainWindow* win, gp::PaintCtx* ctx, Displ
     if (!AnnotationIsLive(annot) || !dm->PageVisible(annot->pageNo)) {
         return;
     }
-    Rect rect = dm->CvtToScreen(annot->pageNo, GetRect(annot));
-    rect.Inflate(DisplayModel::kAnnotMarkPadding, DisplayModel::kAnnotMarkPadding);
-    CanvasDrawRect(ctx, rect, kAnnotMarkBlue, 2);
+    // text markup: its lines, else its rect
+    Vec<Rect> rects;
+    AnnotMarkRects(dm, annot, rects);
+    PaintMarkRects(ctx, rects, kAnnotMarkBlue);
 }
 
 static void PaintAnnotHandle(gp::PaintCtx* ctx, Point p) {
@@ -2627,6 +2654,13 @@ static void PaintCurrentEditAnnotationMark(WindowTab* tab, gp::PaintCtx* ctx, Di
         return;
     }
 
+    // a highlight (underline, ...) has no handles; its marker hugs its lines
+    if (AnnotationIsTextMarkup(annot->type) && !draggingOutline) {
+        Vec<Rect> lines;
+        AnnotMarkRects(dm, annot, lines);
+        PaintMarkRects(ctx, lines, kAnnotMarkBlue);
+        return;
+    }
     CanvasDrawRect(ctx, rect, kAnnotMarkBlue, 2);
     if (!canResize) {
         return;
@@ -2685,6 +2719,182 @@ static bool IsTripleClick() {
     return gIsTripleClick && gWordSelectedByDblClk;
 }
 
+// --- laser trail (LaserPointerCursor.h) ------------------------------------
+// orig's Canvas.cpp: with the laser pointer on, a drag draws a fading line
+// instead of selecting or panning. A press that doesn't move is still a
+// click: it follows a link or turns a presentation's page.
+
+// set while a still press is replayed as a normal click
+static bool gLaserReplayingClick = false;
+
+static void OnMouseLeftButtonDown(MainWindow* win, int x, int y);
+static void OnMouseLeftButtonUp(MainWindow* win, gp::Ctx* cx, int x, int y);
+
+static int LaserTrailCoreWidth() {
+    return std::max(DpiScale(4), 2);
+}
+
+static void ClearLaserTrail(MainWindow* win) {
+    LaserTrail* t = win->laserTrail;
+    if (!t) {
+        return;
+    }
+    LaserTrailClear(*t);
+    t->pressed = false;
+    AppShellInvalidate(win);
+}
+
+// true if it cleared a trail the page moved under
+static bool SyncLaserTrailView(MainWindow* win, LaserTrail* t) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm) {
+        bool had = !LaserTrailIsEmpty(*t);
+        LaserTrailClear(*t);
+        return had;
+    }
+    return LaserTrailSyncView(*t, win->CurrentTab(), dm->CurrentPageNo(), dm->GetViewPort(), dm->GetZoomVirtual(),
+                              dm->GetRotation());
+}
+
+static bool LaserTrailOnLeftDown(MainWindow* win, int x, int y) {
+    if (gLaserReplayingClick || !gLaserPointer || win->InBlankPresentation() || !win->AsFixed()) {
+        return false;
+    }
+    if (!win->laserTrail) {
+        win->laserTrail = new LaserTrail();
+    }
+    LaserTrail* t = win->laserTrail;
+    t->pressed = true;
+    t->drawing = false;
+    t->downPt = Point{x, y};
+    return true;
+}
+
+static bool LaserTrailOnMouseMove(MainWindow* win, int x, int y) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || !t->pressed) {
+        return false;
+    }
+    Point pt{x, y};
+    if (!t->drawing) {
+        if (!IsDragDistance(t->downPt.x, x, t->downPt.y, y)) {
+            return true;
+        }
+        SyncLaserTrailView(win, t);
+        LaserTrailBeginStroke(*t, pt);
+    } else if (!LaserTrailAddPoint(*t, pt)) {
+        return true;
+    }
+    AppShellInvalidate(win);
+    return true;
+}
+
+static bool LaserTrailOnLeftUp(MainWindow* win, gp::Ctx* cx, int x, int y) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || !t->pressed) {
+        return false;
+    }
+    t->pressed = false;
+    if (t->drawing) {
+        LaserTrailAddPoint(*t, Point{x, y});
+        LaserTrailEndStroke(*t, GetTickCount64());
+        AppShellInvalidate(win);
+        return true;
+    }
+    // a press that didn't move: do what the click does without the laser
+    gLaserReplayingClick = true;
+    OnMouseLeftButtonDown(win, x, y);
+    OnMouseLeftButtonUp(win, cx, x, y);
+    gLaserReplayingClick = false;
+    return true;
+}
+
+// orig's kLaserTrailTimerID, driven by the shell's tick
+void LaserTrailTick(MainWindow* win, int) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || LaserTrailIsEmpty(*t)) {
+        return;
+    }
+    u64 now = GetTickCount64();
+    // repaint only while a stroke fades; a held one looks the same each tick
+    bool fading = false;
+    for (int i = 0; i < len(t->strokeCounts); i++) {
+        if (LaserTrailStrokeAlpha(*t, i, now) < 255) {
+            fading = true;
+            break;
+        }
+    }
+    LaserTrailExpire(*t, now);
+    if (fading) {
+        win->repaintPending = true;
+    }
+}
+
+bool LaserTrailWantsTick(MainWindow* win) {
+    return win->laserTrail && !LaserTrailIsEmpty(*win->laserTrail);
+}
+
+bool LaserTrailPressed(MainWindow* win) {
+    return win->laserTrail && win->laserTrail->pressed;
+}
+
+// one path per stroke and layer: a translucent glow drawn segment by segment
+// would darken at every vertex
+static void CanvasDrawPolyline(gp::PaintCtx* ctx, const Point* pts, int n, Color col, float width) {
+    if (!ctx || n < 2) {
+        return;
+    }
+    gp::Path* p = gp::PathNew(ctx, false);
+    if (!p) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        gp::Bounds b = ToCanvas(Rect(pts[i].x, pts[i].y, 0, 0));
+        if (i == 0) {
+            gp::PathMoveTo(p, b.x, b.y);
+        } else {
+            gp::PathLineTo(p, b.x, b.y);
+        }
+    }
+    gp::PathStroke(ctx, p, width * (gFrame.k > 0 ? gFrame.k : 1), ToGpui(col), true);
+    gp::PathFree(p);
+}
+
+// a glow, a red core and a white-hot center, like the laser dot
+static void PaintLaserTrail(MainWindow* win, gp::PaintCtx* ctx) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || SyncLaserTrailView(win, t) || LaserTrailIsEmpty(*t) || win->InBlankPresentation()) {
+        return;
+    }
+    float core = (float)LaserTrailCoreWidth();
+    struct Layer {
+        Color col;
+        float width;
+        float opacity;
+    };
+    const Layer layers[] = {
+        {kLaserTrailGlowColor, core * 3.f, 0.3f},
+        {kLaserTrailCoreColor, core, 1.f},
+        {kLaserTrailHotColor, core * 0.4f, 1.f},
+    };
+    u64 now = GetTickCount64();
+    int idx = 0;
+    for (int s = 0; s < len(t->strokeCounts); s++) {
+        int n = t->strokeCounts[s];
+        const Point* pts = VecData(t->points) + idx;
+        idx += n;
+        u8 alpha = LaserTrailStrokeAlpha(*t, s, now);
+        for (const Layer& l : layers) {
+            // ToGpui() reads a zero alpha as opaque, so skip what's invisible
+            u8 a = (u8)((float)alpha * l.opacity);
+            if (a == 0) {
+                continue;
+            }
+            CanvasDrawPolyline(ctx, pts, n, MkRgba(GetRed(l.col), GetGreen(l.col), GetBlue(l.col), a), l.width);
+        }
+    }
+}
+
 static void OnMouseLeftButtonDown(MainWindow* win, int x, int y) {
     if (win->measurementToolbar && MeasurementOnClick(win, Point{x, y}, CanvasCtrlPressed())) {
         return;
@@ -2709,6 +2919,9 @@ static void OnMouseLeftButtonDown(MainWindow* win, int x, int y) {
         return;
     }
     if (AnnotationPlacementOnLeftDown(win, Point{x, y}, CanvasShiftPressed(), CanvasCtrlPressed())) {
+        return;
+    }
+    if (LaserTrailOnLeftDown(win, x, y)) {
         return;
     }
     // Configure Page Grid is open, or Alt is held: a press on a grid line
@@ -3028,6 +3241,10 @@ static bool OnMouseLeftButtonDblClk(MainWindow* win, int x, int y) {
         int pageNo = dm->GetPageNoByPoint(mousePos);
         if (win->ctrl->ValidPageNo(pageNo)) {
             PointF pt = dm->CvtFromScreen(mousePos, pageNo);
+            // Ctrl+double-click adds the word to what was selected
+            if (CanvasCtrlPressed()) {
+                RestoreSelectionToAddTo(win);
+            }
             dm->textSelection->SelectWordAt(pageNo, pt.x, pt.y);
             UpdateTextSelection(win, false);
             gWordSelectedByDblClk = true;
@@ -3135,6 +3352,9 @@ static bool RunJsMenuItem(MainWindow* win, int cmdId) {
 // forward-search branches. cx is null for a click from -dbg-control, which then
 // can't show a JavaScript menu
 static void OnMouseLeftButtonUp(MainWindow* win, gp::Ctx* cx, int x, int y) {
+    if (LaserTrailOnLeftUp(win, cx, x, y)) {
+        return;
+    }
     if (win->measurementToolbar) {
         return;
     }
@@ -3250,6 +3470,7 @@ static void OnMouseLeftButtonUp(MainWindow* win, gp::Ctx* cx, int x, int y) {
         win->ChangePresentationMode(WindowMode::Presentation);
         return;
     }
+    DdeNotifyPageClicked(win, pageNo, ptPage);
 
     // Hit-test the click, not annotationUnderCursor: that is last-move hover
     // and is stale when the mouse move did not run (or returned early because
@@ -3412,6 +3633,15 @@ void DocCanvasMouseUp(MainWindow* win, int x, int y) {
     OnMouseLeftButtonUp(win, nullptr, x, y);
 }
 
+void DocCanvasDoubleClick(MainWindow* win, int x, int y) {
+    if (!IsMainWindowValid(win) || !win->AsFixed()) {
+        return;
+    }
+    if (!OnMouseLeftButtonDblClk(win, x, y)) {
+        OnMouseLeftButtonDown(win, x, y);
+    }
+}
+
 // a click in canvas pixels: down and up at the same point, so it is not a drag
 void DocCanvasClick(MainWindow* win, int x, int y) {
     DocCanvasMouseDown(win, x, y);
@@ -3455,6 +3685,9 @@ void CanvasCancelDrag(MainWindow* win) {
 constexpr int kHideCursorDelayInMs = 3000;
 
 static void OnMouseMove(MainWindow* win, int x, int y) {
+    if (LaserTrailOnMouseMove(win, x, y)) {
+        return;
+    }
     if (win->measurementToolbar && MeasurementOnMove(win, Point{x, y})) {
         return;
     }
@@ -3755,8 +3988,13 @@ void DocCanvasView::OnPaint(gp::PaintCtx* ctx, gp::El* e, void* user) {
     // draw a highlight rectangle around the element the context menu is on
     DisplayModel* dmHl = win->AsFixed();
     if (win->contextMenuHighlightPageNo > 0 && dmHl->PageVisible(win->contextMenuHighlightPageNo)) {
-        Rect rc = dmHl->CvtToScreen(win->contextMenuHighlightPageNo, win->contextMenuHighlightRect);
-        CanvasDrawRect(ctx, rc, MkRgb(0, 100, 255), 2);
+        Vec<Rect> rects;
+        // a highlight's comment: its lines, padded like its hover marker
+        AnnotMarkRects(dmHl, win->contextMenuHighlightAnnot, rects);
+        if (len(rects) == 0) {
+            VecAppend(rects, dmHl->CvtToScreen(win->contextMenuHighlightPageNo, win->contextMenuHighlightRect));
+        }
+        PaintMarkRects(ctx, rects, MkRgb(0, 100, 255));
     }
     if (win->showSelection) {
         PaintSelection(win, ctx);
@@ -3778,6 +4016,8 @@ void DocCanvasView::OnPaint(gp::PaintCtx* ctx, gp::El* e, void* user) {
     PaintFindFlash(win, ctx);
     PaintKeyboardTextCaret(win, ctx);
     PaintKeyboardLinkTargets(win, ctx);
+    // on top of the page's marks: the presenter is pointing at them
+    PaintLaserTrail(win, ctx);
     Rect done, rest;
     if (ProgressBarCanvasRects(win, &done, &rest)) {
         CanvasFillRects(ctx, &done, 1, ProgressBarDoneColor(), 255, 0);
@@ -3795,6 +4035,10 @@ void DocCanvasView::OnPaint(gp::PaintCtx* ctx, gp::El* e, void* user) {
 }
 
 void DocCanvasView::OnWheel(DocCanvasView* self, gp::Ctx* cx, const gp::ScrollWheelEvent* ev) {
+    // the text under the Alt+T translation tip moves
+    if (IsTranslateTipVisible()) {
+        CloseTranslateTip();
+    }
     MainWindow* win = self->win;
     if (!IsMainWindowValid(win) || !win->AsFixed()) {
         return;
@@ -3840,6 +4084,9 @@ void DocCanvasView::OnWheel(DocCanvasView* self, gp::Ctx* cx, const gp::ScrollWh
 }
 
 void DocCanvasWheelFromFrame(MainWindow* win, gp::Ctx* cx, const gp::ScrollWheelEvent* ev) {
+    if (IsTranslateTipVisible()) {
+        CloseTranslateTip();
+    }
     if (!IsMainWindowValid(win) || !win->AsFixed() || !win->docCanvas) {
         return;
     }
@@ -3909,6 +4156,9 @@ bool DocCanvasPinch(MainWindow* win, PinchPhase phase, float magnification, floa
 // and a win32 bar is part of the canvas window: the wheel over the vertical
 // bar is a canvas wheel, with the FastScrollOverScrollbar branch reachable
 void DocCanvasView::OnWheelOverScrollbar(DocCanvasView* self, gp::Ctx* cx, const gp::ScrollWheelEvent* ev) {
+    if (IsTranslateTipVisible()) {
+        CloseTranslateTip();
+    }
     MainWindow* win = self->win;
     if (!IsMainWindowValid(win) || !win->AsFixed()) {
         return;
@@ -4132,7 +4382,8 @@ void DocCanvasView::OnTouchHold(DocCanvasView* self, gp::Ctx* cx, const gp::Tick
 
 // orig's OnPointerMessage: a pen contact is a left-button press, barrel or
 // not, without Windows' mouse promotion (no press-and-hold right click). The
-// eraser end erases ink while the ink tool is on. Hover still comes as mouse.
+// eraser end erases ink while the ink tool or the eraser is on, a stroke of it
+// one undo step. Hover still comes as mouse.
 static void OnPenTouch(DocCanvasView* self, gp::Ctx* cx, const gp::TouchEvent* ev) {
     MainWindow* win = self->win;
     Point pt;
@@ -4145,10 +4396,12 @@ static void OnPenTouch(DocCanvasView* self, gp::Ctx* cx, const gp::TouchEvent* e
     }
     SetCanvasModifiers(ev->modifiers);
 
-    if (ev->eraser && IsPlacingInkAnnotation(win)) {
+    if (ev->eraser && (IsPlacingInkAnnotation(win) || IsPlacingEraser(win))) {
         bool ended = ev->phase == gp::TouchPhase::Ended || ev->phase == gp::TouchPhase::Cancelled;
-        if (!ended) {
-            AnnotationPlacementEraseAt(win, pt);
+        if (ended) {
+            AnnotationPlacementEraseEnd(win);
+        } else {
+            AnnotationPlacementEraseDown(win, pt);
         }
         return;
     }
@@ -4260,6 +4513,9 @@ static void TouchHandlesOnMouseMove(MainWindow* win) {
 }
 
 void DocCanvasView::OnWheelOverHScrollbar(DocCanvasView* self, gp::Ctx* cx, const gp::ScrollWheelEvent* ev) {
+    if (IsTranslateTipVisible()) {
+        CloseTranslateTip();
+    }
     MainWindow* win = self->win;
     if (!IsMainWindowValid(win) || !win->AsFixed()) {
         return;
@@ -4540,7 +4796,7 @@ static bool CanvasGestureActive(MainWindow* win) {
     if (!IsMainWindowValid(win) || !win->AsFixed()) {
         return false;
     }
-    return win->mouseAction != MouseAction::None || win->annotPlacement.mouseDown;
+    return win->mouseAction != MouseAction::None || win->annotPlacement.mouseDown || LaserTrailPressed(win);
 }
 
 static void OnWindowMove(DocCanvasView* self, gp::Ctx* cx, const gp::MouseMoveEvent* ev) {
@@ -4616,6 +4872,37 @@ static gp::El* LinkTooltipBuild(MainWindow* win, gp::Ctx* cx) {
         ->Bg(th.tokens.popover)
         ->Border(1, ToGpui(kTooltipFrameColor))
         ->Child(gp::TextEl(cx->a, GpuiDup(cx->a, win->linkTooltip))->Font(12)->Fg(th.popoverFg));
+}
+
+// orig: the Alt+T translation in a tooltip above the selection, below it
+// when there is no room above, else at the top of the canvas
+static gp::El* TranslateTipBuild(MainWindow* win, gp::Ctx* cx) {
+    Str text;
+    Rect anchor;
+    if (!TranslateTipFor(win, text, anchor)) {
+        return nullptr;
+    }
+    const gp::Theme& th = gp::ThemeNow(cx->app);
+    float k = CanvasScale(win);
+    constexpr float kGap = 6;
+    constexpr float kMaxDx = 360;
+    float maxW = std::min(kMaxDx, (float)win->canvasRc.dx - 16);
+    float x = std::clamp((float)anchor.x * k, 0.f, std::max(0.f, (float)win->canvasRc.dx - maxW));
+    gp::El* tip = gp::Div(cx->a)->Absolute()->Left(x)->MaxW(maxW)->PadX(6)->PadY(4);
+    // room for a line or two; a longer translation can cover the selection
+    constexpr float kMinDy = 60;
+    float top = (float)anchor.y * k;
+    float bottom = (float)(anchor.y + anchor.dy) * k;
+    if (top > kMinDy) {
+        tip->Bottom((float)win->canvasRc.dy - top + kGap);
+    } else if (bottom + kGap + kMinDy < (float)win->canvasRc.dy) {
+        tip->Top(bottom + kGap);
+    } else {
+        tip->Top(kGap);
+    }
+    return tip->Bg(th.tokens.popover)
+        ->Border(1, ToGpui(kTooltipFrameColor))
+        ->Child(gp::TextEl(cx->a, GpuiDup(cx->a, text))->Font(12)->Fg(th.popoverFg));
 }
 
 // --- the page context menu --------------------------------------------------
@@ -4727,6 +5014,9 @@ gp::El* DocCanvasBuild(MainWindow* win, gp::Ctx* cx) {
     gp::El* tip = LinkTooltipBuild(win, cx);
     if (tip) {
         root->Child(tip);
+    }
+    if (gp::El* translateTip = TranslateTipBuild(win, cx)) {
+        root->Child(translateTip);
     }
     gp::El* selBar = SelectionToolbarBuild(win, cx);
     if (selBar) {

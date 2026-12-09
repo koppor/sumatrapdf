@@ -47,36 +47,35 @@
 
 // set tooltip for this item but only if the text isn't fully shown
 // TODO: I might have lost something in translation
-static void TocCustomizeTooltip(TreeView::GetTooltipEvent* ev) {
-    auto ti = ev->treeItem;
-    auto* nm = ev->info;
-    TocItem* tocItem = (TocItem*)ti;
+// returns false for a destination kind it doesn't know
+static bool TocTooltipText(TocItem* tocItem, str::Builder& infotip) {
     IPageDestination* link = tocItem->dest;
     if (!link) {
-        return;
+        return true;
     }
     Str path = link->GetValue();
     if (len(path) == 0) {
         path = tocItem->title;
     }
     if (len(path) == 0) {
-        return;
+        return true;
     }
     const auto* k = link->GetKind();
     // TODO: TocItem from Chm contain other types
     // we probably shouldn't set TocItem::dest there
     if (k == kindDestinationScrollTo) {
-        return;
+        return true;
     }
     if (k == kindDestinationNone) {
-        return;
+        return true;
     }
 
     bool isOk = IsLaunchLinkKind(k) || (k == kindDestinationLaunchEmbedded) || (k == kindDestinationMupdf) ||
-                (k == kindDestinationDjVu) || (k == kindDestinationAttachment) || (k == kindDestinationJsMenu);
-    ReportIf(!isOk);
-
-    str::Builder infotip;
+                (k == kindDestinationDjVu) || (k == kindDestinationAttachment) || (k == kindDestinationJsMenu) ||
+                IsTocFavoriteDest(link);
+    if (!isOk) {
+        return false;
+    }
 
     if (kindDestinationLaunchEmbedded == k || kindDestinationAttachment == k) {
         TempStr tmp = fmt(Tr("Attachment: %s").s, path);
@@ -84,7 +83,18 @@ static void TocCustomizeTooltip(TreeView::GetTooltipEvent* ev) {
     } else {
         infotip.Append(path);
     }
+    return true;
+}
 
+static void TocCustomizeTooltip(TreeView::GetTooltipEvent* ev) {
+    TocItem* tocItem = (TocItem*)ev->treeItem;
+    str::Builder infotip;
+    bool isOk = TocTooltipText(tocItem, infotip);
+    ReportIf(!isOk);
+    if (len(infotip) == 0) {
+        return;
+    }
+    auto* nm = ev->info;
     str::BufSet(nm->pszText, nm->cchTextMax, ToStr(infotip));
 }
 
@@ -108,6 +118,15 @@ bool TableOfContents_UnitTestSnapshotNamedDest() {
               snapshot->GetRect() == source.rect && snapshot->GetZoom() == source.zoom &&
               str::Eq(snapshot->GetValue(), source.value) && str::Eq(snapshot->GetName(), source.name);
     delete snapshot;
+    return ok;
+}
+
+bool TableOfContents_UnitTestFavoriteTooltip() {
+    TocItem* item = AllocTocItem(nullptr, StrL("My favorite"), 3);
+    item->dest = NewTocFavoriteDest(StrL("3"), PointF(), 3);
+    str::Builder infotip;
+    bool ok = TocTooltipText(item, infotip) && str::Eq(ToStr(infotip), StrL("My favorite"));
+    FreeTocItemRec(nullptr, item);
     return ok;
 }
 #endif
@@ -502,6 +521,13 @@ static void TocContextMenu(ContextMenuEvent* ev) {
 
     WindowTab* tab = win->CurrentTab();
     HMENU popup = BuildMenuFromDef(menuDefContextToc, CreatePopupMenu(), nullptr);
+    int bookmarkRevision = tab ? EnginePdfBookmarkRevision(tab->GetEngine()) : 0;
+    for (int i = 0; i < gPdfBookmarkCmdsCount; i++) {
+        int cmd = gPdfBookmarkCmds[i];
+        if (!CanEditPdfBookmark(win, dti, cmd)) {
+            MenuRemove(popup, cmd);
+        }
+    }
     if (!dti || !dti->child) {
         MenuRemove(popup, CmdTocExpandChapter);
         MenuRemove(popup, CmdTocCollapseChapter);
@@ -582,6 +608,12 @@ static void TocContextMenu(ContextMenuEvent* ev) {
     // the menu runs a message loop: DDE or a reload can close or replace the
     // document meanwhile, freeing filePath, dti, dest and tab
     if (!IsMainWindowValidAndNotClosing(win) || win->ctrl != ctrl || win->CurrentTab() != tab) {
+        return;
+    }
+    if (IsPdfBookmarkCommand(cmd)) {
+        if (tab && bookmarkRevision == EnginePdfBookmarkRevision(tab->GetEngine())) {
+            RunPdfBookmarkCommand(win, dti, cmd);
+        }
         return;
     }
     switch (cmd) {
@@ -884,7 +916,7 @@ static void DrawTocItemPostPaint(TreeView::CustomDrawEvent* ev, MainWindow* win)
     // Focus ring / highlight-text only for the real tree selection.
     bool hasFocus = isTreeSelected && (GetFocus() == tv->hwnd);
     Color bgCol, txtCol;
-    ResolveTreeFilterItemColors(hdc, itemRect, tv->bgColor, tv->textColor, isSelected, hasFocus, &bgCol, &txtCol);
+    ResolveTreeFilterItemColors(tv->bgColor, tv->textColor, isSelected, hasFocus, &bgCol, &txtCol);
     // Per-bookmark color from the document (when not the focused selection).
     if (!(isTreeSelected && hasFocus) && tocItem->color != kColorUnset) {
         txtCol = tocItem->color;
@@ -1022,8 +1054,7 @@ void OnTocCustomDraw(TreeView::CustomDrawEvent* ev) {
             // Theme-aware selection fill/text; strip CDIS_SELECTED so Explorer
             // theme does not paint a light inactive selection over dark text.
             Color bgCol, txtCol;
-            ResolveTreeFilterItemColors(cd->hdc, ToRect(cd->rc), tv->bgColor, tv->textColor, true, hasFocus, &bgCol,
-                                        &txtCol);
+            ResolveTreeFilterItemColors(tv->bgColor, tv->textColor, true, hasFocus, &bgCol, &txtCol);
             if (!(isTreeSelected && hasFocus) && tocItem->color != kColorUnset) {
                 txtCol = tocItem->color;
             }

@@ -17,9 +17,14 @@ struct Gfx;
 //                    the receiver to finish loading the file.
 // - kCopyDataOpenMany: payload is a SumatraOpenManyCopyData struct followed by
 //                     UTF-8 null-terminated paths.
+// - kCopyDataSettings: payload is the sender's null-terminated UTF-16 command
+//                     line. The receiver applies only the options that change
+//                     settings (-inverse-search, -bg-color, -lang, ...), so a
+//                     launch that reuses the running instance doesn't drop them.
 constexpr int kCopyDataDdeW = 0x44646557;     // 'DdeW'
 constexpr int kCopyDataOpen = 0x4F70656E;     // 'Open'
 constexpr int kCopyDataOpenMany = 0x4F704D6E; // 'OpMn'
+constexpr int kCopyDataSettings = 0x53657473; // 'Sets'
 
 struct SumatraOpenCopyData {
     u32 newWindow; // 0: reuse existing, non-zero: force new window
@@ -55,7 +60,8 @@ bool NeedsFindUI(MainWindow* win);
 void ClearSearchResult(MainWindow* win);
 bool OnInverseSearch(MainWindow* win, int x, int y);
 void ShowForwardSearchResult(MainWindow* win, Str fileName, int line, int col, int ret, int page, Vec<Rect>& rects);
-void ShowLinkDestHighlight(MainWindow* win, int pageNo, RectF dest);
+// always: show it even with HighlightLinkDestination off
+void ShowLinkDestHighlight(MainWindow* win, int pageNo, RectF dest, bool always = false);
 void PaintForwardSearchMark(MainWindow* win, Gfx* gfx);
 void PaintFindFlash(MainWindow* win, Gfx* gfx);
 bool FindFlashStep(MainWindow* win);

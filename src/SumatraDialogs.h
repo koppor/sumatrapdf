@@ -21,6 +21,13 @@ void OpenSettingsFileInEditor();
 TempStr AdvSettingsRowsResultTemp(Str action, int arg, int* exitCodeOut);
 void ShowChangeBackgroundColorDialog(MainWindow* win);
 void ShowChangeLanguageDialog(MainWindow* win);
+void ShowCustomizeToolbarDialog(MainWindow* win);
+TempStr CustomizeToolbarDialogTestTemp(Str action, int arg);
+void ShowManageStampsDialog(MainWindow* win);
+TempStr ManageStampsDialogTestTemp(Str action, Str arg1, Str arg2);
+void ShowOcrLanguageDialog(MainWindow* win);
+void ShowOcrEngineDialog(MainWindow* win);
+void ShowOcrLanguageSetup(MainWindow* win, Str language);
 void ShowChangeScrollbarDialog(MainWindow* win);
 void ShowChangeThemeDialog(MainWindow* win);
 void ShowSetDocumentColorsFollowThemeDialog(MainWindow* win);
@@ -58,9 +65,13 @@ bool FinishSignaturePlacement(MainWindow* win, int x, int y, bool aborted);
 void ShowEbookSettingsDialog(MainWindow* win);
 Str ShowGetPasswordDialog(HWND hwndParent, Str fileName, bool* rememberPassword, bool* showPassword);
 void ShowGoToPageDialog(MainWindow* win);
+void ShowDocumentTextDialog(MainWindow* win, Str title, Str label, Str initial, Func1<Str> onDone);
+void SetTestDocumentText(Str);
+bool TakeTestDocumentText(Str&);
 void ShowInverseSearchDialog(MainWindow* win);
 void ShowSumatraPDFWebDialog(MainWindow* win);
 void ShowSettingsDialog(MainWindow* win);
+void ShowFileAssociations(MainWindow* win);
 
 enum class PrintRangeAdv {
     All = 0,

@@ -7,8 +7,11 @@ import { ControlClient, ControlCommand } from "./control";
 import { assemblePdf, cmdId, runStandalone, SLOW_BUILD_FACTOR, tmpPath } from "./util";
 import {
   clientToScreen,
-  findTopWindow,
+  getClassName,
   getCursorPos,
+  getForegroundWindow,
+  getWindowPid,
+  getWindowText,
   packCoords,
   sendMessage,
   setCursorPos,
@@ -17,10 +20,9 @@ import {
   WM_LBUTTONDOWN,
   WM_LBUTTONUP,
   WM_MOUSEMOVE,
+  windowFromPoint,
 } from "./winapi";
-import { killAndWait, launchControlled, sendCommandSync } from "./win-automation";
-
-const FLOAT_CLASS = "SUMATRA_ANNOT_FILTER_WND";
+import { findAnnotationsWindow, killAndWait, launchControlled, sendCommandSync } from "./win-automation";
 
 function makePdf(): string {
   const objs = [
@@ -39,6 +41,9 @@ type State = {
   expanded: boolean;
   noteLines: number;
   noteRect: { x: number; y: number; dx: number; dy: number };
+  // the y of the splitter's middle: ng reports the bar, orig's sits just
+  // above the preview
+  splitterY: number;
   raw: string;
 };
 
@@ -49,12 +54,15 @@ async function state(client: ControlClient, action: (string | number)[] = []): P
     throw new Error(`annot-note-splitter: TestAnnotFilter ${action.join(" ")}: ${raw}`);
   }
   const nr = /noteRect=(-?\d+),(-?\d+),(-?\d+),(-?\d+)/.exec(raw);
+  const sr = /splitterRect=(-?\d+),(-?\d+),(-?\d+),(-?\d+)/.exec(raw);
+  const noteY = +(nr?.[2] ?? 0);
   return {
     floatVisible: /floatVisible=1/.test(raw),
     note: /note=1/.test(raw),
     expanded: /expanded=1/.test(raw),
     noteLines: +(/noteLines=(\d+)/.exec(raw)?.[1] ?? -1),
-    noteRect: { x: +(nr?.[1] ?? 0), y: +(nr?.[2] ?? 0), dx: +(nr?.[3] ?? 0), dy: +(nr?.[4] ?? 0) },
+    noteRect: { x: +(nr?.[1] ?? 0), y: noteY, dx: +(nr?.[3] ?? 0), dy: +(nr?.[4] ?? 0) },
+    splitterY: sr ? +sr[2] + Math.floor(+sr[4] / 2) : noteY - 3,
     raw,
   };
 }
@@ -78,14 +86,10 @@ export async function testit(): Promise<void> {
   const pdf = tmpPath("annot-note-splitter.pdf");
   writeFileSync(pdf, makePdf(), "latin1");
 
-  const { proc, client } = await launchControlled([pdf], {});
+  const { proc, client, frame } = await launchControlled([pdf], {});
   try {
     await client.waitForRenderIdle();
     await client.setNotificationsEnabled(false);
-    const frame = findTopWindow(proc.pid!, "SUMATRA_PDF_FRAME");
-    if (!frame) {
-      throw new Error("annot-note-splitter: no frame window");
-    }
     sendCommandSync(frame, cmdId("CmdFindAnnotation"));
     let s = await waitState(client, (s2) => s2.floatVisible, "window did not open");
     if (!s.note) {
@@ -97,7 +101,7 @@ export async function testit(): Promise<void> {
     }
     const baseDy = s.noteRect.dy;
 
-    const floatWnd = findTopWindow(proc.pid!, FLOAT_CLASS);
+    const floatWnd = findAnnotationsWindow(proc.pid!);
     if (!floatWnd) {
       throw new Error("annot-note-splitter: float window not found");
     }
@@ -105,7 +109,7 @@ export async function testit(): Promise<void> {
     // the splitter sits just above the preview; drag it up by ~3 lines
     const perLine = Math.max(Math.floor((baseDy - 8 + 2) / 6), 1);
     const x = s.noteRect.x + Math.floor(s.noteRect.dx / 2);
-    const downY = s.noteRect.y - 3;
+    const downY = s.splitterY;
     const upY = downY - 3 * perLine;
     const downScreen = clientToScreen(floatWnd, x, downY);
     setCursorPos(downScreen.x, downScreen.y);
@@ -116,11 +120,27 @@ export async function testit(): Promise<void> {
       return;
     }
     sendMessage(floatWnd, WM_LBUTTONDOWN, 1, packCoords(x, downY));
-    const upScreen = clientToScreen(floatWnd, x, upY);
-    setCursorPos(upScreen.x, upScreen.y);
-    sendMessage(floatWnd, WM_MOUSEMOVE, 1, packCoords(x, upY));
+    // like a hand would, with frames in between: ng starts a drag on a move
+    // after the press was seen, and one jump right after it was sometimes lost
+    await sleep(50);
+    for (let step = 1; step <= 3; step++) {
+      const y = downY + Math.round(((upY - downY) * step) / 3);
+      const screen = clientToScreen(floatWnd, x, y);
+      setCursorPos(screen.x, screen.y);
+      sendMessage(floatWnd, WM_MOUSEMOVE, 1, packCoords(x, y));
+      await sleep(30);
+    }
     sendMessage(floatWnd, WM_LBUTTONUP, 0, packCoords(x, upY));
-    const grown = await waitState(client, (s2) => s2.noteLines > 6, "drag did not grow the note preview");
+    const describe = (h: number) =>
+      `${h} pid=${h ? getWindowPid(h) : 0} class=${h ? getClassName(h) : ""} "${h ? getWindowText(h) : ""}"`;
+    // real mouse moves go to the window under the pointer: when the drag fails,
+    // say which one that was
+    const atDrag = windowFromPoint(downScreen.x, downScreen.y);
+    const grown = await waitState(
+      client,
+      (s2) => s2.noteLines > 6,
+      `drag did not grow the note preview; app pid=${proc.pid} float=${floatWnd} under the pointer: ${describe(atDrag)} foreground: ${describe(getForegroundWindow())}`,
+    );
     if (grown.noteRect.dy <= baseDy) {
       throw new Error(`annot-note-splitter: lines grew but the preview did not\n${grown.raw}`);
     }

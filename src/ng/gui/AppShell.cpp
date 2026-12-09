@@ -60,6 +60,7 @@
 #include "CommandPalette.h"
 #include "Selection.h"
 #include "SelectionToolbar.h"
+#include "SelectionTranslate.h"
 #include "LinkFollow.h"
 #include "SearchAndDDE.h"
 #include "FindBar.h"
@@ -165,6 +166,7 @@ struct ShellView {
     static void OnTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent* ev);
     static void OnRearmTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent*);
     static void OnRevealCheck(ShellView* self, gp::Ctx* cx, const gp::TickEvent*);
+    static void OnMinimizeCheck(ShellView* self, gp::Ctx* cx, const gp::TickEvent*);
     static void OnMenuRebuildDue(ShellView* self, gp::Ctx* cx, const gp::TickEvent*);
     static void OnMouseDown(ShellView* self, gp::Ctx* cx, const gp::MouseDownEvent* ev);
     static void OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev);
@@ -186,6 +188,8 @@ struct ShellUI {
     bool hiddenUntilReady = false;
     double hiddenSince = 0;
     int framesBuilt = 0;
+    // minimized before it was on screen: done once it is (see AppShellMinimizeWindow)
+    bool minimizeWhenShown = false;
 };
 
 // when the startup window came on screen (ms from process start) and why;
@@ -990,11 +994,21 @@ void AppShellRaiseAbove(MainWindow*) {}
 #endif
 
 void AppShellMinimizeWindow(MainWindow* win) {
-    if (win && win->gpuiWin) {
-        // a window that isn't on screen yet can't be minimized
-        MaybeRevealStartupWindow(win, "minimize");
-        gp::AppMinimize(win->gpuiWin);
+    if (!win || !win->gpuiWin) {
+        return;
     }
+    // a window that isn't on screen yet can't be minimized
+    bool wasHidden = win->shell && win->shell->hiddenUntilReady;
+    MaybeRevealStartupWindow(win, "minimize");
+    // macOS ignores miniaturize for a window ordered front in this same turn
+    // (or, not painted yet, ordered front with its next paint): minimize
+    // after the next paint
+    if (win->shell && (wasHidden || !gp::WindowIsVisible(win->gpuiWin))) {
+        win->shell->minimizeWhenShown = true;
+        AppShellInvalidate(win);
+        return;
+    }
+    gp::AppMinimize(win->gpuiWin);
 }
 
 // F6 treats the unfocused root as the document frame, like orig's frame HWND.
@@ -1553,6 +1567,10 @@ bool AppShellPromptForFiles(MainWindow* win, Str filter, StrVec* pathsOut) {
 
 static void OnCmdOutsideShell(gp::Window* gw, gp::ActionEvent* ev);
 
+// set once the first window bound the keys; a settings reload before that
+// has nothing to rebind
+static bool gKeysBound = false;
+
 static void BindKeys() {
     static bool cmdFallbackSet = false;
     if (!cmdFallbackSet) {
@@ -1576,7 +1594,19 @@ static void BindKeys() {
         b.arg = (intptr_t)strokes[i].cmd;
     }
     gp::KeymapBind(bindings, nBind);
+    gKeysBound = true;
     logf("BindKeys: %d shortcuts bound\n", nBind);
+}
+
+// LoadSettings() rebuilt the accelerators (Shortcuts, custom commands with
+// new ids). Clearing the keymap is safe: gpui's own default bindings notice
+// the new KeymapGeneration() and bind themselves again.
+void AppShellRebindKeys() {
+    if (!gKeysBound) {
+        return;
+    }
+    gp::KeymapClear();
+    BindKeys();
 }
 
 // --- menu bar ---------------------------------------------------------------
@@ -2153,6 +2183,47 @@ static void PopupMenuRects(ShellView* self, gp::Ctx* cx, Vec<Rect>& out) {
     }
 }
 
+// orig's LoadErrorTextColor: a red that stays readable on both a light and a
+// dark canvas background
+static Color LoadErrorTextColor() {
+    if (IsLightColor(ThemeMainWindowBackgroundColor())) {
+        return MkRgb(0xc6, 0x28, 0x28);
+    }
+    return MkRgb(0xef, 0x9a, 0x9a);
+}
+
+// the load error's lines wrap inside the canvas rather than running off it
+static float LoadErrorMaxDx(MainWindow* win) {
+    int dx = win->canvasRc.dx - 2 * DpiScale(16);
+    return dx > 0 ? (float)dx : (float)(1 << 20);
+}
+
+// orig's DrawLoadErrorLine: "Error loading <name>" with the file's name, not
+// its path, in bold. The translation decides where the name sits, so split its
+// format string around the %s; RTL gets one plain run, as in orig.
+static gp::El* BuildLoadErrorLine(gp::Ctx* cx, MainWindow* win, Str path) {
+    Str name = path::GetBaseNameTemp(path);
+    gp::Rgba col = ToGpui(LoadErrorTextColor());
+    float maxDx = LoadErrorMaxDx(win);
+    Str tmpl = Tr("Error loading %s");
+    int at = str::IndexOf(tmpl, StrL("%s"));
+    if (at < 0 || IsUIRtl()) {
+        TempStr msg = fmt(tmpl.s, name);
+        return gp::TextEl(cx->a, GpuiDup(cx->a, msg))->Font(16)->Fg(col)->Wrap()->TextCenter()->MaxW(maxDx);
+    }
+    Str prefix = Str(tmpl.s, at);
+    Str suffix = Str(tmpl.s + at + 2, tmpl.len - at - 2);
+    gp::El* row = gp::Div(cx->a)->FlexRow()->FlexWrap()->JustifyCenter()->MaxW(maxDx);
+    if (len(prefix) > 0) {
+        row->Child(gp::TextEl(cx->a, GpuiDup(cx->a, prefix))->Font(16)->Fg(col)->Shrink0());
+    }
+    row->Child(gp::TextEl(cx->a, GpuiDup(cx->a, name))->Font(16)->Bold()->Fg(col)->Wrap()->TextCenter()->MaxW(maxDx));
+    if (len(suffix) > 0) {
+        row->Child(gp::TextEl(cx->a, GpuiDup(cx->a, suffix))->Font(16)->Fg(col)->Shrink0());
+    }
+    return row;
+}
+
 static gp::El* BuildCanvas(ShellView* self, gp::Ctx* cx, bool overlayUp) {
     MainWindow* win = self->win;
     const gp::Theme& th = gp::ThemeNow(cx->app);
@@ -2188,11 +2259,15 @@ static gp::El* BuildCanvas(ShellView* self, gp::Ctx* cx, bool overlayUp) {
     DocController* ctrl = tab ? tab->ctrl : nullptr;
     if (!ctrl) {
         if (tab && tab->loadState == WindowTab::LoadState::Error && len(tab->filePath) > 0) {
-            TempStr msg = fmt(Tr("Error loading %s").s, tab->filePath);
-            canvas->Child(gp::TextEl(cx->a, GpuiDup(cx->a, msg))->Font(16)->Fg(th.foreground));
+            canvas->Child(BuildLoadErrorLine(cx, win, tab->filePath));
             TempStr reason = CajErrorReasonTemp(tab->filePath);
             if (len(reason) > 0) {
-                canvas->Child(gp::TextEl(cx->a, GpuiDup(cx->a, reason))->Font(16)->Fg(th.foreground));
+                canvas->Child(gp::TextEl(cx->a, GpuiDup(cx->a, reason))
+                                  ->Font(16)
+                                  ->Fg(ToGpui(LoadErrorTextColor()))
+                                  ->Wrap()
+                                  ->TextCenter()
+                                  ->MaxW(LoadErrorMaxDx(win)));
             }
             // looking at the bytes can tell why; not when the file is gone
             if (FailedTabFileExists(tab) && CanAccessDisk()) {
@@ -2423,9 +2498,12 @@ static float NotifMaxTextDx(MainWindow* win) {
 
 static gp::El* BuildNotifSpans(gp::Ctx* cx, NotificationWnd* n, Color colText, Color colLink) {
     const gp::Theme& th = gp::ThemeNow(cx->app);
-    gp::El* row = gp::Div(cx->a)->FlexRow()->FlexWrap()->ItemsCenter()->MaxW(NotifMaxTextDx(n->win));
+    float maxDx = NotifMaxTextDx(n->win);
+    gp::El* row = gp::Div(cx->a)->FlexRow()->FlexWrap()->ItemsCenter()->MaxW(maxDx);
+    // a line longer than that wraps, as orig's DT_WORDBREAK does, rather than
+    // running off the canvas
     if (!n->spans) {
-        row->Child(gp::TextEl(cx->a, GpuiDup(cx->a, n->msg))->Font(14)->Fg(ToGpui(colText)));
+        row->Child(gp::TextEl(cx->a, GpuiDup(cx->a, n->msg))->Font(14)->Fg(ToGpui(colText))->Wrap()->MaxW(maxDx));
         return row;
     }
     const Vec<TipSpan>& spans = *n->spans;
@@ -2442,8 +2520,8 @@ static gp::El* BuildNotifSpans(gp::Ctx* cx, NotificationWnd* n, Color colText, C
                 el->Fg(ToGpui(colLink))
                     ->Underline()
                     ->Cursor(gp::CursorKind::Pointer)
-                    // orig's VirtRichText::OnGetTooltip: the link's target
-                    ->Tip(GpuiDup(cx->a, sp.target))
+                    // orig's VirtRichText::OnGetTooltip: what the link does
+                    ->Tip(GpuiDup(cx->a, LinkTooltipTemp(sp.target)))
                     ->PathClick(GpuiDup(cx->a, fmt("notif-%d-link-%d", (int)n->key, i)))
                     ->OnClick(gp::ListenTo(ShellViewOf(n->win), &ShellView::OnNotifLink,
                                            (intptr_t)(((u64)n->key << 16) | (u32)i)));
@@ -2452,6 +2530,13 @@ static gp::El* BuildNotifSpans(gp::Ctx* cx, NotificationWnd* n, Color colText, C
             case TipSpanKind::Code:
                 el->Mono()->Font(13)->Bg(th.tokens.muted)->PadX(4)->Radius(3);
                 break;
+        }
+        // a key or code chip stays whole: the row moves it to the next line
+        bool isChip = sp.kind == TipSpanKind::Kbd || sp.kind == TipSpanKind::Code;
+        if (isChip) {
+            el->Shrink0();
+        } else {
+            el->Wrap()->MaxW(maxDx);
         }
         row->Child(el);
     }
@@ -2823,6 +2908,10 @@ void ShellView::OnSidebarResized(ShellView* self, gp::Ctx* cx, const gp::MouseUp
 }
 
 void ShellView::OnMouseDown(ShellView* self, gp::Ctx* cx, const gp::MouseDownEvent* ev) {
+    // a click can move the text under the Alt+T translation tip
+    if (IsTranslateTipVisible()) {
+        CloseTranslateTip();
+    }
     // an Alt released while another window had the keyboard never told us
     self->altDown = ev->modifiers.alt;
     // a click ends the menu bar's keyboard mode, and the Alt that is down is
@@ -2913,6 +3002,12 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
         }
     } else if (ev->vk != 0) {
         self->menuKey = 0;
+    }
+    // a key closes the Alt+T translation tip; Esc does nothing else
+    if (ev->vk != 0 && TranslateTipOnKey((int)ev->vk, ev->ctrl || ev->platform)) {
+        mut->propagate = false;
+        gp::Notify(cx);
+        return;
     }
     bool editFocused = IsTextFieldFocused(cx);
     gCmdSuppressed = editFocused && SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform,
@@ -3070,7 +3165,10 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     // orig's AdvanceFocus, from FrameOnChar, TocTreeKeyDown2 and
     // OnLocationEditChar: Tab in the frame, a sidebar tree or the page / chapter
     // box cycles between them. Elsewhere (a dialog, the find bar) Tab is gpui's
-    if (ev->vk == VK_TAB && !ev->ctrl && !ev->alt && !self->overlayUp) {
+    // A Tab in Shortcuts wins, as in orig, where accelerators come before
+    // FrameOnChar: the key goes on to the keymap.
+    if (ev->vk == VK_TAB && !ev->ctrl && !ev->alt && !self->overlayUp &&
+        AcceleratorCmd(VK_TAB, false, ev->shift, false) == 0) {
         bool inTabOrder = AppShellIsFrameFocused(win) || IsToolbarPageBoxFocused(win) ||
                           SidebarPanelHasFocus(win, SidebarSlot::Top) ||
                           SidebarPanelHasFocus(win, SidebarSlot::Middle) ||
@@ -3167,7 +3265,9 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
         } else if (IsEditingAnnotContents(win)) {
             EndAnnotContentsEdit(false);
         } else if (IsAnnotationTextPopupShown(win)) {
+            Annotation* annot = AnnotationTextPopupAnnot(win);
             HideAnnotationTextPopup(win);
+            CommentHoverDismissed(win, annot);
         } else if (AnnotFilterOnEscape(win)) {
             // the annotation list is closed now
         } else if (ToolbarOnEscape(win)) {
@@ -3448,7 +3548,7 @@ static bool ShellTickIsHot(MainWindow* win) {
     if (ma == MouseAction::Scrolling || ma == MouseAction::Selecting || ma == MouseAction::SelectingText) {
         return true;
     }
-    if (win->scrollAnimActive || win->repaintPending) {
+    if (win->scrollAnimActive || win->repaintPending || LaserTrailWantsTick(win)) {
         return true;
     }
     WindowTab* tab = win->CurrentTab();
@@ -3506,6 +3606,21 @@ void ShellView::OnRevealCheck(ShellView* self, gp::Ctx*, const gp::TickEvent*) {
     }
 }
 
+// after a paint: the window a minimize waited for is on screen now, or the
+// next paint orders it front
+void ShellView::OnMinimizeCheck(ShellView* self, gp::Ctx*, const gp::TickEvent*) {
+    MainWindow* win = self->win;
+    if (!IsMainWindowValidAndNotClosing(win) || !win->shell || !win->shell->minimizeWhenShown) {
+        return;
+    }
+    if (!gp::WindowIsVisible(win->gpuiWin)) {
+        AppShellInvalidate(win);
+        return;
+    }
+    win->shell->minimizeWhenShown = false;
+    gp::AppMinimize(win->gpuiWin);
+}
+
 void ShellView::OnRearmTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent*) {
     self->tickRearmPosted = false;
     // gp::AppFree() runs a re-arm posted before GpuiMain deleted the windows
@@ -3560,7 +3675,13 @@ void AppShellNoteActivation(MainWindow* win, bool active) {
     }
 }
 
-static void OnWindowActivation(void* data, gp::Window*, bool active) {
+static void OnWindowActivation(void* data, gp::Window* gw, bool active) {
+    // orig's WM_ACTIVATEAPP: no pointer-leave comes when another app takes
+    // over, so the toolbar / tab tip under the mouse would stay up
+    if (!active) {
+        HoverTooltipHideIn(gw);
+        gp::TooltipHide(gw);
+    }
     AppShellNoteActivation((MainWindow*)data, active);
 }
 
@@ -3594,6 +3715,7 @@ void ShellView::OnTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent* ev) {
 
     BrowserViewCreatePending(win, cx);
     AIChatTick(win, ms);
+    CommentHoverTick(win, ms);
     ChangeThemePreviewTick(ms);
     PdfToolDialogTick(win, ms);
     // what moved inside the frame (a sidebar, a toolbar row) moves the canvas
@@ -3628,6 +3750,7 @@ void ShellView::OnTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent* ev) {
     AutoReloadTick(win, ms);
     DocCanvasAutoScrollTick(win, ms);
     CanvasTickPresentation(win, ms);
+    LaserTrailTick(win, ms);
     DocCanvasSmoothScrollTick(win, ms);
     ReadingAutoScrollTick(win, ms);
     ReadAloudTick(win, ms);
@@ -3841,6 +3964,9 @@ gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
         // it, not at the next tick (a test acting on the window by then)
         if (self->win->shell->hiddenUntilReady) {
             gp::WindowPost(cx->win, gp::ListenTo(ShellViewOf(self->win), &ShellView::OnRevealCheck));
+        }
+        if (self->win->shell->minimizeWhenShown) {
+            gp::WindowPost(cx->win, gp::ListenTo(ShellViewOf(self->win), &ShellView::OnMinimizeCheck));
         }
     }
     DlgAccelBeginFrame(cx->win);

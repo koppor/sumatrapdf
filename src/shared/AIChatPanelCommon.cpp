@@ -50,6 +50,35 @@ AIChatProvider* GetAIChatProvider(int providerId) {
     }
 }
 
+// The provider CmdToggleAIChat opens: the one last used in this window, else
+// the first installed CLI (Custom API always counts as installed, so it is
+// skipped). None installed: Claude, whose toggle explains how to install it.
+static int AIChatProviderToOpen(MainWindow* win) {
+    AIChatProvider* last = GetAIChatProvider(win->aiChatProvider);
+    if (last && last->IsInstalled()) {
+        return win->aiChatProvider;
+    }
+    for (int i = 0; i < (int)AIChatBackend::CustomAPI; i++) {
+        AIChatProvider* p = GetAIChatProvider(i);
+        if (p && p->IsInstalled()) {
+            return i;
+        }
+    }
+    return (int)AIChatBackend::Claude;
+}
+
+void OnAIChatToggleCurrent(MainWindow* win) {
+    if (!win) {
+        return;
+    }
+    AIChatBackend open = AIChatGetTabPanelOpen(win->CurrentTab());
+    if (open != AIChatBackend::None) {
+        OnAIChatToggle(win, (int)open);
+        return;
+    }
+    OnAIChatToggle(win, AIChatProviderToOpen(win));
+}
+
 AIChatProvider* CurrentProvider(MainWindow* win) {
     if (!win) {
         return nullptr;
@@ -164,6 +193,11 @@ WindowTab* FindAIChatUpdateTab(MainWindow* win, int pid, int turnId) {
 void AIChatStreamSetSessionId(AIChatStreamCtx* ctx, Str sessionId) {
     AIChatPostUpdate(ctx, AIChatUpdateType::SessionId, sessionId);
     str::ReplaceWithCopy(&ctx->sessionId, sessionId);
+}
+
+void AIChatPostSessionLost(AIChatStreamCtx* ctx, Str err) {
+    AIChatPostUpdate(ctx, AIChatUpdateType::SessionLost, err);
+    AIChatPostUpdate(ctx, AIChatUpdateType::Error, fmt("%s\nThe next message starts a new conversation.", err));
 }
 
 TempStr AIChatTestResultTemp(int backend, Str filePath, Str message, int* exitCode) {
@@ -538,6 +572,12 @@ static void ApplyAIChatUpdate(MainWindow* win, AIChatProvider* p, AIChatUpdateDa
             }
             if (st && data->text) {
                 str::ReplaceWithCopy(&st->sessionId, data->text);
+            }
+            break;
+        case AIChatUpdateType::SessionLost:
+            AIChatLog(p->logger, StrL("<<< session lost"), data->text ? data->text : StrL(""));
+            if (st) {
+                str::ReplaceWithCopy(&st->sessionId, Str{});
             }
             break;
         case AIChatUpdateType::Finished:

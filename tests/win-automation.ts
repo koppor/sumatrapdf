@@ -12,6 +12,7 @@
 // These are for *ad-hoc* tests (not checked in). Put reusable helpers here, not
 // in the individual ad-hoc scripts.
 
+import { resolve } from "node:path";
 import { IS_MAC, IS_WIN } from "./host.ts";
 import { macClick } from "./mac-control.ts";
 import { cmdId, drainProcStderr, EXE, pollUntil, SLOW_BUILD_FACTOR, setFailureContext, USE_NG } from "./util.ts";
@@ -24,6 +25,7 @@ import {
   POINTER_FLAG_UPDATE,
   waitForWindowIdle,
   enumWindows,
+  findTopWindow,
   getClassName,
   findChildWindow,
   findVisibleChildWindow,
@@ -257,7 +259,10 @@ function reusableLaunch(
     if (a.startsWith("-") || a.includes('"')) {
       return null;
     }
-    paths.push(a);
+    // a fresh launch resolves a relative path against our cwd, but the shared
+    // process got DDE: its cwd is Documents (ChangeCurrDirToDocuments), so a
+    // relative path opened nothing and the reuse waited out WaitRenderIdle
+    paths.push(resolve(a));
   }
   if (paths.length === 0) {
     return null;
@@ -491,6 +496,25 @@ export async function killAndWait(proc: Bun.Subprocess): Promise<void> {
 export let FRAME_CLASS = USE_NG ? "GpuiSystemMonitor" : "SUMATRA_PDF_FRAME";
 export const CANVAS_CLASS = "SUMATRA_PDF_CANVAS";
 
+// The Annotations window (Find Annotation) of process pid, 0 while it isn't
+// open. orig's has a class of its own; ng's tool windows share gpui's class,
+// so it is found by its title.
+export function findAnnotationsWindow(pid: number): number {
+  let found = 0;
+  enumWindows((hwnd) => {
+    if (getWindowPid(hwnd) !== pid || !isWindowVisible(hwnd)) {
+      return true;
+    }
+    const match = USE_NG ? getWindowText(hwnd) === "Annotations" : getClassName(hwnd) === "SUMATRA_ANNOT_FILTER_WND";
+    if (match) {
+      found = hwnd;
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
+
 // -window-pos for the right half of the screen (see testWindowPos)
 export function windowPosArgs(): string[] {
   const p = testWindowPos();
@@ -533,10 +557,15 @@ export async function launchControlled(
     if (opts?.env) {
       throw new Error("a shared controlled session can't take env; register the test after the shared group");
     }
-    const path = args[args.length - 1];
-    if (!path || path.startsWith("-")) {
+    const last = args[args.length - 1];
+    if (!last || last.startsWith("-")) {
       throw new Error("shared controlled session needs a document path as its last argument");
     }
+    // DDE: the shared process's cwd isn't ours (see reusableLaunch)
+    const path = resolve(last);
+    // Connecting first also points ng's input at this process: it goes to the
+    // last pipe connected, which may be a process a test started and quit.
+    const client = await ControlClient.connect(sharedSession.pipe);
     // Cancel a gesture left by the prior test, or the next click only resets it.
     sendMessage(sharedSession.frame, WM_KEYDOWN, VK_ESCAPE, 0);
     sendMessage(sharedSession.frame, WM_COMMAND, cmdId("CmdDiscardChanges"), 0);
@@ -545,7 +574,6 @@ export async function launchControlled(
     if (!sendCopyDataW(sharedSession.frame, kDdeExecute, command)) {
       throw new Error("could not open the next document in the shared SumatraPDF process");
     }
-    const client = await ControlClient.connect(sharedSession.pipe);
     await client.waitForRenderIdle();
     return { proc: sharedSession.proc, client, frame: sharedSession.frame };
   }
@@ -572,8 +600,21 @@ export async function launchControlled(
   });
   drainStderr(proc);
   gLastProc = proc;
+  const spawnedAt = Date.now();
   try {
-    const client = await ControlClient.connect(pipe);
+    let client: ControlClient;
+    try {
+      client = await ControlClient.connect(pipe);
+    } catch (e) {
+      // a failed connect is either a crash at startup or a slow start; say
+      // which, since a one-off in a suite run can't be rerun to find out
+      const code = proc.exitCode;
+      const state =
+        code !== null
+          ? `SumatraPDF exited with ${code}`
+          : `SumatraPDF still running, window ${IS_MAC ? "n/a" : findTopWindow(proc.pid!, FRAME_CLASS) ? "up" : "not up"}`;
+      throw new Error(`${(e as Error)?.message ?? e} (${state} after ${Date.now() - spawnedAt} ms)`);
+    }
     // macOS has no HWND. The control socket is the ready signal; 1 stands in
     // for the frame so callers that only check it is non-zero keep going.
     const frame = IS_MAC ? 1 : await waitForFrame(proc.pid!);
@@ -847,7 +888,8 @@ export async function waitForContextMenu(timeoutMs = 1500, pid?: number): Promis
   while (Date.now() < deadline) {
     let menu = 0;
     enumWindows((h) => {
-      if (getClassName(h) === "#32768" && (pid === undefined || (getWindowPid(h) === pid && isWindowVisible(h)))) {
+      // Windows keeps hidden #32768 windows around; only a visible one is open
+      if (getClassName(h) === "#32768" && isWindowVisible(h) && (pid === undefined || getWindowPid(h) === pid)) {
         menu = h;
         return false;
       }
@@ -975,34 +1017,39 @@ export async function readContextMenuTree(hwnd: number): Promise<MenuItem[]> {
 export async function readMenuBarTree(frame: number): Promise<MenuItem[][]> {
   const kMenuBarCmdFirst = 50000; // Menu.cpp: the bar posts this + top-level index
   const kMenuReopenMs = 550; // the bar ignores a re-open this soon after a close
+  const pid = getWindowPid(frame);
   sendMessage(frame, WM_COMMAND, cmdId("CmdToggleMenuBar"), 0);
   await sleep(300);
   const out: MenuItem[][] = [];
   for (let i = 0; i < 20; i++) {
     postMessage(frame, WM_COMMAND, kMenuBarCmdFirst + i, 0);
-    const popup = await waitForContextMenu(1500);
+    const popup = await waitForContextMenu(1500, pid);
     if (!popup) {
       break;
     }
     const hmenu = getPopupMenuHandle(popup);
     out.push(hmenu ? readMenuTree(hmenu) : []);
-    postMessage(popup, WM_KEYDOWN, VK_ESCAPE, 0);
-    await pollUntil(findVisiblePopupMenu, (h) => !h, { timeoutMs: 2000, error: "menu bar popup did not close" });
+    await closePopupMenu(popup, frame);
     await sleep(kMenuReopenMs);
   }
   return out;
 }
 
-function findVisiblePopupMenu(): number {
-  let menu = 0;
-  enumWindows((h) => {
-    if (getClassName(h) === "#32768" && isWindowVisible(h)) {
-      menu = h;
-      return false;
+// Escape closes the popup; under load it is occasionally ignored, so end menu
+// mode through the owner with WM_CANCELMODE after that.
+async function closePopupMenu(popup: number, frame: number): Promise<void> {
+  const kWmCancelMode = 0x001f;
+  postMessage(popup, WM_KEYDOWN, VK_ESCAPE, 0);
+  for (let i = 0; i < 100; i++) {
+    if (i === 30) {
+      sendMessage(frame, kWmCancelMode, 0, 0);
     }
-    return true;
-  });
-  return menu;
+    await sleep(30);
+    if (!isWindowVisible(popup)) {
+      return;
+    }
+  }
+  throw new Error("menu bar popup did not close");
 }
 
 // Depth-first search for a submenu by its label (exact, & already stripped).
