@@ -119,6 +119,48 @@ TempWStr GetModulePathTemp(HMODULE mod, int initialCch) {
     }
 }
 
+// "C:\dir" or "\\server\share": not "dir", ".", "\dir" (current drive) or
+// "C:dir" (current dir of drive C)
+static bool IsFullyQualifiedDir(Str dir) {
+    if (len(dir) >= 3 && str::IsAlNum(dir.s[0]) && dir.s[1] == ':' && path::IsSep(dir.s[2])) {
+        return true;
+    }
+    return len(dir) >= 3 && path::IsSep(dir.s[0]) && path::IsSep(dir.s[1]);
+}
+
+TempStr FindExeInPathEnvTemp(Str exeName) {
+    if (len(exeName) == 0) {
+        return {};
+    }
+    DWORD size = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (size == 0) {
+        return {};
+    }
+    WCHAR* buf = AllocArrayTemp<WCHAR>((int)size + 1);
+    DWORD n = GetEnvironmentVariableW(L"PATH", buf, size);
+    if (n == 0 || n >= size) {
+        return {};
+    }
+    TempStr envPath = ToUtf8Temp(WStr(buf, (int)n));
+    StrVec dirs;
+    Split(&dirs, envPath, StrL(";"), true);
+    for (Str dir : dirs) {
+        // an entry can be quoted: "C:\Program Files\x"
+        str::TrimWSInPlace(dir, str::TrimOpt::Both);
+        if (len(dir) >= 2 && dir.s[0] == '"' && dir.s[len(dir) - 1] == '"') {
+            dir = Str(dir.s + 1, len(dir) - 2);
+        }
+        if (!IsFullyQualifiedDir(dir)) {
+            continue;
+        }
+        TempStr exe = path::JoinTemp(dir, exeName);
+        if (path::GetType(exe) == path::Type::File) {
+            return exe;
+        }
+    }
+    return {};
+}
+
 // Path of this process image (exe or DLL that contains this code).
 TempStr GetSelfExePathTemp() {
     return ToUtf8Temp(GetModulePathTemp((HMODULE)&__ImageBase, MAX_PATH + 1));
@@ -1759,26 +1801,46 @@ bool RenameReplace(Str newPath, Str oldPath) {
     return MoveFileExW(CWStrTemp(oldPath), CWStrTemp(newPath), flags) != 0;
 }
 
+// Write a sibling temporary file, then rename it over path: a crash or a full
+// disk mid-write leaves the previous file intact. Deliberately no
+// FlushFileBuffers / MOVEFILE_WRITE_THROUGH: they wait until the data is on the
+// disk, and caches don't need to survive a power cut right after they were
+// written. The rename itself waits until other programs that have path open
+// (indexer, sync tool, antivirus) let go of it: 11 s on a user's laptop, #6651.
+// So settings, saved from the UI thread often, are not written with this.
 bool WriteFileAtomic(Str path, Str data) {
     if (len(path) == 0) {
         return false;
     }
     LOG_UI_BLOCKING_OP("file::WriteFileAtomic '%s'", path);
+    u64 t0 = GetTickCount64();
     TempStr dir = path::GetDirTemp(path);
     WCHAR tempPathW[MAX_PATH]{};
     if (!GetTempFileNameW(len(dir) ? CWStrTemp(dir) : L".", L"tmp", 0, tempPathW)) {
         return false;
     }
     Str tempPath = ToUtf8Temp(tempPathW);
+    u64 t1 = GetTickCount64();
     bool ok = false;
+    u64 t2 = t1;
     {
         HANDLE h = CreateFileW(tempPathW, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
-            ok = WriteAll(h, data) && FlushFileBuffers(h);
+            ok = WriteAll(h, data);
+            t2 = GetTickCount64();
             ok = CloseHandle(h) && ok;
         }
     }
-    if (ok && RenameReplace(path, tempPath)) {
+    u64 t3 = GetTickCount64();
+    // not RenameReplace: its MOVEFILE_WRITE_THROUGH waits for the disk
+    ok = ok && MoveFileExW(tempPathW, CWStrTemp(path), MOVEFILE_REPLACE_EXISTING);
+    u64 t4 = GetTickCount64();
+    // which step is slow when a save stalls (antivirus scans on close, ...)
+    if (t4 - t0 > 500) {
+        logf("WriteFileAtomic: %d ms for %d bytes: temp name %d, write %d, close %d, rename %d ms\n", (int)(t4 - t0),
+             len(data), (int)(t1 - t0), (int)(t2 - t1), (int)(t3 - t2), (int)(t4 - t3));
+    }
+    if (ok) {
         return true;
     }
     Delete(tempPath);

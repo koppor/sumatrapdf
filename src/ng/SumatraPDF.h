@@ -86,6 +86,8 @@ void RerenderTabPage(WindowTab*, int pageNo);
 struct AnnotCreateArgs;
 struct CustomCommand;
 void SetAnnotCreateArgs(AnnotCreateArgs&, CustomCommand*);
+// how warm the night light makes pages, 0 when it is off
+int NightLightStrength();
 void SetInsertTextCreateArgs(AnnotCreateArgs&, CustomCommand*);
 void SetCommentHighlightArgs(AnnotCreateArgs&, CustomCommand*);
 struct Annotation;
@@ -140,7 +142,10 @@ void StartLazyTabLoad(WindowTab* tab);
 WindowTab* StartLoadDocument(MainWindow* win, Str path, LoadPrefs prefs = LoadPrefs::Save,
                              LoadReuse reuse = LoadReuse::NewTab, const Func1<bool>& onFinished = {});
 void LoadPendingTab(WindowTab* tab);
-void LoadDocumentWithEngine(MainWindow* win, Str path, EngineBase* engine);
+// puts an already-open engine on screen (takes over the reference): replaces the
+// current tab by default, a new tab for a tab moved to another window
+void LoadDocumentWithEngine(MainWindow* win, Str path, EngineBase* engine, LoadPrefs prefs = LoadPrefs::DontSave,
+                            LoadReuse reuse = LoadReuse::CurrentTab);
 extern AtomicInt gTestLoadDelayMs;
 bool ForwardBrowserMsg(MainWindow* win, UINT msg, WPARAM wp, LPARAM lp);
 bool ScrollBrowserDocKey(MainWindow* win, int vk);
@@ -264,6 +269,13 @@ bool ToolbarModeIsHidden();
 void SetToolbarMode(int mode);
 int FullscreenToolbarModeFromPrefs();
 void SetFullscreenToolbarMode(int mode);
+void SyncLegacyToolbarSettings();
+// the modes in the order of the menu
+constexpr int kToolbarModesInMenu[] = {kToolbarShow, kToolbarOverlay, kToolbarHide};
+void CreateToolbarModeCommands();
+int ToolbarModeCmdId(int mode);
+Str ToolbarModeDisplayName(int mode);
+void RunSetToolbarModeCmd(MainWindow* win, CustomCommand* cmd);
 
 // fullscreen and presentation mode (step 19a)
 struct Flags;

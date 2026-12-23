@@ -303,6 +303,26 @@ TempStr GetTempFilePathTemp(Str filePrefix) {
 }
 
 // Path of this process image (exe or DLL that contains this code).
+// see File.h. An empty entry in $PATH means the current directory: skipped too
+TempStr FindExeInPathEnvTemp(Str exeName) {
+    const char* env = getenv("PATH");
+    if (len(exeName) == 0 || !env) {
+        return {};
+    }
+    StrVec dirs;
+    Split(&dirs, Str(env), StrL(":"), true);
+    for (Str dir : dirs) {
+        if (!path::IsAbsolute(dir)) {
+            continue;
+        }
+        TempStr exe = path::JoinTemp(dir, exeName);
+        if (access(CStrTemp(exe), X_OK) == 0 && !dir::Exists(exe)) {
+            return exe;
+        }
+    }
+    return {};
+}
+
 TempStr GetSelfExePathTemp() {
 #if OS_DARWIN
     char buf[PATH_MAX];
@@ -606,15 +626,24 @@ bool WriteFileAtomic(Str path, Str data) {
         return false;
     }
     LOG_UI_BLOCKING_OP("file::WriteFileAtomic '%s'", path);
+    u64 t0 = GetTickCount64();
     TempStr dir = path::GetDirTemp(path);
     char* tempPath = CStrTemp(path::JoinTemp(len(dir) ? dir : StrL("."), StrL(".tmp.XXXXXX")));
     int fd = mkstemp(tempPath);
     if (fd < 0) {
         return false;
     }
-    bool ok = WriteAll(fd, data) && fsync(fd) == 0;
+    // no fsync: it waits for the disk, see the Windows version
+    bool ok = WriteAll(fd, data);
     ok = close(fd) == 0 && ok;
-    if (ok && RenameReplace(path, Str(tempPath))) {
+    u64 t1 = GetTickCount64();
+    ok = ok && RenameReplace(path, Str(tempPath));
+    u64 t2 = GetTickCount64();
+    if (t2 - t0 > 500) {
+        logf("WriteFileAtomic: %d ms for %d bytes: write %d, rename %d ms\n", (int)(t2 - t0), len(data), (int)(t1 - t0),
+             (int)(t2 - t1));
+    }
+    if (ok) {
         return true;
     }
     unlink(tempPath);

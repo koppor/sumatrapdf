@@ -32,9 +32,11 @@
  *   bun cmd/trans-dl.ts --lang de       # only fill missing for one language
  *   bun cmd/trans-dl.ts --lang br --retranslate  # refill AI/wrong br (not Breton)
  *   bun cmd/trans-dl.ts --max-submit N  # cap AI submissions (for testing; fixes always run)
+ *   bun cmd/trans-dl.ts --download-only # only reads: for release builds in CI
  */
 
 import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
+import { gLangs } from "./regenerate-translation-languages.ts";
 import { join, extname } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -65,6 +67,7 @@ interface CliArgs {
   langs: Set<string> | null; // null = all
   maxSubmit: number; // 0 = unlimited
   retranslate: boolean; // refill existing AI/wrong translations for --lang
+  downloadOnly: boolean; // only read the server
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -73,6 +76,7 @@ function parseArgs(argv: string[]): CliArgs {
   let langs: Set<string> | null = null;
   let maxSubmit = 0;
   let retranslate = false;
+  let downloadOnly = false;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -100,6 +104,8 @@ function parseArgs(argv: string[]): CliArgs {
       maxSubmit = parseInt(a.slice("--max-submit=".length), 10) || 0;
     } else if (a === "--retranslate") {
       retranslate = true;
+    } else if (a === "--download-only") {
+      downloadOnly = true;
     } else if (a === "--help" || a === "-h") {
       console.log(`Usage: bun cmd/trans-dl.ts [options]
   --local              use ${LOCAL_SERVER}
@@ -108,7 +114,9 @@ function parseArgs(argv: string[]): CliArgs {
   --no-ai              same as --ai=none
   --lang CODE          only fill this language (repeatable; br-pt/pt-br → br)
   --retranslate        refill AI-authored (and Breton-looking br) strings; requires --lang
-  --max-submit N       stop after N AI submissions (testing)`);
+  --max-submit N       stop after N AI submissions (testing)
+  --download-only      write .work/translations.txt and change nothing on the
+                       server; fails without TRANS_UPLOAD_SECRET (release builds)`);
       process.exit(0);
     } else {
       throw new Error(`Unknown arg: ${a} (try --help)`);
@@ -117,7 +125,7 @@ function parseArgs(argv: string[]): CliArgs {
   if (retranslate && (!langs || langs.size === 0)) {
     throw new Error("--retranslate requires --lang");
   }
-  return { server: server.replace(/\/$/, ""), ai, langs, maxSubmit, retranslate };
+  return { server: server.replace(/\/$/, ""), ai, langs, maxSubmit, retranslate, downloadOnly };
 }
 
 // Project codes are not always ISO 639-1 (br = Brazilian Portuguese, not Breton).
@@ -780,32 +788,7 @@ function autoAddStrippedMatches(pt: ParsedTranslations, index: StrippedIndex): M
   return added;
 }
 
-interface SupportedLang {
-  code: string;
-  name: string;
-}
-
-/** Languages we ship (from regenerate-translation-languages.ts gLangs), excluding English. */
-function loadSupportedLangs(): SupportedLang[] {
-  const path = join(import.meta.dir, "regenerate-translation-languages.ts");
-  const text = readFileSync(path, "utf-8");
-  const startIdx = text.indexOf("const gLangs");
-  const endIdx = text.indexOf("];", startIdx);
-  const block = text.substring(startIdx, endIdx);
-  const langs: SupportedLang[] = [];
-  const re = /\["([^"]+)",\s*"([^"]+)"/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(block)) !== null) {
-    if (m[1] !== "en") langs.push({ code: m[1], name: m[2] });
-  }
-  return langs;
-}
-
-function loadSupportedLangCodes(): string[] {
-  return loadSupportedLangs().map((l) => l.code);
-}
-
-const kLangNameByCode = new Map(loadSupportedLangs().map((l) => [l.code, l.name]));
+const kLangNameByCode = new Map(gLangs.filter(([code]) => code !== "en").map(([code, name]) => [code, name]));
 
 function langDisplayName(code: string): string {
   return kLangNameByCode.get(code) ?? code;
@@ -839,7 +822,7 @@ const kAiLangPopularityOrder: string[] = [
   "th", // Thai (~60M)
   "tw", // Chinese Traditional (~30M+)
   "uk", // Ukrainian (~40M)
-  "my", // Malaysian
+  "my", // Malay
   "ml", // Malayalam
   "ro", // Romanian
   "nl", // Dutch
@@ -862,7 +845,7 @@ const kAiLangPopularityOrder: string[] = [
   "nn", // Norwegian Nynorsk
   "si", // Sinhala
   "mm", // Burmese
-  "ku", // Kurdish
+  "ku", // Sorani Kurdish
   "uz", // Uzbek
   "lt", // Lithuanian
   "sl", // Slovenian
@@ -1034,6 +1017,19 @@ function rememberTranslation(pt: ParsedTranslations, lang: string, english: stri
   setTranslation(pt.fromServer, lang, english, translation);
 }
 
+// Check the target script while allowing names like PDF in Sorani.
+export function wrongTranslationScript(lang: string, english: string, translation: string): boolean {
+  if (lang === "my") return /\p{Script=Myanmar}/u.test(translation);
+  if (lang === "jv") return /\p{Script=Javanese}/u.test(translation);
+  if (lang === "ku") {
+    const source = english.replaceAll("&", "").toLowerCase();
+    const text = translation.replaceAll("&", "");
+    if (/(?:^|\s)[a-z]\p{Script=Arabic}/iu.test(text)) return true;
+    return (text.match(/\p{Script=Latin}{2,}/gu) ?? []).some((word) => !source.includes(word.toLowerCase()));
+  }
+  return false;
+}
+
 // AI / auto-derived uploads must not replace a translation that already exists.
 // /api/edittranslation always appends an edit (latest wins), so the guard is here.
 async function submitMany(
@@ -1063,6 +1059,10 @@ async function submitMany(
       nSkip++;
       continue;
     }
+    if (wrongTranslationScript(lang, english, translation)) {
+      console.warn(`Skipping unexpected script for ${lang}: ${previewEnglish(english)}`);
+      continue;
+    }
     await submitTranslation(server, secret, user, lang, english, translation);
     rememberTranslation(pt, lang, english, translation);
     n++;
@@ -1083,7 +1083,13 @@ const kTransMarker = (i: number) => `<<<${i}>>>`;
 
 function buildTranslatePrompt(stringsToTranslate: string[], langCode: string): string {
   const n = stringsToTranslate.length;
-  const langName = langDisplayName(langCode);
+  const targets: Record<string, string> = {
+    my: "Malay (Bahasa Melayu, Latin script, not Burmese)",
+    mm: "Burmese (Myanmar script)",
+    ku: "Central Kurdish (Sorani, Arabic script, not Kurmanji)",
+    jv: "Javanese (Basa Jawa, Latin script)",
+  };
+  const langName = targets[langCode] ?? langDisplayName(langCode);
   const inputBlocks = stringsToTranslate.map((s, i) => `${kTransMarker(i)}\n${s}`).join("\n");
   return `Translate each UI string from English (source language) into ${langName}.
 
@@ -1247,8 +1253,13 @@ function parseAiTranslations(
   throw new Error(`Could not parse AI translations for lang ${langCode}`);
 }
 
+function translationInput(s: string): string {
+  // The leading "& " in "& Thumbnails" is a palette mode, not a mnemonic.
+  return s.startsWith("& ") ? s : s.replaceAll("&", "");
+}
+
 async function translateWithClaude(apiKey: string, strings: string[], langCode: string): Promise<Map<string, string>> {
-  const stringsToTranslate = strings.map((s) => s.replaceAll("&", ""));
+  const stringsToTranslate = strings.map(translationInput);
   const prompt = buildTranslatePrompt(stringsToTranslate, langCode);
 
   const resp = await fetch("https://api.anthropic.com/v1/messages", {
@@ -1282,7 +1293,7 @@ async function translateWithClaude(apiKey: string, strings: string[], langCode: 
 }
 
 async function translateWithGrok(apiKey: string, strings: string[], langCode: string): Promise<Map<string, string>> {
-  const stringsToTranslate = strings.map((s) => s.replaceAll("&", ""));
+  const stringsToTranslate = strings.map(translationInput);
   const prompt = buildTranslatePrompt(stringsToTranslate, langCode);
 
   const resp = await fetch("https://api.x.ai/v1/chat/completions", {
@@ -1490,8 +1501,51 @@ function writeTranslationsForBinary(pt: ParsedTranslations, downloadSha1: string
   console.log(`fully translated langs: ${fullyTranslated}`);
 }
 
+// The current translations of strs from the edits log, as the body of a
+// /api/dltransfor download. That request also marks which strings are in use,
+// which a build of another commit mustn't change, and the log only reads.
+function translationsFromHistory(hist: ServerHistory, strs: string[]): string {
+  const langs = [...hist.keys()].sort();
+  const out: string[] = [];
+  for (const s of strs) {
+    out.push(":" + s);
+    for (const lang of langs) {
+      const t = hist.get(lang)!.get(s);
+      if (t) {
+        out.push(lang + ":" + t.replace(/\r/g, "\\r").replace(/\n/g, "\\n"));
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+// For release builds: the translations in the binary come from the server, but
+// nothing there changes and no AI runs. An empty result is an error, since it
+// would ship an English-only build (#6717).
+async function downloadOnly(server: string): Promise<void> {
+  const secret = tryGetTransSecret();
+  if (!secret) {
+    throw new Error("--download-only: TRANS_UPLOAD_SECRET is not set");
+  }
+  const strs = extractStringsToTranslate();
+  strs.sort();
+  const hist = await downloadHistory(server, secret);
+  const body = fixTranslations(translationsFromHistory(hist, strs)).fixed;
+  const sha1 = createHash("sha1").update(body, "utf8").digest("hex");
+  const pt = parseTranslations(`AppTranslator: ${APP_NAME}\n${sha1}\n${body}\n`);
+  autoAddStrippedMatches(pt, buildStrippedIndex(hist, pt));
+  if (pt.perLang.size === 0) {
+    throw new Error("--download-only: the server has no translations");
+  }
+  writeTranslationsForBinary(pt, sha1);
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.downloadOnly) {
+    await downloadOnly(args.server);
+    return;
+  }
   console.log(`apptranslator server: ${args.server}`);
   console.log(`ai: ${args.ai}`);
 
@@ -1546,7 +1600,7 @@ async function main() {
 
   // langs we care about filling: those already present on the server, plus
   // any --lang filter. When the store is empty (local), require --lang.
-  const supportedLangs = loadSupportedLangCodes();
+  const supportedLangs = [...kLangNameByCode.keys()];
   const ensureLangs =
     args.langs && args.langs.size > 0 ? [...args.langs] : pt.perLang.size > 0 ? [...pt.perLang.keys()] : null;
 

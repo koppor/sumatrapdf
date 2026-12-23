@@ -61,8 +61,11 @@ bool IsAIChatAvailable() {
     if (!IsAIChatAllowed()) {
         return false;
     }
-#if defined(SUMATRA_NG)
-    return BrowserViewAvailable();
+#if OS_WASM
+    // no processes to run the agents in
+    return false;
+#elif defined(SUMATRA_NG)
+    return true;
 #else
     return HasWebView();
 #endif
@@ -599,12 +602,13 @@ TempStr AIChatFindExecutableTemp(const StrVec& fullPathCandidates, Str searchExe
             return str::DupTemp(fullPathCandidates[i]);
         }
     }
-    WCHAR pathW[MAX_PATH];
-    if (searchExeName && SearchPathW(nullptr, CWStrTemp(searchExeName), nullptr, MAX_PATH, pathW, nullptr) > 0) {
-        return ToUtf8Temp(pathW);
+    // PATH only, never the current directory (see FindExeInPathEnvTemp)
+    TempStr found = FindExeInPathEnvTemp(searchExeName);
+    if (len(found) == 0 && len(searchNameNoExt) > 0) {
+        found = FindExeInPathEnvTemp(str::JoinTemp(searchNameNoExt, StrL(".exe")));
     }
-    if (searchNameNoExt && SearchPathW(nullptr, CWStrTemp(searchNameNoExt), L".exe", MAX_PATH, pathW, nullptr) > 0) {
-        return ToUtf8Temp(pathW);
+    if (len(found) > 0) {
+        return found;
     }
 #endif
     return {};
@@ -658,10 +662,13 @@ TempStr AIChatModelDisplayNameTemp(Str model, Str defaultDisplay) {
     return dup;
 }
 
+#if !defined(SUMATRA_NG)
 // no stray '%' in the CSS or JS: this goes through fmt(). Placeholders:
 // markdown-it.min.js host, the :root css variables, the body class
 static const char* kAIChatHtmlFmt = R"(<!DOCTYPE html><html><head><meta charset='utf-8'>
 <script src='%smarkdown-it.min.js'></script>
+<link rel='stylesheet' href='temml.css'>
+<script src='temml.min.js'></script>
 <style>
 :root { %s }
 * { box-sizing: border-box; }
@@ -673,8 +680,8 @@ body { font-family: var(--font); font-size: var(--font-size); line-height: var(-
 .user { align-self: flex-end; margin-left: 24px; background: var(--user-bg);
   border-bottom-right-radius: 3px; white-space: pre-wrap; }
 .assistant { background: var(--assistant-bg); border: 1px solid var(--border); border-bottom-left-radius: 3px; }
-.tool { color: var(--muted); font-size: 0.85em; font-style: italic; padding: 1px 0 1px 8px;
-  border-left: 3px solid var(--border); white-space: pre-wrap; }
+.tool { color: var(--muted); font-size: 0.85em; font-style: italic; padding: 1px 0;
+  padding-inline-start: 8px; border-inline-start: 3px solid var(--border); white-space: pre-wrap; }
 .error { color: var(--error); background: var(--error-bg); border: 1px solid var(--error); }
 /* the classic look: plain text, a line before each question */
 body.plain #chat { gap: 4px; }
@@ -688,10 +695,11 @@ body.plain .error { background: none; border: none; padding: 2px 0; font-weight:
 p { margin: 0 0 0.6em 0; }
 h1, h2, h3, h4, h5, h6 { margin: 0.8em 0 0.3em 0; line-height: 1.25; }
 h1 { font-size: 1.3em; } h2 { font-size: 1.2em; } h3 { font-size: 1.1em; } h4, h5, h6 { font-size: 1em; }
-ul, ol { margin: 0 0 0.6em 0; padding-left: 1.4em; }
+ul, ol { margin: 0 0 0.6em 0; padding: 0; padding-inline-start: 1.4em; }
 li { margin: 0.15em 0; }
 li > p { margin: 0; }
-blockquote { margin: 0 0 0.6em 0; padding: 2px 0 2px 10px; border-left: 3px solid var(--border); color: var(--muted); }
+blockquote { margin: 0 0 0.6em 0; padding: 2px 0; padding-inline-start: 10px;
+  border-inline-start: 3px solid var(--border); color: var(--muted); }
 hr { border: none; border-top: 1px solid var(--border); margin: 0.8em 0; }
 a { color: var(--link); }
 pre { background: var(--code-bg); padding: 8px; border-radius: 6px; overflow-x: auto; margin: 0 0 0.6em 0;
@@ -699,8 +707,11 @@ pre { background: var(--code-bg); padding: 8px; border-radius: 6px; overflow-x: 
 code { font-family: Consolas, 'Cascadia Mono', monospace; background: var(--code-bg); padding: 1px 4px;
   border-radius: 3px; font-size: 0.92em; }
 pre code { background: none; padding: 0; font-size: 1em; }
+.math-inline, .math-display { direction: ltr; unicode-bidi: isolate; }
+.math-display { display: block; overflow-x: auto; padding: 0.3em 0; margin: 0.4em 0; }
+.math-display math { margin-inline: auto; }
 table { border-collapse: collapse; margin: 0 0 0.6em 0; }
-th, td { border: 1px solid var(--border); padding: 3px 6px; text-align: left; vertical-align: top; }
+th, td { border: 1px solid var(--border); padding: 3px 6px; text-align: start; vertical-align: top; }
 th { background: var(--code-bg); }
 </style></head><body class='%s'><div id='chat'></div>
 <script>
@@ -710,11 +721,120 @@ var currentBlock = null;
 var currentRaw = '';
 // raw HTML stays text; bare URLs become links, like GitHub
 var md = typeof markdownit === 'function' ? markdownit({ linkify: true }) : null;
+// Tokenize before markdown-it consumes \( and \[ as punctuation escapes.
+// The Markdown parser handles code spans, fences and link destinations itself.
+function inlineMath(state, silent) {
+  var s = state.src, start = state.pos, end = state.posMax;
+  var opener = s.slice(start, start + 2);
+  var close = opener === '\\(' ? '\\)' : opener === '\\[' ? '\\]' : opener === '$$' ? '$$' : '';
+  if (!close) {
+    if (s[start] !== '$' || start + 1 >= end || /\s/.test(s[start + 1]) ||
+        (start && /[\w$]/.test(s[start - 1]))) return false;
+    close = '$';
+  }
+  var from = start + close.length;
+  for (var i = from; i < end; i++) {
+    if (s[i] === '`' || (s[i] === '\n' && close === '$')) break;
+    if (s[i] === '\\' && s.startsWith(opener, i)) break;
+    if (s.startsWith(close, i) && i + close.length <= end) {
+      // Do not pair prices ($5-$10) or shell variables ($HOME/$USER).
+      if (close === '$' && (/\s/.test(s[i - 1]) || /[\w$]/.test(s[i + 1] || ''))) break;
+      if (i === from || !s.slice(from, i).trim()) break;
+      if (!silent) {
+        var token = state.push('tex', '', 0);
+        token.content = s.slice(start, i + close.length);
+        token.block = close === '$$' || close === '\\]';
+      }
+      state.pos = i + close.length;
+      return true;
+    }
+    if (s[i] === '\\') i++;
+  }
+  // Keep the opening backslash visible while a reply is still arriving.
+  if (s[start] !== '\\') return false;
+  if (!silent) state.pending += opener;
+  state.pos += 2;
+  return true;
+}
+// A display equation can have blank lines or lines starting with Markdown
+// list markers. Consume it as a block only when both delimiters stand alone.
+function blockMath(state, start, end, silent) {
+  if (state.sCount[start] - state.blkIndent >= 4) return false;
+  function line(n) { return state.src.slice(state.bMarks[n] + state.tShift[n], state.eMarks[n]).trimEnd(); }
+  var open = line(start);
+  if (open !== '$$' && open !== '\\[') return false;
+  var close = open === '$$' ? '$$' : '\\]';
+  var next = start + 1;
+  while (next < end && line(next) !== close) {
+    if (line(next) === open) return false;
+    next++;
+  }
+  if (next >= end || next === start + 1) return false;
+  if (silent) return true;
+  var token = state.push('tex', '', 0);
+  token.content = open + '\n' + state.getLines(start + 1, next, state.blkIndent, true) + close;
+  token.block = true;
+  token.map = [start, next + 1];
+  state.line = next + 1;
+  return true;
+}
+if (md && typeof temml !== 'undefined') {
+  md.inline.ruler.before('escape', 'tex', inlineMath);
+  md.block.ruler.before('paragraph', 'tex', blockMath, { alt: ['paragraph'] });
+  md.renderer.rules.tex = function(tokens, idx) {
+    var token = tokens[idx];
+    var cls = token.block ? 'math-display' : 'math-inline';
+    return '<span class="' + cls + '">' + md.utils.escapeHtml(token.content) + '</span>';
+  };
+}
+// Reuse completed equations while the surrounding Markdown is streaming.
+var mathCache = new Map();
+function renderMath(el) {
+  var raw = el.textContent;
+  var cached = mathCache.get(raw);
+  if (cached) {
+    el.replaceWith(cached.cloneNode(true));
+    return;
+  }
+  var width = raw.startsWith('$$') || raw.startsWith('\\') ? 2 : 1;
+  try {
+    temml.render(raw.slice(width, -width), el, {
+      displayMode: el.className === 'math-display', trust: false, throwOnError: true
+    });
+    mathCache.set(raw, el.cloneNode(true));
+  } catch (_) {
+    el.textContent = raw;
+  }
+}
+// 'rtl' when a text has more right-to-left words (Arabic, Hebrew, ...) than
+// other words, or as many and starts with one. Not the first strong letter, as
+// dir='auto' does: an Arabic reply often starts a line with an English term.
+// URLs and paths don't count.
+var rtlScript = /^[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}]/u;
+function textDir(text) {
+  var words = text.replace(/\S*[\/\\:]\S*/g, ' ').match(/[\p{L}\p{M}]+/gu) || [];
+  var rtl = words.filter(function (w) { return rtlScript.test(w); }).length;
+  var ltr = words.length - rtl;
+  if (rtl === ltr && rtl > 0) return rtlScript.test(words[0]) ? 'rtl' : 'ltr';
+  return rtl > ltr ? 'rtl' : 'ltr';
+}
+// a direction for each paragraph, heading, list and table; list items and
+// cells follow their list or table, so the bullets stay on one side
+function setTextDirs(root) {
+  for (var el of root.querySelectorAll('p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, table')) {
+    if (el.tagName === 'P' && el.closest('li')) continue;
+    el.dir = textDir(el.textContent || '');
+  }
+  for (var pre of root.querySelectorAll('pre')) {
+    pre.dir = 'ltr';
+  }
+}
 function addUser(text) {
   flushBlock();
   var d = document.createElement('div');
   d.className = 'user';
   d.textContent = plain ? 'You: ' + text : text;
+  d.dir = textDir(text);
   chatDiv.appendChild(d);
   scrollToBottom();
 }
@@ -723,6 +843,7 @@ function addTool(text) {
   var d = document.createElement('div');
   d.className = 'tool';
   d.textContent = text;
+  d.dir = textDir(text);
   chatDiv.appendChild(d);
   scrollToBottom();
 }
@@ -731,6 +852,7 @@ function addError(text) {
   var d = document.createElement('div');
   d.className = 'error';
   d.textContent = text;
+  d.dir = textDir(text);
   chatDiv.appendChild(d);
   scrollToBottom();
 }
@@ -740,7 +862,14 @@ function sanitizedMarkdown(markdown) {
   var allowed = new Set(['A', 'BLOCKQUOTE', 'BR', 'CODE', 'DEL', 'S', 'EM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
                          'HR', 'LI', 'OL', 'P', 'PRE', 'STRONG', 'TABLE', 'TBODY', 'TD', 'TH', 'THEAD', 'TR', 'UL']);
   var nodes = Array.from(t.content.querySelectorAll('*'));
+  var equations = [];
   for (var el of nodes) {
+    // Raw HTML is disabled. Only our renderer emits these spans. Hand
+    // their text to Temml after sanitizing, without allowing raw MathML.
+    if (el.tagName === 'SPAN' && (el.className === 'math-inline' || el.className === 'math-display')) {
+      equations.push(el);
+      continue;
+    }
     if (!allowed.has(el.tagName)) {
       el.replaceWith(document.createTextNode(el.textContent || ''));
       continue;
@@ -760,8 +889,10 @@ function sanitizedMarkdown(markdown) {
       }
     }
   }
+  equations.forEach(renderMath);
   return t.content;
 }
+var renderTimer = null;
 function appendText(text) {
   if (!currentBlock) {
     currentBlock = document.createElement('div');
@@ -770,30 +901,78 @@ function appendText(text) {
     currentRaw = '';
   }
   currentRaw += text;
+  if (renderTimer === null) renderTimer = setTimeout(renderReply, 50);
+}
+function renderReply() {
+  renderTimer = null;
   if (md) {
-    currentBlock.replaceChildren(sanitizedMarkdown(currentRaw));
+    var content = sanitizedMarkdown(currentRaw);
+    setTextDirs(content);
+    currentBlock.replaceChildren(content);
   } else {
     currentBlock.textContent = currentRaw;
+    currentBlock.dir = textDir(currentRaw);
   }
   scrollToBottom();
 }
 function flushBlock() {
+  if (renderTimer !== null) {
+    clearTimeout(renderTimer);
+    renderReply();
+  }
+  mathCache.clear();
   currentBlock = null; currentRaw = '';
 }
 function clearChat() {
-  chatDiv.innerHTML = '';
+  clearTimeout(renderTimer);
+  renderTimer = null;
   flushBlock();
+  chatDiv.replaceChildren();
 }
 function scrollToBottom() {
   window.scrollTo(0, document.body.scrollHeight);
 }
 </script></body></html>)";
 
+#endif
+
 constexpr int kAIChatDefaultFontSize = 13;
 constexpr float kAIChatDefaultLineSpacing = 1.5f;
 constexpr int kAIChatDefaultPadding = 8;
 constexpr char kAIChatDefaultFont[] = "Segoe UI";
 
+// bgColor is the per-backend BgColor setting; "#ffffff" is its default value
+// and means "follow the theme". An explicitly different color keeps the
+// classic light chat colors on top of that background.
+AIChatLook AIChatGetLook(Str bgColor) {
+    AIChatLook res;
+    AIChat* s = &gSettings->aiChat;
+    // font, size, spacing, padding: the AIChat section, each with its default
+    res.fontName = str::IsEmptyOrWhiteSpace(s->fontName) ? Str(kAIChatDefaultFont) : s->fontName;
+    res.fontSize = s->fontSize > 0 ? limitValue(s->fontSize, 6, 72) : kAIChatDefaultFontSize;
+    res.lineSpacing = s->lineSpacing > 0 ? limitValue(s->lineSpacing, 1.f, 3.f) : kAIChatDefaultLineSpacing;
+    res.messagePadding = s->messagePadding >= 0 ? limitValue(s->messagePadding, 0, 64) : kAIChatDefaultPadding;
+    res.bubbles = s->bubbles;
+
+    bool followTheme = str::IsEmptyOrWhiteSpace(bgColor) || str::EqI(bgColor, StrL("#ffffff"));
+    Color themeBg = ThemeControlBackgroundColor();
+    bool dark = followTheme && !IsLightColor(themeBg);
+    res.bg = followTheme ? themeBg : ParseColor(bgColor, kColWhite);
+    res.fg = dark ? ThemeWindowTextColor() : MkRgb(0x22, 0x22, 0x22);
+    res.muted = dark ? MkRgb(0xa0, 0xa0, 0xa0) : MkRgb(0x55, 0x55, 0x55);
+    res.user = dark ? MkRgb(0x7f, 0xb3, 0xd5) : MkRgb(0x1a, 0x52, 0x76);
+    // the boxes tint whatever the background is, so a custom BgColor still shows through
+    res.userBg = dark ? MkRgb(0x2c, 0x4a, 0x6b) : MkRgb(0xdc, 0xe9, 0xf8);
+    res.assistantBg = dark ? MkRgba(255, 255, 255, 15) : MkRgba(0, 0, 0, 9);
+    res.border = dark ? MkRgba(255, 255, 255, 41) : MkRgba(0, 0, 0, 31);
+    res.codeBg = dark ? MkRgba(255, 255, 255, 26) : MkRgba(0, 0, 0, 15);
+    res.link = dark ? MkRgb(0x8a, 0xb4, 0xf8) : MkRgb(0x1a, 0x5f, 0xb4);
+    res.error = dark ? MkRgb(0xe7, 0x4c, 0x3c) : MkRgb(0xc0, 0x39, 0x2b);
+    res.errorBg = dark ? MkRgba(231, 76, 60, 38) : MkRgba(192, 57, 43, 20);
+    return res;
+}
+
+#if !defined(SUMATRA_NG)
 // a font-family value: the name in quotes, with the characters that could end
 // the quote or the declaration removed, then the default font as fallback
 static TempStr AIChatCssFontFamilyTemp(Str name) {
@@ -810,45 +989,28 @@ static TempStr AIChatCssFontFamilyTemp(Str name) {
     return str::DupTemp(ToStr(b));
 }
 
-// font, size, spacing, padding: the AIChat section, each with its default
-static TempStr AIChatTextCssVarsTemp() {
-    AIChat* s = &gSettings->aiChat;
-    Str font = str::IsEmptyOrWhiteSpace(s->fontName) ? Str(kAIChatDefaultFont) : s->fontName;
-    int size = s->fontSize > 0 ? limitValue(s->fontSize, 6, 72) : kAIChatDefaultFontSize;
-    float spacing = s->lineSpacing > 0 ? limitValue(s->lineSpacing, 1.f, 3.f) : kAIChatDefaultLineSpacing;
-    int pad = s->messagePadding >= 0 ? limitValue(s->messagePadding, 0, 64) : kAIChatDefaultPadding;
-    return fmt("--font:%s; --font-size:%dpx; --line-height:%g; --pad:%dpx;", AIChatCssFontFamilyTemp(font), size,
-               spacing, pad);
+// "#rrggbbaa"; no alpha is opaque
+static TempStr AIChatCssColorTemp(Color c) {
+    int a = GetAlpha(c);
+    return fmt("%s%02x", ColorToCssTemp(c), a == 0 ? 255 : a);
 }
 
-// bgColor is the per-backend BgColor setting; "#ffffff" is its default value
-// and means "follow the theme". An explicitly different color keeps the
-// classic light chat colors on top of that background.
 TempStr AIChatFormatChatHtmlTemp(Str virtualHost, Str bgColor) {
     Str host = virtualHost ? virtualHost : StrL("");
-    bool followTheme = str::IsEmptyOrWhiteSpace(bgColor) || str::EqI(bgColor, StrL("#ffffff"));
-    Color themeBg = ThemeControlBackgroundColor();
-    bool dark = followTheme && !IsLightColor(themeBg);
-    TempStr bg = followTheme ? ColorToCssTemp(themeBg) : str::DupTemp(bgColor);
-    TempStr fg = dark ? ColorToCssTemp(ThemeWindowTextColor()) : str::DupTemp(StrL("#222222"));
-    Str muted = dark ? StrL("#a0a0a0") : StrL("#555555");
-    Str user = dark ? StrL("#7fb3d5") : StrL("#1a5276");
-    // the boxes tint whatever the background is, so a custom BgColor still shows through
-    Str userBg = dark ? StrL("#2c4a6b") : StrL("#dce9f8");
-    Str assistantBg = dark ? StrL("rgba(255,255,255,0.06)") : StrL("rgba(0,0,0,0.035)");
-    Str border = dark ? StrL("rgba(255,255,255,0.16)") : StrL("rgba(0,0,0,0.12)");
-    Str codeBg = dark ? StrL("rgba(255,255,255,0.1)") : StrL("rgba(0,0,0,0.06)");
-    Str link = dark ? StrL("#8ab4f8") : StrL("#1a5fb4");
-    Str error = dark ? StrL("#e74c3c") : StrL("#c0392b");
-    Str errorBg = dark ? StrL("rgba(231,76,60,0.15)") : StrL("rgba(192,57,43,0.08)");
+    AIChatLook l = AIChatGetLook(bgColor);
     TempStr colorVars =
         fmt("--bg:%s; --fg:%s; --muted:%s; --user:%s; --user-bg:%s; --assistant-bg:%s; --border:%s; --code-bg:%s; "
             "--link:%s; --error:%s; --error-bg:%s;",
-            bg, fg, muted, user, userBg, assistantBg, border, codeBg, link, error, errorBg);
-    TempStr cssVars = fmt("%s %s", colorVars, AIChatTextCssVarsTemp());
-    Str bodyClass = gSettings->aiChat.bubbles ? StrL("bubbles") : StrL("plain");
-    return fmt(kAIChatHtmlFmt, host, cssVars, bodyClass);
+            AIChatCssColorTemp(l.bg), AIChatCssColorTemp(l.fg), AIChatCssColorTemp(l.muted), AIChatCssColorTemp(l.user),
+            AIChatCssColorTemp(l.userBg), AIChatCssColorTemp(l.assistantBg), AIChatCssColorTemp(l.border),
+            AIChatCssColorTemp(l.codeBg), AIChatCssColorTemp(l.link), AIChatCssColorTemp(l.error),
+            AIChatCssColorTemp(l.errorBg));
+    TempStr textVars = fmt("--font:%s; --font-size:%dpx; --line-height:%g; --pad:%dpx;",
+                           AIChatCssFontFamilyTemp(l.fontName), l.fontSize, l.lineSpacing, l.messagePadding);
+    TempStr cssVars = fmt("%s %s", colorVars, textVars);
+    return fmt(kAIChatHtmlFmt, host, cssVars, l.bubbles ? StrL("bubbles") : StrL("plain"));
 }
+#endif
 
 // what a change to the chat's look has to rebuild the page for
 Str AIChatStyleSnapshot() {
@@ -975,8 +1137,8 @@ int AIChatLabelMaxTextDx(int labelDx) {
     return maxDx > 0 ? maxDx : 0;
 }
 
-TempStr AIChatFitPanelTitleTemp(PlatformFont* font, Str prefix, Str docName, int maxDx) {
-    TempStr full = str::JoinTemp(prefix, docName);
+TempStr AIChatFitPanelTitleTemp(PlatformFont* font, Str title, Str docName, int maxDx) {
+    TempStr full = AIChatPanelTitleTemp(title, docName);
     if (maxDx <= 0) {
         return full;
     }
@@ -990,12 +1152,12 @@ TempStr AIChatFitPanelTitleTemp(PlatformFont* font, Str prefix, Str docName, int
         return full;
     }
 
-    TempStr best = str::JoinTemp(prefix, ShortenStringUtf8Temp(docName, 1));
+    TempStr best = AIChatPanelTitleTemp(title, ShortenStringUtf8Temp(docName, 1));
     int lo = 1;
     int hi = nRunes;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
-        TempStr trial = str::JoinTemp(prefix, ShortenStringUtf8Temp(docName, mid));
+        TempStr trial = AIChatPanelTitleTemp(title, ShortenStringUtf8Temp(docName, mid));
         sz = PlatformFontMeasureText(font, trial);
         if (sz.dx <= maxDx) {
             best = trial;

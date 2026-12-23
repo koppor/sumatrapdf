@@ -3,6 +3,7 @@
 
 #include "gui/GpuiBridge.h"
 
+#include "Accelerators.h"
 #include "Menu.h"
 #include "Theme.h"
 #include "gui/DialogWidgets.h"
@@ -93,7 +94,7 @@ gpc::PopupMenu* TrackPopup(gp::Ctx* cx, gpc::PopupMenu* menu) {
     if (!menu || !menu->state.IsValid()) {
         return menu;
     }
-    if (gFitPopup.id == menu->state.id) {
+    if (!gp::LayoutIsRtl(cx->app) && gFitPopup.id == menu->state.id) {
         if (gp::PopupMenuState* st = menu->state.Get(cx)) {
             FitPopupInWindow(cx, st);
         }
@@ -136,6 +137,27 @@ static gpc::SelectState* OpenTrackedSelect(gp::Ctx* cx) {
         }
     }
     return nullptr;
+}
+
+// GPUI positions RTL menus from a window point. When we open a popup
+// ourselves (after selecting the clicked item), we only have local coordinates.
+gp::El* BuildContextMenu(gpc::ContextMenu* context) {
+    gp::Ctx* cx = context->cx;
+    auto* menu = context->menu;
+    if (gp::LayoutIsRtl(cx->app) && menu && gFitPopup.id == menu->state.id) {
+        gFitPopup = {};
+        auto* popup = menu->state.Get(cx);
+        auto* state = context->state.Get(cx);
+        if (state && popup && popup->open) {
+            for (const gp::FocusRect& trigger : cx->win->focusEls) {
+                if (trigger.id == popup->triggerFocus.id) {
+                    state->windowPosition = {trigger.bounds.x + popup->x, trigger.bounds.y + popup->y};
+                    break;
+                }
+            }
+        }
+    }
+    return context->IntoEl();
 }
 
 void OpenPopupMenuAt(gp::Ctx* cx, gp::Entity<gp::PopupMenuState> menu, float x, float y) {
@@ -525,14 +547,20 @@ void DialogComboView::OnListScroll(DialogComboView* self, gp::Ctx* cx, const gp:
 }
 
 // win32's combo box: Up / Down in the edit step through the list, F4 and
-// Alt + Down / Up drop or close it, Enter and Esc close a dropped list
+// Alt + Down / Up drop or close it, Enter and Esc close a dropped list.
+// orig translates accelerators before the combo sees a key, and F4 is one an
+// edit lets through: an F4 bound in Shortcuts runs instead of dropping (#6706)
 void DialogComboView::OnKey(DialogComboView* self, gp::Ctx* cx, const gp::KeyEvent* ev) {
     DialogSelect* dd = self->owner;
     if (!dd || !dd->comboEdit || !gp::FocusHandleIsFocused(cx->win, dd->comboEdit->focus)) {
         return;
     }
     bool isArrow = ev->vk == gp::KeyDown || ev->vk == gp::KeyUp;
-    bool toggles = (ev->vk == 0x73 /* F4 */ && !ev->alt && !ev->ctrl) || (isArrow && ev->alt);
+    bool isF4 = ev->vk == 0x73 /* F4 */ && !ev->alt && !ev->ctrl;
+    if (isF4 && SafeAcceleratorCmd((u16)ev->vk, false, ev->shift, false, ev->platform) != 0) {
+        return;
+    }
+    bool toggles = isF4 || (isArrow && ev->alt);
     if (toggles) {
         ComboSetOpen(dd, !dd->comboOpen);
     } else if (isArrow && !ev->ctrl && !ev->shift) {

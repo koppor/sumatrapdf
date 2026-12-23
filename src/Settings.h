@@ -398,6 +398,17 @@ struct FileState {
     // if true, scrolling reads a two-column page down its left column,
     // then its right one (View / Read Columns)
     bool readColumns;
+    // if true, the empty space above and below each page's content is
+    // trimmed from display
+    bool trimTopBottom;
+    // if true, running headers and footers are trimmed from display too
+    bool trimHeadersFooters;
+    // fraction of every page's height trimmed off its top by hand (0 to
+    // 0.45)
+    float trimTop;
+    // fraction of every page's height trimmed off its bottom by hand (0 to
+    // 0.45)
+    float trimBottom;
 };
 
 // a subset of FileState required for restoring the state of a single
@@ -486,6 +497,10 @@ struct PrinterDefaults {
     // if true, a page wider than it is tall is turned 90° to fill the
     // paper
     bool autoRotate;
+    // where a page smaller than the paper is printed: centered, at the top
+    // (centered horizontally) or in the top left corner. Not used when
+    // PrintScale is none
+    Str pageAlign;
 };
 
 // customization options for how forward search results are shown (used
@@ -508,12 +523,13 @@ struct ForwardSearch {
 
 // options for fullscreen mode
 struct Fullscreen {
-    // legacy bool for fullscreen toolbar; if Fullscreen.Toolbar is empty,
-    // derived as show/hide (internal; use Fullscreen.Toolbar instead)
+    // legacy bool for fullscreen toolbar, only read from a settings file
+    // without Fullscreen.Toolbar (internal; use Fullscreen.Toolbar
+    // instead)
     bool showToolbar;
     // toolbar mode in fullscreen: show (pinned), hide (no toolbar),
     // overlay (toolbar floats over the page, only shown when the mouse is
-    // near it). if empty, derived from Fullscreen.ShowToolbar
+    // near it)
     Str toolbar;
     // if true, show the menu bar in fullscreen mode
     bool showMenubar;
@@ -601,9 +617,9 @@ struct AntiGravity {
     Str models;
     // Antigravity effort level: 0=Low, 1=Medium, 2=High, 3=Max
     int effort;
-    // if true, pass --dangerously-skip-permissions to Antigravity CLI so
-    // it can read the current file etc. in headless print mode (agy cannot
-    // prompt for permissions with -p)
+    // if true, pass --dangerously-skip-permissions to Antigravity CLI,
+    // allowing all tool calls, including file changes and command
+    // execution, without asking
     bool autoApprove;
     // background color of the Antigravity chat panel
     ParsedColor bgColor;
@@ -615,6 +631,9 @@ struct CustomAI {
     Str name;
     // OpenAI-compatible API base URL, such as https://api.deepseek.com/v1
     Str baseURL;
+    // allow HTTP beyond localhost. HTTP sends the API key, chat and
+    // document text without encryption
+    bool allowInsecureHTTP;
     // name of the environment variable holding the API key. A non-empty
     // value takes precedence over ApiKey
     Str apiKeyEnv;
@@ -787,6 +806,11 @@ struct FixedPageUI {
     // if true, render document pages in grayscale. Toggle with
     // CmdToggleGrayscale
     bool grayscale;
+    // if true, render document pages warmer, with less blue light, like
+    // Windows' night light. Toggle with CmdToggleNightLight
+    bool nightLight;
+    // how warm the night light makes pages, from 0 (not at all) to 100
+    int nightLightStrength;
     // color used instead of black for the document's text, also in ebooks
     ParsedColor textColor;
     // color used instead of white for the document's page background, also
@@ -901,9 +925,9 @@ struct Annotations {
     // Windows user name is used; set it to (none) to leave the author out
     // entirely
     Str defaultAuthor;
-    // image (e.g. a transparent .png of your signature) that Sign With
+    // image (e.g. a transparent .png of your signature) that Sign with
     // Image stamps on the page. If not set, or the file is missing, Sign
-    // With Image asks for an image
+    // with Image asks for an image
     Str signatureImage;
     // font size of the card that shows an annotation's text when it is
     // clicked, in pixels; 0 uses UIFontSize. Not scaled by the display
@@ -981,7 +1005,7 @@ struct Settings {
     bool showDocumentErrors;
     // if true, a PDF without an outline gets a table of contents built
     // from numbered headings in its text, and an EPUB without one from the
-    // headings of its chapters (Generate Table Of Contents command does it
+    // headings of its chapters (Generate Table of Contents command does it
     // on demand)
     bool autoGenerateTOC;
     // on Windows, allow Office automation to open DOC, WPS, PPT and DPS
@@ -1075,10 +1099,11 @@ struct Settings {
     // page previews) or list (one row per file)
     Str homePageViewMode;
     // how the home page thumbnail is made from a document's first page:
-    // legacy (the top of the page, cropped to a 212x150 frame) or full
-    // (the whole page, scaled to fit a 150x212 frame). Changing it
-    // re-creates the thumbnails of the files that still exist in a
-    // background process
+    // legacy (the top of the page, cropped to a 212x150 frame), full (the
+    // whole page, scaled to fit a 150x212 frame) or lastread (like full,
+    // but of the page the document was last read at, updated when it is
+    // closed). Changing it re-creates the thumbnails of the files that
+    // still exist in a background process
     Str thumbnailsType;
     // directory for the home page thumbnails. Empty uses sumatrapdfcache
     // in the directory of the settings file. A relative path is relative
@@ -1094,7 +1119,7 @@ struct Settings {
     Str customColors;
     // toolbar mode: show (pinned), hide (no toolbar), overlay (toolbar
     // floats over the page, sized to its natural width and centered, only
-    // shown when the mouse is near it). if empty, derived from ShowToolbar
+    // shown when the mouse is near it)
     Str toolbar;
     // where the toolbar is placed: top or bottom (applies to both show and
     // overlay modes)
@@ -1170,7 +1195,7 @@ struct Settings {
     // model that Claude Code uses for Translate Selection. The AI chat
     // panel uses ClaudeCode.Model
     Str translateClaudeModel;
-    // ISO code of the current UI language
+    // SumatraPDF language code for the user interface
     Str uiLanguage;
     // SumatraPDF won't offer to update to this version again
     Str versionToSkip;
@@ -1271,16 +1296,22 @@ struct Settings {
     // the toolbar itself is a few pixels taller
     int toolbarSize;
     // font size for bookmarks and favorites tree views, in pixels; 0 means
-    // the Windows default. Not scaled by the display scaling
-    int treeFontSize;
-    // overrides the font size used for menus, toolbar and dialogs, in
-    // pixels; 0 means the Windows default. Not scaled by the display
+    // UIFontSize, else the Windows default. Not scaled by the display
     // scaling
+    int treeFontSize;
+    // font size of the main window's text (menu bar, tabs, toolbar,
+    // sidebar, find bar and notifications), in pixels; 0 means the Windows
+    // default. Drop-down menus and dialogs keep their own size. Not scaled
+    // by the display scaling
     int uIFontSize;
     // how much a single zoom in / zoom out step changes the zoom, as a
     // percentage of the current zoom level. If 0 or negative, zooming
     // steps through ZoomLevels instead
     float zoomIncrement;
+    // percentage per Ctrl+wheel or right-button+wheel notch, e.g. 5 or
+    // 2.5. If 0 or negative, the wheel uses ZoomLevels when ZoomIncrement
+    // is 0 or negative, and 10% otherwise
+    float zoomWheelIncrement;
     // Fit Width (and Fit Visible) fit the pages to this percentage of the
     // window's width, centered: e.g. 40 to read in the middle of a wide
     // screen. 20 to 100
@@ -1414,8 +1445,8 @@ struct Settings {
     // number for the whole document. the saved position stays a chapter
     // bookmark either way, and next / previous page still cross chapters
     bool showChaptersInEbooks;
-    // legacy bool for toolbar; if Toolbar is empty, derived as show/hide
-    // (internal; use Toolbar instead)
+    // legacy bool for toolbar, only read from a settings file without
+    // Toolbar (internal; use Toolbar instead)
     bool showToolbar;
     // if true, the find UI is a floating, movable window with a results
     // list instead of the compact toolbar overlay
@@ -1470,10 +1501,13 @@ struct Settings {
     // (useful for drawings with many links); if false, clicking a link
     // follows it
     bool disableLinks;
-    // if true, dragging with the left mouse button where there is no text
-    // selects text instead of panning the page. Shift + left drag, right
-    // drag and the scrollbars still pan
-    bool disableLeftDragPan;
+    // what dragging with the left mouse button does. default: selects text
+    // over text, pans elsewhere. select: selects text everywhere. hand:
+    // pans everywhere. zoom: zooms to the dragged rectangle, a click zooms
+    // in, Ctrl + click zooms out. In every mode Shift + left drag and
+    // right drag pan and Ctrl + left drag selects a rectangle.
+    // CmdSetMouseMode changes it (zoom only until SumatraPDF is closed)
+    Str mouseMode;
     // if true, Space in File Explorer (or on the desktop) previews the
     // selected file in a popup window, like macOS Quick Look. Esc or Space
     // closes it; Left / Right open the previous / next file in the folder.
@@ -1484,6 +1518,10 @@ struct Settings {
     // instead of jumping to the top (useful when zoomed in on similarly
     // sized pages)
     bool rememberViewOffsetOnPageTurn;
+    // if true, Previous Page opens the previous page or spread at the
+    // bottom in single page, facing and book views.
+    // RememberViewOffsetOnPageTurn takes precedence
+    bool previousPageAtBottom;
     // if true, one mouse-wheel notch goes to the next / previous page
     // instead of scrolling; combine with RememberViewOffsetOnPageTurn to
     // read zoomed-in pages without touching the keyboard. Alt + wheel
@@ -1508,9 +1546,9 @@ struct Settings {
     // if true, open the Find Annotation window when opening a PDF that has
     // annotations to list
     bool showAnnotationWindowOnOpen;
-    // if true, going on at the end of a document (next page, Page Down,
-    // Space) offers the next file in the folder, and going on again opens
-    // it. Closing the hint sets it to false
+    // if true, show a hint at the end of a file with the shortcut to open
+    // the next file in the folder. Click the file name to open it
+    // directly. Closing the hint sets it to false
     bool showFileNavigateHint;
     // if true, show the author at the bottom of an annotation tooltip as
     // "Author: <author>"
@@ -1618,7 +1656,7 @@ struct FieldInfo;
 struct StructInfo;
 extern const StructInfo gFavoriteInfo;
 extern const StructInfo gFileEBookUIInfo;
-extern const FieldInfo gFileStateFields[39];
+extern const FieldInfo gFileStateFields[43];
 extern StructInfo gFileStateInfo;
 extern const StructInfo gTabStateInfo;
 extern const StructInfo gSessionDataInfo;

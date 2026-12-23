@@ -23,6 +23,7 @@
 #include "EngineAll.h"
 #include "DisplayModel.h"
 #include "SumatraPDF.h"
+#include "RenderCache.h"
 #include "DocumentProperties.h"
 #include "MainWindow.h"
 #include "AIChatTypes.h"
@@ -103,7 +104,7 @@ void UpdateTabWidth(MainWindow* win) {
     // (issue #5861). Favorites is a closable tab, so it must remain visible
     // even when it is the only tab left.
     bool onlyHomeTab = nTabs == 1 && win->GetTab(0)->IsAboutTab();
-    bool showSingleTab = SettingsUseTabs() || win->tabsInTitlebar;
+    bool showSingleTab = SettingsUseTabs() || !gSettings->showCaption;
     bool showTabs = !onlyHomeTab && !win->isQuickLook && ((nTabs > 1) || (showSingleTab && (nTabs > 0)));
     // TabWidth is stored in logical (96-DPI) units, same as other layout
     // settings; convert to physical pixels so HiDPI monitors honor the value
@@ -208,12 +209,37 @@ static void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin, Point releasePt)
         return;
     }
 
-    auto* engine = tab->GetEngine();
+    // Migration re-opens the document in the new window. Unsaved annotations
+    // live only in the open engine, so hand that engine over instead of reading
+    // the file again (#6711, #4740). The old tab must be gone first: its
+    // controller cancels the engine's background work and callbacks when it is
+    // deleted, which must not hit the new tab's.
+    EngineBase* engine = tab->GetEngine();
     if (EngineHasUnsavedAnnotations(engine)) {
-        return;
+        engine->AddRef();
+    } else {
+        engine = nullptr;
     }
+    // not temp: creating a window reuses the temp arena
+    Str path = str::Dup(tab->filePath);
+    Str displayName = str::Dup(tab->displayName);
+    defer {
+        str::Free(path);
+        str::Free(displayName);
+    };
 
     RemoveTab(tab);
+    if (engine) {
+        // with no render in flight ~WindowTab deletes the controller right away
+        // rather than later, when the new tab already uses the engine
+        if (DisplayModel* dm = tab->AsFixed()) {
+            gRenderCache->CancelRenderingBlocking(dm);
+        }
+        // the new tab takes the file: don't let ~WindowTab delete an open-cache copy
+        str::FreePtr(&tab->filePath);
+        delete tab;
+        tab = nullptr;
+    }
 
     if (!newWin) {
         if (IsZoomed(oldWin->hwndFrame)) {
@@ -231,15 +257,18 @@ static void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin, Point releasePt)
             Rect rect = ShiftRectToWorkArea(Rect(x, y, dx, dy), oldWin->hwndFrame, true);
             newWin = CreateAndShowMainWindow(nullptr, false);
             if (!newWin) {
-                return;
+                // re-open it where it was rather than lose it
+                newWin = oldWin;
             }
-            HwndMoveWindow(newWin->hwndFrame, &rect);
-            ShowMainWindow(newWin, WIN_STATE_NORMAL);
+            if (newWin != oldWin) {
+                HwndMoveWindow(newWin->hwndFrame, &rect);
+                ShowMainWindow(newWin, WIN_STATE_NORMAL);
+            }
         } else {
             newWin = CreateAndShowMainWindow(nullptr);
         }
         if (!newWin) {
-            return;
+            newWin = oldWin;
         }
     }
 
@@ -256,18 +285,22 @@ static void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin, Point releasePt)
     // newWin->RedrawAll(true);
     // TabsOnChangedDoc(newWin);
     WindowTab* newTab = new WindowTab(newWin);
-    newTab->SetFilePath(tab->filePath);
-    newTab->SetDisplayName(tab->displayName);
+    newTab->SetFilePath(path);
+    newTab->SetDisplayName(displayName);
     newWin->currentTabTemp = AddTabToWindow(newWin, newTab);
     newWin->ctrl = nullptr;
-    LoadArgs args(tab->filePath, newWin);
-    args.SetDisplayName(tab->displayName);
+    LoadArgs args(path, newWin);
+    args.SetDisplayName(displayName);
     args.forceReuse = true;
     args.noSavePrefs = true;
+    // LoadDocument takes over the reference
+    args.engine = engine;
     LoadDocument(&args);
-    // newTab owns the file now: don't let ~WindowTab delete an open-cache copy
-    str::FreePtr(&tab->filePath);
-    delete tab;
+    if (tab) {
+        // newTab owns the file now: don't let ~WindowTab delete an open-cache copy
+        str::FreePtr(&tab->filePath);
+        delete tab;
+    }
 
     CloseWindowIfNoDocuments(oldWin);
 }
@@ -609,6 +642,9 @@ void CreateTabbar(MainWindow* win) {
     tabsCtrl->onGroupClick = MkFunc1(MainWindowGroupClick, win);
     tabsCtrl->onPlusClick = MkFunc0<MainWindow>(OnTabsPlusClick, win);
     tabsCtrl->Create(args);
+    // Match the initial tabsVisible state. A tabless caption still lays out
+    // the slot for the window title, so a visible control would cover it.
+    tabsCtrl->SetIsVisible(false);
     win->tabsCtrl = tabsCtrl;
     win->tabSelectionHistory = new Vec<WindowTab*>();
 }
@@ -687,7 +723,7 @@ static WindowTab* InsertHomeTab(MainWindow* win, int idx, HomeTabKind kind, bool
     WindowTab* homeTab = NewHomeTab(win, kind);
     bool isPinned = kind == HomeTabKind::Pinned;
     TabInfo* newTab = new TabInfo();
-    newTab->text = str::Dup(StrL("Home"));
+    newTab->text = str::Dup(Tr("Home"));
     newTab->tooltip = {};
     newTab->isPinned = isPinned;
     newTab->canClose = true;

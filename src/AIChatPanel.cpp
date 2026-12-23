@@ -43,38 +43,28 @@
 constexpr UINT_PTR kTimerAutoSelectSession = 42;
 constexpr UINT_PTR kTimerWebViewSize = 43;
 
-// The chat page and its markdown-it.min.js are both served to WebView2 from the
-// provider's virtual host (https://<provider>/). NavigateToString/SetHtml does
-// not reliably load in the current WebView2 runtime (the page stays blank),
-// whereas Navigate() to a resource-served URL does - the same mechanism the
-// in-app manual and CHM viewers use. markdown-it.min.js comes from IDR_EMBEDDED_PAK.
-struct AIChatWebResources {
-    u8* markdownJs = nullptr; // owned (malloc); from GetEmbeddedFileData
-    int markdownJsLen = 0;
-    Str html; // owned; the chat page HTML
-};
-static AIChatWebResources gAIChatWebResources;
-
+// Serve only the chat page and its bundled dependencies on the provider's
+// virtual host. WebView2 copies each response and frees its owned data.
 static bool AIChatGetResource(void* ctx, Str path, WebViewResourceResult* res) {
-    auto* r = (AIChatWebResources*)ctx;
-    if (!r || !res || len(path) == 0) {
-        return false;
-    }
-    if (AIChatPathIs(path, StrL("index.html")) || str::Eq(path, StrL("/")) || str::Eq(path, StrL(""))) {
-        if (len(r->html) == 0) {
-            return false;
-        }
-        res->data = (const u8*)r->html.s;
-        res->dataLen = (size_t)r->html.len;
+    auto* provider = (AIChatProvider*)ctx;
+    if (AIChatPathIs(path, StrL("index.html")) || str::Eq(path, StrL("/"))) {
+        Str html = str::Dup(AIChatFormatChatHtmlTemp(provider->virtualHost, BgColorForProvider(provider)));
+        res->data = (const u8*)html.s;
+        res->dataLen = len(html);
         res->contentType = str::Dup(StrL("text/html; charset=utf-8"));
-        res->ownsData = false;
         return true;
     }
-    if (r->markdownJs && r->markdownJsLen > 0 && AIChatPathIs(path, StrL("markdown-it.min.js"))) {
-        res->data = r->markdownJs;
-        res->dataLen = (size_t)r->markdownJsLen;
-        res->contentType = str::Dup(StrL("text/javascript"));
-        res->ownsData = false;
+    for (Str name : {StrL("markdown-it.min.js"), StrL("temml.min.js"), StrL("temml.css")}) {
+        if (!AIChatPathIs(path, name)) {
+            continue;
+        }
+        int size = 0;
+        res->data = GetEmbeddedFileData(name, &size);
+        if (!res->data) {
+            return false;
+        }
+        res->dataLen = size;
+        res->contentType = str::Dup(str::EndsWith(name, StrL(".css")) ? StrL("text/css") : StrL("text/javascript"));
         return true;
     }
     return false;
@@ -122,7 +112,7 @@ static void UpdateAIChatPanelTitle(MainWindow* win, int labelDx) {
     if (!win || !win->aiChatLabel || !p) {
         return;
     }
-    Str docName = StrL("document");
+    Str docName = Tr("document");
     WindowTab* tab = win->CurrentTab();
     if (tab && !tab->IsAboutTab() && tab->filePath) {
         Str title = tab->GetTabTitle();
@@ -139,8 +129,7 @@ static void UpdateAIChatPanelTitle(MainWindow* win, int labelDx) {
         labelDx = HwndClientRect(win->hwndAiChatBox).dx;
     }
     int maxDx = AIChatLabelMaxTextDx(labelDx);
-    TempStr prefix = str::JoinTemp(p->TitleTemp(), StrL(" with "));
-    TempStr label = AIChatFitPanelTitleTemp(font, prefix, docName, maxDx);
+    TempStr label = AIChatFitPanelTitleTemp(font, p->TitleTemp(), docName, maxDx);
     win->aiChatLabel->SetText(label);
 }
 
@@ -314,13 +303,8 @@ void UpdateAIChatPanelForCurrentTab(MainWindow* win) {
 
     if (win->aiChatInput) {
         EnableWindow(win->aiChatInput->hwnd, enableInput);
-        WStr cue = WStrL(L"Ask about this document...");
-        if (!supported) {
-            cue = WStrL(L"Not available for this file type");
-        } else if (working) {
-            cue = WStrL(L"Agent is working...");
-        }
-        SendMessageW(win->aiChatInput->hwnd, EM_SETCUEBANNER, TRUE, (LPARAM)cue.s);
+        SendMessageW(win->aiChatInput->hwnd, EM_SETCUEBANNER, TRUE,
+                     (LPARAM)CWStrTemp(AIChatInputHint(supported, working)));
     }
     if (win->aiChatSessionCombo) {
         EnableWindow(win->aiChatSessionCombo->hwnd, enableInput);
@@ -333,8 +317,13 @@ void UpdateAIChatPanelForCurrentTab(MainWindow* win) {
     }
     if (win->aiChatCheckbox) {
         EnableWindow(win->aiChatCheckbox->hwnd, enableInput);
+        AIChatProvider* p = CurrentProvider(win);
+        if (p) {
+            HwndSetText(win->aiChatCheckbox->hwnd, Tr(p->checkboxLabel));
+        }
     }
     if (win->aiChatStopBtn) {
+        win->aiChatStopBtn->SetText(Tr("Stop"));
         win->aiChatStopBtn->SetIsVisible(working);
         win->aiChatStopBtn->SetIsEnabled(working);
     }
@@ -596,7 +585,7 @@ static void SendAIChatMessage(MainWindow* win) {
     TempStr exePath = p->FindExecutableTemp();
     if (len(exePath) == 0) {
         AIChatLog(p->logger, StrL("error"), fmt("Cannot find %s executable", p->exeName));
-        WebViewAddError(win, fmt("Cannot find %s. Is %s installed?", p->exeName, p->name));
+        WebViewAddError(win, fmt(Tr("Cannot find %s. Is %s installed?").s, p->exeName, p->name));
         SetAIChatWorking(win, false);
         return;
     }
@@ -626,7 +615,7 @@ static void SendAIChatMessage(MainWindow* win) {
     AIChatProcessLaunchResult launch;
     if (!AIChatLaunchProcessWithStdoutPipe(cmdLine, dir, &launch)) {
         AIChatLog(p->logger, StrL("error"), fmt("Failed to launch %s process", p->exeName));
-        WebViewAddError(win, fmt("Failed to launch %s. Is it installed and in PATH?", p->exeName));
+        WebViewAddError(win, fmt(Tr("Failed to launch %s. Is it installed and in PATH?").s, p->exeName));
         SetAIChatWorking(win, false);
         return;
     }
@@ -819,21 +808,9 @@ static void EnsureWebViewReady(MainWindow* win) {
     webView->dataDir =
         str::Dup(fmt("%s\\SumatraPDF\\%s_%d", localAppData, p->webViewDataDirPrefix, (int)GetCurrentProcessId()));
     AppendIfNotExists(&gAIChatWebViewDataDirs, webView->dataDir);
-    int markdownJsLen = 0;
-    u8* markdownJs = GetEmbeddedFileData(StrL("markdown-it.min.js"), &markdownJsLen);
-    if (!markdownJs || markdownJsLen <= 0) {
-        free(markdownJs);
-        delete webView;
-        return;
-    }
     wstr::Free(webView->resourceUriPrefix);
     webView->resourceUriPrefix = wstr::Dup(ToWStrTemp(p->virtualHost));
-    // serve both the chat page and markdown-it.min.js from the virtual host
-    free(gAIChatWebResources.markdownJs);
-    gAIChatWebResources.markdownJs = markdownJs;
-    gAIChatWebResources.markdownJsLen = markdownJsLen;
-    str::ReplaceWithCopy(&gAIChatWebResources.html, AIChatFormatChatHtmlTemp(p->virtualHost, BgColorForProvider(p)));
-    webView->resourceProvider.ctx = &gAIChatWebResources;
+    webView->resourceProvider.ctx = p;
     webView->resourceProvider.getResource = AIChatGetResource;
 
     Rect rc = HwndClientRect(win->hwndAiChatBox);
@@ -872,10 +849,14 @@ static void SetPanelProvider(MainWindow* win, int providerId) {
     }
     win->aiChatProvider = providerId;
     if (win->aiChatCheckbox) {
-        HwndSetText(win->aiChatCheckbox->hwnd, p->checkboxLabel);
+        HwndSetText(win->aiChatCheckbox->hwnd, Tr(p->checkboxLabel));
     }
     if (win->aiChatOptionCombo) {
-        win->aiChatOptionCombo->SetItemsSeqStrings(p->optionItems);
+        StrVec options;
+        for (int i = 0; i < p->optionCount; i++) {
+            options.Append(Tr(p->optionItems[i]));
+        }
+        win->aiChatOptionCombo->SetItems(options);
     }
     ApplyAIChatSettingsToUI(win);
     UpdateAIChatPanelTitle(win, 0);
@@ -979,7 +960,7 @@ void CreateAIChatPanel(MainWindow* win) {
     {
         Checkbox::CreateArgs args;
         args.parent = win->hwndAiChatBox;
-        args.text = StrL("Skip Permissions");
+        args.text = Tr("Skip Permissions");
         args.font = font;
         args.isRtl = IsUIRtl();
         win->aiChatCheckbox = new Checkbox();
@@ -988,7 +969,7 @@ void CreateAIChatPanel(MainWindow* win) {
 
     // stop button (hidden by default, shown when agent is working)
     {
-        auto* b = NewThemedButton(win->hwndAiChatBox, StrL("Stop"), font, false);
+        auto* b = NewThemedButton(win->hwndAiChatBox, Tr("Stop"), font, false);
         b->onClick = MkFunc0(StopAIChat, win);
         b->SetIsVisible(false);
         win->aiChatStopBtn = b;
@@ -1001,7 +982,7 @@ void CreateAIChatPanel(MainWindow* win) {
         args.isMultiLine = true;
         args.idealSizeLines = 3;
         args.withBorder = true;
-        args.cueText = StrL("Ask about this document...");
+        args.cueText = AIChatInputHint(true, false);
         args.font = font;
         win->aiChatInput = new Edit();
         win->aiChatInput->Create(args);

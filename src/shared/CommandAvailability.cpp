@@ -56,6 +56,7 @@ static const i32 gNoDocWhitelist[] = {
     CmdChooseOcrEngine,
     CmdOcrLanguageSetup,
     CmdChangeTheme,
+    CmdSetMouseMode,
     CmdCheckUpdate,
     CmdHelpOpenManual,
     CmdHelpOpenManualOnWebsite,
@@ -76,6 +77,7 @@ static const i32 gNoDocWhitelist[] = {
     CmdToggleFullscreen,
     CmdToggleMenuBar,
     CmdToggleToolbar,
+    CmdSetToolbarMode,
     CmdToggleCaption,
     CmdToggleInverseSearch,
     CmdToggleDisableLinks,
@@ -84,6 +86,7 @@ static const i32 gNoDocWhitelist[] = {
     CmdToggleWindowsSearchFilter,
     CmdInvertColors,
     CmdToggleGrayscale,
+    CmdToggleNightLight,
     CmdToggleLineWeights,
     CmdFavoriteToggle,
     CmdFavoriteShowInTab,
@@ -339,6 +342,7 @@ static const i32 removeIfNoDiskAccessPerm[] = {
     CmdEditFavorites,
     CmdToggleFavoritesSort,
     CmdOpenSelectedDocument,
+    CmdOpenSelectedDocumentNewCopy,
     CmdPinSelectedDocument,
     CmdForgetSelectedDocument,
     CmdInvokeInverseSearch,
@@ -367,6 +371,7 @@ static const i32 removeIfAnnotsNotSupported[] = {
     CmdHideAnnotations,
     CmdToggleShowAnnotations,
     CmdToggleEditPDF,
+    CmdToggleEditContent,
     // added past the CmdCreateAnnotFirst..CmdCreateAnnotLast range, so the
     // range check doesn't catch it
     CmdCreateAnnotImageFromClipboard,
@@ -426,7 +431,9 @@ static const i32 gBlacklistCommandsFromPalette[] = {
     CmdNextTabSmart,
     CmdPrevTabSmart,
     CmdSetTheme,
+    CmdSetToolbarMode,
     CmdOpenSelectedDocument,
+    CmdOpenSelectedDocumentNewCopy,
     CmdPinSelectedDocument,
     CmdForgetSelectedDocument,
     CmdExpandAll,
@@ -853,10 +860,10 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (!ctx.isPdf) {
         if (cmdId == CmdPdfShowInfo || cmdId == CmdPdfBake || cmdId == CmdPdfCompress || cmdId == CmdPdfDecompress ||
             cmdId == CmdPdfEncrypt || cmdId == CmdPdfDecrypt || cmdId == CmdPdfDeletePages ||
-            cmdId == CmdTogglePageBoxes || cmdId == CmdToggleEditPDF || cmdId == CmdMergePDF ||
-            cmdId == CmdRunPDFScript || cmdId == CmdSaveTrimmedPagesAs || cmdId == CmdPdfWatermark ||
-            cmdId == CmdPdfAddPageNumbers || cmdId == CmdInsertBlankPage || cmdId == CmdRotatePdfPageLeft ||
-            cmdId == CmdRotatePdfPageRight || cmdId == CmdInsertPdfPages) {
+            cmdId == CmdTogglePageBoxes || cmdId == CmdToggleEditPDF || cmdId == CmdToggleEditContent ||
+            cmdId == CmdMergePDF || cmdId == CmdRunPDFScript || cmdId == CmdSaveTrimmedPagesAs ||
+            cmdId == CmdPdfWatermark || cmdId == CmdPdfAddPageNumbers || cmdId == CmdInsertBlankPage ||
+            cmdId == CmdRotatePdfPageLeft || cmdId == CmdRotatePdfPageRight || cmdId == CmdInsertPdfPages) {
             return CommandVisibility::Hide;
         }
         // XPS, EPUB, ... (anything MuPDF opened) extract to a new PDF (#6509)
@@ -951,8 +958,10 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         return CommandVisibility::Hide;
     }
 
-    if ((cmdId == CmdToggleTrimEmptyMargins || cmdId == CmdTrimPagesToSelection || cmdId == CmdShowWholePages ||
-         cmdId == CmdToggleReadColumns || cmdId == CmdToggleColumnsWholePage) &&
+    if ((cmdId == CmdToggleTrimEmptyMargins || cmdId == CmdToggleTrimTopBottom ||
+         cmdId == CmdToggleTrimHeadersFooters || cmdId == CmdTrimHeadersFootersDialog ||
+         cmdId == CmdTrimPagesToSelection || cmdId == CmdShowWholePages || cmdId == CmdToggleReadColumns ||
+         cmdId == CmdToggleColumnsWholePage) &&
         !ctx.isFixedPage) {
         return CommandVisibility::Hide;
     }

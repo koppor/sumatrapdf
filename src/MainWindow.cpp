@@ -4,7 +4,6 @@
 #include "base/Base.h"
 #include <uiautomationcore.h>
 #include <uiautomationcoreapi.h>
-#include <mmsystem.h>
 #include "base/File.h"
 #include "base/Win.h"
 #include "gui/Dpi.h"
@@ -128,13 +127,10 @@ void CreateMovePatternLazy(MainWindow* win) {
 MainWindow::~MainWindow() {
     delete laserTrail;
     CancelAnnotationResizeRerender(this);
-    KillTimer(hwndCanvas, kSmoothScrollTimerID);
+    // or a middle-click auto-scroll keeps the screen frames coming
+    mouseAction = MouseAction::None;
+    StopSmoothScroll(this);
     KillTimer(hwndCanvas, kReadingAutoScrollTimerID);
-    if (scrollAnimHiResTimer) {
-        timeEndPeriod(1);
-        scrollAnimHiResTimer = false;
-    }
-    scrollAnimActive = false;
     RefHoverDestroy(refHover);
     FinishStressTest(this);
 

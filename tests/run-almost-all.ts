@@ -6,7 +6,8 @@
 // Headless tests run in parallel before the remaining serial UI tests.
 // issue-5978 finishes before any other test starts.
 //
-// Run:  bun tests/run-almost-all.ts [--no-build] [-silent] [-ng] [-exe <SumatraPDF.exe>]
+// Run:  bun tests/run-almost-all.ts [--no-build] [-silent] [-ng] [-exe <SumatraPDF.exe>] [-from <test>]
+//       -from resumes at that test: the serial tests before it are skipped
 //
 // Register a new fast test here. Inherently-slow ones go in tests/run-all.ts.
 //
@@ -118,6 +119,7 @@ import { testit as issue6252 } from "./issue-6252.ts";
 import { testit as issue6429 } from "./issue-6429.ts";
 import { testit as issue6431 } from "./issue-6431.ts";
 import { testit as issue6433 } from "./issue-6433.ts";
+import { testit as aiChatMath } from "./ai-chat-math.ts";
 import { testit as issue6614 } from "./issue-6614.ts";
 import { testit as redactActualText } from "./redact-actualtext.ts";
 import { testit as txtEncoding } from "./txt-encoding.ts";
@@ -131,6 +133,7 @@ import { testit as htmlRelativeImages } from "./html-relative-images.ts";
 import { testit as pdfTtcFontFaces } from "./pdf-ttc-font-faces.ts";
 import { testit as pdfTounicodeSurrogates } from "./pdf-tounicode-surrogates.ts";
 import { testit as txtChaptersToc } from "./txt-chapters-toc.ts";
+import { testit as comicInfoXml } from "./comicinfo-xml.ts";
 import { testit as pdfAbandonFontCache } from "./pdf-abandon-font-cache.ts";
 import { testit as pdfFormResetAppearance } from "./pdf-form-reset-appearance.ts";
 import { testit as pdfScriptRadioValue } from "./pdf-script-radio-value.ts";
@@ -159,6 +162,7 @@ import { testit as signWithImage } from "./sign-with-image.ts";
 import { testit as alwaysShowSidebar } from "./always-show-sidebar.ts";
 import { testit as ghsaP2ph2rvmQ37m } from "./security-ghsa-p2ph-2rvm-q37m.ts";
 import { testit as ghsa5wm7225j9qcj } from "./security-ghsa-5wm7-225j-9qcj.ts";
+import { testit as ghsa3w4jf76fp29f } from "./security-ghsa-3w4j-f76f-p29f.ts";
 import { testit as issue6365 } from "./issue-6365.ts";
 import { testit as issue6378 } from "./issue-6378.ts";
 import { testit as issue6380 } from "./issue-6380.ts";
@@ -188,6 +192,9 @@ import { testit as issue6360 } from "./issue-6360.ts";
 import { testit as issue6441 } from "./issue-6441.ts";
 import { testit as issue6442 } from "./issue-6442.ts";
 import { testit as issue6444 } from "./issue-6444.ts";
+import { testit as mouseMode } from "./mouse-mode.ts";
+import { testit as commandNamesLanguage } from "./command-names-language.ts";
+import { testit as toolbarModeSettings } from "./toolbar-mode-settings.ts";
 import { testit as issue6361 } from "./issue-6361.ts";
 import { testit as issue6362 } from "./issue-6362.ts";
 import { testit as issue6276 } from "./issue-6276.ts";
@@ -329,6 +336,9 @@ import { testit as issue6565 } from "./issue-6565.ts";
 import { testit as issue6566 } from "./issue-6566.ts";
 import { testit as issue6521 } from "./issue-6521.ts";
 import { testit as issue6560 } from "./issue-6560.ts";
+import { testit as issue6709 } from "./issue-6709.ts";
+import { testit as issue6705 } from "./issue-6705.ts";
+import { testit as issue6712 } from "./issue-6712.ts";
 import { testit as issue6567 } from "./issue-6567.ts";
 import { testit as issue6568 } from "./issue-6568.ts";
 import { testit as issue5884 } from "./issue-5884.ts";
@@ -362,6 +372,7 @@ import { testit as lazyTabSelectPaint } from "./lazy-tab-select-paint.ts";
 import { testit as pendingTabFreedSessionState } from "./pending-tab-freed-session-state.ts";
 import { testit as formJsNoStderr } from "./form-js-no-stderr.ts";
 import { testit as closeTabDuringPlacement } from "./close-tab-during-placement.ts";
+import { testit as closeTabDuringContentEdit } from "./close-tab-during-content-edit.ts";
 import { testit as toggleZoomFailedTab } from "./toggle-zoom-failed-tab.ts";
 import { testit as restoreChmMissingTab } from "./restore-chm-missing-tab.ts";
 import { testit as restoreSessionCloseReentry } from "./restore-session-close-reentry.ts";
@@ -387,6 +398,24 @@ import { testit as issue6161 } from "./issue-6161.ts";
 import { testit as issue1438 } from "./issue-1438.ts";
 import { testit as issue1136 } from "./issue-1136.ts";
 import { testit as issue893 } from "./issue-893.ts";
+import { testit as findF4Shortcut } from "./find-f4-shortcut.ts";
+import { testit as issue6706 } from "./issue-6706.ts";
+import { testit as issue6715 } from "./issue-6715.ts";
+import { testit as issue6721 } from "./issue-6721.ts";
+import { testit as issue6722 } from "./issue-6722.ts";
+import { testit as issue6723 } from "./issue-6723.ts";
+import { testit as issue6725 } from "./issue-6725.ts";
+import { testit as issue6733 } from "./issue-6733.ts";
+import { testit as issue6735 } from "./issue-6735.ts";
+import { testit as issue6736 } from "./issue-6736.ts";
+import { testit as issue6737 } from "./issue-6737.ts";
+import { testit as issue6738 } from "./issue-6738.ts";
+import { testit as issue6745 } from "./issue-6745.ts";
+import { testit as issue6748 } from "./issue-6748.ts";
+import { testit as issue6749 } from "./issue-6749.ts";
+import { testit as issue6752 } from "./issue-6752.ts";
+import { testit as issue6754 } from "./issue-6754.ts";
+import { testit as issue6757 } from "./issue-6757.ts";
 import { testit as findHistoryAltDown } from "./find-history-alt-down.ts";
 import { testit as issue1699 } from "./issue-1699.ts";
 import { testit as issue3585 } from "./issue-3585.ts";
@@ -410,6 +439,8 @@ import { testit as issue6414 } from "./issue-6414.ts";
 import { testit as issue5817 } from "./issue-5817.ts";
 import { testit as issue6238 } from "./issue-6238.ts";
 import { testit as issue1841 } from "./issue-1841.ts";
+import { testit as sidebarHideDropsFocus } from "./sidebar-hide-drops-focus.ts";
+import { testit as hiddenTextFieldDropsFocus } from "./hidden-text-field-drops-focus.ts";
 import { testit as renderSelections8bpp } from "./render-selections-8bpp.ts";
 import { testit as epubNoUnclosedDevice } from "./epub-no-unclosed-device.ts";
 import { testit as issue6224 } from "./issue-6224.ts";
@@ -443,6 +474,9 @@ import { testit as annotFilterCloseWindow } from "./annot-filter-close-window.ts
 import { testit as issue6136 } from "./issue-6136.ts";
 import { testit as issueTrimMargins } from "./issue-trim-margins.ts";
 import { testit as trimEmptyMarginsRestore } from "./trim-empty-margins-restore.ts";
+import { testit as trimTopBottom } from "./trim-top-bottom.ts";
+import { testit as editContent } from "./edit-content.ts";
+import { testit as trimDialog } from "./trim-dialog.ts";
 import { testit as annotFilterSyntax } from "./annot-filter-syntax.ts";
 import { testit as annotListExpanded } from "./annot-list-expanded.ts";
 import { testit as annotNoteSplitter } from "./annot-note-splitter.ts";
@@ -456,6 +490,13 @@ import { testit as annotUndoOneStep } from "./annot-undo-one-step.ts";
 import { testit as textAnnotationPlacement } from "./text-annotation-placement.ts";
 import { testit as freeTextAnnotationPlacement } from "./free-text-annotation-placement.ts";
 import { testit as freeTextEditToolbar } from "./free-text-edit-toolbar.ts";
+import { testit as annotRevisionCloud } from "./annot-revision-cloud.ts";
+import { testit as editMenu } from "./edit-menu.ts";
+import { testit as inkShapeSnap } from "./ink-shape-snap.ts";
+import { testit as fitContentWhiteFill } from "./fit-content-white-fill.ts";
+import { testit as openAnotherCopy } from "./open-another-copy.ts";
+import { testit as nightLight } from "./night-light.ts";
+import { testit as touchTabTooltip } from "./touch-tab-tooltip.ts";
 import { testit as issue3489 } from "./issue-3489.ts";
 import { testit as freeTextEditZoom } from "./free-text-edit-zoom.ts";
 import { testit as issue6198 } from "./issue-6198.ts";
@@ -463,8 +504,10 @@ import { testit as createAnnotEntersEditMode } from "./create-annot-enters-edit-
 import { testit as issue6111 } from "./issue-6111.ts";
 import { testit as annotListPlacement } from "./annot-list-placement.ts";
 import { testit as issue6675 } from "./issue-6675.ts";
+import { testit as duplicateTabPosition } from "./duplicate-tab-position.ts";
 import { testit as duplicateTabView } from "./duplicate-tab-view.ts";
 import { testit as thumbnailCacheDir } from "./thumbnail-cache-dir.ts";
+import { testit as thumbnailLastRead } from "./thumbnail-last-read.ts";
 import { testit as reuseInstanceSettingsFlags } from "./reuse-instance-settings-flags.ts";
 import { testit as toolbarTooltipDeactivate } from "./toolbar-tooltip-deactivate.ts";
 import { testit as homeSortByClosed } from "./home-sort-by-closed.ts";
@@ -632,12 +675,14 @@ import { testit as issue6025 } from "./issue-6025.ts";
 import { testit as issue5946 } from "./issue-5946.ts";
 import { testit as issue6012 } from "./issue-6012.ts";
 import { testit as issue6581 } from "./issue-6581.ts";
+import { testit as issue6694 } from "./issue-6694.ts";
 import { testit as issue6080 } from "./issue-6080.ts";
 import { testit as issue6203 } from "./issue-6203.ts";
 import { testit as issue6205 } from "./issue-6205.ts";
 import { testit as advSettingsEnter } from "./adv-settings-enter.ts";
 import { testit as comClassObject } from "./com-class-object.ts";
-import { testit as aichatCloseHidesWebview } from "./aichat-close-hides-webview.ts";
+import { testit as ngManual } from "./ng-manual.ts";
+import { testit as ngMarkdownView } from "./ng-markdown-view.ts";
 import { testit as aichatSessions } from "./aichat-sessions.ts";
 import { testit as trackpadDiagonalScroll } from "./trackpad-diagonal-scroll.ts";
 import { testit as trackpadPinchZoom } from "./trackpad-pinch-zoom.ts";
@@ -757,6 +802,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["toc-expand-chapter", tocExpandChapter],
   ["issue-6431", issue6431],
   ["issue-6581", issue6581],
+  ["issue-6694", issue6694],
   ["annot-list-expanded", annotListExpanded],
   ["issue-6133", issue6133],
   parallelTest("build-cli"),
@@ -810,6 +856,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6232", issue6232],
   ["text-snippets", textSnippets],
   ["close-tab-during-placement", closeTabDuringPlacement],
+  ["close-tab-during-content-edit", closeTabDuringContentEdit],
   ["app-unit-tests", appUnitTests],
   parallelTest("jbig2-resize-overflow"),
   // Start the CLI tests with the most work before shorter worker jobs.
@@ -889,6 +936,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-5890", issue5890],
   ["issue-6429", issue6429],
   ["issue-6433", issue6433],
+  ["ai-chat-math", aiChatMath],
   ["issue-6614", issue6614],
   ["redact-actualtext", redactActualText],
   ["txt-encoding", txtEncoding],
@@ -902,6 +950,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["pdf-ttc-font-faces", pdfTtcFontFaces],
   ["pdf-tounicode-surrogates", pdfTounicodeSurrogates],
   ["txt-chapters-toc", txtChaptersToc],
+  ["comicinfo-xml", comicInfoXml],
   ["pdf-abandon-font-cache", pdfAbandonFontCache],
   ["pdf-form-reset-appearance", pdfFormResetAppearance],
   ["pdf-script-radio-value", pdfScriptRadioValue],
@@ -920,9 +969,18 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-3755", issue3755],
   ["precision-touchpad-scroll", precisionTouchpadScroll],
   parallelTest("pdf-save-dedup-stream"),
+  parallelTest("pdf-xref-misnumbered"),
+  parallelTest("aichat-text-dir"),
   parallelTest("issue-5446"),
   ["annot-color-dropdown", annotColorDropdown],
   ["free-text-edit-toolbar", freeTextEditToolbar],
+  ["annot-revision-cloud", annotRevisionCloud],
+  ["edit-menu", editMenu],
+  ["ink-shape-snap", inkShapeSnap],
+  ["fit-content-white-fill", fitContentWhiteFill],
+  ["open-another-copy", openAnotherCopy],
+  ["night-light", nightLight],
+  ["touch-tab-tooltip", touchTabTooltip],
   ["free-text-edit-zoom", freeTextEditZoom],
   ["pdf-edit-toolbar-interaction", pdfEditToolbarInteraction],
   ["sidebar-thumbnails-wheel", sidebarThumbnailsWheel],
@@ -1028,6 +1086,18 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6101", issue6101],
   ["issue-5907", issue5907],
   ["issue-893", issue893],
+  ["find-f4-shortcut", findF4Shortcut],
+  ["issue-6706", issue6706],
+  ["issue-6715", issue6715],
+  ["issue-6721", issue6721],
+  ["issue-6722", issue6722],
+  ["issue-6723", issue6723],
+  ["issue-6725", issue6725],
+  ["issue-6733", issue6733],
+  ["issue-6735", issue6735],
+  ["issue-6736", issue6736],
+  ["issue-6737", issue6737],
+  ["issue-6738", issue6738],
   ["find-history-alt-down", findHistoryAltDown],
   parallelTest("cmyk-image-save"),
   parallelTest("issue-6214"),
@@ -1069,8 +1139,10 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6111", issue6111],
   ["annot-list-placement", annotListPlacement],
   ["issue-6675", issue6675],
+  ["duplicate-tab-position", duplicateTabPosition],
   ["duplicate-tab-view", duplicateTabView],
   ["thumbnail-cache-dir", thumbnailCacheDir],
+  ["thumbnail-last-read", thumbnailLastRead],
   ["reuse-instance-settings-flags", reuseInstanceSettingsFlags],
   ["toolbar-tooltip-deactivate", toolbarTooltipDeactivate],
   ["home-sort-by-closed", homeSortByClosed],
@@ -1158,6 +1230,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["pdf-decrypt-remembered-key", pdfDecryptRememberedKey],
   ["security-ghsa-p2ph-2rvm-q37m", ghsaP2ph2rvmQ37m],
   ["security-ghsa-5wm7-225j-9qcj", ghsa5wm7225j9qcj],
+  ["security-ghsa-3w4j-f76f-p29f", ghsa3w4jf76fp29f],
   parallelTest("issue-6364"),
   ["issue-6365", issue6365],
   ["issue-6378", issue6378],
@@ -1248,6 +1321,8 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-5817", issue5817],
   ["issue-6238", issue6238],
   ["issue-1841", issue1841],
+  ["sidebar-hide-drops-focus", sidebarHideDropsFocus],
+  ["hidden-text-field-drops-focus", hiddenTextFieldDropsFocus],
   ["render-selections-8bpp", renderSelections8bpp],
   ["epub-no-unclosed-device", epubNoUnclosedDevice],
   ["issue-6224", issue6224],
@@ -1368,10 +1443,19 @@ export const tests: NamedTest[] = orderForReuse([
   ["facing-fit-tiny-viewport", facingFitTinyViewport],
   ["issue-trim-margins", issueTrimMargins],
   ["trim-empty-margins-restore", trimEmptyMarginsRestore],
+  ["trim-top-bottom", trimTopBottom],
+  ["edit-content", editContent],
+  ["trim-dialog", trimDialog],
   ["issue-6220", issue6220],
   parallelTest("tool-poster"),
   parallelTest("tool-merge"),
   parallelTest("tool-grep"),
+  ["issue-6745", issue6745],
+  ["issue-6748", issue6748],
+  ["issue-6749", issue6749],
+  ["issue-6752", issue6752],
+  ["issue-6754", issue6754],
+  ["issue-6757", issue6757],
   ["insert-image-reload", insertImageReload],
   ["appdata-invalid-dir", appdataInvalidDir],
   ["merge-close-paint", mergeClosePaint],
@@ -1385,6 +1469,9 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6441", issue6441],
   ["issue-6442", issue6442],
   ["issue-6444", issue6444],
+  ["mouse-mode", mouseMode],
+  ["command-names-language", commandNamesLanguage],
+  ["toolbar-mode-settings", toolbarModeSettings],
   ["issue-6455", issue6455],
   ["issue-6459", issue6459],
   ["issue-6467", issue6467],
@@ -1483,6 +1570,9 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6566", issue6566],
   ["issue-6521", issue6521],
   ["issue-6560", issue6560],
+  ["issue-6709", issue6709],
+  ["issue-6705", issue6705],
+  ["issue-6712", issue6712],
   ["issue-6567", issue6567],
   ["issue-6568", issue6568],
   ["issue-5884", issue5884],
@@ -1493,7 +1583,8 @@ export const tests: NamedTest[] = orderForReuse([
   ["custom-ai-translate", customAITranslate],
   ["translate-target-language", translateTargetLanguage],
   ["translate-tooltip", translateTooltip],
-  ["aichat-close-hides-webview", aichatCloseHidesWebview],
+  ["ng-manual", ngManual],
+  ["ng-markdown-view", ngMarkdownView],
   ["aichat-sessions", aichatSessions],
   ["trackpad-diagonal-scroll", trackpadDiagonalScroll],
   ["trackpad-pinch-zoom", trackpadPinchZoom],

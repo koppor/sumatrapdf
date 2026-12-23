@@ -1,6 +1,7 @@
 // Full regular suite: run-almost-all (fast) then the tests whose time is the test.
 //
-// Run:  bun tests/run-all.ts [--no-build] [-silent] [-ng] [-exe <SumatraPDF.exe>]
+// Run:  bun tests/run-all.ts [--no-build] [-silent] [-ng] [-exe <SumatraPDF.exe>] [-from <test>]
+//       -from resumes at that test: the serial tests before it are skipped
 //
 // Register a new test in run-almost-all.ts unless it cannot be made faster
 // (print-to-PDF, LaTeX, a measured wait, high-zoom tile settle, a huge
@@ -21,6 +22,7 @@ import { testit as issue6003 } from "./issue-6003.ts";
 import { testit as issue4967 } from "./issue-4967.ts";
 import { testit as issue5353 } from "./issue-5353.ts";
 import { testit as printAutoRotate } from "./print-auto-rotate.ts";
+import { testit as printPageAlign } from "./print-page-align.ts";
 import { testit as issue6150 } from "./issue-6150.ts";
 import { testit as issue5040 } from "./issue-5040.ts";
 import { testit as reloadDebounce } from "./reload-debounce.ts";
@@ -71,6 +73,7 @@ export const slowTests: NamedTest[] = [
   ["issue-4967", issue4967],
   ["issue-5353", issue5353],
   ["print-auto-rotate", printAutoRotate],
+  ["print-page-align", printPageAlign],
   ["issue-6150", issue6150],
   ["issue-5040", issue5040],
   ["reload-debounce", reloadDebounce],

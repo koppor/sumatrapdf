@@ -1397,6 +1397,7 @@
     <ClInclude Include="..\ext\darkmodelib\src\Version.h" />
     <ClInclude Include="..\src\BrightnessContrastDialog.h" />
     <ClInclude Include="..\src\Canvas.h" />
+    <ClInclude Include="..\src\ContentEdit.h" />
     <ClInclude Include="..\src\DarkMode.h" />
     <ClInclude Include="..\src\FindWindow.h" />
     <ClInclude Include="..\src\HexView.h" />
@@ -1423,6 +1424,7 @@
     <ClInclude Include="..\src\SumatraPDF.h" />
     <ClInclude Include="..\src\ToolPipe.h" />
     <ClInclude Include="..\src\Toolbar.h" />
+    <ClInclude Include="..\src\TrimDialog.h" />
     <ClInclude Include="..\src\base\Archive.h" />
     <ClInclude Include="..\src\base\CrashHandler.h" />
     <ClInclude Include="..\src\base\tests\UtAssert.h" />
@@ -1475,6 +1477,7 @@
     <ClInclude Include="..\src\shared\CommandPalette.h" />
     <ClInclude Include="..\src\shared\CommandPaletteCommon.h" />
     <ClInclude Include="..\src\shared\Commands.h" />
+    <ClInclude Include="..\src\shared\ContentEditCommon.h" />
     <ClInclude Include="..\src\shared\ContentHash.h" />
     <ClInclude Include="..\src\shared\DisplayMode.h" />
     <ClInclude Include="..\src\shared\DisplayModel.h" />
@@ -1515,6 +1518,7 @@
     <ClInclude Include="..\src\shared\ImageReader.h" />
     <ClInclude Include="..\src\shared\ImageReplace.h" />
     <ClInclude Include="..\src\shared\ImageSaveCropResizeCommon.h" />
+    <ClInclude Include="..\src\shared\InkShapes.h" />
     <ClInclude Include="..\src\shared\InstallerUtil.h" />
     <ClInclude Include="..\src\shared\IssueReport.h" />
     <ClInclude Include="..\src\shared\JxlReader.h" />
@@ -1524,12 +1528,14 @@
     <ClInclude Include="..\src\shared\LinkFollow.h" />
     <ClInclude Include="..\src\shared\LitDoc.h" />
     <ClInclude Include="..\src\shared\MainWindowCommon.h" />
+    <ClInclude Include="..\src\shared\MarginGaps.h" />
     <ClInclude Include="..\src\shared\MarkdownModel.h" />
     <ClInclude Include="..\src\shared\MarkdownToc.h" />
     <ClInclude Include="..\src\shared\MeasurementToolbarCommon.h" />
     <ClInclude Include="..\src\shared\MenuCommon.h" />
     <ClInclude Include="..\src\shared\MenuDefs.h" />
     <ClInclude Include="..\src\shared\MobiDoc.h" />
+    <ClInclude Include="..\src\shared\MouseMode.h" />
     <ClInclude Include="..\src\shared\NavFilesInFolder.h" />
     <ClInclude Include="..\src\shared\NavFilesInFolderCommon.h" />
     <ClInclude Include="..\src\shared\NotificationsCommon.h" />
@@ -1543,6 +1549,7 @@
     <ClInclude Include="..\src\shared\PagePosition.h" />
     <ClInclude Include="..\src\shared\PalmDbReader.h" />
     <ClInclude Include="..\src\shared\PdfCad.h" />
+    <ClInclude Include="..\src\shared\PdfContentEdit.h" />
     <ClInclude Include="..\src\shared\PdfCreator.h" />
     <ClInclude Include="..\src\shared\PdfDarkMode.h" />
     <ClInclude Include="..\src\shared\PdfDate.h" />
@@ -1578,6 +1585,7 @@
     <ClInclude Include="..\src\shared\ShortcutParse.h" />
     <ClInclude Include="..\src\shared\SignDocumentDialogCommon.h" />
     <ClInclude Include="..\src\shared\SignatureUICommon.h" />
+    <ClInclude Include="..\src\shared\SmartMargins.h" />
     <ClInclude Include="..\src\shared\StressTesting.h" />
     <ClInclude Include="..\src\shared\StripGroups.h" />
     <ClInclude Include="..\src\shared\SumatraControl.h" />
@@ -1673,6 +1681,7 @@
     <ClCompile Include="..\src\ChangeScrollbarDialog.cpp" />
     <ClCompile Include="..\src\ChangeThemeDialog.cpp" />
     <ClCompile Include="..\src\CommandPalette.cpp" />
+    <ClCompile Include="..\src\ContentEdit.cpp" />
     <ClCompile Include="..\src\CustomZoomDialog.cpp" />
     <ClCompile Include="..\src\CustomizeToolbarDialog.cpp" />
     <ClCompile Include="..\src\DarkMode.cpp" />
@@ -1755,6 +1764,7 @@
     <ClCompile Include="..\src\Tests.cpp" />
     <ClCompile Include="..\src\TextViewWnd.cpp" />
     <ClCompile Include="..\src\Toolbar.cpp" />
+    <ClCompile Include="..\src\TrimDialog.cpp" />
     <ClCompile Include="..\src\Uninstaller.cpp" />
     <ClCompile Include="..\src\UpdateCheck.cpp" />
     <ClCompile Include="..\src\base\Archive.cpp">
@@ -2153,6 +2163,7 @@
     <ClCompile Include="..\src\shared\CommandAvailability.cpp" />
     <ClCompile Include="..\src\shared\CommandPaletteCommon.cpp" />
     <ClCompile Include="..\src\shared\Commands.cpp" />
+    <ClCompile Include="..\src\shared\ContentEditCommon.cpp" />
     <ClCompile Include="..\src\shared\ContentHash.cpp" />
     <ClCompile Include="..\src\shared\DisplayMode.cpp" />
     <ClCompile Include="..\src\shared\DisplayModel.cpp" />
@@ -2204,6 +2215,7 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\src\shared\ImageSaveCropResizeCommon.cpp" />
+    <ClCompile Include="..\src\shared\InkShapes.cpp" />
     <ClCompile Include="..\src\shared\InstallerUtil_win.cpp" />
     <ClCompile Include="..\src\shared\IssueReport.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -2217,6 +2229,7 @@
     </ClCompile>
     <ClCompile Include="..\src\shared\LitDoc.cpp" />
     <ClCompile Include="..\src\shared\MainWindowCommon.cpp" />
+    <ClCompile Include="..\src\shared\MarginGaps.cpp" />
     <ClCompile Include="..\src\shared\MarkdownModel.cpp" />
     <ClCompile Include="..\src\shared\MarkdownToc.cpp" />
     <ClCompile Include="..\src\shared\MeasurementToolbarCommon.cpp" />
@@ -2240,6 +2253,7 @@
     <ClCompile Include="..\src\shared\PagePosition.cpp" />
     <ClCompile Include="..\src\shared\PalmDbReader.cpp" />
     <ClCompile Include="..\src\shared\PdfCad.cpp" />
+    <ClCompile Include="..\src\shared\PdfContentEdit.cpp" />
     <ClCompile Include="..\src\shared\PdfCreator.cpp" />
     <ClCompile Include="..\src\shared\PdfDarkModeColor.cpp" />
     <ClCompile Include="..\src\shared\PdfDarkModeImageStats.cpp" />
@@ -2288,6 +2302,7 @@
     <ClCompile Include="..\src\shared\ShortcutParse.cpp" />
     <ClCompile Include="..\src\shared\SignDocumentDialogCommon.cpp" />
     <ClCompile Include="..\src\shared\SignatureUICommon.cpp" />
+    <ClCompile Include="..\src\shared\SmartMargins.cpp" />
     <ClCompile Include="..\src\shared\StressTesting.cpp" />
     <ClCompile Include="..\src\shared\StripGroups.cpp" />
     <ClCompile Include="..\src\shared\SumatraConfig.cpp" />
@@ -2518,6 +2533,48 @@
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile x64_asan|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="..\src\shared\tests\TextSelection_ut.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release x64_asan|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze|ARM64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze x64_asan|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile|ARM64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile x64_asan|x64'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\src\tests\InkShapes_ut.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release x64_asan|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze|ARM64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze x64_asan|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile|ARM64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile x64_asan|x64'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\src\tests\PdfContentEdit_ut.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release x64_asan|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze|ARM64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='ReleaseAnalyze x64_asan|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile|ARM64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Profile x64_asan|x64'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\src\tests\SmartMargins_ut.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">true</ExcludedFromBuild>

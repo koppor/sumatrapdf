@@ -268,6 +268,35 @@ static void SingleLineEntryList() {
     utassert(box.dx < kPageW);
 }
 
+// (3e2) Flush-left entries separated by extra leading (pitch 13 inside an
+// entry, 17 between entries): an aligned line after a full line at the tight
+// pitch wraps the entry; the next entry's wider leading still ends it, also
+// when the hovered entry has a single line.
+static void FlushLeftEntryList() {
+    WCHAR text[1024];
+    Rect coords[1024];
+    int n = 0;
+    AddText(text, coords, n, 1024, L"Prev, P. (2007). Short. 27, 36-44.", 72, 183);
+    AddText(text, coords, n, 1024, L"Ruf, A. (2014). Scratch vs. Karel: impact on learning and motiva-", 72, 200);
+    AddText(text, coords, n, 1024, L"tion. In Proceedings of WiPSCE (pp. 50-59).", 72, 213);
+    AddText(text, coords, n, 1024, L"Strecker, K. (2014). Aufgaben. LOG IN 34.", 72, 230);
+    RectF box = DetectEntryBox(WStr(text, n), coords, Mediabox(), 72.f, 200.f);
+    utassert(!IsEmpty(box));
+    // both lines (line 2 bottom 225), not the next entry (top 230), plus 6pt padding
+    utassert(box.y + box.dy >= 225.f + 6.f);
+    utassert(box.y + box.dy < 230.f + 6.f);
+
+    n = 0;
+    AddText(text, coords, n, 1024, L"Prev, P. (2007). Short. 27, 36-44.", 72, 183);
+    AddText(text, coords, n, 1024, L"Ruf, A. (2014). Scratch vs. Karel: impact on learning and motiva-", 72, 200);
+    AddText(text, coords, n, 1024, L"Strecker, K. (2014). Aufgaben im Unterricht. LOG", 72, 217);
+    AddText(text, coords, n, 1024, L"IN 34, pp. 12-19.", 72, 230);
+    box = DetectEntryBox(WStr(text, n), coords, Mediabox(), 72.f, 200.f);
+    utassert(!IsEmpty(box));
+    // the single Ruf line (bottom 212), not the next entry (top 217), plus 6pt padding
+    utassert(box.y + box.dy < 217.f + 6.f);
+}
+
 // (3f) Single-line entries separated by blank lines: the vertical paragraph
 // gap ends the entry (rule (c)).
 static void GapSeparatedEntryList() {
@@ -425,6 +454,52 @@ static void AccentedAllCapsHeadingDetected() {
     // heading destination => landscape view spanning the full page width
     utassert(box.x == 0.f);
     utassert(box.dx == kPageW);
+}
+
+// (3k) A numbered statement (issue #6693): its second line starts at the
+// margin like a list sibling and a centered display formula breaks the line
+// pitch, which cropped the popup to the label line. The box runs to the
+// indented paragraph after it; a "Proof" at the margin also ends it.
+static void TheoremStatementFitted() {
+    WCHAR text[2048];
+    Rect coords[2048];
+    int n = 0;
+    AddText(text, coords, n, 2048, L"2. Boundary decay estimates", 150, 180);
+    AddText(text, coords, n, 2048, L"Proposition 2.1. Let D be a pseudoconvex domain. Let p be a function", 72, 200);
+    AddText(text, coords, n, 2048, L"on D. Set", 72, 218);
+    AddText(text, coords, n, 2048, L"Dt = {z in D : -p(z) > t}, t > 0.", 200, 234);
+    AddText(text, coords, n, 2048, L"Let a > 0 be given. For every 0 < r < 1 there exist constants", 72, 256);
+    AddText(text, coords, n, 2048, L"|K(w)|^2 <= C K(w) (e/a)^r", 220, 278);
+    AddText(text, coords, n, 2048, L"(2-1)", 450, 280);
+    AddText(text, coords, n, 2048, L"for all w in Da and e <= a.", 72, 302);
+    AddText(text, coords, n, 2048, L"The proof of the proposition is essentially the same as before. For", 84, 322);
+    AddText(text, coords, n, 2048, L"the sake of completeness, we include a proof here.", 72, 337);
+    RectF box = DetectEntryBox(WStr(text, n), coords, Mediabox(), 20.f, 198.f);
+    utassert(!IsEmpty(box));
+    // from the label line (top 200) through "for all w" (bottom 314), plus padding
+    utassert(box.y <= 200.f && box.y > 190.f);
+    utassert(box.y + box.dy >= 314.f + 6.f);
+    // not the paragraph after it (top 322)
+    utassert(box.y + box.dy < 322.f + 6.f);
+
+    n = 0;
+    AddText(text, coords, n, 2048, L"Lemma 3. Let f be a continuous function on the closed unit interval.", 72, 200);
+    AddText(text, coords, n, 2048, L"Then f is bounded.", 72, 215);
+    AddText(text, coords, n, 2048, L"Proof. Suppose f is unbounded. Then there is a sequence of points", 72, 232);
+    AddText(text, coords, n, 2048, L"with f growing without bound.", 72, 247);
+    box = DetectEntryBox(WStr(text, n), coords, Mediabox(), 72.f, 200.f);
+    utassert(!IsEmpty(box));
+    // both statement lines (bottom 227), not the proof (top 232)
+    utassert(box.y + box.dy >= 227.f + 6.f);
+    utassert(box.y + box.dy < 232.f + 6.f);
+    // an appendix label: "Proposition A.1"
+    n = 0;
+    AddText(text, coords, n, 2048, L"Proposition A.1. Let D1 and D2 be two bounded domains. Suppose there is", 72, 200);
+    AddText(text, coords, n, 2048, L"a map F which extends to a continuous map of the closures.", 72, 215);
+    AddText(text, coords, n, 2048, L"Proof. Let d1 and d2 denote the boundary distances of D1 and D2.", 72, 232);
+    box = DetectEntryBox(WStr(text, n), coords, Mediabox(), 72.f, 200.f);
+    utassert(box.y + box.dy >= 227.f + 6.f);
+    utassert(box.y + box.dy < 232.f + 6.f);
 }
 
 // (4) Equation label "(14)" at right column edge near destY: DetectEquationBox
@@ -1541,6 +1616,8 @@ void RefHoverTest() {
     CaptionExtensionPicksTopmost();
     GapSeparatedEntryList();
     SingleLineEntryList();
+    FlushLeftEntryList();
+    TheoremStatementFitted();
     EmptyInputsHandled();
     EquationLabelDetected();
     BibYearParenNotEquationLabel();

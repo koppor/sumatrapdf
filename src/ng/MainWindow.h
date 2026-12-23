@@ -124,9 +124,12 @@ enum class NativeCursor {
     None,
     // the hand of a drag-pan (orig's gCursorDrag)
     Drag,
+    OpenHand,
     LaserPointer,
     TextAnnotationPlacement,
     InkAnnotationPlacement,
+    // MouseMode zoom
+    Magnifier,
 };
 struct AnnotationHoverOverlay;
 struct RefHoverState;
@@ -166,6 +169,13 @@ struct AnnotPlacement {
     bool constrain = false;
     // an erase drag is under way, as one undo step
     bool erasing = false;
+    // holding the pen still at the end of an ink stroke snaps it to a clean
+    // shape (InkShapes.cpp): where the hold started and for how long (ng)
+    Point inkHoldAnchor;
+    int inkHoldMs = 0;
+    // the InkShapeKind it snapped to (0: still freehand), in page coordinates
+    int inkShape = 0;
+    Vec<PointF> inkShapePoints;
 
     void Reset();
 };
@@ -200,6 +210,7 @@ struct CanvasScrollInfo {
 
 struct StressTest;
 struct LaserTrail;
+struct ContentEditState;
 
 /* Describes information related to one window with (optional) a document
    on the screen */
@@ -318,10 +329,11 @@ struct MainWindow {
     float yScrollAccum = 0;
     // mouse wheel notches not yet turned into a scroll or a page flip
     int wheelAccumDelta = 0;
-    // Smooth mouse-wheel scrolling: exponential chase of scrollTargetY.
+    // Smooth mouse-wheel scrolling to scrollTargetY (SmoothScrollStep).
     // scrollAnimY is sub-pixel; only integer steps are applied to the view.
     int scrollTargetY = 0;
     double scrollAnimY = 0;
+    double scrollAnimVelocity = 0; // pixels per second
     bool scrollAnimActive = false;
     // the document and DisplayModel::viewChanges scrollTargetY was computed for
     DisplayModel* scrollAnimDm = nullptr;
@@ -359,6 +371,10 @@ struct MainWindow {
     bool textDragPending = false;
     // true when mouse down on image, waiting for drag (Windows: OLE drag-out)
     bool imageDragPending = false;
+    // MouseMode zoom: the press started a marquee zoom rectangle; with Ctrl a
+    // click zooms out and a drag is a rectangle selection
+    bool marqueeZoomPending = false;
+    bool marqueeZoomCtrl = false;
     IPageElement* imageDragElement = nullptr;
     int imageDragElementGen = 0; // engine's elementsGeneration when it was taken
     int imageDragPageNo = -1;    // page of imageDragElement for screen-rect / hotspot
@@ -496,7 +512,7 @@ struct MainWindow {
     // frame pixels SidebarWindowSize = grow added for the sidebar (0: none)
     int sidebarGrewFrameDx = 0;
     bool sidebarHidden = false;
-    // Windows: the frame's last non-maximized rectangle in screen pixels, for
+    // the frame's last non-maximized rectangle in screen units, for
     // settings saved after the frame is gone (AppShellNormalWindowRect)
     Rect normalWindowRc;
     bool tocLoaded = false;
@@ -581,6 +597,8 @@ struct MainWindow {
     // undo step
     bool pdfEditOperationActive = false;
     AnnotPlacement annotPlacement;
+    // "Edit page content" mode (ContentEditCommon.cpp); made on first use
+    ContentEditState* contentEdit = nullptr;
     // the laser pointer's fading strokes (LaserPointerCursor.h); made on first use
     LaserTrail* laserTrail = nullptr;
 
@@ -595,6 +613,9 @@ struct MainWindow {
     // contextMenuPt on its page: the view can scroll while the menu is up
     int contextMenuPageNo = 0;
     PointF contextMenuPagePt;
+    // glyph under the click, so read aloud does not hit-test again after the scroll
+    int contextMenuReadPage = 0;
+    int contextMenuReadGlyph = -1;
 
     bool showSelection = false;
     // -quicklook: a chrome-less always-on-top preview window (Explorer Space)

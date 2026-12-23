@@ -90,7 +90,6 @@ void ClearPendingNextPrevNav();
 void DeferNextPrevNav(MainWindow* win, WindowTab* tab, bool forward, Str pathToDelete);
 void ReplayPendingNextPrevNav();
 bool IsAtDocumentBottom(MainWindow* win);
-bool GoOnToNextFile(MainWindow* win, int cmdId);
 void OnNextFileHintClosed(NotificationClosedEvent* ev);
 void ToggleMangaMode(MainWindow* win);
 void ToggleFacingStepOne(MainWindow* win);
@@ -127,6 +126,8 @@ extern MeasurementUnit cursorPosUnit;
 extern Kind kNotifNextFileHint;
 void ToggleContinuousView(MainWindow* win);
 void ShowZoomNotification(MainWindow* win, float zoomLevel);
+// "Finding page margins (37%)" while the trim scan runs; done >= total removes it
+void ShowTrimScanProgress(MainWindow* win, int done, int total);
 void ShowViewModeNotification(MainWindow* win, int cmdId);
 void ZoomToSelection(MainWindow* win);
 void TrimPagesToSelection(MainWindow* win);
@@ -180,6 +181,8 @@ struct CreateThumbnailFromFileData {
     FileEBookUI* fileEBookUI = nullptr;
     // the regenerate batch it came from, 0 for a single thumbnail
     int batchGen = 0;
+    // the page to render, 1 is the first (or the cover); see ThumbnailsShowLastRead
+    int pageNo = 1;
     ~CreateThumbnailFromFileData() {
         str::Free(filePath);
         SafeEngineRelease(&engine);

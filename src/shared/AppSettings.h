@@ -10,6 +10,7 @@ enum {
 };
 
 extern bool gDontSaveSettings;
+extern bool gAppQuitting;
 
 extern Vec<SessionData*>* gInitialSessionData;
 extern int gInitialSessionDataGen;
@@ -41,6 +42,8 @@ PlatformFont* GetAppMenuFont();
 PlatformFont* GetAppMenuFontForDpi(int dpi);
 PlatformFont* GetAppBiggerFont();
 int GetAnnotPopupFontSize();
+int GetUserUiFontSize();
+int GetUserTreeFontSize();
 PlatformFont* GetAnnotPopupFontForDpi(int dpi);
 PlatformFont* GetAppBiggerFontForDpi(int dpi);
 PlatformFont* GetAppTreeFont();

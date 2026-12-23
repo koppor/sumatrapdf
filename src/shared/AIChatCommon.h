@@ -108,7 +108,7 @@ struct AIChatProvider {
     Str webViewDataDirPrefix;         // e.g. "ClaudeWebView"
     Str docUri;                       // documentation anchor for the not-installed dialog
     Str defaultModel;                 // fallback when the saved model isn't in the list
-    SeqStrings optionItems = nullptr; // items of the effort / sandbox combo
+    const Str* optionItems = nullptr; // items of the effort / sandbox combo
     int optionCount = 0;
     int optionDefault = 1;
     Str checkboxLabel; // "Skip Permissions" / "Always Approve" / "Skip Sandbox"
@@ -233,7 +233,31 @@ int AIChatFindModelInList(const StrVec& models, Str model);
 Str AIChatResolveModel(const StrVec& models, Str model, Str defaultModel);
 TempStr AIChatModelDisplayNameTemp(Str model, Str defaultDisplay);
 
+// how the chat's messages look: the AIChat settings over the theme. Colors can
+// have an alpha, so that they tint whatever the background is
+struct AIChatLook {
+    Str fontName; // a view into the settings
+    int fontSize = 0;
+    float lineSpacing = 0;
+    int messagePadding = 0;
+    bool bubbles = true;
+    Color bg = 0;
+    Color fg = 0;
+    Color muted = 0;
+    Color user = 0;
+    Color userBg = 0;
+    Color assistantBg = 0;
+    Color border = 0;
+    Color codeBg = 0;
+    Color link = 0;
+    Color error = 0;
+    Color errorBg = 0;
+};
+
+AIChatLook AIChatGetLook(Str bgColor);
+#if !defined(SUMATRA_NG)
 TempStr AIChatFormatChatHtmlTemp(Str virtualHost, Str bgColor);
+#endif
 Str AIChatStyleSnapshot();
 
 void AIChatCloseProcess(void** processHandle, bool terminateIfRunning);
@@ -251,7 +275,8 @@ void AIChatTerminateProcess(void* hProcess);
 TempStr AIChatGenerateSessionIdTemp();
 TempStr AIChatFormatSessionIdTemp(const u8* bytes);
 int AIChatLabelMaxTextDx(int labelDx);
-TempStr AIChatFitPanelTitleTemp(PlatformFont* font, Str prefix, Str docName, int maxDx);
+TempStr AIChatPanelTitleTemp(Str title, Str docName);
+TempStr AIChatFitPanelTitleTemp(PlatformFont* font, Str title, Str docName, int maxDx);
 
 AIChatBackend AIChatGetTabPanelOpen(WindowTab* tab);
 void AIChatSetTabPanelOpen(WindowTab* tab, AIChatBackend backend);

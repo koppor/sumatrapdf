@@ -1,7 +1,8 @@
 // gen-settings.ts - replaces Go "-gen-settings" flag
-// Generates src/Settings.h, src/Settings.cpp, website HTML docs, and markdown docs from settings definitions
+// Generates src/Settings.h, src/Settings.cpp, the default settings fixture, and website docs.
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { gLangs } from "./regenerate-translation-languages.ts";
 import { join, dirname, resolve } from "node:path";
 import { extractSumatraVersion, clangFormatFiles, runLogged, isGitClean, websiteDocsDir } from "./util";
 
@@ -451,6 +452,14 @@ const printerDefaults: Field[] = [
     true,
     "default for the Print dialog's Rotate wide pages to fit the paper: if true, a page wider than it is tall is turned 90° to fill the paper",
   ).ver("3.7"),
+  field(
+    "PageAlign",
+    Str,
+    "center",
+    "where a page smaller than the paper is printed: centered, at the top (centered horizontally) or in the top left corner. Not used when PrintScale is none",
+  )
+    .enum(["center", "top", "topleft"])
+    .ver("3.7"),
 ];
 
 // HighlightOffset / HighlightWidth are in document units (multiplied by the
@@ -525,6 +534,13 @@ const fixedPageUI: Field[] = [
   field("Grayscale", Bool, false, "if true, render document pages in grayscale. Toggle with CmdToggleGrayscale").ver(
     "3.7",
   ),
+  field(
+    "NightLight",
+    Bool,
+    false,
+    "if true, render document pages warmer, with less blue light, like Windows' night light. Toggle with CmdToggleNightLight",
+  ).ver("3.7"),
+  field("NightLightStrength", Int, 50, "how warm the night light makes pages, from 0 (not at all) to 100").ver("3.7"),
   field(
     "TextColor",
     Color,
@@ -768,9 +784,9 @@ const antiGravity: Field[] = [
   field(
     "AutoApprove",
     Bool,
-    true,
-    "if true, pass --dangerously-skip-permissions to Antigravity CLI so it can read the current file " +
-      "etc. in headless print mode (agy cannot prompt for permissions with -p)",
+    false,
+    "if true, pass --dangerously-skip-permissions to Antigravity CLI, allowing all tool calls, " +
+      "including file changes and command execution, without asking",
   ),
   field("BgColor", Color, "#ffffff", "background color of the Antigravity chat panel"),
 ];
@@ -778,6 +794,12 @@ const antiGravity: Field[] = [
 const customAI: Field[] = [
   field("Name", Str, "Custom AI", "display name of the OpenAI-compatible chat provider"),
   field("BaseURL", Str, "", "OpenAI-compatible API base URL, such as https://api.deepseek.com/v1"),
+  field(
+    "AllowInsecureHTTP",
+    Bool,
+    false,
+    "allow HTTP beyond localhost. HTTP sends the API key, chat and document text without encryption",
+  ),
   field(
     "ApiKeyEnv",
     Str,
@@ -847,19 +869,17 @@ const fullscreen: Field[] = [
     "ShowToolbar",
     Bool,
     false,
-    "legacy bool for fullscreen toolbar; if Fullscreen.Toolbar is empty, " +
-      "derived as show/hide (internal; use Fullscreen.Toolbar instead)",
+    "legacy bool for fullscreen toolbar, only read from a settings file without Fullscreen.Toolbar " +
+      "(internal; use Fullscreen.Toolbar instead)",
   ).internal(),
   field(
     "Toolbar",
     Str,
     "hide",
     "toolbar mode in fullscreen: show (pinned), hide (no toolbar), overlay " +
-      "(toolbar floats over the page, only shown when the mouse is near it). " +
-      "if empty, derived from Fullscreen.ShowToolbar",
+      "(toolbar floats over the page, only shown when the mouse is near it)",
   )
     .enum(kToolbarModes)
-    .emptyMeans("show or hide, from Fullscreen.ShowToolbar")
     .ver("3.7"),
   field("ShowMenubar", Bool, false, "if true, show the menu bar in fullscreen mode"),
   field(
@@ -1135,8 +1155,8 @@ const annotations: Field[] = [
     "SignatureImage",
     Str,
     null,
-    "image (e.g. a transparent .png of your signature) that Sign With Image stamps on the page. " +
-      "If not set, or the file is missing, Sign With Image asks for an image",
+    "image (e.g. a transparent .png of your signature) that Sign with Image stamps on the page. " +
+      "If not set, or the file is missing, Sign with Image asks for an image",
   ).ver("3.7"),
   field(
     "PopupFontSize",
@@ -1330,6 +1350,19 @@ const fileState: Field[] = [
   field("TrimEmptyMargins", Bool, false, "if true, empty margins around page content are trimmed from display").ver(
     "3.7",
   ),
+  field(
+    "TrimTopBottom",
+    Bool,
+    false,
+    "if true, the empty space above and below each page's content is trimmed from display",
+  ).ver("3.7"),
+  field("TrimHeadersFooters", Bool, false, "if true, running headers and footers are trimmed from display too").ver(
+    "3.7",
+  ),
+  field("TrimTop", Float, 0, "fraction of every page's height trimmed off its top by hand (0 to 0.45)").ver("3.7"),
+  field("TrimBottom", Float, 0, "fraction of every page's height trimmed off its bottom by hand (0 to 0.45)").ver(
+    "3.7",
+  ),
   compactStruct(
     "UserCrop",
     userCrop,
@@ -1460,6 +1493,10 @@ const fileStateLayout = [
   "Mirror",
   "ReadingAutoScrollSpeed",
   "ReadColumns",
+  "TrimTopBottom",
+  "TrimHeadersFooters",
+  "TrimTop",
+  "TrimBottom",
 ];
 fileState.sort((a, b) => fileStateLayout.indexOf(a.Name) - fileStateLayout.indexOf(b.Name));
 
@@ -1627,10 +1664,11 @@ const globalPrefs: Field[] = [
     Str,
     "legacy",
     "how the home page thumbnail is made from a document's first page: legacy (the top of the page, " +
-      "cropped to a 212x150 frame) or full (the whole page, scaled to fit a 150x212 frame). Changing it " +
+      "cropped to a 212x150 frame), full (the whole page, scaled to fit a 150x212 frame) or lastread " +
+      "(like full, but of the page the document was last read at, updated when it is closed). Changing it " +
       "re-creates the thumbnails of the files that still exist in a background process",
   )
-    .enum(["legacy", "full"])
+    .enum(["legacy", "full", "lastread"])
     .ver("3.7"),
   field(
     "ThumbnailCacheDir",
@@ -1801,18 +1839,16 @@ const globalPrefs: Field[] = [
     "ShowToolbar",
     Bool,
     true,
-    "legacy bool for toolbar; if Toolbar is empty, derived as show/hide " + "(internal; use Toolbar instead)",
+    "legacy bool for toolbar, only read from a settings file without Toolbar (internal; use Toolbar instead)",
   ).internal(),
   field(
     "Toolbar",
     Str,
     "show",
     "toolbar mode: show (pinned), hide (no toolbar), overlay (toolbar floats over " +
-      "the page, sized to its natural width and centered, only shown when the mouse is near it). " +
-      "if empty, derived from ShowToolbar",
+      "the page, sized to its natural width and centered, only shown when the mouse is near it)",
   )
     .enum(kToolbarModes)
-    .emptyMeans("show or hide, from ShowToolbar")
     .ver("3.7"),
   field(
     "ToolbarPosition",
@@ -1953,12 +1989,17 @@ const globalPrefs: Field[] = [
       "(useful for drawings with many links); if false, clicking a link follows it",
   ).ver("3.7"),
   field(
-    "DisableLeftDragPan",
-    Bool,
-    false,
-    "if true, dragging with the left mouse button where there is no text selects text " +
-      "instead of panning the page. Shift + left drag, right drag and the scrollbars still pan",
-  ).ver("3.7"),
+    "MouseMode",
+    Str,
+    "default",
+    "what dragging with the left mouse button does. default: selects text over text, pans " +
+      "elsewhere. select: selects text everywhere. hand: pans everywhere. zoom: zooms to " +
+      "the dragged rectangle, a click zooms in, Ctrl + click zooms out. In every mode " +
+      "Shift + left drag and right drag pan and Ctrl + left drag selects a rectangle. " +
+      "CmdSetMouseMode changes it (zoom only until SumatraPDF is closed)",
+  )
+    .enum(["default", "select", "hand", "zoom"])
+    .ver("3.7"),
   field(
     "ExplorerQuickLook",
     Bool,
@@ -1974,6 +2015,13 @@ const globalPrefs: Field[] = [
     false,
     "if true, next/previous page keeps the same view position on the page " +
       "instead of jumping to the top (useful when zoomed in on similarly sized pages)",
+  ).ver("3.7"),
+  field(
+    "PreviousPageAtBottom",
+    Bool,
+    false,
+    "if true, Previous Page opens the previous page or spread at the bottom in single page, facing and book views. " +
+      "RememberViewOffsetOnPageTurn takes precedence",
   ).ver("3.7"),
   field(
     "MouseWheelTurnsPage",
@@ -2021,7 +2069,7 @@ const globalPrefs: Field[] = [
     "ShowFileNavigateHint",
     Bool,
     true,
-    "if true, going on at the end of a document (next page, Page Down, Space) offers the next file in the folder, and going on again opens it. Closing the hint sets it to false",
+    "if true, show a hint at the end of a file with the shortcut to open the next file in the folder. Click the file name to open it directly. Closing the hint sets it to false",
   ).ver("3.7"),
   field(
     "ShowAnnotationAuthorInTooltip",
@@ -2045,7 +2093,7 @@ const globalPrefs: Field[] = [
     "AutoGenerateTOC",
     Bool,
     false,
-    "if true, a PDF without an outline gets a table of contents built from numbered headings in its text, and an EPUB without one from the headings of its chapters (Generate Table Of Contents command does it on demand)",
+    "if true, a PDF without an outline gets a table of contents built from numbered headings in its text, and an EPUB without one from the headings of its chapters (Generate Table of Contents command does it on demand)",
   ).ver("3.7"),
   field("ShowStartPage", Bool, true, "if true, show a list of frequently read documents when no document is loaded"),
   field("DisableCrashReports", Bool, false, "keep crash reports local and disable automatic diagnostic uploads").ver(
@@ -2313,15 +2361,16 @@ const globalPrefs: Field[] = [
     "TreeFontSize",
     Int,
     0,
-    "font size for bookmarks and favorites tree views, in pixels; 0 means the Windows default. " +
-      "Not scaled by the display scaling",
+    "font size for bookmarks and favorites tree views, in pixels; 0 means UIFontSize, else the Windows " +
+      "default. Not scaled by the display scaling",
   ).ver("3.3"),
   field(
     "UIFontSize",
     Int,
     0,
-    "overrides the font size used for menus, toolbar and dialogs, in pixels; 0 means the " +
-      "Windows default. Not scaled by the display scaling",
+    "font size of the main window's text (menu bar, tabs, toolbar, sidebar, find bar and notifications), " +
+      "in pixels; 0 means the Windows default. Drop-down menus and dialogs keep their own size. " +
+      "Not scaled by the display scaling",
   ).ver("3.6"),
   field(
     "DisableAntiAlias",
@@ -2411,6 +2460,14 @@ const globalPrefs: Field[] = [
     "how much a single zoom in / zoom out step changes the zoom, as a percentage of the " +
       "current zoom level. If 0 or negative, zooming steps through ZoomLevels instead",
   ),
+  field(
+    "ZoomWheelIncrement",
+    Float,
+    0,
+    "percentage per Ctrl+wheel or right-button+wheel notch, e.g. 5 or 2.5. " +
+      "If 0 or negative, the wheel uses ZoomLevels when ZoomIncrement is 0 or negative, " +
+      "and 10% otherwise",
+  ).ver("3.7"),
   field(
     "FitWidthPercent",
     Int,
@@ -2572,8 +2629,8 @@ const globalPrefs: Field[] = [
       "a whitespace separated list of passwords to try when opening a password protected document " +
         "(passwords containing spaces must be quoted)",
     ),
-  field("UiLanguage", Str, null, "ISO code of the current UI language").doc(
-    "[ISO code](langs.html) of the current UI language",
+  field("UiLanguage", Str, null, "SumatraPDF language code for the user interface").doc(
+    "[SumatraPDF language code](langs.html) for the user interface",
   ),
   field("VersionToSkip", Str, null, "SumatraPDF won't offer to update to this version again"),
   field("WindowState", Int, 1, "default state of new windows (same as the last closed)").doc(
@@ -2755,6 +2812,7 @@ const globalPrefsLayout = [
   "TreeFontSize",
   "UIFontSize",
   "ZoomIncrement",
+  "ZoomWheelIncrement",
   "FitWidthPercent",
   "AIChatSidebarDx",
   "CustomScreenDPI",
@@ -2814,9 +2872,10 @@ const globalPrefsLayout = [
   "HighlightFormFields",
   "ClickEdgeToTurnPage",
   "DisableLinks",
-  "DisableLeftDragPan",
+  "MouseMode",
   "ExplorerQuickLook",
   "RememberViewOffsetOnPageTurn",
+  "PreviousPageAtBottom",
   "MouseWheelTurnsPage",
   "InvertMouseWheel",
   "ScrollEdgeTurnsPage",
@@ -3019,6 +3078,47 @@ function initDefault(f: Field): string {
     return ` ${f.Name} =`;
   }
   throw new Error(`initDefault: unknown type '${typeName}'`);
+}
+
+// Match EscapeStr in src/base/SettingsUtil.cpp for SquareTree string values.
+function escapeSetting(s: string): string {
+  const prefix = /^[ \t\v\f]/.test(s) ? "$" : "";
+  const suffix = /[ \t\v\f\r\n]$/.test(s) ? "$" : "";
+  return (
+    prefix +
+    s
+      .replaceAll("$", () => "$$")
+      .replaceAll("\r", "$r")
+      .replaceAll("\n", "$n") +
+    suffix
+  );
+}
+
+// AppSettingsTest compares this byte-for-byte with SerializeStruct. Use the
+// original app's defaults and field order, including app-managed settings.
+function genDefaultSettings(): string {
+  const lines: string[] = [];
+  function emit(fields: Field[], indent: string) {
+    for (const f of fields) {
+      const type = f.Type.name;
+      if (f.NotSaved || type === "StructPtr") continue;
+      if (isComment(f)) {
+        lines.push(f.Comment ? indent + "# " + f.Comment : "");
+      } else if (type === "Struct" || type === "Array") {
+        lines.push(indent + f.Name + " [");
+        // Arrays start empty. Their fields describe an element, not a default entry.
+        if (type === "Struct") emit(f.Default, indent + "\t");
+        lines.push(indent + "]");
+      } else if (f.Type === Str || f.Type === Color) {
+        if (f.Default) lines.push(indent + f.Name + " = " + escapeSetting(f.Default));
+      } else if (f.Default != null) {
+        // A compact array with an explicit empty default still writes "Name = ".
+        lines.push(indent + initDefault(f));
+      }
+    }
+  }
+  emit(globalPrefs, "");
+  return "\uFEFF" + lines.join("\r\n") + "\r\n";
 }
 
 function buildStruct(struc: Field, built: Record<string, number>): string {
@@ -3613,14 +3713,14 @@ body {
 
 <h2>Languages supported by SumatraPDF %VER%</h2>
 
-<p>Languages supported by SumatraPDF. You can use ISO code as a value
+<p>Languages supported by SumatraPDF. You can use the language code as a value
 of <code>UiLanguage</code> setting in <a href="settings%VER_URL%">settings file</a>.
 </p>
 
 <p>Note: not all languages are fully translated. Help us <a href="http://www.apptranslator.org/app/SumatraPDF">translate SumatraPDF</a>.</p>
 
 <table>
-<tr><th>Language name</th><th>ISO code</th></tr>
+<tr><th>Language name</th><th>Language code</th></tr>
 %INSIDE%
 </table>
 
@@ -3649,86 +3749,6 @@ The components are hex values (ranging from 00 to FF) and stand for:
 For example, \`#ff0000\` is opaque red, and \`#7fff0000\` is half-transparent red. \`#rrggbb\` (6 digits) is the same as \`#FFrrggbb\`. You can use [Sphere](https://colorsphere.app/) to pick a color. The same syntax applies to annotation colors too (\`Annotations.HighlightColor\`, underline, squiggly, strike-out).
 
 `;
-
-// ---------------------------------------------------------------------------
-// Language list
-// ---------------------------------------------------------------------------
-
-const gLangs: string[][] = [
-  ["af", "Afrikaans"],
-  ["am", "Armenian (Հայերեն)"],
-  ["ar", "Arabic (الْعَرَبيّة)"],
-  ["az", "Azerbaijani (Azərbaycanca)"],
-  ["bg", "Bulgarian (Български)"],
-  ["bn", "Bengali (বাংলা)"],
-  ["co", "Corsican (Corsu)"],
-  ["br", "Portuguese - Brazil (Português)"],
-  ["bs", "Bosnian (Bosanski)"],
-  ["by", "Belarusian (Беларуская)"],
-  ["ca", "Catalan (Català)"],
-  ["ca-xv", "Catalan-Valencian (Català-Valencià)"],
-  ["cn", "Chinese Simplified (简体中文)"],
-  ["cy", "Welsh (Cymraeg)"],
-  ["cz", "Czech (Čeština)"],
-  ["de", "German (Deutsch)"],
-  ["dk", "Danish (Dansk)"],
-  ["el", "Greek (Ελληνικά)"],
-  ["en", "English"],
-  ["es", "Spanish (Español)"],
-  ["et", "Estonian (Eesti)"],
-  ["eu", "Basque (Euskara)"],
-  ["fa", "Persian (فارسی)"],
-  ["fi", "Finnish (Suomi)"],
-  ["fr", "French (Français)"],
-  ["fo", "Faroese (Føroyskt)"],
-  ["fy-nl", "Frisian (Frysk)"],
-  ["ga", "Irish (Gaeilge)"],
-  ["gl", "Galician (Galego)"],
-  ["he", "Hebrew (עברית)"],
-  ["hi", "Hindi (हिंदी)"],
-  ["hr", "Croatian (Hrvatski)"],
-  ["hu", "Hungarian (Magyar)"],
-  ["id", "Indonesian (Bahasa Indonesia)"],
-  ["it", "Italian (Italiano)"],
-  ["ja", "Japanese (日本語)"],
-  ["jv", "Javanese (ꦧꦱꦗꦮ)"],
-  ["ka", "Georgian (ქართული)"],
-  ["kr", "Korean (한국어)"],
-  ["ku", "Kurdish (كوردی)"],
-  ["kw", "Cornish (Kernewek)"],
-  ["lt", "Lithuanian (Lietuvių)"],
-  ["lv", "Latvian (latviešu valoda)"],
-  ["mk", "Macedonian (македонски)"],
-  ["ml", "Malayalam (മലയാളം)"],
-  ["mm", "Burmese (ဗမာ စာ)"],
-  ["my", "Malaysian (Bahasa Melayu)"],
-  ["ne", "Nepali (नेपाली)"],
-  ["nl", "Dutch (Nederlands)"],
-  ["nn", "Norwegian Neo-Norwegian (Norsk nynorsk)"],
-  ["no", "Norwegian (Norsk)"],
-  ["pa", "Punjabi (ਪੰਜਾਬੀ)"],
-  ["pl", "Polish (Polski)"],
-  ["pt", "Portuguese - Portugal (Português)"],
-  ["ro", "Romanian (Română)"],
-  ["ru", "Russian (Русский)"],
-  ["sat", "Santali (ᱥᱟᱱᱛᱟᱲᱤ)"],
-  ["si", "Sinhala (සිංහල)"],
-  ["sk", "Slovak (Slovenčina)"],
-  ["sl", "Slovenian (Slovenščina)"],
-  ["sn", "Shona (Shona)"],
-  ["sp-rs", "Serbian (Latin)"],
-  ["sq", "Albanian (Shqip)"],
-  ["sr-rs", "Serbian (Cyrillic)"],
-  ["sv", "Swedish (Svenska)"],
-  ["ta", "Tamil (தமிழ்)"],
-  ["th", "Thai (ภาษาไทย)"],
-  ["tl", "Tagalog (Tagalog)"],
-  ["tr", "Turkish (Türkçe)"],
-  ["tw", "Chinese Traditional (繁體中文)"],
-  ["uk", "Ukrainian (Українська)"],
-  ["uz", "Uzbek (O'zbek)"],
-  ["vn", "Vietnamese (Việt Nam)"],
-];
 
 // ---------------------------------------------------------------------------
 // Website update
@@ -3790,13 +3810,15 @@ export async function main(opts?: { formatOutput?: boolean }) {
   const [header, cpp] = genSettingsStruct();
   const settingsPath = join("src", "Settings.h");
   const settingsCppPath = join("src", "Settings.cpp");
+  const defaultsPath = join("docs", "test", "SumatraPDF-settings.txt");
+  writeFileMust(defaultsPath, genDefaultSettings());
   writeFileMust(settingsPath, header.replaceAll("\t", "    "));
   writeFileMust(settingsCppPath, cpp.replaceAll("\t", "    "));
   if (opts?.formatOutput !== false) {
     const rootDir = join(import.meta.dir, "..");
     await clangFormatFiles(rootDir, [settingsPath, settingsCppPath]);
   }
-  console.log(`Wrote '${settingsPath}' and '${settingsCppPath}'`);
+  console.log(`Wrote '${settingsPath}', '${settingsCppPath}' and '${defaultsPath}'`);
 
   // Generate settings markdown
   const mdPath = join(websiteDocsDir, "Advanced-options-settings.md");

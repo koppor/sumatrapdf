@@ -712,6 +712,8 @@ static Str MarkupTypeName(AnnotationType tp) {
             return StrL("Polygon");
         case AnnotationType::PolyLine:
             return StrL("PolyLine");
+        case AnnotationType::Line:
+            return StrL("Line");
         case AnnotationType::Ink:
             return StrL("Ink");
         case AnnotationType::Stamp:
@@ -803,7 +805,7 @@ static TempStr MarkupAnnotsResultTemp(Str action, int x, int y, int* exitCodeOut
         bool isMarkup = tp == AnnotationType::Highlight || tp == AnnotationType::Underline ||
                         tp == AnnotationType::Squiggly || tp == AnnotationType::StrikeOut;
         bool isShape = tp == AnnotationType::Square || tp == AnnotationType::Circle || tp == AnnotationType::Polygon ||
-                       tp == AnnotationType::PolyLine || tp == AnnotationType::Ink;
+                       tp == AnnotationType::PolyLine || tp == AnnotationType::Ink || tp == AnnotationType::Line;
         bool isStamp = tp == AnnotationType::Stamp;
         bool isRedact = tp == AnnotationType::Redact;
         bool isFileAttachment = tp == AnnotationType::FileAttachment;
@@ -989,7 +991,7 @@ static TempStr SidebarLayoutResultTemp(int* exitCodeOut) {
     int bottomX = -1;
     int canvasX = win->canvasRc.x;
     if (topVis || bottomVis) {
-        int sideX = pref ? canvasX + win->canvasRc.dx + kSplitterDx : AppShellFrameBorder(win);
+        int sideX = AppShellSidebarOnRight() ? canvasX + win->canvasRc.dx + kSplitterDx : AppShellFrameBorder(win);
         if (topVis) {
             topX = sideX;
         }
@@ -1689,6 +1691,28 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestTrim: {
+            int exitCode = 0;
+            Str res = TrimTestResultTemp(StringArg(req, 0), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestTrimDialog: {
+            int exitCode = 0;
+            Str res = TrimDialogTestResultTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestContentEdit: {
+            int exitCode = 0;
+            Str res = ContentEditTestResultTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2),
+                                                StringArg(req, 3), StringArg(req, 4), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestFavoriteNav: {
             i32 pageNo = 0;
             IntArg(req, 1, pageNo);
@@ -1774,7 +1798,15 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 AppendTestResult(req, 2, StrL("NOTREADY no-window"));
                 break;
             }
-            AppendTestResult(req, 0, SelectTextKeyboardResultTemp(win));
+            // what holds the keys: a focused text field takes the caret keys
+            gp::Window* gw = win->gpuiWin;
+            int focusId = gw ? (int)gw->focusId : 0;
+            gp::InputState* in = gw && gw->input && gw->input->focused ? gw->input : nullptr;
+            Str label = in ? FromGpui(in->accessibilityLabel) : Str{};
+            Str placeholder = in ? FromGpui(in->accessibilityPlaceholder) : Str{};
+            AppendTestResult(req, 0,
+                             fmt("%s focusId=%d textFocused=%d textLabel=%s textPlaceholder=%s",
+                                 SelectTextKeyboardResultTemp(win), focusId, in ? 1 : 0, label, placeholder));
             break;
         }
 
@@ -2826,8 +2858,8 @@ static void ExecuteControlRequest(ControlRequest* req) {
             Rect frame = win->frameRc;
             Rect canvas = win->canvasRc;
             bool captionHidden = win->tabsInTitlebar && !gSettings->showCaption && !win->captionOverlayShown;
-            int menuDy = (win->isMenuBarVisible && !AppShellNativeMenu() && !captionHidden) ? kMenuBarDy : 0;
-            int tabsDy = TabsAreVisible(win) ? kTabBarDy : 0;
+            int menuDy = (win->isMenuBarVisible && !AppShellNativeMenu() && !captionHidden) ? MenuBarDy() : 0;
+            int tabsDy = TabsAreVisible(win) ? TabBarDy() : 0;
             int toolbarDy = ToolbarDy(win);
             int sidebarDx = (win->uiState.tocVisible || win->uiState.favVisible) ? win->sidebarDx : 0;
             AppendLayoutRect(out, StrL("frame"), true, frame);
@@ -2848,7 +2880,7 @@ static void ExecuteControlRequest(ControlRequest* req) {
             AppendLayoutRect(out, StrL("favoritesTab"), favAsTab, favAsTab ? canvas : Rect{});
             SidebarContent topContent = tab ? tab->sidebarContent : SidebarContent::Bookmarks;
             int sideX = border;
-            if (sidebarDx > 0 && gSettings && gSettings->sidebarOnRight) {
+            if (sidebarDx > 0 && AppShellSidebarOnRight()) {
                 sideX = canvas.x + canvas.dx + kSplitterDx;
             }
             Rect sideRc{sideX, topDy, sidebarDx, canvas.dy};
@@ -2856,7 +2888,7 @@ static void ExecuteControlRequest(ControlRequest* req) {
             bool floats = AppShellSidebarFloats(win);
             bool sideShown = !floats || win->sidebarOverlayShown;
             if (floats) {
-                bool onRight = gSettings && gSettings->sidebarOnRight;
+                bool onRight = AppShellSidebarOnRight();
                 sideRc = {onRight ? canvas.x + canvas.dx - sidebarDx : canvas.x, canvas.y, sidebarDx, canvas.dy};
             }
             bool topShown = win->uiState.tocVisible && sideShown;
@@ -3031,6 +3063,27 @@ static void ExecuteControlRequest(ControlRequest* req) {
             Str cmd = StringArg(req, 0);
             bool ok = ExecuteDdeCmds(cmd);
             AppendTestResult(req, ok ? 0 : 1, ok ? StrL("1") : StrL("0"));
+            break;
+        }
+
+        case ControlCmd::TestSelectTab: {
+            MainWindow* win = FirstWindow();
+            if (!win) {
+                AppendTestResult(req, 2, StrL("NOTREADY no-window"));
+                break;
+            }
+            i32 idx = -1;
+            IntArg(req, 0, idx);
+            int nTabs = len(win->Tabs());
+            if (idx >= nTabs) {
+                AppendTestResult(req, 1, fmt("bad tab index %d, count=%d", idx, nTabs));
+                break;
+            }
+            if (idx >= 0) {
+                TabsSelect(win, idx);
+            }
+            int curr = win->CurrentTab() ? win->GetTabIdx(win->CurrentTab()) : -1;
+            AppendTestResult(req, 0, fmt("idx=%d count=%d", curr, nTabs));
             break;
         }
 

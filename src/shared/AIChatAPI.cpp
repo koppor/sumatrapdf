@@ -16,6 +16,7 @@
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "SumatraPDF.h"
+#include "Translations.h"
 #include "DisplayModel.h"
 #include "AIChatCommon.h"
 #include "AIChatPanel.h"
@@ -123,7 +124,7 @@ struct AIChatAPIRequest {
             }
         }
         if (!reader.Ok()) {
-            Fail(StrL("The provider returned an invalid streaming event."));
+            Fail(Tr("The provider returned an invalid streaming event."));
             return;
         }
         if (len(failure) > 0) {
@@ -131,7 +132,7 @@ struct AIChatAPIRequest {
             return;
         }
         if (tools) {
-            Fail(StrL("Tool calls are not supported by Custom AI chat."));
+            Fail(Tr("Tool calls are not supported by Custom AI chat."));
             return;
         }
         if (len(text) == 0) {
@@ -162,7 +163,7 @@ struct AIChatAPIRequest {
         }
         event.Append(value);
         if (len(event) > kAPIEventLimit) {
-            Fail(StrL("The provider streaming event is too large."));
+            Fail(Tr("The provider streaming event is too large."));
         }
     }
 
@@ -171,7 +172,7 @@ struct AIChatAPIRequest {
             return false;
         }
         if (len(bytes) > kAPIResponseLimit - received) {
-            Fail(StrL("The provider response is too large."));
+            Fail(Tr("The provider response is too large."));
             return false;
         }
         received += len(bytes);
@@ -193,7 +194,7 @@ struct AIChatAPIRequest {
                 line.AppendChar(c);
             }
             if (len(line) > kAPIEventLimit) {
-                Fail(StrL("The provider streaming event is too large."));
+                Fail(Tr("The provider streaming event is too large."));
             }
             if (len(error) > 0 || done) {
                 return false;
@@ -248,7 +249,7 @@ struct AIChatAPIRequest {
             return;
         }
         if (status == 0) {
-            Fail(StrL("Could not connect to the provider. Check the URL and network connection."));
+            Fail(Tr("Could not connect to the provider. Check the URL and network connection."));
         } else if (status < kHTTPOk || status >= kHTTPRedirect) {
             Str message;
             json::Reader reader(ToStr(errorBody));
@@ -260,14 +261,14 @@ struct AIChatAPIRequest {
             if (reader.Ok() && len(message) > 0) {
                 Fail(fmt("HTTP %d: %s", status, message));
             } else {
-                Fail(fmt("HTTP %d: request failed. Check the provider URL, API key and model.", status));
+                Fail(fmt(Tr("HTTP %d: request failed. Check the provider URL, API key and model.").s, status));
             }
         } else if (!ok && !done) {
-            Fail(StrL("Connection failed or timed out while receiving the provider response."));
+            Fail(Tr("Connection failed or timed out while receiving the provider response."));
         } else if (!done) {
-            Fail(StrL("The provider stream ended before [DONE]. The response is incomplete."));
+            Fail(Tr("The provider stream ended before [DONE]. The response is incomplete."));
         } else if (len(response) == 0) {
-            Fail(StrL("The provider returned no assistant text."));
+            Fail(Tr("The provider returned no assistant text."));
         }
         if (mode != APIRequestMode::Async) {
             return;
@@ -346,8 +347,7 @@ static bool IsLocalHost(Str host) {
     return false;
 }
 
-// https, or http for localhost only; the key travels in a header, never in the URL
-static bool ValidAPIURL(Str url) {
+static bool ValidAPIURL(Str url, bool allowInsecureHTTP) {
     bool tls = str::StartsWithI(url, StrL("https://"));
     bool plain = str::StartsWithI(url, StrL("http://"));
     if (!tls && !plain) {
@@ -368,7 +368,7 @@ static bool ValidAPIURL(Str url) {
             return false;
         }
     }
-    return tls || IsLocalHost(host);
+    return tls || allowInsecureHTTP || IsLocalHost(host);
 }
 
 // "https://host/v1" => "https://host/v1/chat/completions"; a query string
@@ -397,8 +397,10 @@ struct APIEndpoint {
 static bool ResolveAPIEndpoint(Str model, APIEndpoint& ep, Str& error) {
     Str base = gSettings->customAI.baseURL;
     str::TrimWsBoth(base);
-    if (!ValidAPIURL(base)) {
-        error = str::Dup(StrL("Set CustomAI.BaseURL to an HTTPS API base URL (HTTP is allowed only for localhost)."));
+    if (!ValidAPIURL(base, gSettings->customAI.allowInsecureHTTP)) {
+        error =
+            str::Dup(StrL("Set CustomAI.BaseURL to a valid HTTPS API base URL. HTTP outside localhost requires "
+                          "CustomAI.AllowInsecureHTTP = true and sends the API key and text unencrypted."));
         return false;
     }
     if (len(model) == 0) {
@@ -420,7 +422,7 @@ static bool ResolveAPIEndpoint(Str model, APIEndpoint& ep, Str& error) {
     for (int i = 0; i < len(key); i++) {
         char c = key.s[i];
         if ((u8)c < ' ' || c == 127) {
-            error = str::Dup(StrL("The API key contains an invalid header character."));
+            error = str::Dup(Tr("The API key contains an invalid header character."));
             return false;
         }
     }
@@ -546,10 +548,11 @@ struct CustomAIProvider : AIChatProvider {
         virtualHost = StrL("https://sumatrapdf.custom-ai/");
         webViewDataDirPrefix = StrL("CustomAIWebView");
         docUri = StrL("AI-chat");
-        optionItems = "Chat Completions\0";
-        optionCount = 1;
+        static const Str options[] = {TrN("Chat Completions")};
+        optionItems = options;
+        optionCount = dimofi(options);
         optionDefault = 0;
-        checkboxLabel = StrL("Include current page text");
+        checkboxLabel = TrN("Include current page text");
         generatesSessionId = true;
     }
     TempStr TitleTemp() override { return str::DupTemp(gSettings->customAI.name); }

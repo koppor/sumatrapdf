@@ -7,8 +7,17 @@ constexpr int kLaserPointerCursorSize = 32;
 
 void LaserPointerDotPixels(u32* pixels, int size);
 
+// MouseMode zoom: a magnifying glass with a plus, the hot spot in the middle
+// of the lens. Same logical size as the laser pointer.
+void MagnifierCursorPixels(u32* pixels, int size);
+Point MagnifierCursorHotSpot(int size);
+
+void OpenHandCursorPixels(u32* pixels, int size);
+
 #if OS_WIN
+HCURSOR GetOpenHandCursor();
 HCURSOR GetLaserPointerCursor();
+HCURSOR GetMagnifierCursor();
 void DeleteLaserPointerCursor();
 #endif
 

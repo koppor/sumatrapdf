@@ -61,7 +61,7 @@ relative to `ext/mupdf`, so `-p1` from inside that directory.
 | `0058-unwrap-display-list-image` | `fz_unwrap_display_list_image`: the one raster an SVG draws, so Save Image / copy keep its bytes and resolution (#6330) |
 | `0059-svg-text-path` | SVG `<textPath>` places glyphs along the referenced path; such text used to pile up at the origin (#6332) |
 | `0060-pdf-update-object-keeps-stream` | `pdf_update_object` carries a stream over when the entry moves to a new xref section; a stream added in the session lost its data on a `garbage=3` save |
-| `0061-stext-tall-font-glyph-ink` | a font box taller than 3em (Cambria Math bbox used as ascent/descent) takes glyph ink for the vertical selection edges (#6348) |
+| `0061-stext-tall-font-glyph-ink` | a font box taller than 2em (font bbox used as ascent/descent) gives selection quads a 1em box grown to the glyph ink (#6348, #6710) |
 | `0062-svg-rgba-font-face` | SVG `rgba()` colors and `@font-face` data URI fonts (WOFF/TTF) in `<style>`; such text drew black in Times (#6339) |
 | `0063-epub-fixed-layout-page` | an EPUB chapter whose viewport gives width and height is one page of exactly that size, without the `@page` margin; such books had blank pages between chapters (#1293) |
 | `0064-html-css-transform` | CSS `transform` / `transform-origin` on blocks and `position:absolute` on inline boxes; InDesign fixed-layout text (`scale(0.05)` around per-word positioned spans) ran off the page (#1293) |
@@ -123,6 +123,10 @@ relative to `ext/mupdf`, so `-p1` from inside that directory.
 | `0120-pdf-text-stamp-appearance` | a stamp with `/Name /SumatraText` draws its `/Contents` as framed bold text in any script; `pdf_sumatra_text_stamp_size()` measures it (custom stamps) |
 | `0121-html-image-vertical-align-line-height` | an image with `vertical-align: middle` (text-top, sub, ...) gets line room below the baseline; a page-tall one was drawn halfway down the page and ran onto the next (#6677) |
 | `0122-html-count-pages-without-trailing-margin` | an HTML / EPUB chapter's page count stops at the last drawn line or decorated block; a trailing html / body margin made a blank last page (#6677) |
+| `0123-pdf-dests-fall-back-to-name-tree` | a named destination missing from the catalog `/Dests` dictionary is looked up in the `/Names /Dests` tree; with both, links went nowhere (#6709) |
+| `0124-stroke-thick-tiny-curves` | a stroke wider than the curve it follows is solid: joins inside a flattened curve went straight across the inner side, which folded back and cut a hole (Acrobat ink clicks rendered as hollow rings, #6712) |
+| `0125-html-svg-fit-css-box` | an inline `<svg>` with a percentage size takes its shape from the `viewBox` and is fitted into its CSS box (`preserveAspectRatio`); it was drawn on a letter page and stretched, squashing the pictures of fixed-layout EPUBs; after `0044` / `0056` / `0110` (#6725) |
+| `0126-pdf-repair-xref-without-catalog` | an xref whose `/Root` names an object it doesn't have (it numbers objects 0..11, the file's are 24..34) is repaired; the document had no pages (ACDSee slide shows) |
 | `backport-ab37474fc-redact-actualtext` | redaction rewrites a tagged element's `/ActualText`, not `/Alt`; the redacted words stayed in the file (mupdf bug 709973) |
 
 That is the whole list: `ext/mupdf` is byte-for-byte `1.28.6` plus these

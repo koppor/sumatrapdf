@@ -3801,8 +3801,10 @@ void ShowPdfAdjustDialog(MainWindow* win) {
         return;
     }
     gTool.adjustCurrentPage = win->ctrl->CurrentPageNo();
-    gTool.pagesEdit = NewInput(win, fmt("%d", gTool.adjustCurrentPage));
-    InitAdjustControls(win, {});
+    // a rotated or mirrored view is saved as shown (#6721)
+    PdfPageAdjustment fromView = PdfAdjustmentFromView(tab->AsFixed());
+    gTool.pagesEdit = NewInput(win, PdfAdjustPagesTemp(fromView, gTool.adjustCurrentPage, gTool.pageCount));
+    InitAdjustControls(win, fromView);
     AppShellInvalidate(win);
 }
 
@@ -4462,7 +4464,7 @@ static gp::El* MergePagesEl(gp::Ctx* cx, float viewDx, float viewDy) {
     gp::El* pagesWrap = gp::Div(cx->a)->W(gp::kFill)->BoundsOut(&gTool.mergePagesBounds)->Child(pages);
     gTool.mergePopup = menu->state;
     gp::El* pagesWithMenu =
-        gpc::ContextMenu::New(cx, GStrL("merge-ctx"))->Child(pagesWrap)->Menu(TrackPopup(cx, menu))->IntoEl();
+        BuildContextMenu(gpc::ContextMenu::New(cx, GStrL("merge-ctx"))->Child(pagesWrap)->Menu(TrackPopup(cx, menu)));
     pagesWithMenu->OnAction(ActMergeMenu(), gp::ListenTo(gToolView, &PdfToolView::OnMergeMenu));
     return pagesWithMenu;
 }

@@ -42,6 +42,9 @@ extern void LitDoc_UnitTests();
 extern void RtfDoc_UnitTests();
 extern void PdfSync_UnitTests();
 extern void TextSelection_UnitTests();
+extern void InkShapes_UnitTests();
+extern void SmartMargins_UnitTests();
+extern void PdfContentEdit_UnitTests();
 extern void PagePosition_UnitTests();
 extern void SumatraPDF_UnitTests();
 extern void DocumentLayout_UnitTests();
@@ -66,6 +69,8 @@ extern bool MarkdownToc_UnitTestMermaid();
 extern bool MarkdownToc_UnitTestMath();
 extern bool MarkdownToc_UnitTestConcurrentParse();
 extern bool MarkdownToc_UnitTestHighlightWikilinks();
+extern bool MarkdownToc_UnitTestTextView();
+extern bool ManualPages_UnitTest();
 #if IS_DEBUG
 extern bool PdfDarkModeImageStats_UnitTest();
 extern bool EbookDoc_UnitTestLoading();
@@ -76,6 +81,7 @@ bool DisplayMode_UnitTestZoom();
 bool Translations_UnitTestUnescape();
 bool Translations_UnitTestLocale();
 bool Translations_UnitTestLookup();
+bool Translations_UnitTestAccessKeys();
 bool Eutl_UnitTestListedCache();
 extern bool Accelerators_UnitTestFolderNavIsSafe();
 extern bool NavFiles_UnitTestHidden();
@@ -196,6 +202,9 @@ int main(int argc, char** argv) {
     RtfDoc_UnitTests();
     PdfSync_UnitTests();
     TextSelection_UnitTests();
+    InkShapes_UnitTests();
+    SmartMargins_UnitTests();
+    PdfContentEdit_UnitTests();
     PagePosition_UnitTests();
     SumatraPDF_UnitTests();
     DocumentLayout_UnitTests();
@@ -220,6 +229,8 @@ int main(int argc, char** argv) {
     utassert(MarkdownToc_UnitTestMath());
     utassert(MarkdownToc_UnitTestConcurrentParse());
     utassert(MarkdownToc_UnitTestHighlightWikilinks());
+    utassert(MarkdownToc_UnitTestTextView());
+    utassert(ManualPages_UnitTest());
 #if IS_DEBUG
     utassert(PdfDarkModeImageStats_UnitTest());
     utassert(Accelerators_UnitTestFolderNavIsSafe());
@@ -231,6 +242,7 @@ int main(int argc, char** argv) {
     utassert(Translations_UnitTestUnescape());
     utassert(Translations_UnitTestLocale());
     utassert(Translations_UnitTestLookup());
+    utassert(Translations_UnitTestAccessKeys());
     utassert(Eutl_UnitTestListedCache());
     utassert(NavFiles_UnitTestHidden());
 #if !OS_WIN

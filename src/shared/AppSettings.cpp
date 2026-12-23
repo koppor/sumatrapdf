@@ -13,6 +13,7 @@
 #endif
 #include "gui/Dpi.h"
 #if !defined(SUMATRA_NG)
+#include "base/ScopedWin.h"
 #include "gui/PlatformFont.h"
 #endif
 #include "base/Timer.h"
@@ -70,7 +71,8 @@
 #include "SessionStateCommon.h"
 #endif
 #include "AppSettings.h"
-void ReloadSettingsUpdateWindows(bool showToolbarBefore);
+#include "MouseMode.h"
+void ReloadSettingsUpdateWindows();
 #if defined(SUMATRA_NG)
 void HomePageInvalidateLayoutCache();
 int CmdIdFromVirtualZoom(float virtualZoom); // Menu.h
@@ -80,6 +82,8 @@ void ApplySettingsToWindowsUi();
 // workaround for OnMenuExit
 // if this flag is set, CloseWindow will not save prefs before closing the window.
 bool gDontSaveSettings = false;
+// set once the app has started to exit: its windows are closing for good
+bool gAppQuitting = false;
 
 // coalesces ScheduleSaveSettings() onto one uitask; a sync SaveSettings()
 // clears it so a pending post becomes a no-op
@@ -175,6 +179,27 @@ static bool MigrateDocumentColorsFollowThemeSetting(Str prefsData) {
     return false;
 }
 
+// 3.6 had only the ShowToolbar bools. Toolbar and Fullscreen.Toolbar have
+// defaults, so whether the file sets them has to be checked in the file (#6714).
+static bool MigrateToolbarSettings(Str prefsData) {
+    SquareTreeNode* root = len(prefsData) > 0 ? ParseSquareTree(prefsData) : nullptr;
+    if (!root) {
+        return false;
+    }
+    bool migrated = false;
+    if (str::IsNull(root->GetValue(StrL("Toolbar"))) && !gSettings->showToolbar) {
+        SetToolbarMode(kToolbarHide);
+        migrated = true;
+    }
+    SquareTreeNode* fullscreen = root->GetChild(StrL("Fullscreen"));
+    if (fullscreen && str::IsNull(fullscreen->GetValue(StrL("Toolbar"))) && gSettings->fullscreen.showToolbar) {
+        SetFullscreenToolbarMode(kToolbarShow);
+        migrated = true;
+    }
+    delete root;
+    return migrated;
+}
+
 // Older ng builds stored Unix nanoseconds here. Convert realistic post-2001
 // values once so Windows can read them too.
 static bool MigrateLegacyFileTime(FILETIME* ft) {
@@ -261,6 +286,55 @@ TempStr GetSettingsFileNameTemp() {
 // this could be virtual path when running in app store
 TempStr GetSettingsPathTemp() {
     return GetPathInAppDataDirTemp(GetSettingsFileNameTemp());
+}
+
+static TempStr GetSettingsBackupPathTemp(Str settingsPath) {
+    return str::JoinTemp(settingsPath, StrL(".bak"));
+}
+
+// Overwrite the settings file in place, after writing the same bytes to
+// SumatraPDF-settings.txt.bak. If writing the settings file fails (e.g. disk
+// full) and leaves it empty, LoadSettings() falls back to the backup.
+// Not file::WriteFileAtomic: replacing a file by rename waits until every other
+// program that has it open (search indexer, sync / backup tool, antivirus) lets
+// go of it. That froze the UI for 11 s on some saves (#6651). Overwriting in
+// place doesn't wait. The backup is kept, not deleted, for the same reason.
+static bool WriteSettingsFile(Str path, Str prefs) {
+    auto t0 = TimeGet();
+    TempStr backupPath = GetSettingsBackupPathTemp(path);
+    if (!file::WriteFile(backupPath, prefs)) {
+        // don't touch the settings file: without a backup, a failed write
+        // could lose it
+        logf("WriteSettingsFile: failed to write '%s'\n", backupPath);
+        return false;
+    }
+    double backupMs = TimeSinceInMs(t0);
+    bool ok = file::WriteFile(path, prefs);
+    double totalMs = TimeSinceInMs(t0);
+    if (totalMs > 500) {
+        logf("WriteSettingsFile: %.0f ms for %d bytes: backup %.0f, settings %.0f ms\n", totalMs, len(prefs), backupMs,
+             totalMs - backupMs);
+    }
+    return ok;
+}
+
+// the settings file is empty after a failed save: use the backup
+// WriteSettingsFile() wrote just before it. Not when it's missing: deleting
+// the settings file is how users reset settings.
+static Str ReadSettingsFileOrBackup(Str path, bool* usedBackup) {
+    *usedBackup = false;
+    Str data = file::ReadFile(path);
+    if (data.len > 0 || !file::Exists(path)) {
+        return data;
+    }
+    str::Free(data);
+    TempStr backupPath = GetSettingsBackupPathTemp(path);
+    data = file::ReadFile(backupPath);
+    if (data.len > 0) {
+        logf("ReadSettingsFileOrBackup: '%s' is empty, using '%s'\n", path, backupPath);
+        *usedBackup = true;
+    }
+    return data;
 }
 
 static void setMin(int& i, int minVal) {
@@ -447,23 +521,11 @@ void ApplySettingsToOpenWindows() {
             int dpi = win->frameDpi > 0 ? win->frameDpi : DpiGetForHwnd(win->hwndFrame);
             dm->SetUiDpi(dpi);
         }
+        ApplyMenuBarVisibility(win);
         // LoadSettings re-creates custom commands (themes, external viewers,
         // selection handlers, shortcuts) with fresh command ids. Menus still
-        // hold the old ids unless rebuilt - without this, e.g. "Set theme ..."
+        // hold the old ids unless rebuilt - without this, e.g. "Set Theme ..."
         // does nothing until restart (issue #5822).
-        bool customCaption = SettingsUseTabs() || !gSettings->showCaption;
-        if (!win->isQuickLook && !gPluginMode && !gMyWindowWasEmbedded && customCaption != win->tabsInTitlebar) {
-            SetMenu(win->hwndFrame, nullptr);
-            if (!customCaption) {
-                DestroyMenuBarRebar(win);
-            }
-            SetTabsInTitlebar(win, customCaption);
-            UpdateTabWidth(win);
-            bool menuVisible = SettingsUseTabs() ? gSettings->showMenubarWithTabs : gSettings->showMenubar;
-            if (customCaption && menuVisible) {
-                CreateMenuBarRebar(win);
-            }
-        }
         RebuildMenuBarForWindow(win);
         ReCreateToolbar(win);
         ToolbarUpdateStateForWindow(win, true);
@@ -515,6 +577,8 @@ void (*gRememberSessionStateFn)() = nullptr;
 
 // Session state and string forms of parsed values, ready to serialize.
 static void SyncSettingsForSerialize() {
+    // Advanced Settings and the command palette change only the modes
+    SyncLegacyToolbarSettings();
 #if defined(SUMATRA_NG)
     // update display states for all tabs, then snapshot the session
     if (gRememberSessionStateFn) {
@@ -593,7 +657,7 @@ static bool SaveSettings(bool force) {
     }
 
     WatchedFileSetIgnore(gWatchedSettingsFile, true);
-    bool ok = file::WriteFileAtomic(path, prefs);
+    bool ok = WriteSettingsFile(path, prefs);
     if (ok) {
         RememberLastSavedPrefs(prefs);
         gSettings->lastPrefUpdate = file::GetModificationTime(path);
@@ -658,15 +722,21 @@ bool LoadSettings() {
     TempStr settingsPath = GetSettingsPathTemp();
     bool settingsMigrated = false;
     {
-        Str prefsData = len(gInMemoryPrefs) > 0 ? gInMemoryPrefs : file::ReadFile(settingsPath);
+        bool usedBackup = false;
+        Str prefsData = len(gInMemoryPrefs) > 0 ? gInMemoryPrefs : ReadSettingsFileOrBackup(settingsPath, &usedBackup);
         gInMemoryPrefs = {};
 
         gSettings = NewSettings(prefsData);
         ReportIf(!gSettings);
         gprefs = gSettings;
         settingsMigrated = MigrateDocumentColorsFollowThemeSetting(prefsData);
+        settingsMigrated |= MigrateToolbarSettings(prefsData);
         settingsMigrated |= MigrateLegacyFileTime(&gSettings->timeOfLastUpdateCheck);
-        RememberLastSavedPrefs(prefsData);
+        // the settings file is still empty: write the restored settings to it
+        settingsMigrated |= usedBackup;
+        if (!usedBackup) {
+            RememberLastSavedPrefs(prefsData);
+        }
         str::Free(prefsData);
     }
     if (MigrateRenamedThemeNames()) {
@@ -688,8 +758,9 @@ bool LoadSettings() {
     if (trans::ValidateLangCode(gprefs->uiLanguage)) {
         SetCurrentLang(gprefs->uiLanguage);
     } else {
-        // guess the ui language on first start
-        str::ReplaceWithCopy(&gprefs->uiLanguage, trans::DetectUserLang());
+        // guess the ui language on first start. Tests check English text, so
+        // they don't follow the Windows language unless they set UiLanguage
+        str::ReplaceWithCopy(&gprefs->uiLanguage, gForTesting ? StrL("en") : trans::DetectUserLang());
     }
 
     gprefs->lastPrefUpdate = file::GetModificationTime(settingsPath);
@@ -755,21 +826,7 @@ bool LoadSettings() {
         str::ReplaceWithCopy(&gprefs->scrollbars, StrL("windows"));
     }
 
-    // toolbar mode: if unset/invalid, derive from the legacy showToolbar bool
-    // so existing settings (ShowToolbar = false) keep working
-    if (SeqStrIndexIS(gToolbarModeNames, gprefs->toolbar) < 0) {
-        str::ReplaceWithCopy(&gprefs->toolbar, gprefs->showToolbar ? StrL("show") : StrL("hide"));
-    } else {
-        // keep the legacy bool consistent with the mode
-        gprefs->showToolbar = !str::EqI(gprefs->toolbar, StrL("hide"));
-    }
-
-    // fullscreen toolbar mode: same migration from Fullscreen.ShowToolbar
-    if (SeqStrIndexIS(gToolbarModeNames, gprefs->fullscreen.toolbar) < 0) {
-        str::ReplaceWithCopy(&gprefs->fullscreen.toolbar, gprefs->fullscreen.showToolbar ? StrL("show") : StrL("hide"));
-    } else {
-        gprefs->fullscreen.showToolbar = !str::EqI(gprefs->fullscreen.toolbar, StrL("hide"));
-    }
+    SyncLegacyToolbarSettings();
 
     if (SeqStrIndexIS(gToolbarPositionNames, gprefs->toolbarPosition) < 0) {
         str::ReplaceWithCopy(&gprefs->toolbarPosition, StrL("top"));
@@ -819,6 +876,8 @@ bool LoadSettings() {
     // Note: some are also created in ReCreateSumatraAcceleratorTable()
     CreateZoomCommands();
     CreateThemeCommands();
+    CreateMouseModeCommands();
+    CreateToolbarModeCommands();
     CreateExternalViewersCommands();
     CreateSelectionHandlerCommands();
     CreateTextSnippetCommands();
@@ -905,7 +964,6 @@ static void ReloadSettings(bool force = false) {
 
     TempStr uiLanguage = str::DupTemp(gSettings->uiLanguage);
     TempStr thumbnailsType = str::DupTemp(gSettings->thumbnailsType);
-    bool showToolbar = gSettings->showToolbar;
 
     // FileState* in the cache and chrome die with CleanUpSettings()
     // (crash 8c34d7eda). LoadSettings() rebuilds both; do not destroy after.
@@ -932,7 +990,7 @@ static void ReloadSettings(bool force = false) {
         SetCurrentLanguageAndRefreshUI(gSettings->uiLanguage);
     }
 
-    ReloadSettingsUpdateWindows(showToolbar);
+    ReloadSettingsUpdateWindows();
 
     UpdateDocumentColors();
     UpdateFixedPageScrollbarsVisibility();
@@ -1032,6 +1090,18 @@ constexpr int kMinFontSize = 9;
 int GetAnnotPopupFontSize() {
     int fntSize = gSettings->annotations.popupFontSize;
     return fntSize >= kMinFontSize ? fntSize : 0;
+}
+
+// UIFontSize; 0 when not set and the platform's default applies
+int GetUserUiFontSize() {
+    int fntSize = gSettings->uIFontSize;
+    return fntSize >= kMinFontSize ? fntSize : 0;
+}
+
+// TreeFontSize, else UIFontSize; 0 when neither is set
+int GetUserTreeFontSize() {
+    int fntSize = gSettings->treeFontSize;
+    return fntSize >= kMinFontSize ? fntSize : GetUserUiFontSize();
 }
 
 #if !defined(SUMATRA_NG)
@@ -1162,7 +1232,40 @@ PlatformFont* GetAppSidebarLabelFont() {
     return GetAppSidebarLabelFontForDpi(DpiGet());
 }
 
+// Use a single face for the translated label and its Latin access key. Some
+// system menu fonts fall back to much smaller glyphs for these scripts (#6735).
+static Str PreferredMenuFont(Str lang) {
+    if (str::Eq(lang, StrL("am")) || str::Eq(lang, StrL("he")) || str::Eq(lang, StrL("ka"))) {
+        return StrL("Segoe UI");
+    }
+    if (str::Eq(lang, StrL("mm"))) {
+        return StrL("Myanmar Text");
+    }
+    if (str::Eq(lang, StrL("th"))) {
+        return StrL("Leelawadee UI");
+    }
+    if (str::Eq(lang, StrL("bn")) || str::Eq(lang, StrL("hi")) || str::Eq(lang, StrL("ml")) ||
+        str::Eq(lang, StrL("ne")) || str::Eq(lang, StrL("pa")) || str::Eq(lang, StrL("sat")) ||
+        str::Eq(lang, StrL("si")) || str::Eq(lang, StrL("ta"))) {
+        return StrL("Nirmala UI");
+    }
+    return {};
+}
+
 PlatformFont* GetAppMenuFontForDpi(int dpi) {
+    Str face = PreferredMenuFont(trans::GetCurrentLangCode());
+    if (len(face) > 0) {
+        // GDI silently substitutes another face when the requested font is missing.
+        auto* font = GetUserGuiFont(face, GetAppMenuFontSizeForDpi(dpi));
+        AutoReleaseDC dc(nullptr);
+        if (font && dc) {
+            ScopedSelectFont selected(dc, font->GetHFont());
+            WCHAR actual[LF_FACESIZE]{};
+            if (GetTextFaceW(dc, dimof(actual), actual) && str::EqI(ToUtf8Temp(WStr(actual)), face)) {
+                return font;
+            }
+        }
+    }
     UiFontsAtDpi* fonts = GetUiFontsAtDpi(dpi);
     if (fonts->appMenuFont) {
         return fonts->appMenuFont;
@@ -1202,7 +1305,7 @@ TempStr ZoomLevelStr(float zoom) {
         return Tr("Fit Visible");
     }
     if (zoom == kZoomShrinkToFit) {
-        return Tr("Shrink To Fit");
+        return Tr("Shrink to Fit");
     }
     if (zoom == kZoomFitByOrientation) {
         return Tr("Fit by Orientation");

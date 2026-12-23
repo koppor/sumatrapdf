@@ -86,6 +86,7 @@ class EngineMupdf : public EngineBase {
 
     RectF PageMediabox(int pageNo) override;
     RectF PageContentBox(int pageNo, RenderTarget target = RenderTarget::View) override;
+    RectF PageContentBoxWithin(int pageNo, RectF region) override;
     void GetPdfPageBoxes(int pageNo, Vec<PdfPageBox>& out) override;
 
     Pixmap* RenderPage(RenderPageArgs& args) override;
@@ -345,6 +346,12 @@ Annotation* MakeAnnotationWrapper(EngineMupdf* engine, pdf_annot* annot, int pag
 int EngineMupdfUndoPos(EngineMupdf* e, int* stepsOut);
 void EngineMupdfBeginOperation(EngineBase*, const char* name);
 void EngineMupdfEndOperation(EngineBase*);
+
+// Runs fn on a PDF page under the engine's locks; see EngineMupdf.cpp. Edits
+// (undoName given) are one undo step and mark the document changed.
+struct pdf_page;
+typedef bool (*EnginePdfPageFn)(fz_context* ctx, pdf_page* page, void* arg);
+bool EngineMupdfWithPdfPage(EngineBase*, int pageNo, const char* undoName, EnginePdfPageFn fn, void* arg);
 
 // Everything changed while this is alive becomes one undo step. Use it for a
 // gesture that makes several changes (creating an annotation sets its geometry,

@@ -38,7 +38,7 @@
 #include "AIChatTypes.h"
 #include "AIChatCommon.h"
 #include "SelectionTranslate.h"
-#include "SimpleBrowserWindow.h"
+#include "ManualWindow.h"
 #include "gui/DialogWidgets.h"
 #include "resource.h"
 #include "SumatraDialogs.h"
@@ -414,6 +414,9 @@ struct DlgWindowEntry {
     // sized to its content and put where it belongs
     bool placed = false;
     bool sizePosted = false;
+    // the client size last asked for. A window manager can refuse it; asking
+    // again on every frame would only move the window.
+    Size asked{};
 };
 
 static Vec<DlgWindowEntry*> gDlgWindows;
@@ -662,11 +665,15 @@ static void DlgWindowFit(DlgWindowEntry* e) {
     }
     Size client((int)(e->width + 0.5f), (int)(std::max(e->content.h, e->comboBottom) + 0.5f));
     if (e->placed) {
+        if (client == e->asked) {
+            return;
+        }
         ToolWindowSetClientSize(e->tw, client);
     } else {
         e->placed = true;
         ToolWindowMove(e->tw, ToolWindowCenteredRect(DlgWindowDesc(e->spec), e->win, client));
     }
+    e->asked = client;
     if (e->spec.resizable) {
         // the frame drags only sideways: the height is the content's
         ToolWindowSetMinClient(e->tw, Size((int)e->spec.minClientDx, client.dy));
@@ -870,7 +877,7 @@ gp::El* DialogsBuild(MainWindow* win, gp::Ctx* cx) {
     if (gp::El* e = SelectionTranslateDialogBuild(win, cx)) {
         return e;
     }
-    if (gp::El* e = SimpleBrowserWindowBuild(win, cx)) {
+    if (gp::El* e = ManualOverlayBuild(win, cx)) {
         return e;
     }
     return MsgBoxBuild(win, cx);
@@ -940,7 +947,7 @@ void DialogsCloseFrameDialogsFor(MainWindow* win) {
 // modal only to their owner, so win keeps its keys. Dialogs that don't track
 // their owner keep every window's keys.
 static bool DialogKeysElsewhere(MainWindow* win) {
-    if (IsSimpleBrowserWindowVisible() || IsAIChatNotInstalledDialogVisible() || IsSavePathDialogVisible()) {
+    if (IsManualOverlayVisible() || IsAIChatNotInstalledDialogVisible() || IsSavePathDialogVisible()) {
         return false;
     }
     bool elsewhere = false;
@@ -968,7 +975,7 @@ DialogAccels DialogsAccelTable(MainWindow* win) {
     if (IsPropertiesDialogVisible()) {
         return DialogAccels::Edit;
     }
-    bool any = IsMsgBoxVisible() || IsSimpleBrowserWindowVisible() || IsAIChatNotInstalledDialogVisible() ||
+    bool any = IsMsgBoxVisible() || IsManualOverlayVisible() || IsAIChatNotInstalledDialogVisible() ||
                IsSelectionTranslateDialogVisible() || IsAboutWindowVisible() || IsAddFavoriteDialogVisible() ||
                IsCustomizeToolbarDialogVisible() || IsManageStampsDialogVisible() || IsOpenFromUrlDialogVisible() ||
                IsSumatraPDFWebDialogVisible() || IsGoToPageDialogVisible() || IsTabGroupsDialogVisible() ||
@@ -1002,14 +1009,8 @@ bool DialogsOnKeyDown(MainWindow* win, int vk, bool ctrl, bool shift, bool alt) 
         }
         return false;
     }
-    // the manual window: closeOnCtrlW and closeOnF1, and no closeOnEsc
-    if (IsSimpleBrowserWindowVisible()) {
-        bool isCtrlW = vk == 'W' && ctrl && !alt;
-        if (isCtrlW || (vk == VK_F1 && noMods)) {
-            SimpleBrowserWindowClose();
-            return true;
-        }
-        return false;
+    if (IsManualOverlayVisible()) {
+        return ManualOverlayOnKey(vk, ctrl, shift, alt);
     }
     if (IsSelectionTranslateDialogVisible()) {
         if (vk == 'W' && ctrl && !alt) {
@@ -1345,7 +1346,8 @@ bool DialogsOnEscape(MainWindow* win) {
         return true;
     }
     // orig's manual window has no closeOnEsc: only Ctrl + W and F1 close it
-    if (IsSimpleBrowserWindowVisible()) {
+    if (IsManualOverlayVisible()) {
+        ManualOverlayOnKey(VK_ESCAPE, false, false, false);
         return true;
     }
     if (IsAIChatNotInstalledDialogVisible()) {
@@ -1795,6 +1797,8 @@ static DLGTEMPLATE* BuildPrintAdvancedTemplate() {
     t.Item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 82, 186, 90, 60, IDC_PRINT_ROTATE, kAtomComboBox);
     t.Item(SS_LEFT, 7, 204, 72, 9, IDC_PRINT_ORIENTATION_LABEL, kAtomStatic);
     t.Item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 82, 202, 90, 60, IDC_PRINT_ORIENTATION, kAtomComboBox);
+    t.Item(SS_LEFT, 182, 188, 103, 9, IDC_PRINT_ALIGN_LABEL, kAtomStatic);
+    t.Item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 182, 202, 103, 60, IDC_PRINT_ALIGN, kAtomComboBox);
 
     u16 cdit = (u16)t.nItems;
     memcpy(t.buf + cditPos, &cdit, sizeof(cdit));

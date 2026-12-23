@@ -307,10 +307,11 @@ struct AntiGravityProvider : AIChatProvider {
         webViewDataDirPrefix = StrL("AntiGravityWebView");
         docUri = StrL("/AI-Chat-with-document#antigravity");
         defaultModel = Str(kAntiGravityDefaultModel);
-        optionItems = "Low\0Medium\0High\0Max\0";
-        optionCount = 4;
+        static const Str options[] = {TrN("Low"), TrN("Medium"), TrN("High"), TrN("Max")};
+        optionItems = options;
+        optionCount = dimofi(options);
         optionDefault = 1;
-        checkboxLabel = StrL("Auto Approve");
+        checkboxLabel = TrN("Auto Approve");
         // agy has no flag to create a conversation under an id we pick:
         // --conversation only resumes, so a made-up id fails with
         // 'conversation "<id>" not found' (#6685). It reports its id in "init".

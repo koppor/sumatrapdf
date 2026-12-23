@@ -147,6 +147,10 @@ export async function testit(): Promise<void> {
     const body = url.searchParams.get("body") || "";
     assert.match(body, /^<details>\n<summary>Program and machine information<\/summary>/);
     assert.ok(body.includes("Build date: ") && body.includes(description));
+    // one "  <w> x <h>, <scale>%" line per monitor
+    const displays = /\nDisplays:\n((?: {2}\d+ x \d+.*\n)+)/.exec(body)?.[1];
+    assert.ok(displays, `no Displays: section in\n${body}`);
+    console.log(`Displays:\n${displays}`);
     const link = /\[Private attachments\]\(([^)]+)\)/.exec(body)?.[1];
     assert.ok(link?.startsWith(server + "/uploads/"));
     const receipt = link!.split("/").at(-1);
@@ -159,7 +163,7 @@ export async function testit(): Promise<void> {
     ).json()) as UploadedFile[];
     assert.deepEqual(
       uploads.map((file) => file.Name).sort(),
-      ["SumatraPDF-log.txt", "SumatraPDF-settings.txt", basename(currentPath)].sort(),
+      ["report.txt", "SumatraPDF-log.txt", "SumatraPDF-settings.txt", basename(currentPath)].sort(),
     );
     await checked(await fetch(link!), 404);
     assert.match(
@@ -174,6 +178,8 @@ export async function testit(): Promise<void> {
           Buffer.from(await contents.arrayBuffer()),
           Buffer.from(await Bun.file(currentPath).arrayBuffer()),
         );
+      } else if (file.Name === "report.txt") {
+        assert.equal(await contents.text(), `${subject}\n\n${description}`);
       } else {
         const text = await contents.text();
         assert.ok(text.length > 10, `${file.Name} was empty`);

@@ -15,7 +15,7 @@ NoCaj2pdfConverterDownload = false
 HomePageSortByFrequentlyRead = false
 HomePageSortBy = opened
 HomePageViewMode = thumbnails
-ThumbnailsType = full
+ThumbnailsType = legacy
 ReloadModifiedDocuments = true
 ShowSignatureStatus = true
 TemporaryFileShowNotification = true
@@ -52,9 +52,10 @@ ShowDocumentErrors = true
 HighlightFormFields = true
 ClickEdgeToTurnPage = false
 DisableLinks = false
-DisableLeftDragPan = false
+MouseMode = default
 ExplorerQuickLook = false
 RememberViewOffsetOnPageTurn = false
+PreviousPageAtBottom = false
 MouseWheelTurnsPage = false
 InvertMouseWheel = false
 ScrollEdgeTurnsPage = true
@@ -120,10 +121,13 @@ TabsMru = false
 CtrlTabSimple = false
 ZoomLevels = 
 ZoomIncrement = 0
+ZoomWheelIncrement = 0
 FitWidthPercent = 100
 
 FixedPageUI [
 	Grayscale = false
+	NightLight = false
+	NightLightStrength = 50
 	TextColor = #000000
 	BackgroundColor = #ffffff
 	SelectionColor = #ffff00
@@ -209,12 +213,13 @@ CodexBuild [
 AntiGravity [
 	Model = gemini-3.8-flash-medium
 	Effort = 1
-	AutoApprove = true
+	AutoApprove = false
 	BgColor = #ffffff
 ]
 
 CustomAI [
 	Name = Custom AI
+	AllowInsecureHTTP = false
 	ApiKeyEnv = CUSTOM_AI_API_KEY
 	IncludeCurrentPage = false
 	BgColor = #ffffff
@@ -262,6 +267,7 @@ PrinterDefaults [
 	Collate = default
 	PrintDpi = 0
 	AutoRotate = true
+	PageAlign = center
 ]
 
 Fullscreen [

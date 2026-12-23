@@ -10,6 +10,7 @@ Str GetCurrentLangCode();
 void SetCurrentLangByCode(Str langCode);
 Str ValidateLangCode(Str langCode);
 
+// Returns s on a miss. Translated strings stay valid across language changes until Destroy().
 Str GetTranslation(Str s);
 Str GetLangCodeByIdx(int idx);
 Str GetLangNameByIdx(int idx);
@@ -19,6 +20,10 @@ Str LangCodeFromLocale(Str locale);
 void Destroy();
 
 } // namespace trans
+
+// Gives each title without an access key ("&X") a key no other title uses
+// (#6705). english has the untranslated titles, in the same order.
+void AddMissingAccessKeys(StrVec& titles, const StrVec& english);
 
 // the OS's UI languages, most preferred first; implemented per platform
 void GetSystemPreferredLocales(StrVec& out);

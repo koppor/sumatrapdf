@@ -52,6 +52,7 @@ float sumatra_ocr_rotation(fz_context*, const fz_pixmap*, int allocatorActive);
 #include "Settings.h"
 #include "Ocr.h"
 #include "EngineMupdf.h"
+#include "Translations.h"
 
 static Mutex gWebDocStyleMutex;
 static WebDocStyle gMarkdownStyle;
@@ -7218,24 +7219,43 @@ static int FixPdfBookmarkCounts(fz_context* ctx, pdf_obj* node, bool isRoot, int
 
 // Indent: obj becomes the last child of the bookmark before it. Outdent: it
 // goes after its parent, one level up; the bookmarks after it stay where they are
-static bool ShiftPdfBookmark(fz_context* ctx, pdf_document* doc, pdf_obj* obj, bool indent) {
+static bool MovePdfBookmark(fz_context* ctx, pdf_document* doc, pdf_obj* obj, pdf_obj* target, PdfBookmarkEdit edit) {
     pdf_obj* root = pdf_dict_getp(ctx, pdf_trailer(ctx, doc), "Root/Outlines");
     pdf_obj* parent = pdf_dict_get(ctx, obj, PDF_NAME(Parent));
-    pdf_obj* target = indent ? pdf_dict_get(ctx, obj, PDF_NAME(Prev)) : parent;
-    if (!root || !parent || !target || (!indent && pdf_to_num(ctx, parent) == pdf_to_num(ctx, root))) {
+    if (edit == PdfBookmarkEdit::Indent) {
+        target = pdf_dict_get(ctx, obj, PDF_NAME(Prev));
+        edit = PdfBookmarkEdit::MoveInto;
+    } else if (edit == PdfBookmarkEdit::Outdent) {
+        target = parent;
+        edit = PdfBookmarkEdit::MoveAfter;
+    }
+    if (!root || !parent || !target || !pdf_dict_get(ctx, target, PDF_NAME(Parent))) {
+        return false;
+    }
+    if ((edit == PdfBookmarkEdit::MoveBefore && !pdf_objcmp(ctx, pdf_dict_get(ctx, obj, PDF_NAME(Next)), target)) ||
+        (edit == PdfBookmarkEdit::MoveAfter && !pdf_objcmp(ctx, pdf_dict_get(ctx, obj, PDF_NAME(Prev)), target)) ||
+        (edit == PdfBookmarkEdit::MoveInto && !pdf_objcmp(ctx, pdf_dict_get(ctx, target, PDF_NAME(Last)), obj))) {
         return false;
     }
     pdf_keep_obj(ctx, obj);
     pdf_keep_obj(ctx, target);
     fz_try(ctx) {
         UnlinkPdfBookmark(ctx, obj);
-        if (indent) {
+        if (edit == PdfBookmarkEdit::MoveInto) {
             AppendPdfBookmarkChild(ctx, target, obj);
             // open the new parent, so the moved bookmark stays in view
             int count = pdf_dict_get_int(ctx, target, PDF_NAME(Count));
             if (count < 0) {
                 pdf_dict_put_int(ctx, target, PDF_NAME(Count), -count);
             }
+        } else if (edit == PdfBookmarkEdit::MoveBefore) {
+            auto* p = pdf_dict_get(ctx, target, PDF_NAME(Parent));
+            auto* prev = pdf_dict_get(ctx, target, PDF_NAME(Prev));
+            pdf_dict_put(ctx, obj, PDF_NAME(Parent), p);
+            SetBookmarkLink(ctx, obj, PDF_NAME(Prev), prev);
+            pdf_dict_put(ctx, obj, PDF_NAME(Next), target);
+            pdf_dict_put(ctx, prev ? prev : p, prev ? PDF_NAME(Next) : PDF_NAME(First), obj);
+            pdf_dict_put(ctx, target, PDF_NAME(Prev), obj);
         } else {
             InsertPdfBookmarkAfter(ctx, target, obj);
         }
@@ -7317,13 +7337,14 @@ static bool ApplyPdfBookmarkEdit(fz_context* ctx, EngineMupdf* e, fz_outline_ite
             return SwapPdfBookmarks(ctx, obj, pdf_dict_get(ctx, obj, PDF_NAME(Next)));
         case PdfBookmarkEdit::Indent:
         case PdfBookmarkEdit::Outdent:
-            return ShiftPdfBookmark(ctx, doc, obj, edit == PdfBookmarkEdit::Indent);
+            return MovePdfBookmark(ctx, doc, obj, nullptr, edit);
         default:
             return false;
     }
 }
 
-bool EngineEditPdfBookmark(EngineBase* engine, int id, PdfBookmarkEdit edit, Str title, int pageNo, PointF pos) {
+bool EngineEditPdfBookmark(EngineBase* engine, int id, PdfBookmarkEdit edit, Str title, int pageNo, PointF pos,
+                           int targetId) {
     if (!EngineMupdfIsPdf(engine)) {
         return false;
     }
@@ -7337,6 +7358,22 @@ bool EngineEditPdfBookmark(EngineBase* engine, int id, PdfBookmarkEdit edit, Str
     Vec<int> path;
     if (edit != PdfBookmarkEdit::Add && (id <= 0 || !FindPdfBookmarkPath(e->outline, id, ordinal, path, 0))) {
         return false;
+    }
+    Vec<int> targetPath;
+    if (edit == PdfBookmarkEdit::MoveBefore || edit == PdfBookmarkEdit::MoveAfter ||
+        edit == PdfBookmarkEdit::MoveInto) {
+        ordinal = 0;
+        if (targetId <= 0 || !FindPdfBookmarkPath(e->outline, targetId, ordinal, targetPath, 0)) {
+            return false;
+        }
+        // A prefix match would move a subtree into itself.
+        int i = 0;
+        while (i < len(path) && i < len(targetPath) && path[i] == targetPath[i]) {
+            i++;
+        }
+        if (i == len(path)) {
+            return false;
+        }
     }
     if ((edit == PdfBookmarkEdit::Add || edit == PdfBookmarkEdit::AddChild || edit == PdfBookmarkEdit::SetPage) &&
         (pageNo < 1 || pageNo > e->PageCount())) {
@@ -7355,7 +7392,13 @@ bool EngineEditPdfBookmark(EngineBase* engine, int id, PdfBookmarkEdit edit, Str
         if (edit == PdfBookmarkEdit::Add || edit == PdfBookmarkEdit::AddChild || edit == PdfBookmarkEdit::Delete) {
             iter = fz_new_outline_iterator(ctx, e->_doc);
         }
-        ok = ApplyPdfBookmarkEdit(ctx, e, iter, path, edit, title, pageNo, pos);
+        if (len(targetPath)) {
+            auto* obj = PdfBookmarkAt(ctx, e->pdfdoc, path);
+            auto* target = PdfBookmarkAt(ctx, e->pdfdoc, targetPath);
+            ok = obj && MovePdfBookmark(ctx, e->pdfdoc, obj, target, edit);
+        } else {
+            ok = ApplyPdfBookmarkEdit(ctx, e, iter, path, edit, title, pageNo, pos);
+        }
         if (ok) {
             pdf_end_operation(ctx, e->pdfdoc);
         } else {
@@ -8267,39 +8310,86 @@ static void fz_content_bbox_add_path(fz_context* ctx, fz_device* dev, const fz_p
     fz_content_bbox_walk_flush(&w);
 }
 
+// Paint that leaves the paper as it was: fully transparent, or white. Many
+// generators fill the whole page white before drawing anything, which made
+// the content box the whole page and Fit Content a no-op. White ink on
+// something colored still counts through that something. From the
+// SumatraPDF+ fork (tinypocket).
+static bool fz_content_bbox_is_blank(fz_context* ctx, fz_colorspace* cs, const float* color, float alpha,
+                                     fz_color_params cp) {
+    if (alpha <= 0.0f) {
+        return true;
+    }
+    if (!cs || !color) {
+        return false;
+    }
+    float rgb[3] = {0, 0, 0};
+    bool ok = true;
+    fz_try(ctx) {
+        fz_convert_color(ctx, cs, color, fz_device_rgb(ctx), rgb, nullptr, cp);
+    }
+    fz_catch(ctx) {
+        ok = false;
+    }
+    return ok && rgb[0] >= 0.99f && rgb[1] >= 0.99f && rgb[2] >= 0.99f;
+}
+
 static void fz_content_bbox_fill_path(fz_context* ctx, fz_device* dev, const fz_path* path, int /*evenOdd*/,
-                                      fz_matrix ctm, fz_colorspace*, const float*, float, fz_color_params) {
+                                      fz_matrix ctm, fz_colorspace* cs, const float* color, float alpha,
+                                      fz_color_params cp) {
+    if (fz_content_bbox_is_blank(ctx, cs, color, alpha, cp)) {
+        return;
+    }
     fz_content_bbox_add_path(ctx, dev, path, nullptr, ctm);
 }
 
 static void fz_content_bbox_stroke_path(fz_context* ctx, fz_device* dev, const fz_path* path,
-                                        const fz_stroke_state* stroke, fz_matrix ctm, fz_colorspace*, const float*,
-                                        float, fz_color_params) {
+                                        const fz_stroke_state* stroke, fz_matrix ctm, fz_colorspace* cs,
+                                        const float* color, float alpha, fz_color_params cp) {
+    if (fz_content_bbox_is_blank(ctx, cs, color, alpha, cp)) {
+        return;
+    }
     fz_content_bbox_add_path(ctx, dev, path, stroke, ctm);
 }
 
 static void fz_content_bbox_fill_text(fz_context* ctx, fz_device* dev, const fz_text* text, fz_matrix ctm,
-                                      fz_colorspace*, const float*, float, fz_color_params) {
+                                      fz_colorspace* cs, const float* color, float alpha, fz_color_params cp) {
+    if (fz_content_bbox_is_blank(ctx, cs, color, alpha, cp)) {
+        return;
+    }
     fz_content_bbox_add_rect(dev, fz_bound_text(ctx, text, nullptr, ctm), false);
 }
 
 static void fz_content_bbox_stroke_text(fz_context* ctx, fz_device* dev, const fz_text* text,
-                                        const fz_stroke_state* stroke, fz_matrix ctm, fz_colorspace*, const float*,
-                                        float, fz_color_params) {
+                                        const fz_stroke_state* stroke, fz_matrix ctm, fz_colorspace* cs,
+                                        const float* color, float alpha, fz_color_params cp) {
+    if (fz_content_bbox_is_blank(ctx, cs, color, alpha, cp)) {
+        return;
+    }
     fz_content_bbox_add_rect(dev, fz_bound_text(ctx, text, stroke, ctm), false);
 }
 
-static void fz_content_bbox_fill_shade(fz_context* ctx, fz_device* dev, fz_shade* shade, fz_matrix ctm, float,
+static void fz_content_bbox_fill_shade(fz_context* ctx, fz_device* dev, fz_shade* shade, fz_matrix ctm, float alpha,
                                        fz_color_params) {
+    if (alpha <= 0.0f) {
+        return;
+    }
     fz_content_bbox_add_rect(dev, fz_bound_shade(ctx, shade, ctm), false);
 }
 
-static void fz_content_bbox_fill_image(fz_context*, fz_device* dev, fz_image*, fz_matrix ctm, float, fz_color_params) {
+static void fz_content_bbox_fill_image(fz_context*, fz_device* dev, fz_image*, fz_matrix ctm, float alpha,
+                                       fz_color_params) {
+    if (alpha <= 0.0f) {
+        return;
+    }
     fz_content_bbox_add_rect(dev, fz_transform_rect(fz_unit_rect, ctm), false);
 }
 
-static void fz_content_bbox_fill_image_mask(fz_context*, fz_device* dev, fz_image*, fz_matrix ctm, fz_colorspace*,
-                                            const float*, float, fz_color_params) {
+static void fz_content_bbox_fill_image_mask(fz_context* ctx, fz_device* dev, fz_image*, fz_matrix ctm,
+                                            fz_colorspace* cs, const float* color, float alpha, fz_color_params cp) {
+    if (fz_content_bbox_is_blank(ctx, cs, color, alpha, cp)) {
+        return;
+    }
     fz_content_bbox_add_rect(dev, fz_transform_rect(fz_unit_rect, ctm), false);
 }
 
@@ -8412,10 +8502,15 @@ static fz_device* FzNewContentBBoxDevice(fz_context* ctx, fz_rect* result, fz_re
     return &d->super;
 }
 
-RectF EngineMupdf::PageContentBox(int pageNo, RenderTarget /*target*/) {
-    auto* ctx = Ctx();
+// The bounding box of what the page draws, optionally of only what falls in
+// `region`: the display list runs with the region as its scissor, so objects
+// wholly outside it (a running header, a footer line) are skipped, and the
+// result is clipped to the region (a full-page background would otherwise
+// cover all of it).
+static RectF PageContentBoxIn(EngineMupdf* e, int pageNo, const RectF* region) {
+    auto* ctx = e->Ctx();
 
-    FzPageInfo* pageInfo = GetFzPageInfo(pageNo, false);
+    FzPageInfo* pageInfo = e->GetFzPageInfo(pageNo, false);
     if (!pageInfo) {
         // maybe should return a dummy size. not sure how this
         // will play with layout. The page should fail to render
@@ -8424,6 +8519,10 @@ RectF EngineMupdf::PageContentBox(int pageNo, RenderTarget /*target*/) {
     }
 
     RectF mediabox = pageInfo->mediabox;
+    RectF limit = region ? region->Intersect(mediabox) : mediabox;
+    if (limit.IsEmpty()) {
+        return RectF();
+    }
 
     fz_rect pagerect;
     fz_display_list* keptList = nullptr;
@@ -8431,13 +8530,17 @@ RectF EngineMupdf::PageContentBox(int pageNo, RenderTarget /*target*/) {
         // Hold per-page lock briefly: page bounds + (re-)acquire cached display list.
         // docLock as well - see the comment in RenderPage: building the list runs
         // the page's annotations, which a concurrent annotation edit can free.
-        ScopedMutex scope(&renderLock);
-        ScopedRecursiveMutex docScope(&docLock);
+        ScopedMutex scope(&e->renderLock);
+        ScopedRecursiveMutex docScope(&e->docLock);
         pagerect = fz_bound_page(ctx, pageInfo->page);
         keptList = GetOrBuildPageDisplayList(pageInfo, ctx);
     }
     if (!keptList) {
-        return mediabox;
+        return limit;
+    }
+    fz_rect scissor = pagerect;
+    if (region) {
+        scissor = fz_intersect_rect(pagerect, ToFzRect(limit));
     }
 
     // Lock-free: bbox-device run on a display list is concurrency-safe.
@@ -8447,7 +8550,7 @@ RectF EngineMupdf::PageContentBox(int pageNo, RenderTarget /*target*/) {
     fz_var(dev);
     fz_try(ctx) {
         dev = FzNewContentBBoxDevice(ctx, &rect, pagerect);
-        fz_run_display_list(ctx, keptList, dev, fz_identity, pagerect, &fzcookie);
+        fz_run_display_list(ctx, keptList, dev, fz_identity, scissor, &fzcookie);
         fz_close_device(ctx, dev);
     }
     fz_always(ctx) {
@@ -8456,15 +8559,24 @@ RectF EngineMupdf::PageContentBox(int pageNo, RenderTarget /*target*/) {
     }
     fz_catch(ctx) {
         fz_report_error(ctx);
-        return mediabox;
+        return limit;
     }
 
     if (fz_is_infinite_rect(rect)) {
-        return mediabox;
+        return limit;
     }
 
+    // (an empty rect - a blank page, or nothing in the region - stays empty)
     RectF rect2 = ToRectF(rect);
-    return rect2.Intersect(mediabox);
+    return rect2.Intersect(limit);
+}
+
+RectF EngineMupdf::PageContentBox(int pageNo, RenderTarget /*target*/) {
+    return PageContentBoxIn(this, pageNo, nullptr);
+}
+
+RectF EngineMupdf::PageContentBoxWithin(int pageNo, RectF region) {
+    return PageContentBoxIn(this, pageNo, &region);
 }
 
 //--- the points of the page's vector paths, for snapping a measurement to them
@@ -10658,31 +10770,31 @@ static void AppendVerdict(str::Builder& s, PdfSigSummary* sum, PdfSigEntry* entr
     bool qualified = false;
     if (isDocTs) {
         if (provenTime > 0 && trusted) {
-            status = StrL("Valid document timestamp.");
+            status = TrN("Valid document timestamp.");
         } else {
-            status = StrL("Validity unknown: the document timestamp couldn't be verified.");
+            status = TrN("Validity unknown: the document timestamp couldn't be verified.");
             unknown = true;
         }
     } else if (digErr != PDF_SIGNATURE_ERROR_OKAY) {
-        status = StrL("Invalid: the signed part of the document doesn't match the signature.");
+        status = TrN("Invalid: the signed part of the document doesn't match the signature.");
         invalid = true;
     } else if (chain.revocation == PKCS7_REV_REVOKED) {
-        status = StrL("Invalid: the signer's certificate was revoked.");
+        status = TrN("Invalid: the signer's certificate was revoked.");
         invalid = true;
     } else if (!trusted) {
-        status = StrL("Validity unknown: the signer's identity couldn't be verified.");
+        status = TrN("Validity unknown: the signer's identity couldn't be verified.");
         unknown = true;
     } else if (unexpectedEdit) {
-        status = StrL("Validity unknown: the document was changed after this signature.");
+        status = TrN("Validity unknown: the document was changed after this signature.");
         unknown = true;
     } else if (level == SigLevel::QualifiedESig) {
-        status = StrL("Valid qualified electronic signature.");
+        status = TrN("Valid qualified electronic signature.");
         qualified = true;
     } else if (level == SigLevel::QualifiedESeal) {
-        status = StrL("Valid qualified electronic seal.");
+        status = TrN("Valid qualified electronic seal.");
         qualified = true;
     } else {
-        status = StrL("Valid signature.");
+        status = TrN("Valid signature.");
     }
     s.Append(fmt("  Status: %s\n", status));
     if (entry) {
@@ -11131,19 +11243,19 @@ static PdfSigEntry* OfdSigEntry(fz_context* ctx, const ofd_signature_info* info,
 
     Str status;
     if (integrity && filesAdded) {
-        status = StrL("Invalid: files were added to the package after it was protected.");
+        status = TrN("Invalid: files were added to the package after it was protected.");
     } else if (integrity && filesChanged) {
-        status = StrL("Invalid: files were removed from the package after it was protected.");
+        status = TrN("Invalid: files were removed from the package after it was protected.");
     } else if (filesChanged || hashChanged) {
-        status = StrL("Invalid: the signed part of the document doesn't match the signature.");
+        status = TrN("Invalid: the signed part of the document doesn't match the signature.");
     } else if (badSignature) {
-        status = StrL("Invalid: the signature doesn't match the signer's certificate.");
+        status = TrN("Invalid: the signature doesn't match the signer's certificate.");
     } else if (!intact) {
-        status = StrL("Validity unknown: the signature couldn't be checked.");
+        status = TrN("Validity unknown: the signature couldn't be checked.");
     } else if (!valid) {
-        status = StrL("Validity unknown: the signer's identity couldn't be verified.");
+        status = TrN("Validity unknown: the signer's identity couldn't be verified.");
     } else {
-        status = StrL("Valid signature.");
+        status = TrN("Valid signature.");
     }
 
     str::Builder validity;
@@ -13432,6 +13544,52 @@ bool EngineMupdfReplaceImage(EngineBase* engine, int pageNo, int imageIdx, Str i
     e->modifiedAnnotations = true;
     StartLoadingFileBytes(e);
     return true;
+}
+
+// Runs fn on the page's pdf_page with the engine's page, render and document
+// locks held (see PdfContentEdit.cpp). With undoName the call is an edit: it is
+// one undo step, and when fn returns true (it didn't throw) what the engine
+// cached about the page's content is dropped and the document counts as
+// changed. Without it, fn only reads.
+bool EngineMupdfWithPdfPage(EngineBase* engine, int pageNo, const char* undoName, EnginePdfPageFn fn, void* arg) {
+    EngineMupdf* e = AsEngineMupdf(engine);
+    if (!e || !e->pdfdoc || !fn || pageNo < 1 || pageNo > engine->PageCount()) {
+        return false;
+    }
+    auto* ctx = e->Ctx();
+    bool isEdit = undoName != nullptr;
+    if (isEdit) {
+        EngineMupdfBeginOperation(engine, undoName);
+    }
+    bool ok = false;
+    {
+        PageRenderScope scope(e);
+        FzPageInfo* pi = GetFzPageInfoLocked(scope, e->LocationFromPageNo(pageNo), true, nullptr);
+        if (pi && pi->page) {
+            ScopedRecursiveMutex docScope(&e->docLock);
+            fz_var(ok);
+            fz_try(ctx) {
+                pdf_page* page = pdf_page_from_fz_page(ctx, pi->page);
+                ok = page && fn(ctx, page, arg);
+            }
+            fz_catch(ctx) {
+                fz_report_error(ctx);
+                ok = false;
+            }
+            if (ok && isEdit) {
+                InvalidateFzPageAfterContentChange(scope, pi);
+            }
+        }
+    }
+    if (isEdit) {
+        EngineMupdfEndOperation(engine);
+        if (ok) {
+            e->InvalidateTextForPage(pageNo);
+            e->modifiedAnnotations = true;
+            StartLoadingFileBytes(e);
+        }
+    }
+    return ok;
 }
 
 //--- Undo / redo, on top of MuPDF's journal (see pdf_enable_journal)

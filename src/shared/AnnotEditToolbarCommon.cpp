@@ -97,6 +97,8 @@ Str KindName(AnnotEditKind kind) {
             return StrL("alignment");
         case AnnotEditKind::VAlign:
             return StrL("valign");
+        case AnnotEditKind::Cloud:
+            return StrL("cloud");
         case AnnotEditKind::Icon:
             return StrL("icon");
         case AnnotEditKind::Contents:
@@ -460,6 +462,11 @@ static TempStr GetKnownColorNameTemp(PdfColor c) {
 }
 
 void NotifyAnnotationsChanged(WindowTab* tab) {
+    // what the pages draw changed: so did their margins
+    DisplayModel* dm = tab ? tab->AsFixed() : nullptr;
+    if (dm) {
+        dm->RestartTrimScanIfNeeded(false);
+    }
     if (tab && tab->win) {
         UpdateAnnotFilterToolbar(tab->win);
     }
@@ -779,6 +786,14 @@ void CollectItems(Annotation* annot, Vec<AnnotEditItem>& out) {
         it.kind = AnnotEditKind::InteriorColor;
         it.color = ColorWithOpacity(InteriorColor(annot), annot, colorCarriesOpacity);
         it.tooltip = Tr("Interior Color");
+        VecAppend(out, it);
+    }
+    // a revision cloud: clicking goes plain, small scallops, large scallops
+    if (AnnotationBorderInColorChip(type)) {
+        AnnotEditItem it;
+        it.kind = AnnotEditKind::Cloud;
+        it.number = BorderCloudiness(annot);
+        it.tooltip = Tr("Cloudy Border");
         VecAppend(out, it);
     }
     if (AnnotationSupportsOpacity(type) && !colorCarriesOpacity) {

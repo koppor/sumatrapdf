@@ -38,6 +38,7 @@
 #include "SumatraCrashCommon.h"
 #endif
 #include "WindowTab.h"
+#include "FileThumbnails.h"
 
 WindowTab::WindowTab(MainWindow* win) {
     static u64 nextLifetimeId = 0;
@@ -205,7 +206,7 @@ WindowTab::~WindowTab() {
     watcher = nullptr;
     delete selectionOnPage;
     delete ocrBatchReport;
-    delete tocWithFavorites;
+    delete sidebarToc;
     HexViewFree(hex);
     hex = nullptr;
 #if !defined(SUMATRA_NG)
@@ -215,6 +216,8 @@ WindowTab::~WindowTab() {
     gMostRecentlyOpenedDoc = nullptr;
     delete pushedCitations;
 #endif
+    // ThumbnailsType lastread: the thumbnail of the page it was left at
+    RefreshThumbnailOnClose(ctrl, skipHistory);
     // waits for in-flight renders off the UI thread; deletes on the UI thread
     DeleteControllerAsync(ctrl);
     ctrl = nullptr;
@@ -288,7 +291,7 @@ Str WindowTab::GetTabTitle() const {
     }
     if (len(filePath) == 0) {
         if (IsAboutTab()) {
-            return StrL("Home");
+            return Tr("Home");
         }
         if (IsFavoritesTab()) {
             // same label as Favorites menu / sidebar header
@@ -384,9 +387,8 @@ bool SaveDataToFile(HWND hwndParent, Str fileName, Str data) {
     ofn.lpstrFilter = fileFilter.s;
 
     ofn.nFilterIndex = 1;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
 
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return false;
     }
     return file::WriteFile(ToUtf8Temp(dstFileName), data);

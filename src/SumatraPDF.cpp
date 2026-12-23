@@ -135,6 +135,7 @@
 #include "GoogleLens.h"
 #include "CommandPalette.h"
 #include "SumatraDialogs.h"
+#include "TrimDialog.h"
 #include "IssueReport.h"
 #include "BrightnessContrastDialog.h"
 #include "NavFilesInFolder.h"
@@ -148,6 +149,7 @@
 #include "ReadingAutoScroll.h"
 #include "ReadingBar.h"
 #include "MeasurementToolbar.h"
+#include "ContentEditCommon.h"
 #include "ExplorerQuickLook.h"
 #include "PagePosition.h"
 #include "base/DbgHelpDyn.h"
@@ -167,6 +169,7 @@
 #include "PerfLog.h"
 #include "CanvasCommon.h"
 #include "SumatraPDFCommon.h"
+#include "MouseMode.h"
 #include "VirtualDesktop.h"
 #include "SumatraCrashCommon.h"
 #include "OpenFileFilters.h"
@@ -994,6 +997,13 @@ static bool IsMenubarVisible() {
     return gSettings->showMenubar;
 }
 
+// Without a menu bar the custom caption provides the menu button even
+// when there is no tab strip (#6752).
+static bool UseCustomCaption() {
+    return SettingsUseTabs() || !gSettings->showCaption ||
+           (!gSettings->showMenubar && !gPluginMode && !gMyWindowWasEmbedded);
+}
+
 static bool MenuBarButtonsNeedRebuild(HMENU oldMenu, HMENU newMenu) {
     int oldCount = oldMenu ? GetMenuItemCount(oldMenu) : 0;
     int newCount = newMenu ? GetMenuItemCount(newMenu) : 0;
@@ -1106,6 +1116,14 @@ struct ControllerCallbackHandler : DocControllerCallback {
     void FindAllResultReceived(Str payload) override { BrowserFindAllResultReceived(win, payload); }
     void TocChanged(DocController* ctrl) override;
     void PagesRenumbered(DisplayModel* dm) override;
+    void TrimScanProgress(DisplayModel* dm, int done, int total) override {
+        // a scan that ended (or was cancelled) removes the notification whichever
+        // tab is showing; progress only shows for the tab that is
+        bool ended = total <= 0 || done >= total;
+        if (ended || win->AsFixed() == dm) {
+            ShowTrimScanProgress(win, done, total);
+        }
+    }
 };
 
 void ControllerCallbackHandler::TocChanged(DocController* ctrl) {
@@ -1833,7 +1851,7 @@ static void SetFrameTitleForTab(WindowTab* tab, bool needRefresh) {
     Str titlePath = tab->displayName ? Str(tab->displayName) : tab->filePath;
     // the Home tab has no file; name it like its tab (issue #6367)
     if (tab->IsAboutTab()) {
-        titlePath = StrL("Home");
+        titlePath = Tr("Home");
     }
     if (tab->IsHexTab()) {
         titlePath = tab->GetTabTitle();
@@ -2181,7 +2199,11 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
             dm->SetUiDpi(win->frameDpi > 0 ? win->frameDpi : DpiGetForHwnd(win->hwndFrame));
             if (fs) {
                 dm->SetUniformPageWidth(fs->uniformPageWidth);
+                // headers first: it implies top and bottom and starts the one scan that is needed
+                dm->SetTrimHeadersFooters(fs->trimHeadersFooters);
+                dm->SetTrimTopBottom(fs->trimTopBottom);
                 dm->SetTrimEmptyMargins(fs->trimEmptyMargins);
+                dm->SetManualTrim(fs->trimTop, fs->trimBottom);
                 dm->SetUserCrop(fs->userCrop);
                 dm->SetAutoScrollSpeed(fs->readingAutoScrollSpeed);
                 dm->SetReadColumns(fs->readColumns);
@@ -3091,7 +3113,7 @@ static MainWindow* CreateMainWindow() {
     // is deferred to ShowMainWindow so the shell sees a normal frame during
     // the first ShowWindow and creates the taskbar button.
     {
-        bool inTitleBar = SettingsUseTabs() || !gSettings->showCaption;
+        bool inTitleBar = UseCustomCaption();
         win->tabsInTitlebar = inTitleBar;
         win->tabsCtrl->inTitleBar = inTitleBar;
         if (inTitleBar) {
@@ -3291,6 +3313,7 @@ void DeleteMainWindow(MainWindow* win) {
     DeletePropertiesWindow(win->hwndFrame);
     DestroyToolbar(win);
     CloseMeasurement(win);
+    DeleteContentEdit(win);
     RevokeCanvasDropTarget(win->hwndCanvas);
 
     ReportIf(win->findThread && WaitForSingleObject(win->findThread, 0) == WAIT_TIMEOUT);
@@ -3332,14 +3355,13 @@ void UpdateAfterThemeChange() {
     UpdateDocumentColors();
 }
 
-void ReloadSettingsUpdateWindows(bool showToolbarBefore) {
+void ReloadSettingsUpdateWindows() {
     // the palette's and favorites dialog's rows point into the old gSettings
     CommandPaletteOnSettingsReloaded();
     AddFavoriteOnSettingsReloaded();
     for (MainWindow* win : gWindows) {
-        if (gSettings->showToolbar != showToolbarBefore) {
-            ShowOrHideToolbar(win);
-        }
+        // does nothing if the mode didn't change
+        ShowOrHideToolbar(win);
         UpdateFavoritesTree(win);
         UpdateControlsColors(win);
         if (DisplayModel* dm = win->AsFixed()) {
@@ -3656,6 +3678,10 @@ MainWindow* LoadDocumentFinish(LoadArgs* args) {
             SaveCurrentWindowTab(args->win);
         } else if (win->CurrentTab() && !str::EqI(win->CurrentTab()->filePath, fullPath)) {
             MarkTabDocumentClosed(win->CurrentTab());
+        }
+        WindowTab* closing = win->CurrentTab();
+        if (closing && args->forceReuse && !str::EqI(closing->filePath, fullPath)) {
+            RefreshThumbnailOnClose(closing->ctrl, closing->skipHistory);
         }
         CloseDocumentInCurrentTab(win, true, args->forceReuse);
     }
@@ -4711,7 +4737,8 @@ MainWindow* LoadDocument(LoadArgs* args) {
         return nullptr;
     }
 
-    if (!args->lazyLoad) {
+    // an already-open engine (a tab moved to another window) keeps its path
+    if (!args->lazyLoad && !args->engine) {
         MaybeDetachEphemeralHostFile(args);
     }
     path = args->FilePath();
@@ -4729,6 +4756,8 @@ MainWindow* LoadDocument(LoadArgs* args) {
     if (!args->lazyLoad) {
         MaybeTestLoadDelay();
         ctrl = CreateControllerForEngineOrFile(args->engine, path, &pwdUI, win);
+        // the controller took the engine (or released it); ~LoadArgs must not
+        args->engine = nullptr;
         {
             auto durMs = TimeSinceInMs(timeStart);
             if (ctrl) {
@@ -4799,6 +4828,7 @@ void LoadModelIntoTab(WindowTab* tab) {
     StripGroupOnSelected(win, tab);
     ReadingAutoScrollHideBar(win);
     CloseMeasurement(win);
+    ExitContentEdit(win);
     ReadingBarCancelDrag(win);
     // Document content is about to change; drop any page-element / about-page tip
     // so it cannot linger over the new document.
@@ -5126,17 +5156,20 @@ void UpdateDocumentColors() {
     bool preservePdfImages = pagesDark && GetPreservePdfImagesInDarkMode();
     int documentColorsFollowTheme = (int)GetDocumentColorsFollowTheme();
     bool grayscale = gSettings->fixedPageUI.grayscale;
+    int nightLight = NightLightStrength();
 
     if ((text == gRenderCache->textColor) && (bg == gRenderCache->backgroundColor) &&
         (link == gRenderCache->linkColor) && preservePdfImages == s_lastPreservePdfImages &&
         documentColorsFollowTheme == s_lastDocumentColorsFollowTheme &&
-        grayscale == AtomicBoolGet(&gRenderCache->grayscalePageColors)) {
+        grayscale == AtomicBoolGet(&gRenderCache->grayscalePageColors) &&
+        nightLight == AtomicIntGet(&gRenderCache->nightLight)) {
         return; // colors didn't change
     }
     s_lastPreservePdfImages = preservePdfImages;
     s_lastDocumentColorsFollowTheme = documentColorsFollowTheme;
 
     AtomicBoolSet(&gRenderCache->grayscalePageColors, grayscale);
+    AtomicIntSet(&gRenderCache->nightLight, nightLight);
     gRenderCache->textColor = text;
     gRenderCache->backgroundColor = bg;
     gRenderCache->linkColor = link;
@@ -5209,6 +5242,7 @@ static void OnMenuExit() {
     ScheduleSaveSettings();
     FlushScheduledSaveSettings();
     gDontSaveSettings = true;
+    gAppQuitting = true;
 
     // CloseWindow removes the MainWindow from gWindows,
     // so use a stable copy for iteration
@@ -5220,6 +5254,7 @@ static void OnMenuExit() {
     // saving its settings
     if (len(gWindows) > 0) {
         gDontSaveSettings = false;
+        gAppQuitting = false;
     }
 }
 
@@ -5248,6 +5283,7 @@ static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool 
         EndAnnotContentsEdit(true);
     }
     CloseMeasurement(win);
+    ExitContentEdit(win);
     CancelAnnotationPlacement(win);
     // signing writes into this document's engine; a tab switch or close would
     // leave the hidden placement dialog aimed at a dead model
@@ -5482,8 +5518,7 @@ static void SaveTrimmedPagesAs(MainWindow* win) {
     ofn.lpstrFilter = CWStrTemp(filter);
     ofn.nFilterIndex = 1;
     ofn.lpstrDefExt = L".pdf";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return;
     }
     // the dialog pumps messages: the tab may be gone
@@ -5548,9 +5583,8 @@ bool SaveAnnotationsToMaybeNewPdfFile(WindowTab* tab) {
     // ofn.lpstrTitle = Tr("Rename To");
     // ofn.lpstrInitialDir = initDir;
     ofn.lpstrDefExt = L".pdf";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
 
-    bool ok = (TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn));
+    bool ok = ShowSaveFileDialog(&ofn);
     if (!ok) {
         return false;
     }
@@ -5826,8 +5860,10 @@ void CloseTab(WindowTab* tab, bool quitIfLast) {
         HideAnnotationHoverOverlay(win);
         // cancel now, while win->ctrl still matches this tab: RemoveTab nulls
         // win->ctrl before LoadModelIntoTab cancels it, and the toolbar update
-        // would then see the newly selected tab loaded but no win->ctrl
+        // would then see the newly selected tab loaded but no win->ctrl.
+        // Same for leaving content edit.
         CancelAnnotationPlacement(win);
+        ExitContentEdit(win);
         if (!TabStillInWindow(win, tab)) {
             return;
         }
@@ -6043,6 +6079,9 @@ void CloseWindow(MainWindow* win, bool quitIfLast, bool forceClose) {
     // Stop eventual TTS reading
     StopReadAloudIfSourceWindow(win);
     bool lastWindow = (1 == len(gWindows));
+    if (lastWindow && quitIfLast) {
+        gAppQuitting = true;
+    }
     // if not the last window, save after the window is removed from gWindows
     // (so its now-closed state isn't re-saved); via defer so it also runs on the
     // reentrant early-return path below (#5418, #5668)
@@ -6180,12 +6219,11 @@ static void SaveCurrentFileAs(MainWindow* win) {
         defExtNoDot = Str(defExtNoDot.s + 1, defExtNoDot.len - 1);
     }
     ofn.lpstrDefExt = CWStrTemp(defExtNoDot);
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     // note: explicitly not setting lpstrInitialDir so that the OS
     // picks a reasonable default (in particular, we don't want this
     // in plugin mode, which is likely the main reason for saving as...)
 
-    bool ok = (TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn));
+    bool ok = ShowSaveFileDialog(&ofn);
     if (!ok) {
         // GetSaveFileNameW() returns FALSE both on user cancellation (extended
         // error == 0) and on an actual failure such as a path that is too long
@@ -6588,9 +6626,8 @@ static void RenameCurrentFile(MainWindow* win) {
     ofn.lpstrInitialDir = initDir.s;
     // without the leading dot; nullptr when there is no extension
     ofn.lpstrDefExt = len(defExtW) > 1 ? defExtW.s + 1 : nullptr;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
 
-    ok = (TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn));
+    ok = ShowSaveFileDialog(&ofn);
     if (!ok) {
         return;
     }
@@ -6703,9 +6740,8 @@ static void CreateLnkShortcut(MainWindow* win) {
     ofn.lpstrFilter = fileFilterW;
     ofn.nFilterIndex = 1;
     ofn.lpstrDefExt = L"lnk";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
 
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return;
     }
     // the dialog runs a message loop: DDE or a reload can close or replace
@@ -6808,6 +6844,21 @@ static void DuplicateInNewWindow(MainWindow* win) {
     DuplicateTabInNewWindow(tab);
 }
 
+// like a browser, the duplicate goes right after its source (not at the end of
+// the strip) and into the source's tab group (#6708)
+static void PlaceDuplicateNextTo(MainWindow* win, WindowTab* src) {
+    if (!IsMainWindowValidAndNotClosing(win) || !win->tabsCtrl) {
+        return;
+    }
+    WindowTab* dup = win->CurrentTab();
+    int from = win->GetTabIdx(dup);
+    int srcIdx = win->GetTabIdx(src);
+    if (dup == src || from < 0 || srcIdx < 0) {
+        return;
+    }
+    StripGroupDropTab(win, from, srcIdx + 1, src->stripGroupId);
+}
+
 // open the tab's document in a new tab of its window, at the same view
 void DuplicateTabInNewTab(WindowTab* tab) {
     if (!tab || tab->IsAboutTab() || len(tab->filePath) == 0) {
@@ -6825,6 +6876,7 @@ void DuplicateTabInNewTab(WindowTab* tab) {
     MainWindow* loadedWin = LoadDocument(&args);
     ApplyDuplicatedTabState(loadedWin, args, state, r2l);
     DeleteTabState(state);
+    PlaceDuplicateNextTo(loadedWin, tab);
 }
 
 // Standard Windows IFileOpenDialog multi-select open.
@@ -8425,6 +8477,7 @@ void SetCurrentLanguageAndRefreshUI(Str langCode) {
     for (MainWindow* win : gWindows) {
         RebuildMenuBarForWindow(win);
         UpdateToolbarSidebarText(win);
+        AIChatLanguageChanged(win);
         UpdateWindowRtlLayout(win);
     }
 
@@ -8470,6 +8523,26 @@ static void ToggleTrimEmptyMargins(MainWindow* win) {
     }
     ScrollState state = dm->GetScrollState();
     dm->SetTrimEmptyMargins(!dm->GetTrimEmptyMargins());
+    dm->SetScrollState(state);
+}
+
+static void ToggleTrimTopBottom(MainWindow* win) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm) {
+        return;
+    }
+    ScrollState state = dm->GetScrollState();
+    dm->SetTrimTopBottom(!dm->GetTrimTopBottom());
+    dm->SetScrollState(state);
+}
+
+static void ToggleTrimHeadersFooters(MainWindow* win) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm) {
+        return;
+    }
+    ScrollState state = dm->GetScrollState();
+    dm->SetTrimHeadersFooters(!dm->GetTrimHeadersFooters());
     dm->SetScrollState(state);
 }
 
@@ -8858,13 +8931,7 @@ void ExitFullScreen(MainWindow* win) {
     }
     // destroy any fullscreen menu rebar before restoring normal menu
     DestroyMenuBarRebar(win);
-    if (IsMenubarVisible()) {
-        if (win->tabsInTitlebar) {
-            CreateMenuBarRebar(win);
-        } else {
-            SetMenu(win->hwndFrame, win->menu);
-        }
-    }
+    ApplyMenuBarVisibility(win);
 
     // restore DWM rounded corners and border
     SetWindowRoundedCorners(win->hwndFrame, true);
@@ -10250,24 +10317,7 @@ static MainWindow* CollectPathsAndCloseWindows(StrVec& paths) {
     return nullptr;
 }
 
-// defined below; used by UseTabs transitions
-static void ApplyMenuBarVisibility(MainWindow* win);
-
-enum class TitlebarTabs {
-    Off,
-    On
-};
-
-// Switches win between tabs-in-titlebar and classic chrome (menu, toolbar, tabs).
-static void ApplyTitlebarChrome(MainWindow* win, TitlebarTabs mode) {
-    bool on = mode == TitlebarTabs::On;
-    if (on) {
-        // drop native menu before switching to tabs-in-titlebar (menu becomes rebar)
-        SetMenu(win->hwndFrame, nullptr);
-    } else {
-        DestroyMenuBarRebar(win);
-    }
-    SetTabsInTitlebar(win, on);
+static void ApplyTitlebarChrome(MainWindow* win) {
     ApplyMenuBarVisibility(win);
     ShowOrHideToolbar(win);
     ScheduleUiUpdate(win, kUiForceRelayout | kUiToolbarDirty | kUiTabsDirty);
@@ -10291,7 +10341,7 @@ static void TransitionToNoTabs() {
     }
     if (!hasFiles) {
         for (MainWindow* w : gWindows) {
-            ApplyTitlebarChrome(w, TitlebarTabs::Off);
+            ApplyTitlebarChrome(w);
             w->RedrawAllIncludingNonClient();
         }
         return;
@@ -10305,7 +10355,7 @@ static void TransitionToNoTabs() {
         MainWindow* win;
         if (i == 0 && surviving) {
             win = surviving;
-            ApplyTitlebarChrome(win, TitlebarTabs::Off);
+            ApplyTitlebarChrome(win);
         } else {
             win = CreateAndShowMainWindow(nullptr);
             if (!win) {
@@ -10338,7 +10388,7 @@ static void TransitionToTabs() {
     }
     if (!hasFiles) {
         for (MainWindow* w : gWindows) {
-            ApplyTitlebarChrome(w, TitlebarTabs::On);
+            ApplyTitlebarChrome(w);
             w->RedrawAllIncludingNonClient();
         }
         return;
@@ -10354,8 +10404,6 @@ static void TransitionToTabs() {
             return;
         }
     }
-    SetMenu(win->hwndFrame, nullptr);
-    SetTabsInTitlebar(win, true);
     ApplyMenuBarVisibility(win);
     for (int i = 0; i < len(paths); i++) {
         Str path = paths[i];
@@ -10371,9 +10419,19 @@ static void TransitionToTabs() {
 // set a window's menu bar visibility to match the current showMenubar pref
 // (unlike ToggleMenuBar, which flips the pref). No-op in fullscreen /
 // presentation, where the menu bar is governed by that mode.
-static void ApplyMenuBarVisibility(MainWindow* win) {
-    if (!win->menu || win->IsFullScreenOrPresentation()) {
+void ApplyMenuBarVisibility(MainWindow* win) {
+    if (!win->menu || win->IsFullScreenOrPresentation() || win->isQuickLook || gPluginMode || gMyWindowWasEmbedded) {
         return;
+    }
+    bool custom = UseCustomCaption();
+    if (custom != win->tabsInTitlebar) {
+        SetMenu(win->hwndFrame, nullptr);
+        if (!custom) {
+            DestroyMenuBarRebar(win);
+        }
+        SetTabsInTitlebar(win, custom);
+        UpdateTabWidth(win);
+        ScheduleUiUpdate(win, kUiForceRelayout | kUiTabsDirty);
     }
     bool visible = IsMenubarVisible();
     if (win->tabsInTitlebar) {
@@ -10413,14 +10471,6 @@ void ApplyChangedSettingsAndRelayout(const SettingsApplyState& before) {
         }
     }
     ReloadWebDocLayouts(before.markdownLayout, before.htmlLayout);
-
-    bool menubarChanged =
-        (before.showMenubar != p->showMenubar) || (before.showMenubarWithTabs != p->showMenubarWithTabs);
-    if (menubarChanged) {
-        for (MainWindow* w : gWindows) {
-            ApplyMenuBarVisibility(w);
-        }
-    }
 
     if (before.explorerQuickLook != p->explorerQuickLook) {
         ExplorerQuickLookApplyFromSettings();
@@ -11088,7 +11138,7 @@ static TempStr PickPdfFilePathTemp(HWND hwnd) {
     return ToUtf8Temp(pathW);
 }
 
-// Insert Pages From PDF...: the PDF comes from the command's argument or a
+// Insert Pages from PDF...: the PDF comes from the command's argument or a
 // file dialog
 static void InsertPdfPagesCmd(MainWindow* win, CustomCommand* cmd) {
     WindowTab* tab = win->CurrentTab();
@@ -11305,11 +11355,6 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
 
     if (!win->IsCurrentTabAbout() && IsOpenWithKnownExternalViewerCmd(cmdId)) {
         ViewWithKnownExternalViewer(tab, cmdId);
-        return 0;
-    }
-
-    // going on again while the end-of-document hint offers the next file
-    if (GoOnToNextFile(win, cmdId)) {
         return 0;
     }
 
@@ -11880,6 +11925,18 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
 
         case CmdToggleTrimEmptyMargins:
             ToggleTrimEmptyMargins(win);
+            break;
+
+        case CmdToggleTrimTopBottom:
+            ToggleTrimTopBottom(win);
+            break;
+
+        case CmdToggleTrimHeadersFooters:
+            ToggleTrimHeadersFooters(win);
+            break;
+
+        case CmdTrimHeadersFootersDialog:
+            ShowTrimHeadersFootersDialog(win);
             break;
 
         case CmdTrimPagesToSelection:
@@ -12624,15 +12681,14 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
                 } else if (tab->filePath && CouldBePDFDoc(tab)) {
                     TempStr outline = EngineMupdfGetPdfOutline(tab->filePath);
                     if (outline) {
-                        tab->hwndPDFOutline = ShowTextInWindow(StrL("Document Outline"), outline, &tab->hwndPDFOutline);
+                        tab->hwndPDFOutline = ShowTextInWindow(Tr("Document Outline"), outline, &tab->hwndPDFOutline);
                     }
                 } else {
                     TocTree* tocTree = tab->ctrl->GetToc();
                     if (tocTree && tocTree->root) {
                         str::Builder s;
                         TocItemToText(s, tocTree->root, 0);
-                        tab->hwndPDFOutline =
-                            ShowTextInWindow(StrL("Document Outline"), ToStr(s), &tab->hwndPDFOutline);
+                        tab->hwndPDFOutline = ShowTextInWindow(Tr("Document Outline"), ToStr(s), &tab->hwndPDFOutline);
                     }
                 }
             }
@@ -13154,6 +13210,12 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             UpdateDocumentColors();
             break;
         }
+        case CmdToggleNightLight:
+            gSettings->fixedPageUI.nightLight = !gSettings->fixedPageUI.nightLight;
+            UpdateDocumentColors();
+            ScheduleSaveSettings();
+            break;
+
         case CmdToggleGrayscale: {
             gSettings->fixedPageUI.grayscale = !gSettings->fixedPageUI.grayscale;
             UpdateDocumentColors();
@@ -13187,6 +13249,14 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             if (!RunDocColorsFollowThemeCmd(cmd)) {
                 ShowSetDocumentColorsFollowThemeDialog(win);
             }
+            break;
+
+        case CmdSetMouseMode:
+            RunSetMouseModeCmd(win, cmd);
+            break;
+
+        case CmdSetToolbarMode:
+            RunSetToolbarModeCmd(win, cmd);
             break;
 
         case CmdNavigateBack:
@@ -13526,7 +13596,7 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             if (!engine || !EngineSupportsAnnotations(engine)) {
                 return 0;
             }
-            // Sign With Image stamps Annotations.SignatureImage without asking
+            // Sign with Image stamps Annotations.SignatureImage without asking
             TempStr path{};
             Str sigPath = gSettings->annotations.signatureImage;
             if (cmdId == CmdSignWithImage && len(sigPath) > 0 && file::Exists(sigPath)) {
@@ -13565,6 +13635,10 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
 
         case CmdToggleEditPDF:
             TogglePdfAnnotationsToolbar(win);
+            break;
+
+        case CmdToggleEditContent:
+            ToggleContentEdit(win);
             break;
 
         case CmdFindAnnotation:
@@ -14318,6 +14392,11 @@ static bool HasBottomAutoHideTaskbar(HMONITOR monitor, const RECT& bounds) {
 
 static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, bool* callDef, MainWindow* win) {
     switch (msg) {
+        case WM_SETTEXT:
+            if (!SettingsUseTabs() && !win->captionRect.IsEmpty()) {
+                HwndInvalidateRect(hwnd, win->captionRect, false);
+            }
+            break;
         case WM_SETTINGCHANGE:
             if (wp == SPI_SETNONCLIENTMETRICS) {
                 RelayoutCaption(win);
@@ -14362,6 +14441,22 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             }
             for (int i = CB_BTN_FIRST; i < CB_BTN_COUNT; i++) {
                 DrawCaptionButton(win, memDC, &win->captionBtn[i]);
+            }
+            if (!SettingsUseTabs() && gSettings->showCaption && !win->tabsVisible && !IsShowingMenuBarRebar(win)) {
+                // Use the unoccupied tab slot so the title remains draggable.
+                Rect title = win->capTabsRow1->lastBounds;
+                int pad = DpiScale(6);
+                title.x += pad;
+                title.dx -= 2 * pad;
+                if (!title.IsEmpty()) {
+                    SetBkMode(memDC, TRANSPARENT);
+                    SetTextColor(memDC, ThemeWindowTextColor());
+                    uint flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+                    if (isRtl) {
+                        flags |= DT_RIGHT | DT_RTLREADING;
+                    }
+                    HdcDrawText(memDC, HwndGetTextWTemp(hwnd), title, flags, GetAppFont()->GetHFont());
+                }
             }
             PaintFrameTopEdge(win, memDC);
             if (isRtl) {
@@ -14714,6 +14809,9 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                     return 0;
                 }
                 gMenuAccelPressed = (WCHAR)lp;
+                if (gMenuAccelPressed && ' ' != gMenuAccelPressed) {
+                    gMenuAccelPressed = MenuKeyLetter(gMenuAccelPressed);
+                }
                 if (' ' == gMenuAccelPressed) {
                     Str after;
                     if (str::CutChar(Tr("&Window"), '&', nullptr, &after) && after.len > 0) {
@@ -15140,6 +15238,17 @@ static int MouseSideButtonCmd(MainWindow* win, LPARAM lp) {
     return ResolveMarkupShortcut(cmd, GetMarkupSelection(win));
 }
 
+// Windows shows the underlines of access keys from an Alt press on, a native
+// menu bar until its menu is closed. The toolbar used as one with tabs has to
+// be told both (#6705), unless the system shows them always.
+static void HideMenuBarAccessKeys(MainWindow* win) {
+    BOOL always = FALSE;
+    SystemParametersInfoW(SPI_GETKEYBOARDCUES, 0, &always, 0);
+    if (!always) {
+        SendMessageW(win->hwndFrame, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEACCEL), 0);
+    }
+}
+
 static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     DpiScope dpiScope(hwnd);
     MainWindow* win = FindMainWindowByHwnd(hwnd);
@@ -15306,6 +15415,10 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
                     HomePageOnWindowActivate(win, true);
                 }
             } else if (win) {
+                // Alt + Tab shows them and goes away before Alt is let go
+                if (IsShowingMenuBarRebar(win)) {
+                    HideMenuBarAccessKeys(win);
+                }
                 // hide the topmost citation-hover popup when switching to
                 // another application (no WM_MOUSELEAVE is generated then)
                 RefHoverHide(win->refHover, win->hwndCanvas);
@@ -15370,13 +15483,40 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             }
             break;
 
-        case WM_SYSKEYUP:
+        case WM_SYSKEYDOWN:
+            // Windows hides the underlines of access keys until the keyboard is
+            // used. A native menu bar shows them on Alt by itself, the toolbar
+            // used as one with tabs has to be told (#6705).
+            if ((wp == VK_MENU || wp == VK_F10) && IsShowingMenuBarRebar(win)) {
+                SendMessageW(hwnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEACCEL), 0);
+            }
+            return DefWindowProc(hwnd, msg, wp, lp);
+
+        case WM_SYSKEYUP: {
             // pressing and releasing the Alt key focuses the menu even if
             // the wheel has been used for scrolling horizontally, so we
             // have to suppress that effect explicitly in this situation
+            LRESULT keyRes = 0;
             if (VK_MENU == wp && gSupressNextAltMenuTrigger) {
                 gSupressNextAltMenuTrigger = false;
-                return 0;
+            } else {
+                // opens the menu and returns once it is closed
+                keyRes = DefWindowProc(hwnd, msg, wp, lp);
+            }
+            if ((wp == VK_MENU || wp == VK_F10) && win && IsShowingMenuBarRebar(win)) {
+                HideMenuBarAccessKeys(win);
+            }
+            return keyRes;
+        }
+
+        case WM_MENUCHAR:
+            // the native menu bar matches the typed character, which is not a
+            // Latin letter on e.g. a Russian keyboard (#6705)
+            if (win && win->menu && (HMENU)lp == win->menu && !(HIWORD(wp) & MF_SYSMENU)) {
+                int idx = MenuBarTitleIndexForKey(win->menu, LOWORD(wp));
+                if (idx >= 0) {
+                    return MAKELRESULT(idx, MNC_EXECUTE);
+                }
             }
             return DefWindowProc(hwnd, msg, wp, lp);
 
@@ -15541,6 +15681,7 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             // wp is FALSE when the session end was cancelled: we keep running
             if (wp == TRUE) {
                 gDontSaveSettings = true;
+                gAppQuitting = true;
                 CloseWindow(win, true, true);
             }
             return 0;
@@ -16227,6 +16368,18 @@ static bool MaybeTranslateAccelerator(MSG& msg) {
     if (msg.message == WM_KEYDOWN && !IsAltPressed()) {
         MainWindow* win = FindMainWindowByHwnd(msg.hwnd);
         if (ReadingBarOnKey(win, msg.wParam)) {
+            return true;
+        }
+    }
+
+    // Edit Page Content: Delete, arrows, Enter, F2 and Esc go to the mode, not
+    // to the shortcuts. Only for the canvas / frame: the retype box is an edit
+    // control with keys of its own.
+    if (msg.message == WM_KEYDOWN) {
+        MainWindow* win = FindMainWindowByHwnd(msg.hwnd);
+        bool isFrameOrCanvas = win && (msg.hwnd == win->hwndFrame || msg.hwnd == win->hwndCanvas);
+        if (isFrameOrCanvas && ContentEditWantsKey(win, (int)msg.wParam, IsCtrlPressed(), IsAltPressed()) &&
+            ContentEditOnKey(win, (int)msg.wParam, IsShiftPressed())) {
             return true;
         }
     }
@@ -18267,6 +18420,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
 
     // UpdateDocumentColors() keeps it in sync after this
     AtomicBoolSet(&gRenderCache->grayscalePageColors, gSettings->fixedPageUI.grayscale);
+    AtomicIntSet(&gRenderCache->nightLight, NightLightStrength());
 
     SetCurrentLang(flags.lang ? flags.lang : gSettings->uiLanguage);
     if (flags.showPrintersDialog) {
@@ -18727,6 +18881,15 @@ ContinueOpenWindow:
         if (!win) {
             goto Exit;
         }
+    }
+    // showing a window can dispatch incoming sent messages: a DDE [CmdExit]
+    // handled there closes and frees it
+    if (!IsMainWindowValid(win)) {
+        logf("WinMain: window closed during startup, windows left: %d\n", len(gWindows));
+        if (len(gWindows) == 0) {
+            goto Exit;
+        }
+        win = gWindows[0];
     }
     if (flags.configureRestrictedUse) {
         ShowConfigureRestrictedUseDialog(win);

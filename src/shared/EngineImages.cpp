@@ -31,6 +31,7 @@ extern "C" {
 #include "EngineBase.h"
 #include "EngineAll.h"
 #include "CachedObjects.h"
+#include "Translations.h"
 
 Kind kindEngineImage = "engineImage";
 Kind kindEngineImageDir = "engineImageDir";
@@ -262,6 +263,7 @@ EngineImages::~EngineImages() {
 }
 
 struct FzDecodeDst {
+    fz_colorspace* colorspace = nullptr;
     fz_context* ctx = nullptr;
     fz_pixmap* pix = nullptr;
 };
@@ -271,7 +273,7 @@ static u8* AllocFzDecodeDst(void* user, int dx, int dy, bool hasAlpha, int* stri
     fz_context* ctx = d->ctx;
     // must not throw: we're called from inside the decoder
     fz_try(ctx) {
-        d->pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), dx, dy, nullptr, hasAlpha ? 1 : 0);
+        d->pix = fz_new_pixmap(ctx, d->colorspace, dx, dy, nullptr, hasAlpha ? 1 : 0);
     }
     fz_catch(ctx) {
         fz_report_error(ctx);
@@ -297,7 +299,7 @@ static void PremultiplyRgba(fz_pixmap* pix) {
     }
 }
 
-typedef bool (*DecodeRgbIntoFn)(Str, DecodeDstAllocFn, void*);
+typedef bool (*DecodeIntoFn)(Str, DecodeDstAllocFn, void*);
 
 // LoadFzImageForPage decodes these itself, so EngineImage mustn't also decode
 // them on open (#6245)
@@ -307,9 +309,10 @@ static bool DecodedByFzDecoder(FileType kind) {
 
 // For formats mupdf can't decode (JPEG XL, WebP): decode into an fz_pixmap so
 // the page takes the same render/scale path as JPEG/PNG pages.
-static fz_image* FzImageFromDecoder(fz_context* ctx, Str data, DecodeRgbIntoFn decode) {
+static fz_image* FzImageFromDecoder(fz_context* ctx, Str data, DecodeIntoFn decode, fz_colorspace* cs) {
     FzDecodeDst dst;
     dst.ctx = ctx;
+    dst.colorspace = cs;
     fz_image* img = nullptr;
     fz_var(img);
     fz_try(ctx) {
@@ -348,10 +351,10 @@ fz_image* EngineImages::LoadFzImageForPage(fz_context* ctx, int pageNo) {
     }
     // nullptr (e.g. EXIF-rotated WebP) falls back to PixmapFromData
     if (FileType::Jxl == kind) {
-        return FzImageFromDecoder(ctx, data, jxl::DecodeRgbInto);
+        return FzImageFromDecoder(ctx, data, jxl::DecodeBgrInto, fz_device_bgr(ctx));
     }
     if (FileType::Webp == kind) {
-        return FzImageFromDecoder(ctx, data, webp::DecodeRgbInto);
+        return FzImageFromDecoder(ctx, data, webp::DecodeRgbInto, fz_device_rgb(ctx));
     }
     fz_image* img = nullptr;
     fz_buffer* buf = nullptr;
@@ -478,7 +481,22 @@ void EngineImages::CopyMediaboxesFrom(EngineImages* src) {
     }
 }
 
+static Pixmap* CopyBgrPixmap(fz_pixmap* bgr) {
+    auto fmt = bgr->n == 3 ? PixmapFormat::BGR8 : PixmapFormat::BGRA8;
+    Pixmap* res = AllocPixmap(bgr->w, bgr->h, fmt, bgr->alpha != 0);
+    if (res) {
+        res->xres = (float)bgr->xres;
+        res->yres = (float)bgr->yres;
+        CopyPixmapRows(res, bgr->samples, (int)bgr->stride);
+    }
+    return res;
+}
+
 static Pixmap* FzPixmapToPixmap(fz_context* ctx, fz_pixmap* pixmap) {
+    // JPEG XL can decode in display order. Scaling preserves that order.
+    if (pixmap->colorspace == fz_device_bgr(ctx) && pixmap->n == 3 + pixmap->alpha) {
+        return CopyBgrPixmap(pixmap);
+    }
     fz_pixmap* bgr = nullptr;
     fz_var(bgr);
     fz_try(ctx) {
@@ -495,18 +513,7 @@ static Pixmap* FzPixmapToPixmap(fz_context* ctx, fz_pixmap* pixmap) {
         return nullptr;
     }
 
-    int w = bgr->w;
-    int h = bgr->h;
-    int n = bgr->n;
-    Pixmap* res = AllocPixmap(w, h, n == 3 ? PixmapFormat::BGR8 : PixmapFormat::BGRA8, n == 4);
-    if (res) {
-        res->xres = (float)bgr->xres;
-        res->yres = (float)bgr->yres;
-        int rowBytes = w * n;
-        for (int y = 0; y < h; y++) {
-            memcpy(res->data + ((size_t)y * res->stride), bgr->samples + ((size_t)y * bgr->stride), rowBytes);
-        }
-    }
+    Pixmap* res = CopyBgrPixmap(bgr);
     fz_drop_pixmap(ctx, bgr);
     return res;
 }
@@ -842,12 +849,28 @@ Pixmap* EngineImages::RenderPage(RenderPageArgs& args) {
         }
     }
 
-    // Pixmap path: needs page->pixmap. If we only have img (subclass loaded via
-    // mupdf), lazy-load/decode the Pixmap on demand for this rare path
-    // (rotation, or mupdf decode/scale failure on a small image).
-    EnsurePixmap(page, pageNo, PixmapDecode::SmallOnly);
-
-    Pixmap* src = page->pixmap;
+    // A rotated JPEG XL page already has a full BGR raster. Borrow it
+    // until DropPage instead of decoding again or caching a second copy.
+    Pixmap view;
+    Pixmap* src = nullptr;
+    if (page->img && rotation != 0 && !needsExifOrientation) {
+        fz_context* ctx = Ctx();
+        fz_pixmap* tile = fz_pixmap_image_tile(ctx, (fz_pixmap_image*)page->img);
+        if (tile && tile->colorspace == fz_device_bgr(ctx) && tile->n == 3 + tile->alpha && tile->stride > 0 &&
+            tile->stride <= INT_MAX) {
+            view.width = tile->w;
+            view.height = tile->h;
+            view.stride = (int)tile->stride;
+            view.format = tile->alpha ? PixmapFormat::BGRA8 : PixmapFormat::BGR8;
+            view.premultiplied = tile->alpha != 0;
+            view.data = tile->samples;
+            src = &view;
+        }
+    }
+    if (!src) {
+        EnsurePixmap(page, pageNo, PixmapDecode::SmallOnly);
+        src = page->pixmap;
+    }
     if (page->failedToLoad || !src || !src->data) {
         // the image in the archive is corrupt / of an unsupported format. Fail
         // the render instead of handing back a blank page: the caller marks the
@@ -868,7 +891,11 @@ Pixmap* EngineImages::RenderPage(RenderPageArgs& args) {
     if (NormalizeRotation(rotation) == 0 && screen.dx > 0 && screen.dy > 0) {
         Gdiplus::Bitmap* srcBmp = WrapPixmapGdiplus(src);
         if (srcBmp) {
-            auto* dstBmp = new Gdiplus::Bitmap(screen.dx, screen.dy, PixelFormat32bppPARGB);
+            // Draw into the final premultiplied buffer. Reading a GDI+
+            // bitmap back as straight ARGB copies and unpremultiplies it.
+            Pixmap* result = AllocPixmap(screen.dx, screen.dy, PixmapFormat::BGRA8, true);
+            auto* dstBmp = result ? WrapPixmapGdiplus(result) : nullptr;
+            bool drawn = false;
             if (dstBmp && dstBmp->GetLastStatus() == Gdiplus::Ok) {
                 Gdiplus::Graphics g(dstBmp);
                 g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
@@ -889,21 +916,17 @@ Pixmap* EngineImages::RenderPage(RenderPageArgs& args) {
                 // 0 0 (issue #6018).
                 Gdiplus::ImageAttributes imgAttrs;
                 imgAttrs.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
-                g.DrawImage(srcBmp, dest, pageRc.x, pageRc.y, pageRc.dx, pageRc.dy, Gdiplus::UnitPixel, &imgAttrs);
-                Pixmap* result = PixmapFromGdiplus(dstBmp);
-                delete dstBmp;
-                delete srcBmp;
-                if (result) {
-                    DropPage(page, false);
-                    // PixmapFromGdiplus reads back as straight (not premultiplied) ARGB
-                    result->premultiplied = false;
-                    result->hasAlpha = srcHasAlpha;
-                    return FinishRenderedPage(result, args.keepAlpha);
-                }
-            } else {
-                delete dstBmp;
-                delete srcBmp;
+                drawn = g.DrawImage(srcBmp, dest, pageRc.x, pageRc.y, pageRc.dx, pageRc.dy, Gdiplus::UnitPixel,
+                                    &imgAttrs) == Gdiplus::Ok;
             }
+            delete dstBmp;
+            delete srcBmp;
+            if (drawn) {
+                DropPage(page, false);
+                result->hasAlpha = srcHasAlpha;
+                return FinishRenderedPage(result, args.keepAlpha);
+            }
+            FreePixmap(result);
         }
     }
 
@@ -921,20 +944,38 @@ Pixmap* EngineImages::RenderPage(RenderPageArgs& args) {
     memset(result->data, 0, (size_t)result->stride * (size_t)result->height);
     result->hasAlpha = true;
 
-    RectF mediaBox = PageMediabox(pageNo);
-    for (int y = 0; y < result->height; y++) {
+    // At right angles each source coordinate depends on just one screen
+    // axis. Use the same pixel centers and rounding as TransformPoint, but
+    // compute the column mapping once per tile and the row once per line.
+    RectF box = PageMediabox(pageNo);
+    bool swap = rotation % 180 != 0;
+    AutoFree<int> columns(AllocArray<int>(screen.dx));
+    if (!columns) {
+        FreePixmap(result);
+        DropPage(page, false);
+        return nullptr;
+    }
+    for (int x = 0; x < screen.dx; x++) {
+        PointF p = TransformPagePoint(PointF((float)(screen.x + x) + 0.5f, 0), box.Size(), zoom, rotation,
+                                      TransformDir::ToPage);
+        float v = swap ? p.y : p.x;
+        int limit = swap ? src->height : src->width;
+        columns[x] = v >= 0 && v < (swap ? box.dy : box.dx) ? ClampInt((int)v, 0, limit - 1) : -1;
+    }
+    for (int y = 0; y < screen.dy; y++) {
+        PointF p = TransformPagePoint(PointF(0, (float)(screen.y + y) + 0.5f), box.Size(), zoom, rotation,
+                                      TransformDir::ToPage);
+        float v = swap ? p.x : p.y;
+        if (v < 0 || v >= (swap ? box.dx : box.dy)) {
+            continue;
+        }
+        int row = ClampInt((int)v, 0, (swap ? src->width : src->height) - 1);
         u8* dst = result->data + ((size_t)y * result->stride);
-        for (int x = 0; x < result->width; x++) {
-            PointF devPt((float)(screen.x + x) + 0.5f, (float)(screen.y + y) + 0.5f);
-            PointF srcPt = TransformPoint(devPt, pageNo, zoom, rotation, true);
-            if (!mediaBox.Contains(srcPt)) {
-                dst += 4;
-                continue;
+        for (int x = 0; x < screen.dx; x++, dst += 4) {
+            int col = columns[x];
+            if (col >= 0) {
+                GetPixmapPixelBgraKeepAlpha(src, swap ? row : col, swap ? col : row, dst);
             }
-            int sx = ClampInt((int)srcPt.x, 0, src->width - 1);
-            int sy = ClampInt((int)srcPt.y, 0, src->height - 1);
-            GetPixmapPixelBgraKeepAlpha(src, sx, sy, dst);
-            dst += 4;
         }
     }
     result->premultiplied = src->premultiplied;
@@ -1594,7 +1635,7 @@ static void AddParsedExifProperties(Str data, const ExifParser& parser, Props& p
     }
 
     if (GetExifInt(parser, ExifProp::Flash, intVal)) {
-        AddProp(propsOut, DocProp::Flash, (intVal & 1) ? StrL("Yes") : StrL("No"));
+        AddProp(propsOut, DocProp::Flash, (intVal & 1) ? TrN("Yes") : TrN("No"));
     }
 
     if (GetExifInt(parser, ExifProp::Orientation, intVal)) {
@@ -1603,9 +1644,9 @@ static void AddParsedExifProperties(Str data, const ExifParser& parser, Props& p
 
     if (GetExifInt(parser, ExifProp::ExposureProgram, intVal)) {
         static const Str exposurePrograms[] = {
-            StrL("Not defined"),       StrL("Manual"),           StrL("Normal program"),
-            StrL("Aperture priority"), StrL("Shutter priority"), StrL("Creative program"),
-            StrL("Action program"),    StrL("Portrait mode"),    StrL("Landscape mode"),
+            TrN("Not defined"),       TrN("Manual"),           TrN("Normal program"),
+            TrN("Aperture priority"), TrN("Shutter priority"), TrN("Creative program"),
+            TrN("Action program"),    TrN("Portrait mode"),    TrN("Landscape mode"),
         };
         if (intVal >= 0 && intVal < dimof(exposurePrograms)) {
             AddProp(propsOut, DocProp::ExposureProgram, exposurePrograms[intVal]);
@@ -1613,16 +1654,16 @@ static void AddParsedExifProperties(Str data, const ExifParser& parser, Props& p
     }
 
     if (GetExifInt(parser, ExifProp::MeteringMode, intVal)) {
-        static const Str meteringModes[] = {StrL("Unknown"), StrL("Average"),    StrL("Center Weighted Average"),
-                                            StrL("Spot"),    StrL("Multi Spot"), StrL("Pattern"),
-                                            StrL("Partial")};
+        static const Str meteringModes[] = {TrN("Unknown"), TrN("Average"),    TrN("Center Weighted Average"),
+                                            TrN("Spot"),    TrN("Multi Spot"), TrN("Pattern"),
+                                            TrN("Partial")};
         if (intVal >= 0 && intVal < dimof(meteringModes)) {
             AddProp(propsOut, DocProp::MeteringMode, meteringModes[intVal]);
         }
     }
 
     if (GetExifInt(parser, ExifProp::WhiteBalance, intVal)) {
-        AddProp(propsOut, DocProp::WhiteBalance, intVal == 0 ? StrL("Auto") : StrL("Manual"));
+        AddProp(propsOut, DocProp::WhiteBalance, intVal == 0 ? TrN("Auto") : TrN("Manual"));
     }
 
     if (GetExifFloat(parser, ExifProp::ExposureBiasValue, fVal)) {
@@ -1634,11 +1675,11 @@ static void AddParsedExifProperties(Str data, const ExifParser& parser, Props& p
     }
 
     if (GetExifInt(parser, ExifProp::ResolutionUnit, intVal)) {
-        Str unitStr = StrL("unknown");
+        Str unitStr = TrN("unknown");
         if (intVal == 2) {
-            unitStr = StrL("inches");
+            unitStr = TrN("inches");
         } else if (intVal == 3) {
-            unitStr = StrL("centimeters");
+            unitStr = TrN("centimeters");
         }
         AddProp(propsOut, DocProp::ResolutionUnit, unitStr);
     }
@@ -1647,7 +1688,7 @@ static void AddParsedExifProperties(Str data, const ExifParser& parser, Props& p
     AddExifStringProp(propsOut, DocProp::DateTime, parser, ExifProp::DateTime);
 
     if (GetExifInt(parser, ExifProp::YCbCrPositioning, intVal)) {
-        AddProp(propsOut, DocProp::YCbCrPositioning, intVal == 1 ? StrL("centered") : StrL("co-sited"));
+        AddProp(propsOut, DocProp::YCbCrPositioning, intVal == 1 ? TrN("centered") : TrN("co-sited"));
     }
 
     AddExifStringProp(propsOut, DocProp::ExifVersion, parser, ExifProp::ExifVersion);
@@ -1677,19 +1718,19 @@ static void AddParsedExifProperties(Str data, const ExifParser& parser, Props& p
             Str name;
         };
         static const LightSourceName names[] = {
-            {1, StrL("Daylight")},
-            {2, StrL("Fluorescent")},
-            {3, StrL("Tungsten")},
-            {4, StrL("Flash")},
-            {9, StrL("Fine weather")},
-            {10, StrL("Cloudy weather")},
-            {11, StrL("Shade")},
-            {17, StrL("Standard light A")},
-            {18, StrL("Standard light B")},
-            {19, StrL("Standard light C")},
-            {255, StrL("Other")},
+            {1, TrN("Daylight")},
+            {2, TrN("Fluorescent")},
+            {3, TrN("Tungsten")},
+            {4, TrN("Flash")},
+            {9, TrN("Fine weather")},
+            {10, TrN("Cloudy weather")},
+            {11, TrN("Shade")},
+            {17, TrN("Standard light A")},
+            {18, TrN("Standard light B")},
+            {19, TrN("Standard light C")},
+            {255, TrN("Other")},
         };
-        Str lightStr = StrL("Unknown");
+        Str lightStr = TrN("Unknown");
         for (const auto& entry : names) {
             if (entry.value == intVal) {
                 lightStr = entry.name;
@@ -1703,11 +1744,11 @@ static void AddParsedExifProperties(Str data, const ExifParser& parser, Props& p
     AddExifStringProp(propsOut, DocProp::FlashpixVersion, parser, ExifProp::FlashpixVersion);
 
     if (GetExifInt(parser, ExifProp::ColorSpace, intVal)) {
-        Str csStr = StrL("Unknown");
+        Str csStr = TrN("Unknown");
         if (intVal == 1) {
             csStr = StrL("sRGB");
         } else if (intVal == 0xFFFF) {
-            csStr = StrL("Uncalibrated");
+            csStr = TrN("Uncalibrated");
         }
         AddProp(propsOut, DocProp::ColorSpace, csStr);
     }
@@ -1724,7 +1765,7 @@ static void AddParsedExifProperties(Str data, const ExifParser& parser, Props& p
     }
 
     if (GetExifInt(parser, ExifProp::SceneType, intVal) && intVal == 1) {
-        AddProp(propsOut, DocProp::SceneType, StrL("A directly photographed image"));
+        AddProp(propsOut, DocProp::SceneType, TrN("A directly photographed image"));
     }
 }
 
@@ -2290,7 +2331,7 @@ static void ComicInfoVisitNode(ComicInfoParser* cip, const GumboNode* root) {
                     cip->month = ParseInt(v);
                 }
             } else if (GumboTagNameIs(node, StrL("Summary"))) {
-                TempStr v = GumboTextContentTemp(node);
+                TempStr v = GumboTextContentTemp(node, GumboTextMode::DescendantsWithBreaks);
                 if (v) {
                     str::ReplaceWithCopy(&cip->propSummary, v);
                 }
@@ -2323,15 +2364,9 @@ void ComicInfoParser::Parse(Str xmlData) {
     if (len(utf8) == 0) {
         return;
     }
-    int utf8Len = len(utf8);
-
-    GumboOptions opts = GumboMakeOptions();
-    GumboOutput* output = gumbo_parse_with_options(&opts, utf8.s, utf8Len);
-    if (!output) {
-        return;
-    }
-    ComicInfoVisitNode(this, output->document);
-    gumbo_destroy_output_iter(&opts, output);
+    // In HTML mode a self-closing <Title/> swallows the remaining metadata and bookmarks.
+    GumboDoc doc(utf8, GumboMode::XmlFragment);
+    ComicInfoVisitNode(this, doc.Document());
 }
 
 class EngineCbx : public EngineImages {

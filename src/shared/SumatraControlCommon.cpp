@@ -48,6 +48,8 @@
 #include "Annotation.h"
 #include "Menu.h"
 #include "EngineAll.h"
+#include "PdfContentEdit.h"
+#include "ContentEditCommon.h"
 #include "EutlTrust.h"
 #include "CommandPalette.h"
 #include "PdfTools.h"
@@ -60,6 +62,7 @@
 #include "SumatraPDFCommon.h"
 #include "SumatraControl.h"
 #include "SumatraControlCommon.h"
+#include "MarginGaps.h"
 
 static bool WriteControlResponse(ControlConn h, ControlRequest* req);
 
@@ -660,6 +663,174 @@ TempStr ScrollStateResultTemp(int* exitCodeOut) {
     return fmt("OK page=%d x=%g y=%g visible=%d\n", ss.page, ss.x, ss.y, nVisible);
 }
 
+// op "boxes": "OK" then one line per page,
+//   page=N media=x,y,dx,dy layout=x,y,dx,dy zbox=x,y,dx,dy zoom=Z trimmed=E header=0|1 footer=0|1
+// op "gaps": "OK" then one line per gap: above=N below=M badge=x,y,dx,dy open=0|1 trimmed=0|1
+// op "scan" / "wait": "OK state=none|running|done pages=N hfTop=T hfBottom=B headers=0|1"
+TempStr TrimTestResultTemp(Str op, int* exitCodeOut) {
+    *exitCodeOut = 2;
+    MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+    DisplayModel* dm = win && win->IsDocLoaded() ? win->AsFixed() : nullptr;
+    if (!dm) {
+        return fmt("NOTREADY no-doc\n");
+    }
+    str::Builder res;
+    if (str::Eq(op, StrL("boxes"))) {
+        res.Append(StrL("OK\n"));
+        for (int pageNo = 1; pageNo <= dm->PageCount(); pageNo++) {
+            RectF m = dm->PageMediaBox(pageNo);
+            RectF l = dm->PageMediaBoxForLayout(pageNo);
+            RectF z = dm->PageZoomBox(pageNo);
+            const PageTrimInfo* t = dm->PageTrim(pageNo);
+            bool hasBody = t && t->hasBody;
+            res.Append(fmt("page=%d media=%g,%g,%g,%g", pageNo, m.x, m.y, m.dx, m.dy));
+            res.Append(fmt(" layout=%g,%g,%g,%g", l.x, l.y, l.dx, l.dy));
+            res.Append(fmt(" zbox=%g,%g,%g,%g", z.x, z.y, z.dx, z.dy));
+            res.Append(fmt(" zoom=%g trimmed=%d", (double)dm->GetZoomReal(pageNo), dm->PageMarginTrimmedEdges(pageNo)));
+            res.Append(fmt(" header=%d footer=%d\n", (int)(hasBody && t->body.hasHeader),
+                           (int)(hasBody && t->body.hasFooter)));
+        }
+    } else if (str::Eq(op, StrL("gaps"))) {
+        res.Append(StrL("OK\n"));
+        Vec<MarginGap> gaps;
+        CollectMarginGaps(win, gaps);
+        for (const MarginGap& g : gaps) {
+            res.Append(fmt("above=%d below=%d badge=%d,%d,%d,%d open=%d trimmed=%d\n", g.above, g.below, g.badge.x,
+                           g.badge.y, g.badge.dx, g.badge.dy, (int)MarginGapOpen(dm, g), (int)MarginGapTrimmed(dm, g)));
+        }
+    } else if (str::Eq(op, StrL("scan")) || str::Eq(op, StrL("wait"))) {
+        Str state = StrL("none");
+        if (dm->trimScanRunning) {
+            state = StrL("running");
+        } else if (len(dm->pageTrims) > 0) {
+            state = StrL("done");
+        }
+        res.Append(fmt("OK state=%s pages=%d hfTop=%g hfBottom=%g headers=%d cache=%d\n", state, len(dm->pageTrims),
+                       (double)dm->hfTopPt, (double)dm->hfBottomPt, (int)dm->trimScanHasBands,
+                       (int)dm->trimScanFromCache));
+    } else {
+        return fmt("ERROR unknown op '%s'\n", op);
+    }
+    *exitCodeOut = 0;
+    return str::DupTemp(ToStr(res));
+}
+
+static Str ContentKindName(PdfElemKind kind) {
+    switch (kind) {
+        case PdfElemKind::Text:
+            return StrL("text");
+        case PdfElemKind::Image:
+            return StrL("image");
+        case PdfElemKind::Path:
+            return StrL("path");
+        case PdfElemKind::Shading:
+            return StrL("shading");
+        case PdfElemKind::Form:
+            return StrL("form");
+    }
+    return StrL("?");
+}
+
+// op "list" page: "OK" then one line per element
+//   idx kind bbox=x,y,dx,dy bg=0|1 size=F text='...'
+// op "move" page idx dx dy / "scale" page idx sx sy (around the element's
+// top-left) / "delete" page idx / "settext" page idx utf8: "OK" or "ERR reason".
+// Each op loads the page's content fresh and is one undo step.
+// The mode: "mode" on|off, "state" -> "OK on=0|1 sel=page:idx hover=page:idx
+// editing=0|1", "select" page idx, "selrect" -> "OK x y dx dy" (canvas pixels).
+TempStr ContentEditTestResultTemp(Str op, Str pageArg, Str idxArg, Str a, Str b, int* exitCodeOut) {
+    *exitCodeOut = 2;
+    MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+    DisplayModel* dm = win && win->IsDocLoaded() ? win->AsFixed() : nullptr;
+    if (!dm) {
+        return fmt("NOTREADY no-doc\n");
+    }
+    if (str::Eq(op, StrL("mode"))) {
+        bool want = str::Eq(pageArg, StrL("on"));
+        if (want != IsContentEditOn(win)) {
+            ToggleContentEdit(win);
+        }
+        *exitCodeOut = want == IsContentEditOn(win) ? 0 : 2;
+        return fmt("%s on=%d\n", Str(*exitCodeOut == 0 ? "OK" : "ERR"), (int)IsContentEditOn(win));
+    }
+    if (str::Eq(op, StrL("state"))) {
+        *exitCodeOut = 0;
+        return fmt("OK %s\n", ContentEditStateTemp(win));
+    }
+    if (str::Eq(op, StrL("selrect"))) {
+        Rect rc;
+        if (!ContentEditSelectionRect(win, &rc)) {
+            return fmt("ERR no selection\n");
+        }
+        *exitCodeOut = 0;
+        return fmt("OK %d %d %d %d\n", rc.x, rc.y, rc.dx, rc.dy);
+    }
+    int pageNo = ParseInt(pageArg);
+    if (pageNo < 1 || pageNo > dm->PageCount()) {
+        return fmt("ERR bad page '%s'\n", pageArg);
+    }
+    if (str::Eq(op, StrL("select"))) {
+        bool sel = ContentEditSelect(win, pageNo, ParseInt(idxArg));
+        *exitCodeOut = sel ? 0 : 2;
+        return fmt("%s\n", Str(sel ? "OK" : "ERR can't select (mode off or no such element)"));
+    }
+    EngineBase* engine = dm->GetEngine();
+    PdfPageContent* pc = PdfContentLoad(engine, pageNo);
+    if (!pc) {
+        return fmt("ERR can't load the content of page %d\n", pageNo);
+    }
+    str::Builder res;
+    bool ok = true;
+    if (str::Eq(op, StrL("list"))) {
+        res.Append(StrL("OK\n"));
+        for (int i = 0; i < PdfContentCount(pc); i++) {
+            PdfElem* el = PdfContentElem(pc, i);
+            res.Append(fmt("%d %s bbox=%g,%g,%g,%g bg=%d size=%g text='%s'\n", i, ContentKindName(el->kind),
+                           (double)el->bbox.x, (double)el->bbox.y, (double)el->bbox.dx, (double)el->bbox.dy,
+                           (int)el->background, (double)el->fontSize, el->text));
+        }
+    } else {
+        int idx = ParseInt(idxArg);
+        PdfElem* el = PdfContentElem(pc, idx);
+        if (!el) {
+            PdfContentFree(pc);
+            return fmt("ERR bad element '%s'\n", idxArg);
+        }
+        const char* err = nullptr;
+        if (str::Eq(op, StrL("move"))) {
+            PdfEditMatrix m;
+            m.e = (float)atof(CStrTemp(a));
+            m.f = (float)atof(CStrTemp(b));
+            ok = PdfContentTransformElem(engine, pc, idx, m);
+        } else if (str::Eq(op, StrL("scale"))) {
+            PdfEditMatrix m;
+            m.a = (float)atof(CStrTemp(a));
+            m.d = (float)atof(CStrTemp(b));
+            m.e = el->bbox.x * (1 - m.a);
+            m.f = el->bbox.y * (1 - m.d);
+            ok = PdfContentTransformElem(engine, pc, idx, m);
+        } else if (str::Eq(op, StrL("delete"))) {
+            ok = PdfContentDeleteElem(engine, pc, idx);
+        } else if (str::Eq(op, StrL("settext"))) {
+            ok = PdfContentSetText(engine, pc, idx, a, &err);
+        } else {
+            PdfContentFree(pc);
+            return fmt("ERR unknown op '%s'\n", op);
+        }
+        if (!ok) {
+            res.Append(fmt("ERR %s\n", Str(err ? err : "the page could not be changed")));
+        } else {
+            res.Append(StrL("OK\n"));
+            // the mode's loaded pages no longer match
+            ContentEditForgetPages(win);
+            ContentEditRefreshAfterEdit(win);
+        }
+    }
+    PdfContentFree(pc);
+    *exitCodeOut = ok ? 0 : 2;
+    return str::DupTemp(ToStr(res));
+}
+
 // "CmdToggleMirror on" => "OK hasState=1 known=1 on=0": whether the definition
 // kept its state argument, and the command's state in the first window
 TempStr ToggleCmdResultTemp(Str definition, int* exitCodeOut) {
@@ -904,6 +1075,13 @@ TempStr DisplayModeResultTemp(Str action, int* exitCodeOut) {
         return finish(StrL("NOTREADY no-doc"), 2);
     }
 
+    if (str::EqI(action, StrL("next-file-hint"))) {
+        NotificationWnd* hint = GetNotificationForGroup(win, kNotifNextFileHint);
+        if (hint && NotificationTab(hint) == win->CurrentTab()) {
+            return finish(NotificationGetMessageTemp(hint), 0);
+        }
+        return finish({}, 0);
+    }
     bool reportR2L = str::EqI(action, StrL("r2l"));
     // "pages": the pages shown, for stepping one page in facing view (#6487)
     if (str::EqI(action, StrL("pages"))) {

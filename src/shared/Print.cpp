@@ -710,6 +710,59 @@ static float SanitizePrintZoom(float zoom, float fallback, Str why, Size paperSi
 void SetPrintAdvancedDefaults(Print_Advanced_Data* advanced) {
     advanced->dpiOverride = gSettings->printerDefaults.printDpi;
     advanced->autoRotate = gSettings->printerDefaults.autoRotate;
+    ParsePrintAlign(gSettings->printerDefaults.pageAlign, &advanced->align);
+}
+
+bool ParsePrintAlign(Str s, PrintAlignAdv* alignOut) {
+    if (str::EqI(s, StrL("center"))) {
+        *alignOut = PrintAlignAdv::Center;
+    } else if (str::EqI(s, StrL("top"))) {
+        *alignOut = PrintAlignAdv::Top;
+    } else if (str::EqI(s, StrL("topleft"))) {
+        *alignOut = PrintAlignAdv::TopLeft;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// PrintScaleAdv::None starts at the top left corner, except for centerHorizontally
+static bool IsPrintCenteredX(const Print_Advanced_Data& advanced) {
+    if (advanced.centerHorizontally) {
+        return true;
+    }
+    return advanced.scale != PrintScaleAdv::None && advanced.align != PrintAlignAdv::TopLeft;
+}
+
+static bool IsPrintCenteredY(const Print_Advanced_Data& advanced) {
+    return advanced.scale != PrintScaleAdv::None && advanced.align == PrintAlignAdv::Center;
+}
+
+Point PlacePrintedPage(const Print_Advanced_Data& advanced, Size paperSize, Rect printable, SizeF pageSize,
+                       RectF content) {
+    Point offset(-printable.x, -printable.y);
+    if (IsPrintCenteredX(advanced)) {
+        offset.x += (int)((float)paperSize.dx - pageSize.dx) / 2;
+    }
+    if (IsPrintCenteredY(advanced)) {
+        offset.y += (int)((float)paperSize.dy - pageSize.dy) / 2;
+    }
+    if (advanced.scale == PrintScaleAdv::None) {
+        return offset;
+    }
+    RectF onPaper((float)printable.x + (float)offset.x + content.x, (float)printable.y + (float)offset.y + content.y,
+                  content.dx, content.dy);
+    if (onPaper.x < (float)printable.x) {
+        offset.x += (int)((float)printable.x - onPaper.x);
+    } else if (onPaper.BR().x > (float)printable.BR().x) {
+        offset.x -= (int)(onPaper.BR().x - (float)printable.BR().x);
+    }
+    if (onPaper.y < (float)printable.y) {
+        offset.y += (int)((float)printable.y - onPaper.y);
+    } else if (onPaper.BR().y > (float)printable.BR().y) {
+        offset.y -= (int)(onPaper.BR().y - (float)printable.BR().y);
+    }
+    return offset;
 }
 
 // An image resolution override controls 1:1 printing for scans, image folders
@@ -753,7 +806,8 @@ PrintPageLayout CalculatePrintPageLayout(EngineBase& engine, int pageNo, const P
     }
 
     float zoom = dpiFactor;
-    Point offset(-printable.x, -printable.y);
+    Point offset;
+    RectF contentBox;
     float pageDx = pageSize.dx > 0 ? pageSize.dx : 1.f;
     float pageDy = pageSize.dy > 0 ? pageSize.dy : 1.f;
     Rect stretch;
@@ -761,14 +815,13 @@ PrintPageLayout CalculatePrintPageLayout(EngineBase& engine, int pageNo, const P
 
     if (isStretch) {
         zoom = std::max(SafePrintDiv((float)printable.dx, pageDx), SafePrintDiv((float)printable.dy, pageDy));
-        offset = Point(0, 0);
         stretch = Rect(0, 0, printable.dx, printable.dy);
     } else if (advanced.scale != PrintScaleAdv::None) {
         RectF rect = engine.PageContentBox(pageNo, RenderTarget::Print);
         if (rect.IsEmpty() || rect.dx <= 0 || rect.dy <= 0) {
             rect = engine.PageMediabox(pageNo);
         }
-        RectF contentBox = engine.Transform(rect, pageNo, 1.0, rotation);
+        contentBox = engine.Transform(rect, pageNo, 1.0, rotation);
         float contentDx = contentBox.dx > 0 ? contentBox.dx : pageDx;
         float contentDy = contentBox.dy > 0 ? contentBox.dy : pageDy;
         zoom = std::min(
@@ -778,27 +831,14 @@ PrintPageLayout CalculatePrintPageLayout(EngineBase& engine, int pageNo, const P
         if (advanced.scale == PrintScaleAdv::Shrink && dpiFactor < zoom) {
             zoom = dpiFactor;
         }
-        offset.x += (int)((float)paperSize.dx - (pageSize.dx * zoom)) / 2;
-        offset.y += (int)((float)paperSize.dy - (pageSize.dy * zoom)) / 2;
-        RectF onPaper((float)printable.x + (float)offset.x + (contentBox.x * zoom),
-                      (float)printable.y + (float)offset.y + (contentBox.y * zoom), contentBox.dx * zoom,
-                      contentBox.dy * zoom);
-        if (onPaper.x < (float)printable.x) {
-            offset.x += (int)((float)printable.x - onPaper.x);
-        } else if (onPaper.BR().x > (float)printable.BR().x) {
-            offset.x -= (int)(onPaper.BR().x - (float)printable.BR().x);
-        }
-        if (onPaper.y < (float)printable.y) {
-            offset.y += (int)((float)printable.y - onPaper.y);
-        } else if (onPaper.BR().y > (float)printable.BR().y) {
-            offset.y -= (int)(onPaper.BR().y - (float)printable.BR().y);
-        }
     }
 
     zoom = SanitizePrintZoom(zoom, dpiFactor, StrL("page"), paperSize, printable, dpiX, dpiY, fileDPI, dpiFactor,
                              printerName);
-    if (advanced.centerHorizontally && advanced.scale == PrintScaleAdv::None) {
-        offset.x += (int)((float)paperSize.dx - (pageSize.dx * zoom)) / 2;
+    if (!isStretch) {
+        SizeF scaledPage(pageSize.dx * zoom, pageSize.dy * zoom);
+        RectF scaledContent(contentBox.x * zoom, contentBox.y * zoom, contentBox.dx * zoom, contentBox.dy * zoom);
+        offset = PlacePrintedPage(advanced, paperSize, printable, scaledPage, scaledContent);
     }
 
     PrintPageLayout layout;
@@ -1132,9 +1172,10 @@ static bool PrintToDevice(const PrintData& pd) {
 
                 RectF* clipRegion = &pd.sel[i].rect;
                 Point offset((int)((clipRegion->x - bounds.x) * zoom), (int)((clipRegion->y - bounds.y) * zoom));
-                if (pd.advData.scale != PrintScaleAdv::None) {
-                    // center the selection on the physical paper
+                if (IsPrintCenteredX(pd.advData)) {
                     offset.x += (int)((float)printable.dx - (bSize.dx * zoom)) / 2;
+                }
+                if (IsPrintCenteredY(pd.advData)) {
                     offset.y += (int)((float)printable.dy - (bSize.dy * zoom)) / 2;
                 }
 
@@ -1469,6 +1510,13 @@ static void SetDevModeCopies(HGLOBAL hDevMode, short copies) {
 constexpr int ID_APPLY_NOW = 0x3021;
 #endif
 
+// stretched pages have no free space and 1:1 ones start at the top left corner
+static void EnablePrintAlign(HWND hDlg) {
+    BOOL enable = IsDlgButtonChecked(hDlg, IDC_PRINT_SCALE_SHRINK) || IsDlgButtonChecked(hDlg, IDC_PRINT_SCALE_FIT);
+    EnableWindow(GetDlgItem(hDlg, IDC_PRINT_ALIGN_LABEL), enable);
+    EnableWindow(GetDlgItem(hDlg, IDC_PRINT_ALIGN), enable);
+}
+
 static INT_PTR CALLBACK Sheet_Print_Advanced_Proc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
     Print_Advanced_Data* data;
 
@@ -1511,6 +1559,15 @@ static INT_PTR CALLBACK Sheet_Print_Advanced_Proc(HWND hDlg, UINT msg, WPARAM wp
                 CbAddString(hwndCb, Tr("Landscape"));
                 CbSetCurrentSelection(hwndCb, (int)data->rotation);
             }
+            HwndSetDlgItemText(hDlg, IDC_PRINT_ALIGN_LABEL, Tr("Page position:"));
+            {
+                // in the order of PrintAlignAdv
+                HWND hwndCb = GetDlgItem(hDlg, IDC_PRINT_ALIGN);
+                CbAddString(hwndCb, Tr("Center"));
+                CbAddString(hwndCb, Tr("Top center"));
+                CbAddString(hwndCb, Tr("Top left"));
+                CbSetCurrentSelection(hwndCb, (int)data->align);
+            }
 
             {
                 int rangeId = IDC_PRINT_RANGE_ALL;
@@ -1532,6 +1589,7 @@ static INT_PTR CALLBACK Sheet_Print_Advanced_Proc(HWND hDlg, UINT msg, WPARAM wp
                 }
                 CheckRadioButton(hDlg, IDC_PRINT_SCALE_SHRINK, IDC_PRINT_SCALE_STRETCH, scaleId);
             }
+            EnablePrintAlign(hDlg);
 
             CheckDlgButton(hDlg, IDC_PRINT_CENTER_HORIZONTALLY, data->centerHorizontally ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hDlg, IDC_PRINT_PAPER_SOURCE_BY_SIZE,
@@ -1575,6 +1633,8 @@ static INT_PTR CALLBACK Sheet_Print_Advanced_Proc(HWND hDlg, UINT msg, WPARAM wp
                 } else {
                     data->rotation = PrintRotationAdv::Auto;
                 }
+                int alignIdx = (int)SendDlgItemMessage(hDlg, IDC_PRINT_ALIGN, CB_GETCURSEL, 0, 0);
+                data->align = alignIdx >= 0 ? (PrintAlignAdv)alignIdx : PrintAlignAdv::Center;
                 return TRUE;
             }
             break;
@@ -1592,11 +1652,13 @@ static INT_PTR CALLBACK Sheet_Print_Advanced_Proc(HWND hDlg, UINT msg, WPARAM wp
                 case IDC_PRINT_PAPER_SOURCE_BY_SIZE:
                 case IDC_PRINT_PER_PAGE_PAPER_SIZE:
                 case IDC_PRINT_AUTO_ROTATE: {
+                    EnablePrintAlign(hDlg);
                     HWND hApplyButton = GetDlgItem(GetParent(hDlg), ID_APPLY_NOW);
                     EnableWindow(hApplyButton, TRUE);
                 } break;
                 case IDC_PRINT_ROTATE:
                 case IDC_PRINT_ORIENTATION:
+                case IDC_PRINT_ALIGN:
                     if (HIWORD(wp) == CBN_SELCHANGE) {
                         EnableWindow(GetDlgItem(GetParent(hDlg), ID_APPLY_NOW), TRUE);
                     }
@@ -1626,6 +1688,9 @@ enum {
 };
 // Remember printer settings for this process.
 static ScopedMem<DEVMODE> defaultDevMode;
+// defaultDevMode's printer: dmDeviceName is cut off at 31 characters and the
+// dialog goes to the default printer when no printer has that name (#6718)
+static Str gDefaultDevModePrinter;
 static PrintScaleAdv defaultScaleAdv = PrintScaleAdv::Shrink;
 static bool hasDefaults = false;
 
@@ -1682,6 +1747,24 @@ void PrintCurrentFile(MainWindow* win, bool waitForCompletion, bool selectionByD
 #endif
 }
 
+// The Markdown document a window shows, as pages. ng only: orig prints it from
+// the web view, so there is no engine
+struct MarkdownPages {
+    EngineBase* engine = nullptr;
+
+    explicit MarkdownPages(MainWindow* win) {
+#if defined(SUMATRA_NG)
+        MarkdownModel* model = win->ctrl->AsMarkdown();
+        engine = model ? model->OpenAsPages() : nullptr;
+#else
+        (void)win;
+#endif
+    }
+    ~MarkdownPages() { SafeEngineRelease(&engine); }
+    MarkdownPages(const MarkdownPages&) = delete;
+    MarkdownPages& operator=(const MarkdownPages&) = delete;
+};
+
 static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool selectionByDefault, PrintUI ui) {
     Printer* printer = nullptr;
 
@@ -1700,16 +1783,17 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
     Vec<PRINTPAGERANGE> ranges;
     Vec<SelectionOnPage>* sel;
 
-    if (win->AsBrowser()) {
+    MarkdownPages md(win);
+    if (win->AsBrowser() && !md.engine) {
         win->AsBrowser()->PrintCurrentPage(true);
         return;
     }
     DisplayModel* dm = win->AsFixed();
-    ReportIf(!dm);
-    if (!dm) {
+    ReportIf(!dm && !md.engine);
+    if (!dm && !md.engine) {
         return;
     }
-    auto* engine = dm->GetEngine();
+    auto* engine = dm ? dm->GetEngine() : md.engine;
     EngineBase* pinnedEngine = nullptr;
     ReportIf(!engine);
     if (!engine) {
@@ -1718,8 +1802,8 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
     int rotation;
     WindowTab* tab = win->CurrentTab();
     // the print dialog needs the real total up front; no progress UI here
-    EnsureFullLayout(dm);
-    int nPages = dm->PageCount();
+    dm ? EnsureFullLayout(dm) : EnsureFullLayout(engine);
+    int nPages = engine->PageCount();
     logf("PrintCurrentFile: start wait=%d file='%s' pages=%d selection=%d\n", (int)waitForCompletion,
          engine->FilePath(), nPages, (int)(win->CurrentTab()->selectionOnPage != nullptr));
 
@@ -1734,7 +1818,7 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
     // the Windows 11 dialog runs the whole job itself; -print-to and friends
     // need the synchronous classic path
     bool wantsClassic = ui == PrintUI::Classic || PrinterUIWantsClassic();
-    if (!waitForCompletion && !selectionByDefault && !wantsClassic) {
+    if (dm && !waitForCompletion && !selectionByDefault && !wantsClassic) {
         bool usedWin11Dialog = TryPrintCurrentFileWin11(win, MainWindowHwnd(win), defaultScaleAdv);
         logf("PrintCurrentFile: Windows 11 dialog=%d\n", (int)usedWin11Dialog);
         if (usedWin11Dialog) {
@@ -1772,9 +1856,11 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
     PrintData* pd = nullptr;
     DEVMODE* devMode = nullptr;
     // restore remembered settings
+    TempStr devModePrinter;
     if (defaultDevMode) {
         DEVMODE* p = defaultDevMode.Get();
         pdex.hDevMode = GlobalMemDup(p, p->dmSize + p->dmDriverExtra);
+        devModePrinter = gDefaultDevModePrinter;
     }
 
     // Always hand PrintDlgEx a DEVMODE: seed one from the default printer when
@@ -1788,6 +1874,7 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
         if (seed && seed->devMode) {
             auto* p = seed->devMode;
             pdex.hDevMode = GlobalMemDup(p, p->dmSize + p->dmDriverExtra);
+            devModePrinter = defName;
         }
         delete seed;
     }
@@ -1800,16 +1887,12 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
 
     // pair the hDevMode with a matching hDevNames so the two are consistent and
     // PrintDlgEx never GlobalLocks a null handle (see the ASan note above)
-    if (pdex.hDevMode && !pdex.hDevNames) {
-        auto* dmp = (DEVMODE*)GlobalLock(pdex.hDevMode);
-        if (dmp) {
-            pdex.hDevNames = GlobalMemDevNames(dmp->dmDeviceName);
-            GlobalUnlock(pdex.hDevMode);
-        }
+    if (pdex.hDevMode) {
+        pdex.hDevNames = GlobalMemDevNames(CWStrTemp(devModePrinter));
     }
 
-    logf("PrintCurrentFile: PrintDlgEx start flags=0x%x pages=%d hDevMode=%p hDevNames=%p collate=%d\n", pdex.Flags,
-         nPages, pdex.hDevMode, pdex.hDevNames, collatePref);
+    logf("PrintCurrentFile: PrintDlgEx start flags=0x%x pages=%d hDevMode=%p hDevNames=%p collate=%d printer='%s'\n",
+         pdex.Flags, nPages, pdex.hDevMode, pdex.hDevNames, collatePref, devModePrinter);
     HRESULT res = PrintDlgExW(&pdex);
     logf("PrintCurrentFile: PrintDlgEx result=0x%08x action=%u flags=0x%x ranges=%u hDevMode=%p hDevNames=%p\n",
          (uint)res, pdex.dwResultAction, pdex.Flags, pdex.nPageRanges, pdex.hDevMode, pdex.hDevNames);
@@ -1843,19 +1926,19 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
 
     // re-validate after modal dialog - tab/document may have changed while dialog was open
     dm = win->AsFixed();
-    if (!dm) {
+    if (!dm && !md.engine) {
         goto Exit;
     }
-    engine = dm->GetEngine();
+    engine = dm ? dm->GetEngine() : md.engine;
     if (!engine) {
         goto Exit;
     }
     pinnedEngine = engine;
     pinnedEngine->AddRef();
-    rotation = dm->GetRotation();
+    rotation = dm ? dm->GetRotation() : 0;
     // no-op if already laid out above; covers a doc swapped in while the dialog was open
-    EnsureFullLayout(dm);
-    nPages = dm->PageCount();
+    dm ? EnsureFullLayout(dm) : EnsureFullLayout(engine);
+    nPages = engine->PageCount();
 
     if (!pdex.hDevNames) {
         logf("PrintCurrentFile: PrintDlgEx returned no hDevNames\n");
@@ -1891,6 +1974,7 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
         // remember settings for this process
         if (devMode) {
             defaultDevMode.Set((DEVMODEW*)MemDup(nullptr, devMode, (size_t)(devMode->dmSize + devMode->dmDriverExtra)));
+            str::ReplaceWithCopy(&gDefaultDevModePrinter, printer->name);
         }
         defaultScaleAdv = advanced.scale;
     }
@@ -1932,7 +2016,8 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
             // PD_PAGENUMS isn't set in that case.
             pr = pdex.lpPageRanges[0];
         } else {
-            pr = {(DWORD)dm->CurrentPageNo(), (DWORD)dm->CurrentPageNo()};
+            DWORD current = dm ? (DWORD)dm->CurrentPageNo() : 1;
+            pr = {current, current};
         }
         VecAppend(ranges, pr);
     } else if (win->CurrentTab()->selectionOnPage && (pdex.Flags & PD_SELECTION)) {
@@ -1949,10 +2034,10 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
 
     // re-validate engine - it may have been invalidated while message boxes were shown
     dm = win->AsFixed();
-    if (!dm) {
+    if (!dm && !md.engine) {
         goto Exit;
     }
-    engine = dm->GetEngine();
+    engine = dm ? dm->GetEngine() : md.engine;
     if (!engine) {
         goto Exit;
     }
@@ -1960,7 +2045,7 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
     sel = printSelection ? win->CurrentTab()->selectionOnPage : nullptr;
     pd = new PrintData(pinnedEngine, printer, ranges, advanced, rotation, sel);
     printer = nullptr;
-    pd->mirror = dm->GetMirror();
+    pd->mirror = dm && dm->GetMirror();
     SafeEngineRelease(&pinnedEngine);
 
     if (!waitForCompletion) {
@@ -2193,14 +2278,14 @@ static void ApplyPrintSettings(Printer* printer, Str settings, int pageCount, Ve
             if (to < 0) {
                 to = pageCount + to + 1;
             }
-            pr.nFromPage = limitValue((DWORD)from, (DWORD)1, (DWORD)pageCount);
-            pr.nToPage = limitValue((DWORD)to, (DWORD)1, (DWORD)pageCount);
+            pr.nFromPage = (DWORD)limitValue(from, 1, pageCount);
+            pr.nToPage = (DWORD)limitValue(to, 1, pageCount);
             VecAppend(ranges, pr);
         } else if (!str::IsNull(str::Parse(s, "%d%$", &val))) {
             if (val < 0) {
                 val = pageCount + val + 1;
             }
-            pr.nFromPage = pr.nToPage = limitValue((DWORD)val, (DWORD)1, (DWORD)pageCount);
+            pr.nFromPage = pr.nToPage = (DWORD)limitValue(val, 1, pageCount);
             VecAppend(ranges, pr);
         } else if (str::EqI(s, StrL("even"))) {
             advanced.range = PrintRangeAdv::Even;
@@ -2240,6 +2325,10 @@ static void ApplyPrintSettings(Printer* printer, Str settings, int pageCount, Ve
             }
         } else if (str::EqI(s, StrL("center"))) {
             advanced.centerHorizontally = true;
+        } else if (str::TrimPrefixI(s, StrL("align="))) {
+            if (!ParsePrintAlign(s, &advanced.align)) {
+                logf("unknown align= in print settings: '%s'\n", s);
+            }
         } else if (!str::IsNull(str::Parse(s, "%dx%$", &val))) {
             if (val < 0) {
                 val = 1;
