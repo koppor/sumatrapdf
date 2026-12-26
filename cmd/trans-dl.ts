@@ -45,6 +45,7 @@ import {
   APP_NAME,
   DEFAULT_SERVER,
   LOCAL_SERVER,
+  fetchTextWithRetry,
   readSecret,
   submitTranslation,
   tryGetTransSecret,
@@ -527,12 +528,7 @@ async function downloadHistory(server: string, secret: string): Promise<ServerHi
   const timeStart = performance.now();
   const app = encodeURIComponent(APP_NAME);
   const uri = `${server}/api/dltranshist?app=${app}&size=0&secret=${encodeURIComponent(secret)}`;
-  const resp = await fetch(uri);
-  if (!resp.ok) {
-    const body = await resp.text();
-    throw new Error(`dltranshist HTTP ${resp.status}: ${body.slice(0, 200)}`);
-  }
-  const text = await resp.text();
+  const text = await fetchTextWithRetry(uri, "dltranshist");
   const hist: ServerHistory = new Map();
   let nEdits = 0;
   for (const rec of parseCsv(text)) {
@@ -694,6 +690,8 @@ function langDots(pt: ParsedTranslations, lang: string): string {
 
 function addToIndex(index: StrippedIndex, lang: string, english: string, translation: string): void {
   if (translation.length === 0) return;
+  // the server history keeps bad translations: don't reuse them for new strings
+  if (wrongTranslationScript(lang, english, translation)) return;
   let byStripped = index.get(lang);
   if (!byStripped) {
     byStripped = new Map();
@@ -905,12 +903,7 @@ function looksLikeBreton(s: string): boolean {
 
 async function latestAuthors(server: string, lang: string): Promise<Map<string, string>> {
   const uri = `${server}/api/transhist?app=${encodeURIComponent(APP_NAME)}&lang=${encodeURIComponent(lang)}`;
-  const resp = await fetch(uri);
-  if (!resp.ok) {
-    const body = await resp.text();
-    throw new Error(`transhist HTTP ${resp.status}: ${body.slice(0, 200)}`);
-  }
-  const raw: unknown = await resp.json();
+  const raw: unknown = JSON.parse(await fetchTextWithRetry(uri, "transhist"));
   const out = new Map<string, string>();
   if (!Array.isArray(raw)) return out;
   for (const entry of raw) {
@@ -1017,15 +1010,28 @@ function rememberTranslation(pt: ParsedTranslations, lang: string, english: stri
   setTranslation(pt.fromServer, lang, english, translation);
 }
 
-// Check the target script while allowing names like PDF in Sorani.
+// Latin words that aren't in the English: names like PDF are the same in both
+function hasForeignLatinWord(english: string, translation: string): boolean {
+  const source = english.replaceAll("&", "").toLowerCase();
+  const words = translation.replaceAll("&", "").match(/\p{Script=Latin}{2,}/gu) ?? [];
+  return words.some((word) => !source.includes(word.toLowerCase()));
+}
+
+// Check the target script while allowing names like PDF in Sorani and Cyrillic Serbian.
 export function wrongTranslationScript(lang: string, english: string, translation: string): boolean {
   if (lang === "my") return /\p{Script=Myanmar}/u.test(translation);
   if (lang === "jv") return /\p{Script=Javanese}/u.test(translation);
+  if (lang === "am") return /\p{Script=Ethiopic}/u.test(translation);
+  if (lang === "sp-rs") return /\p{Script=Cyrillic}/u.test(translation);
+  if (lang === "sr-rs") {
+    // a literal \n and "%s" can touch a Cyrillic word
+    const text = translation.replaceAll("&", "").replace(/\\[nr]|%[a-z]/g, " ");
+    if (/\p{Script=Latin}\p{Script=Cyrillic}|\p{Script=Cyrillic}\p{Script=Latin}/u.test(text)) return true;
+    return hasForeignLatinWord(english, text);
+  }
   if (lang === "ku") {
-    const source = english.replaceAll("&", "").toLowerCase();
-    const text = translation.replaceAll("&", "");
-    if (/(?:^|\s)[a-z]\p{Script=Arabic}/iu.test(text)) return true;
-    return (text.match(/\p{Script=Latin}{2,}/gu) ?? []).some((word) => !source.includes(word.toLowerCase()));
+    if (/(?:^|\s)[a-z]\p{Script=Arabic}/iu.test(translation.replaceAll("&", ""))) return true;
+    return hasForeignLatinWord(english, translation);
   }
   return false;
 }
@@ -1088,6 +1094,9 @@ function buildTranslatePrompt(stringsToTranslate: string[], langCode: string): s
     mm: "Burmese (Myanmar script)",
     ku: "Central Kurdish (Sorani, Arabic script, not Kurmanji)",
     jv: "Javanese (Basa Jawa, Latin script)",
+    am: "Armenian (Hayeren, Armenian script, not Amharic)",
+    "sr-rs": "Serbian in Cyrillic script (Српски, ћирилица, never Latin)",
+    "sp-rs": "Serbian in Latin script (Srpski, latinica, never Cyrillic)",
   };
   const langName = targets[langCode] ?? langDisplayName(langCode);
   const inputBlocks = stringsToTranslate.map((s, i) => `${kTransMarker(i)}\n${s}`).join("\n");

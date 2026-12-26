@@ -791,7 +791,9 @@ static void OnListContextMenu(AnnotFilterToolbar* f, VirtMouseEvent* ev) {
         AppendMenuW(menu, flags, (UINT)it.id, ToWStrTemp(it.title).s);
     }
 
-    Point pt = HwndClientToScreen(w->hwnd, ev->ptWindow);
+    Point pt = ev->ptWindow;
+    UnmirrorRtl(w->hwnd, pt);
+    pt = HwndClientToScreen(w->hwnd, pt);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, w->hwnd, nullptr);
     DestroyMenu(menu);
 
@@ -1355,6 +1357,26 @@ void AnnotFilterWindow::SavePos() {
 
 void AnnotFilterWindow::ApplyDarkMode() {
     DarkModeApplyToTitleBar(hwnd);
+}
+
+void AnnotFilterLanguageChanged(MainWindow* win) {
+    auto* f = win->annotFilterToolbar;
+    if (!f || !f->floatWnd) {
+        return;
+    }
+    auto* w = f->floatWnd;
+    HwndSetText(w->hwnd, Tr("Annotations"));
+    UpdateCue(f);
+    UpdateFloatButtons(f);
+    w->btnDiscard->SetText(Tr("Discard changes"));
+    w->btnSave->SetText(Tr("Save changes to existing PDF"));
+    w->btnSaveNew->SetText(Tr("Save changes to a new PDF"));
+    w->btnExpand->SetTooltip(Tr("Show author, date and the whole comment"));
+    w->btnFollow->SetTooltip(Tr("Scroll to the annotations of the current page"));
+    w->btnNote->SetTooltip(Tr("Show the selected annotation's note"));
+    w->btnHelp->SetTooltip(Tr("Search syntax"));
+    WindowSetRtl(w, IsUIRtl());
+    w->DoLayout();
 }
 
 void AnnotFilterWindow::UpdateTheme() {

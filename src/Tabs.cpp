@@ -43,9 +43,12 @@
 #include "HomePage.h"
 #include "AppTools.h"
 #include "Tabs.h"
+#include "SumatraDialogs.h"
 #include "MenuDefs.h"
 #include "TabsCommon.h"
 #include "StripGroups.h"
+#include "AnnotPlacement.h"
+#include "ContentEditCommon.h"
 
 void UpdateTabPageText(WindowTab* tab) {
     if (!tab || !tab->win || !tab->win->tabsCtrl) {
@@ -74,6 +77,18 @@ static void UpdateTabTitle(WindowTab* tab) {
     }
     win->tabsCtrl->SetTextAndTooltip(idx, title, tooltip);
     UpdateTabPageText(tab);
+}
+
+// the Home tab is labeled in the UI language
+void TabsLanguageChanged(MainWindow* win) {
+    if (!win->tabsCtrl) {
+        return;
+    }
+    for (WindowTab* tab : win->Tabs()) {
+        if (tab->IsAboutTab()) {
+            UpdateTabTitle(tab);
+        }
+    }
 }
 
 int GetTabbarHeight(HWND hwnd, float factor) {
@@ -144,11 +159,21 @@ void RemoveTab(WindowTab* tab) {
         // nested close already took this tab out of the strip (DDE CloseAllTabs)
         return;
     }
+    if (IsCurrentTab(win, tab)) {
+        CloseConfigureView(win);
+    }
     UpdateTabFileDisplayStateForTab(tab);
     VecRemove(*win->tabSelectionHistory, tab);
     // ask before removing: afterwards CurrentTab() follows the strip's new
     // selection unless currentTabTemp happens to be set
     bool closedCurrentTab = IsCurrentTab(win, tab);
+    if (closedCurrentTab) {
+        // while win->ctrl still matches this tab: once it is nulled below, the
+        // toolbar update these do sees the next selected tab loaded but no
+        // win->ctrl (a tab dragged to another window gets here without CloseTab)
+        CancelAnnotationPlacement(win);
+        ExitContentEdit(win);
+    }
     WindowTab* tab2 = win->tabsCtrl->RemoveTab<WindowTab*>(idx);
     ReportIf(tab != tab2);
     if (closedCurrentTab) {
@@ -691,6 +716,10 @@ void SaveCurrentWindowTab(MainWindow* win) {
     // results so the next tab can't show or navigate into the old document's
     // matches)
     HideFindBar(win);
+    CloseConfigureView(win);
+    if (DisplayModel* dm = win->AsFixed()) {
+        AtomicBoolSet(&dm->backgroundTab, true);
+    }
     HideSelectionToolbar(win);
     ReadingAutoScrollHideBar(win);
     ReadingBarCancelDrag(win);
@@ -868,6 +897,11 @@ void TabsOnChangedDoc(MainWindow* win) {
     }
     VerifyWindowTab(win, tab);
     UpdateTabTitle(tab);
+    // a document that took over a lone Home tab added no tab, so nothing has
+    // shown the tab bar that UpdateTabWidth() hides for it (#6464)
+    if (!win->tabsVisible && !tab->IsAboutTab()) {
+        UpdateTabWidth(win);
+    }
 }
 
 // Called when we're closing an entire window (quitting)

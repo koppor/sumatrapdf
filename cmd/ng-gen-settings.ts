@@ -812,13 +812,14 @@ const customAI: Field[] = [
     "",
     "API key stored in this file. Provide a key here or in the variable named by ApiKeyEnv. Crash report settings omit this field",
   ).secret(),
+  field("UseCredentialManager", Bool, false, "use the Windows credential saved for this API endpoint").internal(),
   field("Model", Str, "", "model ID accepted by the provider"),
   field("Models", Str, "", "additional model IDs, comma-separated"),
   field(
-    "IncludeCurrentPage",
-    Bool,
-    false,
-    "send the current page's text to the configured provider with each question",
+    "Context",
+    Str,
+    "none",
+    "text to send with each question: none or current page. Entire document and page range are tab-only choices",
   ),
   field("BgColor", Color, "#ffffff", "background color of the custom AI chat panel"),
 ];
@@ -1120,6 +1121,13 @@ const annotations: Field[] = [
   ).ver("3.7"),
   field("InkBorderWidth", Int, 16, "width of the stroke of new ink annotations, in points").ver("3.7"),
   field(
+    "InkGroupDelay",
+    Int,
+    1000,
+    "maximum pause in milliseconds between ink strokes on the same page with the same pen to group them " +
+      "into one annotation. Set to 0 to keep each stroke separate",
+  ).ver("3.7"),
+  field(
     "StampColor",
     Color,
     "",
@@ -1140,12 +1148,10 @@ const annotations: Field[] = [
   field(
     "TextIconType",
     Str,
-    "",
+    "note",
     "icon shown for text (sticky note) annotations: comment, help, insert, key, " +
       "new paragraph, note or paragraph. If not set, note is used",
-  )
-    .enum(["comment", "help", "insert", "key", "new paragraph", "note", "paragraph"])
-    .emptyMeans("note"),
+  ).enum(["comment", "help", "insert", "key", "new paragraph", "note", "paragraph"]),
   field(
     "DefaultAuthor",
     Str,
@@ -1339,6 +1345,19 @@ const fileState: Field[] = [
     false,
     "if true, percentage zoom scales every page to the width page 1 has at that zoom level",
   ).ver("3.7"),
+  field(
+    "Columns",
+    Int,
+    0,
+    "number of pages shown side by side in facing / multi-column layouts: 0 uses the mode default " +
+      "(1 single page, 2 facing), 2 to 8 is an explicit column count (View / Columns)",
+  ).ver("3.7"),
+  field(
+    "AutomaticColumns",
+    Bool,
+    false,
+    "if true, show as many pages side by side as fit in the window at the current zoom (View / Columns)",
+  ).ver("3.7"),
   field("TrimEmptyMargins", Bool, false, "if true, empty margins around page content are trimmed from display").ver(
     "3.7",
   ),
@@ -1489,6 +1508,8 @@ const fileStateLayout = [
   "TrimHeadersFooters",
   "TrimTop",
   "TrimBottom",
+  "Columns",
+  "AutomaticColumns",
 ];
 fileState.sort((a, b) => fileStateLayout.indexOf(a.Name) - fileStateLayout.indexOf(b.Name));
 
@@ -1516,6 +1537,13 @@ const tabState: Field[] = [
   field("GroupName", Str, null, "name of the tab's group").ver("3.7"),
   field("GroupColor", Color, "", "color of the tab's group").ver("3.7"),
   field("GroupCollapsed", Bool, false, "if true, the tab's group was collapsed").ver("3.7"),
+  field("Columns", Int, 0, "number of pages shown side by side (see FileStates -> Columns)").ver("3.7"),
+  field(
+    "AutomaticColumns",
+    Bool,
+    false,
+    "if true, the number of columns follows the window and zoom (see FileStates -> AutomaticColumns)",
+  ).ver("3.7"),
 ];
 
 const sessionData: Field[] = [
@@ -1561,6 +1589,14 @@ const globalPrefs: Field[] = [
     "fit page",
     "default zoom. valid values: fit page, fit width, fit height, fit content or percent like 100%",
   ),
+  field(
+    "DefaultFacingStepOne",
+    Bool,
+    false,
+    "if true, documents opened for the first time have Step One Page on: next / previous page moves by one " +
+      "page when two or more pages are shown side by side. Has no effect in single page and continuous layouts, " +
+      "so also set DefaultDisplayMode to e.g. facing. A remembered FileState still wins",
+  ).ver("3.7"),
   field(
     "DisableJavaScript",
     Bool,
@@ -1658,25 +1694,23 @@ const globalPrefs: Field[] = [
   field(
     "FilePicker",
     Str,
-    "",
-    "file open dialog used by Open File: empty or os (standard Windows file picker), " +
+    "os",
+    "file open dialog used by Open File: os (standard Windows file picker), " +
       "or sumatrapdf (Navigate Files in Folder). Toggled by Settings / SumatraPDF File Picker",
   )
     .enum(["os", "sumatrapdf"])
-    .emptyMeans("os")
     .ver("3.7"),
   field(
     "PrinterUI",
     Str,
-    "",
-    "which dialog Print (Ctrl+P) opens: empty or auto (the Windows 11 dialog with print " +
+    "auto",
+    "which dialog Print (Ctrl+P) opens: auto (the Windows 11 dialog with print " +
       "preview where it's available, the classic one everywhere else), modern (the Windows 11 " +
       "dialog), or classic (the classic dialog, whose Preferences button opens the printer " +
       "driver's own property sheet). modern falls back to the classic dialog when Windows " +
       "can't show the modern one",
   )
     .enum(["auto", "modern", "classic"])
-    .emptyMeans("auto")
     .ver("3.7"),
   field(
     "ReloadModifiedDocuments",
@@ -1767,10 +1801,9 @@ const globalPrefs: Field[] = [
   field(
     "ShowMenubar",
     Bool,
-    true,
-    "if true, show the menu bar (F9 toggles it; the choice is remembered across sessions)",
+    false,
+    "show the menu bar with or without tabs. F9 toggles it. Fullscreen has its own setting",
   ).ver("2.5"),
-  field("ShowMenubarWithTabs", Bool, false, "if true, show the menu bar when using tabs (useTabs = true)").ver("3.7"),
   field("ShowPageNumberInTabs", Bool, false, "if true, show the current page as n/N after the file name on tabs").ver(
     "3.7",
   ),
@@ -1857,11 +1890,10 @@ const globalPrefs: Field[] = [
   field(
     "SidebarBottomView",
     Str,
-    null,
+    "favorites",
     "what the sidebar's bottom panel shows: favorites (the default), bookmarks or thumbnails",
   )
     .enum(["favorites", "bookmarks", "thumbnails"])
-    .emptyMeans("favorites")
     .ver("3.7"),
   field(
     "ShowSidebarMiddle",
@@ -1900,11 +1932,11 @@ const globalPrefs: Field[] = [
       "the sidebar showing page thumbnails",
   ).ver("3.7"),
   field(
-    "SidebarOnRight",
+    "SidebarOnOppositeSide",
     Bool,
     false,
-    "if true, put the bookmarks / favorites sidebar on the right of the window " +
-      "(left is the default; right-to-left UI languages already put it on the right)",
+    "if true, move the sidebar to the opposite side of the window. " +
+      "The default is left for left-to-right languages and right for right-to-left languages.",
   ).ver("3.7"),
   field(
     "SidebarAutoHide",
@@ -1916,13 +1948,12 @@ const globalPrefs: Field[] = [
   field(
     "SidebarWindowSize",
     Str,
-    "",
-    "what showing / hiding the bookmarks / favorites sidebar does to the window: empty or keep " +
+    "keep",
+    "what showing / hiding the bookmarks / favorites sidebar does to the window: keep " +
       "(the window keeps its size and position, the document area shrinks), or grow (the window " +
       "grows by the sidebar width where the document can't spare it, and shrinks back on hide)",
   )
     .enum(["keep", "grow"])
-    .emptyMeans("keep")
     .ver("3.7"),
   field("ShowLinks", Bool, false, "if true, draw a blue border around links in the document").ver("3.6"),
   field(
@@ -2330,6 +2361,7 @@ const globalPrefs: Field[] = [
     "font size for bookmarks and favorites tree views, in pixels at 100% display scaling; 0 means " +
       "UIFontSize, else the default",
   ).ver("3.3"),
+  field("UiScalePercent", Int, 100, "Linux UI scale in percent, 100 to 300. Restart to apply").ver("3.7"),
   field(
     "UIFontSize",
     Int,
@@ -2422,16 +2454,17 @@ const globalPrefs: Field[] = [
     "ZoomIncrement",
     Float,
     0,
-    "how much a single zoom in / zoom out step changes the zoom, as a percentage of the " +
-      "current zoom level. If 0 or negative, zooming steps through ZoomLevels instead",
+    "how much Zoom In and Zoom Out (Ctrl+=, Ctrl+-, toolbar buttons) change the zoom, as a " +
+      "percentage of the current zoom level. If 0 or negative, they step through ZoomLevels " +
+      "instead. For the mouse wheel, see ZoomWheelIncrement",
   ),
   field(
     "ZoomWheelIncrement",
     Float,
     0,
-    "percentage per Ctrl+wheel or right-button+wheel notch, e.g. 5 or 2.5. " +
-      "If 0 or negative, the wheel uses ZoomLevels when ZoomIncrement is 0 or negative, " +
-      "and 10% otherwise",
+    "how much one mouse wheel notch (with Ctrl or the right button held) changes the zoom, " +
+      "as a percentage of the current zoom level, e.g. 5 or 2.5. If 0 or negative, the wheel " +
+      "steps through ZoomLevels, or by 10% if ZoomIncrement is above 0",
   ).ver("3.7"),
   field(
     "FitWidthPercent",
@@ -2768,6 +2801,7 @@ const globalPrefsLayout = [
   "ToolbarSize",
   "TreeFontSize",
   "UIFontSize",
+  "UiScalePercent",
   "ZoomIncrement",
   "ZoomWheelIncrement",
   "FitWidthPercent",
@@ -2808,7 +2842,6 @@ const globalPrefsLayout = [
   "ReuseInstance",
   "OpenOnOtherDesktop",
   "ShowMenubar",
-  "ShowMenubarWithTabs",
   "ShowChaptersInEbooks",
   "ShowTips",
   "ShowToolbar",
@@ -2820,7 +2853,7 @@ const globalPrefsLayout = [
   "ShowToc",
   "AlwaysShowSidebar",
   "ShowThumbnailsIfNoToc",
-  "SidebarOnRight",
+  "SidebarOnOppositeSide",
   "SidebarAutoHide",
   "SidebarWindowSize",
   "ShowLinks",

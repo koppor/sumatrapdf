@@ -466,6 +466,20 @@ const commandsRaw = [
     "CmdToggleTrimHeadersFooters", "Toggle Trim Headers and Footers",
     "CmdTrimHeadersFootersDialog", "Trim Headers and Footers...",
     "CmdToggleEditContent", "Edit Page Content",
+    "CmdNavigateAnnotations", "Navigate Annotations",
+    "CmdDefaultEsc", "Default Esc Action",
+
+    // multi-column page layout (issue #4184)
+    "CmdSetColumns", "Set Columns",
+    "", "removed: CmdThreeColumns",
+    "", "removed: CmdFourColumns",
+    "CmdToggleAutomaticColumns", "Automatic Columns",
+    "CmdConfigureView", "Configure View...",
+
+    "CmdGoToNextAnnotation", "Next Annotation",
+    "CmdGoToPrevAnnotation", "Previous Annotation",
+    "CmdPdfRemovePermissions", "Remove PDF Permissions...",
+    "CmdConfigureEnforcedSettings", "Configure Enforced Settings...",
     "CmdRefHoverPushToJabRef", "Push Reference to JabRef",
 ];
 

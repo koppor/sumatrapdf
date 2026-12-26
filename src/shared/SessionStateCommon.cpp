@@ -128,14 +128,13 @@ static HWND SessionWindowHwnd(MainWindow* win) {
 #endif
 
 static void RememberSessionState(Vec<SavedLazyTab>& lazyTabs) {
-#if defined(SUMATRA_NG)
-    // The last window has already saved the session.
-    if (len(gWindows) == 0) {
-        return;
-    }
-#endif
     if (!SettingsRememberOpenedFiles()) {
         FreeSessionDataVec(gSettings->sessionData);
+        return;
+    }
+    // Keep the session as it is: LoadSettings() saves migrated settings before
+    // the first window exists, and the last window saved it before closing.
+    if (len(gWindows) == 0) {
         return;
     }
 
@@ -276,7 +275,7 @@ void SetTabState(WindowTab* tab, TabState* state) {
 
     DisplayMode displayMode = DisplayModeFromString(state->displayMode, DisplayMode::Automatic);
     if (displayMode != DisplayMode::Automatic) {
-        SwitchToDisplayMode(win, displayMode);
+        SwitchPageLayout(win, displayMode, state->columns, state->automaticColumns);
     }
 
     // zoom first: Relayout keeps the current pixel Y, so doing it after

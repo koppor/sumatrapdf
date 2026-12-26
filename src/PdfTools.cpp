@@ -257,6 +257,10 @@ void FinishPdfToolJob(PdfToolJob* job) {
     if (IsMainWindowValidAndNotClosing(w)) {
         LoadArgs args(path, w);
         StartLoadDocument(&args);
+        Str warning = job->CompressionWarning();
+        if (len(warning) > 0 && IsMainWindowValidAndNotClosing(w)) {
+            ShowWarningNotification(w, warning, kNotif5SecsTimeOut);
+        }
     }
 }
 
@@ -307,6 +311,7 @@ bool PdfToolDialog::CreateToolDialog(HWND owner, Str title) {
     cargs.style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
     cargs.visible = false;
     cargs.bgColor = colBg;
+    cargs.isRtl = IsUIRtl();
     onGetMinMaxInfo = MkMethod1<PdfToolDialog, WindowBase::GetMinMaxInfoEvent*, &PdfToolDialog::OnGetMinMaxInfo>(this);
     onSize = MkMethod1<PdfToolDialog, WindowBase::SizeEvent*, &PdfToolDialog::OnSize>(this);
     CreateCustom(cargs);
@@ -340,7 +345,7 @@ VirtText* PdfToolDialog::NewLabel(Str s, PlatformFont* font, Color col, int dy, 
     }
     if (dx > 0) {
         int textDx = PlatformFontMeasureText(font, s).dx;
-        t->padding.right = std::max(0, DpiScale(dx) - textDx);
+        t->PadEnd(std::max(0, DpiScale(dx) - textDx));
     }
     return t;
 }
@@ -868,7 +873,7 @@ void PdfCompressDialog::DoIt(VirtMouseEvent*) {
     }
     logf("PdfCompressDoIt: compressing '%s' to '%s'\n", inputPath, destPath);
 
-    // equivalent of: clean -gggg -e 100 -f -i -t -Z [picture options] input output
+    // equivalent of: clean -gggg -e 100 -z -f -i -t -Z [picture options] input output
     auto quality = dropQuality ? (PdfCompressQuality)CbGetCurrentSelection(dropQuality) : PdfCompressQuality::Same;
     Vec<char*> argv;
     VecAppend(argv, (char*)"clean");
@@ -880,6 +885,7 @@ void PdfCompressDialog::DoIt(VirtMouseEvent*) {
 
     auto* j = NewPdfToolJob(pdfclean_main, StrL("PdfCompressDoIt"), destPath, Tr("Failed to compress PDF file."),
                             Tr("Compress PDF"));
+    j->compressionInputBytes = file::GetSize(inputPath);
     SetPdfToolJobArgs(j, argv.els, len(argv), tmpPath);
     RunJob(j);
 }
@@ -1718,7 +1724,13 @@ void ShowOcrResultsDialog(MainWindow* win) {
 
 // --- Decrypt PDF dialog ---
 
+// also Remove PDF Permissions: an unencrypted copy has none
 struct PdfDecryptDialog : PdfToolDialog {
+    bool removePermissions = false;
+    Str Title() const { return removePermissions ? Tr("Remove PDF Permissions") : Tr("Decrypt PDF"); }
+    Str FailMsg() const {
+        return removePermissions ? Tr("Failed to remove PDF permissions.") : Tr("Failed to decrypt PDF file.");
+    }
     bool Create(MainWindow* win, WindowTab* tab);
     void DoIt(VirtMouseEvent* ev = nullptr) override;
 };
@@ -1733,7 +1745,7 @@ void PdfDecryptDialog::DoIt(VirtMouseEvent*) {
     TempStr tmpPath;
     TempStr inputPath = PdfToolInputTemp(tab ? tab->GetEngine() : nullptr, srcPath, &tmpPath);
     if (len(inputPath) == 0) {
-        ShowWarningNotification(win, Tr("Failed to decrypt PDF file."), kNotif5SecsTimeOut);
+        ShowWarningNotification(win, FailMsg(), kNotif5SecsTimeOut);
         return;
     }
     logf("PdfDecryptDoIt: decrypting '%s' to '%s'\n", inputPath, destPath);
@@ -1742,24 +1754,23 @@ void PdfDecryptDialog::DoIt(VirtMouseEvent*) {
     char* argv[] = {(char*)"clean", (char*)"-p",         PdfToolPasswordTemp(win, srcPath),
                     (char*)"-D",    CStrTemp(inputPath), CStrTemp(destPath)};
 
-    auto* j = NewPdfToolJob(pdfclean_main, StrL("PdfDecryptDoIt"), destPath, Tr("Failed to decrypt PDF file."),
-                            Tr("Decrypt PDF"));
+    auto* j = NewPdfToolJob(pdfclean_main, StrL("PdfDecryptDoIt"), destPath, FailMsg(), Title());
     SetPdfToolJobArgs(j, argv, dimofi(argv), tmpPath);
     j->fail = PdfToolFail::Notification;
     RunJob(j);
 }
 
 bool PdfDecryptDialog::Create(MainWindow* w, WindowTab* tab) {
-    if (!CreateToolDialog(w, tab, Tr("Decrypt PDF"))) {
+    if (!CreateToolDialog(w, tab, Title())) {
         return false;
     }
     AddFilesBlock(MakeUniqueFilePathTemp(srcPath), L"PDF Files\0*.pdf\0All Files\0*.*\0", L"pdf");
-    AddFooter(Tr("Decrypt PDF"));
+    AddFooter(Title());
     FinishDialog(destEdit);
     return true;
 }
 
-void ShowPdfDecryptDialog(MainWindow* win) {
+static void ShowDecryptDialog(MainWindow* win, bool removePermissions) {
     if (!win || !win->IsDocLoaded()) {
         return;
     }
@@ -1778,9 +1789,18 @@ void ShowPdfDecryptDialog(MainWindow* win) {
     logf("ShowPdfDecryptDialog: opening for '%s'\n", tab->filePath);
 
     auto* dlg = new PdfDecryptDialog();
+    dlg->removePermissions = removePermissions;
     if (!dlg->Create(win, tab)) {
         delete dlg;
     }
+}
+
+void ShowPdfDecryptDialog(MainWindow* win) {
+    ShowDecryptDialog(win, false);
+}
+
+void ShowPdfRemovePermissionsDialog(MainWindow* win) {
+    ShowDecryptDialog(win, true);
 }
 
 // --- Convert to PDF dialog (comics, image folders, single images; issue #4118) ---

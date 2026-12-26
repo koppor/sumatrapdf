@@ -66,6 +66,13 @@ void NativeMsgBoxSetEnabled(bool enabled);
 // ng: a message box raised while a tool window of `win` is the active window
 // is drawn in that window (gui/ToolWindow.cpp asks for it and gives it keys)
 struct ToolWindow;
+
+bool CanConfigureCustomAI();
+void ShowCustomAISettings(MainWindow* win, ToolWindow* translate = nullptr, void (*onSaved)() = nullptr);
+bool CustomAISettingsIn(ToolWindow* tw);
+bool IsCustomAISettingsVisible();
+void CloseCustomAISettings();
+gpui::El* CustomAISettingsBuild(MainWindow* win, gpui::Ctx* cx);
 gpui::El* MsgBoxBuildInToolWindow(ToolWindow* tw, gpui::Ctx* cx);
 bool MsgBoxOnKeyInToolWindow(ToolWindow* tw, int vk, bool ctrl);
 
@@ -166,6 +173,14 @@ void CloseCaj2pdfDownloadDialog();
 bool IsCaj2pdfDownloadDialogVisible();
 gpui::El* Caj2pdfDownloadDialogBuild(MainWindow* win, gpui::Ctx* cx);
 
+bool IsConfigureViewDialogVisible();
+void CloseConfigureViewDialog();
+void ConfigureViewApply();
+gpui::El* ConfigureViewDialogBuild(MainWindow* win, gpui::Ctx* cx);
+void ShowConfigureViewDialog(MainWindow* win);
+void CloseConfigureView(MainWindow* win);
+gpui::El* ConfigureViewDropdownBuild(MainWindow* win, gpui::Ctx* cx, Rect anchor);
+void DismissConfigureViewDropdown(MainWindow* win);
 void ShowCustomZoomDialog(MainWindow* win);
 bool CustomZoomMoveSelection(int dir);
 void CustomZoomOk();

@@ -109,6 +109,7 @@ struct ControllerCallbackHandler : DocControllerCallback {
         win->currPageNo = pageNo;
         UpdateTocSelection(win, pageNo);
         if (pageChanged) {
+            win->annotPlacement.inkGroupId = 0;
             AnnotFilterPageChanged(win);
         }
         ShowPageInfoIfWanted(win);
@@ -480,7 +481,7 @@ void MainWindow::ChangePresentationMode(WindowMode mode) {
 void FillAppCommandCtx(AppCommandCtx& ctx, MainWindow* win) {
     ctx.allowToggleMenuBar = true;
     ctx.ttsAvailable = TtsIsAvailable();
-    ctx.clipboardHasImage = ImageEditHasClipboard(win);
+    ctx.clipboardHasImage = ImageEditHasClipboard;
     ctx.clipboardReadAsync = OS_WASM;
     ctx.hasLayers = SidebarHasLayers(win);
     ctx.hasSignatures = TabHasSignatures(ctx.tab);

@@ -655,6 +655,9 @@ MenuModel* BuildMenuFromDef(MenuDef* menuDef, BuildMenuCtx* ctx) {
 static bool SetFixedLayoutState(MenuItemModel& it, DisplayModel* dm) {
     bool hasCrop = dm->HasUserCrop();
     switch (it.cmdId) {
+        case CmdToggleFacingStepOne:
+            it.checked = dm->GetFacingStepOne();
+            return true;
         case CmdToggleMangaMode:
             it.checked = dm->GetDisplayR2L();
             return true;
@@ -712,14 +715,9 @@ static void SetMenuChecks(MenuModel* menu, MainWindow* win) {
     if (ctrl) {
         displayMode = ctrl->GetDisplayMode();
     }
-    int layoutCmd = 0;
-    if (IsSingle(displayMode)) {
-        layoutCmd = CmdSinglePageView;
-    } else if (IsFacing(displayMode)) {
-        layoutCmd = CmdFacingView;
-    } else if (IsBookView(displayMode)) {
-        layoutCmd = CmdBookView;
-    }
+    DisplayModel* dmLayout = win->CurrentTab() ? win->AsFixed() : nullptr;
+    int layoutCmd = PageLayoutCommand(displayMode, dmLayout);
+    int columnId = CheckedColumnMenuId(dmLayout);
     int zoomCmd = ctrl ? CmdIdFromVirtualZoom(ctrl->GetZoomVirtual()) : 0;
 
     for (MenuItemModel& it : menu->items) {
@@ -780,6 +778,10 @@ static void SetMenuChecks(MenuModel* menu, MainWindow* win) {
         }
         if (it.cmdId >= CmdViewLayoutFirst && it.cmdId <= CmdViewLayoutLast) {
             it.checked = it.cmdId == layoutCmd;
+            continue;
+        }
+        if ((custom && custom->origId == CmdSetColumns) || it.cmdId == CmdToggleAutomaticColumns) {
+            it.checked = it.cmdId == columnId;
             continue;
         }
         if (it.cmdId == CmdToggleContinuousView) {
@@ -925,6 +927,9 @@ static void AdaptMenuToMac(MenuModel* menu, BuildMenuCtx* ctx) {
         MenuRemove(menu, cmdId);
     }
     MenuSetText(menu, CmdShowInFolder, Tr("Show in Finder"));
+    if (AppShellIsNativeFullScreen(ctx->win)) {
+        MenuSetText(menu, CmdToggleFullscreen, Tr("Exit Full Screen"));
+    }
     MenuSetText(menu, CmdOpenFileWithOSFilePicker, Tr("Open Using macOS File Picker..."));
     for (MenuItemModel& it : menu->items) {
         if (it.submenu) {
@@ -1080,11 +1085,15 @@ TempStr FavoritesMenuIdsTemp(MainWindow* win) {
 }
 
 // Stable main-menu dump for debug-control parity checks.
-TempStr MainMenuResultTemp(MainWindow* win) {
-    MenuModel* menu = BuildMenu(win);
+TempStr MainMenuResultTemp(MainWindow* win, bool installed) {
+    MenuModel* menu = installed ? win->menu : BuildMenu(win);
     str::Builder out;
-    AppendMenuRows(out, menu, {});
-    DeleteMenuModel(menu);
+    if (menu) {
+        AppendMenuRows(out, menu, {});
+        if (!installed) {
+            DeleteMenuModel(menu);
+        }
+    }
     return ToStrTemp(out);
 }
 
@@ -1720,7 +1729,7 @@ void HomeContextMenuCommand(MainWindow* win, const StrVec& paths, int cmdId) {
 }
 
 // orig's ToggleMenuBar, without the win32 menu / rebar handling: in fullscreen
-// F9 flips Fullscreen.ShowMenubar, otherwise ShowMenubar / ShowMenubarWithTabs,
+// F9 flips Fullscreen.ShowMenubar, otherwise ShowMenubar,
 // so the choice is remembered. ng: showTemporarily (Alt alone) has nothing to
 // do here, the Alt access keys are handled by the shell.
 void ToggleMenuBar(MainWindow* win, bool showTemporarily) {
@@ -1732,8 +1741,7 @@ void ToggleMenuBar(MainWindow* win, bool showTemporarily) {
         win->isMenuBarVisible = gSettings->fullscreen.showMenubar;
     } else {
         win->isMenuBarVisible = !win->isMenuBarVisible;
-        bool& visible = SettingsUseTabs() ? gSettings->showMenubarWithTabs : gSettings->showMenubar;
-        visible = win->isMenuBarVisible;
+        gSettings->showMenubar = win->isMenuBarVisible;
     }
     win->RedrawAll();
 }

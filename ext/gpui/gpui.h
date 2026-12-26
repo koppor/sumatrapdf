@@ -6454,12 +6454,12 @@ struct El {
     float scrollY = 0;
 
     float scrollX = 0;
-    float PhysicalScrollX() const {
-        return scrollOriginReversedX ? -scrollX : scrollX;
-    }
-    float PhysicalScrollY() const {
-        return scrollOriginReversedY ? -scrollY : scrollY;
-    }
+
+    float PaintedScrollX(const PaintCtx* ctx) const;
+    float PaintedScrollY(const PaintCtx* ctx) const;
+
+    float PhysicalScrollX(const PaintCtx* ctx) const;
+    float PhysicalScrollY(const PaintCtx* ctx) const;
 
     ScrollbarMotion scrollMotion = {};
     Background scrollTrack = {};
@@ -6601,6 +6601,8 @@ struct El {
     uint8_t revealAxisX : 1 = false;
     uint8_t revealAxisY : 1 = false;
     uint8_t revealTarget : 1 = false;
+
+    uint8_t scrollExact : 1 = false;
 
     El* Flex();
     El* FlexRow();
@@ -7434,7 +7436,9 @@ struct TextContainmentRegion {
 
 struct TextSelectionReflow;
 
+struct RetainedFrame;
 struct PaintCtx {
+    RetainedFrame* retained = nullptr;
     App* app = nullptr;
     Window* window = nullptr;
     PaintApp* pa = nullptr;
@@ -9629,7 +9633,7 @@ void LayoutEl(PaintCtx* ctx, El* e, float x, float y, float availW,
               float availH, float inheritFont, Rgba inheritFg,
               LayoutCache* lc = nullptr);
 
-void LayoutSetScrollY(El* e, float offset);
+void LayoutSetScrollY(PaintCtx* ctx, El* e, float offset);
 
 void LayoutMoveEl(El* e, float x, float y);
 
@@ -10829,6 +10833,8 @@ bool ClipboardSetPaths(Window* win, Str paths, bool cut);
 
 bool ClipboardHasPaths(Window* win);
 
+bool ClipboardHasImage(Window* win);
+
 void ClipboardClear(Window* win);
 
 using ClipboardReadFn = void (*)(void* data, App* app, Window* win,
@@ -11190,6 +11196,11 @@ struct WindowButtonSupport {
 
 bool WindowButtonLayoutParse(Str specification, WindowButtonLayout* out);
 #if GPUI_OS_LINUX
+
+#define GPUI_HAS_X11_OPTIONS 1
+void SetX11Options(float scale, bool serverPixmap, bool partialRedraw);
+
+void WindowRequestMaximize(Window* win);
 WindowButtonLayout WindowGetButtonLayout();
 WindowButtonSupport WindowGetButtonSupport(Window* win);
 #else
@@ -42990,6 +43001,14 @@ enum class PenTool : uint8_t {
 };
 PenTool PenToolOf(Str deviceName, bool hasTouch, bool hasPressure);
 
+struct ScrollAxisState {
+    double increment = 0;
+    double last = 0;
+    bool known = false;
+};
+
+float ScrollAxisNotches(ScrollAxisState* axis, double value);
+
 struct PenContact {
     bool pending = false;
     bool eraser = false;
@@ -43103,6 +43122,7 @@ void PlatClipboardSetText(Window* win, Str text);
 bool PlatClipboardSetImage(Window* win, const uint8_t* png, int pngLen);
 bool PlatClipboardSetPaths(Window* win, Str paths, bool cut);
 bool PlatClipboardHasPaths(Window* win);
+bool PlatClipboardHasImage(Window* win);
 void PlatClipboardClear(Window* win);
 
 WindowAppearance PlatWindowAppearance();
@@ -43571,6 +43591,8 @@ namespace gpui {
 
 float SnapToDevice(float value, float scale);
 
+float ScrollPainted(const PaintCtx* ctx, float offset);
+
 #if GPUI_OS_WINDOWS
 
 HBITMAP WinDib32New(int w, int h, void** bits);
@@ -43773,6 +43795,14 @@ enum class RenderImageStatus : uint8_t {
 
 RenderImage* RenderImageDecode(PaintApp* pa, const uint8_t* bytes, int len);
 
+enum class BgraFormat : uint8_t {
+    Premultiplied,
+    Straight,
+    Opaque,
+    Bgr24,
+};
+RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* pixels, int w,
+                                 int h, int stride, BgraFormat format);
 RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* bgra, int w,
                                  int h);
 
@@ -43855,6 +43885,12 @@ float TextLayoutBaseline(TextLayout* tl);
 
 #line 1 "src/gpui/paint_backend.h"
 
+#if GPUI_OS_WINDOWS && defined(_M_X64) && !defined(_M_ARM64EC)
+#define GPUI_PAINT_SSE2 1
+#elif GPUI_OS_MAC && defined(__aarch64__)
+#define GPUI_PAINT_NEON 1
+#endif
+
 #if GPUI_OS_WINDOWS
 struct ID2D1Bitmap;
 #elif GPUI_OS_LINUX
@@ -43892,6 +43928,10 @@ void WinPaintCaptureNativeOverlay(PaintCtx* ctx, HDC dc, int x, int y);
 #if GPUI_OS_MAC
 void MacWindowPresentNativeOverlay(Window* win, void* image);
 #endif
+#if GPUI_OS_LINUX
+bool LinuxOpaqueImage(RenderImage* img);
+bool LinuxMovePixels(PaintCtx* ctx, Bounds clip, float dx, float dy);
+#endif
 #if GPUI_OS_LINUX && defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
 _cairo_surface* LinuxWindowNativeOverlay(Window* win);
 void LinuxWindowNativeOverlayReady(Window* win);
@@ -43899,7 +43939,8 @@ bool LinuxWindowHadNativeOverlay(Window* win);
 #endif
 
 void PaintCopyBgraRows(uint8_t* dst, size_t dstStride, const uint8_t* src,
-                       size_t srcStride, int w, int h);
+                       size_t srcStride, int w, int h,
+                       BgraFormat format = BgraFormat::Premultiplied);
 
 void PaintGrayBgraRows(uint8_t* dst, size_t dstStride, const uint8_t* src,
                        size_t srcStride, int w, int h);
@@ -44016,6 +44057,9 @@ void PaintTargetDestroy(PaintTarget* rt);
 bool PaintTargetReplace(PaintCtx* ctx, void* native);
 #endif
 
+RenderImage* PaintBackendImageFromBgra(const uint8_t* src, int w, int h,
+                                       int srcStride, BgraFormat format);
+
 void PaintBackendCanvasClear(PaintCtx* ctx, Rgba c);
 void PaintBackendCanvasFillRect(PaintCtx* ctx, float x, float y, float w,
                                 float h, Rgba c);
@@ -44074,6 +44118,15 @@ bool SceneOn();
 bool SceneTakeArg(Str arg);
 
 bool SceneDamageSupported();
+
+struct RetainedFrame {
+
+    Bounds damage = {};
+    bool valid = false;
+
+    bool (*opaque)(RenderImage*) = nullptr;
+    bool (*move)(PaintCtx*, Bounds, float, float) = nullptr;
+};
 
 namespace scene {
 

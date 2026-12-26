@@ -429,10 +429,9 @@ static void AppShellOnDropFiles(HWND hwnd, HDROP hdrop, POINT ptDrop, bool inCli
     PointF ptDips{(float)ptDrop.x / scale, (float)ptDrop.y / scale};
     Vec<Str> paths;
     for (int i = 0; i < n; i++) {
-        WCHAR buf[1024]{};
-        if (DragQueryFileW(hdrop, (UINT)i, buf, dimof(buf)) > 0) {
+        Str path = DragQueryFileTemp(hdrop, i);
+        if (len(path) > 0) {
             // orig's GetDropFilesResolved: a dropped shortcut is its target
-            Str path = ToUtf8Temp(buf);
             if (str::EndsWithI(path, StrL(".lnk"))) {
                 TempStr resolved = ResolveLnkTemp(path);
                 if (len(resolved) > 0) {
@@ -738,7 +737,8 @@ static LRESULT CALLBACK ShellSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         case WM_DDE_TERMINATE:
             return OnDDETerminate(hwnd, wp, lp);
         case WM_ACTIVATE:
-            if (wp != WA_INACTIVE) {
+            // the high word is set when the window is minimized
+            if (LOWORD(wp) != WA_INACTIVE) {
                 GlobalHotkeysOnActivate(hwnd);
             }
             break;

@@ -143,6 +143,7 @@ bool EngineMupdfTryGetLoadedAnnotations(EngineBase*, Vec<Annotation*>&);
 bool EngineMupdfAnnotsLoadDone(EngineBase*);
 void EngineMupdfStartLoadAllAnnotations(EngineBase*, const Vec<int>& firstPages, const Func0& onProgress);
 void EngineMupdfLoadAnnotsForPage(EngineBase*, int pageNo);
+void EngineMupdfGetPageAnnotations(EngineBase*, int pageNo, Vec<Annotation*>& annotsOut);
 void EngineMupdfCancelLoadAllAnnotations(EngineBase*);
 bool EngineMupdfApplyRedactions(EngineBase*, Vec<Annotation*>& deletedOut);
 bool EngineMupdfInsertBlankPage(EngineBase*, int afterPage);
@@ -249,6 +250,7 @@ struct StyledPage {
 // false if the page has no structured text (not a mupdf document, an error)
 bool EngineMupdfGetStyledPage(EngineBase* engine, int pageNo, StyledPage& out);
 bool EngineMupdfIsEncrypted(EngineBase* engine);
+bool EngineMupdfHasRestrictions(EngineBase* engine);
 bool EngineMupdfHeadingTocPending(EngineBase* engine);
 // IfEnabled: only when the AutoGenerateTOC setting is on; Always: on demand
 enum class HeadingTocStart {

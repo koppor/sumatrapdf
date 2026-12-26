@@ -81,6 +81,7 @@ void AppShellQuit();
 void AppShellActivateWindow(MainWindow* win);
 void AppShellNoteActivation(MainWindow* win, bool active);
 void AppShellRaiseAbove(MainWindow* win);
+void AppShellDefaultEsc(MainWindow* win);
 void AppShellMinimizeWindow(MainWindow* win);
 void AppShellRequestCloseWindow(MainWindow* win);
 bool AppShellIsFrameFocused(MainWindow* win);
@@ -186,14 +187,17 @@ void AppShellToggleDpiOverride();
 #if OS_DARWIN
 void AppShellHandleOpenDocs(gpui::App* app);
 void AppShellOpenDocsReady();
-// macOS full screen entered with the green button: hide AppKit's title bar
-// window, which would cover the tabs
+// macOS full screen entered with the green button: make room for AppKit's
+// title bar while it's over the tabs.
 void AppShellHandleFullScreen();
+bool AppShellIsNativeFullScreen(MainWindow* win);
+bool AppShellExitNativeFullScreen(MainWindow* win);
 enum class FullScreenTest {
     State,
     Toggle,
     ShowTitleBar,
-    HideTitleBar
+    HideTitleBar,
+    CloseBorderless
 };
 void AppShellTestFullScreen(MainWindow* win, FullScreenTest op);
 TempStr AppShellFullScreenStateTemp(MainWindow* win);

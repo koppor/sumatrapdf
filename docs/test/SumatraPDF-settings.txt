@@ -2,6 +2,7 @@
 
 DefaultDisplayMode = automatic
 DefaultZoom = fit page
+DefaultFacingStepOne = false
 DisableJavaScript = false
 AllowExternalImages = false
 EnableTeXEnhancements = false
@@ -16,6 +17,8 @@ HomePageSortByFrequentlyRead = false
 HomePageSortBy = opened
 HomePageViewMode = thumbnails
 ThumbnailsType = legacy
+FilePicker = os
+PrinterUI = auto
 ReloadModifiedDocuments = true
 ShowSignatureStatus = true
 TemporaryFileShowNotification = true
@@ -26,8 +29,7 @@ RestoreSession = true
 KeepMissingSessionTabs = true
 ReuseInstance = true
 OpenOnOtherDesktop = switch
-ShowMenubar = true
-ShowMenubarWithTabs = false
+ShowMenubar = false
 ShowPageNumberInTabs = false
 ShowHomePageReadingProgress = true
 ShowChaptersInEbooks = false
@@ -39,14 +41,16 @@ PageInfoLocation = notification
 ReadingProgressBarDy = 0
 SearchUIFloating = false
 ShowFavorites = false
+SidebarBottomView = favorites
 ShowSidebarMiddle = false
 SortFavoritesByName = false
 FavoritesManualOrder = false
 ShowToc = true
 AlwaysShowSidebar = false
 ShowThumbnailsIfNoToc = false
-SidebarOnRight = false
+SidebarOnOppositeSide = false
 SidebarAutoHide = false
+SidebarWindowSize = keep
 ShowLinks = false
 ShowDocumentErrors = true
 HighlightFormFields = true
@@ -221,7 +225,8 @@ CustomAI [
 	Name = Custom AI
 	AllowInsecureHTTP = false
 	ApiKeyEnv = CUSTOM_AI_API_KEY
-	IncludeCurrentPage = false
+	UseCredentialManager = false
+	Context = none
 	BgColor = #ffffff
 ]
 
@@ -249,6 +254,8 @@ Annotations [
 	InkColor = #66ffff00
 	InkColors = #66ffff00 #668bf05d #6699defa #66f199d2 #66e24745
 	InkBorderWidth = 16
+	InkGroupDelay = 1000
+	TextIconType = note
 	PopupFontSize = 0
 ]
 

@@ -149,6 +149,7 @@ void SetTocVisibility(MainWindow* win, bool tocVisible, SidebarResizeFrame = Sid
 void RememberFavTreeExpansionState(MainWindow* win);
 void AdvanceFocus(MainWindow* win);
 void SetCurrentLanguageAndRefreshUI(Str langCode);
+void RefreshUIForLanguage();
 #if OS_WIN
 // SumatraPDFCommon.cpp: a reused instance gets the launch's settings options
 void ApplySettingsFlagsFromCmdLine(WStr cmdLine);
@@ -341,7 +342,6 @@ void DeleteMainWindow(MainWindow* win);
 struct SettingsApplyState {
     bool useTabs = false;
     bool showMenubar = false;
-    bool showMenubarWithTabs = false;
     bool disableAntiAlias = false;
     bool chmUseFixedPageUI = false;
     bool explorerQuickLook = false;
@@ -358,6 +358,7 @@ SettingsApplyState GetSettingsApplyState();
 void ApplyChangedSettingsAndRelayout(const SettingsApplyState& before);
 
 void SwitchToDisplayMode(MainWindow* win, DisplayMode displayMode, bool keepContinuous = false);
+void SwitchPageLayout(MainWindow* win, DisplayMode mode, int columns, bool automatic);
 void OnDocumentVerticalScrollIntent(MainWindow* win, bool down);
 void DismissNextFileScrollHint(MainWindow* win);
 void MainWindowRerender(MainWindow* win, bool includeNonClientArea = false);

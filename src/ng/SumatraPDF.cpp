@@ -257,17 +257,22 @@ void SetCurrentLanguageAndRefreshUI(Str langCode) {
         return;
     }
     SetCurrentLang(langCode);
+    RefreshUIForLanguage();
+    ScheduleSaveSettings();
+}
+
+// the current language changed: update everything that shows text
+void RefreshUIForLanguage() {
     AppShellSyncDirection();
     // the home page caches its laid-out rows, which carry translated labels
     HomePageInvalidateLayoutCache();
     for (MainWindow* win : gWindows) {
         RebuildMenuBar(win);
-        // ng: orig's UpdateToolbarSidebarText sets the text of its win32
-        // controls; every label here is built from Tr() on the next frame
+        FindBarLanguageChanged(win);
+        SidebarLanguageChanged(win);
         AIChatLanguageChanged(win);
         win->RedrawAll();
     }
-    ScheduleSaveSettings();
 }
 
 // orig's: the render cache's two colors plus the dark-mode options that also
@@ -480,10 +485,8 @@ void ApplyChangedSettingsAndRelayout(const SettingsApplyState& before) {
         }
     }
     ReloadWebDocLayouts(before.markdownLayout, before.htmlLayout);
-    bool menubarChanged =
-        (before.showMenubar != p->showMenubar) || (before.showMenubarWithTabs != p->showMenubarWithTabs);
-    if (menubarChanged || before.useTabs != p->useTabs) {
-        bool visible = SettingsUseTabs() ? p->showMenubarWithTabs : p->showMenubar;
+    if (before.showMenubar != p->showMenubar || before.useTabs != p->useTabs) {
+        bool visible = p->showMenubar;
         for (MainWindow* w : gWindows) {
             if (w->IsFullScreenOrPresentation()) {
                 w->menuBarVisibleBeforeFS = visible;
@@ -1303,6 +1306,8 @@ static void ReloadTabDocument(MainWindow* win, WindowTab* tab, bool autoRefresh,
 
     // the annotation UI holds Annotation* into the engine that is about to go
     CloseAnnotationUiForTab(tab);
+    // before the state is saved, which must not have a previewed layout
+    CloseConfigureView(win);
 
     // remember where we are before the controller is replaced. LoadDocument
     // reads it back out of the file history.
@@ -2314,6 +2319,7 @@ static MainWindow* LoadDocumentFinish(MainWindow* win, Str fullPath, DocControll
         // ng: gpui lays out in 96-dpi dips and scales the frame itself, so the
         // document model works in dips too
         dm->SetUiDpi(96);
+        dm->SetFacingStepOne(fs ? fs->facingStepOne : gSettings->defaultFacingStepOne);
         if (fs) {
             dm->SetUniformPageWidth(fs->uniformPageWidth);
             // headers first: it implies top and bottom and starts the one scan that is needed
@@ -2325,7 +2331,8 @@ static MainWindow* LoadDocumentFinish(MainWindow* win, Str fullPath, DocControll
             dm->SetAutoScrollSpeed(fs->readingAutoScrollSpeed);
             dm->SetReadColumns(fs->readColumns);
             dm->SetFreePan(fs->freePan);
-            dm->SetFacingStepOne(fs->facingStepOne);
+            dm->SetColumns(fs->columns);
+            dm->SetAutomaticColumns(fs->automaticColumns);
             dm->SetMirror(fs->mirror);
             dm->SetPageAdjust(fs->brightness, fs->contrast);
             EngineMupdfSetLayerStates(dm->GetEngine(), fs->layerStates);
@@ -2350,8 +2357,14 @@ static MainWindow* LoadDocumentFinish(MainWindow* win, Str fullPath, DocControll
         int dpi = 96;
         if (gSettings->customScreenDPI > 0) {
             // <= 0 means "not set" (users have been seen setting it to -1)
+#if OS_LINUX
+            // X11 frame geometry is already in DIPs. Convert only an explicit
+            // physical DPI, using the scale that was applied at startup.
+            dpi = std::max(1, (int)round(gSettings->customScreenDPI / (double)gp::WindowScaleFactor(win->gpuiWin)));
+#else
             int winDpi = std::max(AppShellWindowDpi(win), 1);
             dpi = (gSettings->customScreenDPI * 96 + winDpi / 2) / winDpi;
+#endif
         }
         dm->SetInitialViewSettings(displayMode, ss.page, win->GetViewPortSize(), dpi);
         // SetInitialViewSettings() has just taken the direction from the
@@ -2853,6 +2866,11 @@ void OnDocumentVerticalScrollIntent(MainWindow* win, bool down) {
 // toggle command states that need this app's UI (see ToggleCmdState)
 bool AppToggleCmdState(MainWindow* win, int cmdId, bool& on) {
     switch (cmdId) {
+#if OS_DARWIN
+        case CmdToggleFullscreen:
+            on = win->IsFullScreen() || AppShellIsNativeFullScreen(win);
+            return true;
+#endif
         case CmdToggleSidebar:
             on = IsSidebarVisible(win);
             return true;
@@ -3477,7 +3495,7 @@ bool SaveAnnotationsToExistingFile(WindowTab* tab) {
         }
     }
     Str path = engine->FilePath();
-    tab->ignoreNextAutoReload = true;
+    BeginOwnSave(tab);
     ShowErrorData data{win, path};
     auto fn = MkFunc1(ShowSaveAnnotationError, &data);
     bool ok = EngineMupdfSaveUpdated(engine, {}, fn);
@@ -3485,6 +3503,7 @@ bool SaveAnnotationsToExistingFile(WindowTab* tab) {
         tab->ignoreNextAutoReload = false;
         return false;
     }
+    EndOwnSave(tab);
     ShowSavedAnnotationsNotification(win, path);
 
     ReloadDocument(win, false);
@@ -4695,6 +4714,8 @@ void CloseWindow(MainWindow* win, bool quitIfLast) {
         return;
     }
     win->isClosePending = false;
+    // Undo live layout previews before saving the closed window or session.
+    CloseConfigureView(win);
     win->isBeingClosed = true;
     logf("CloseWindow: 0x%p, %d windows open\n", win, len(gWindows));
     for (WindowTab* tab : win->Tabs()) {
@@ -5176,13 +5197,6 @@ void SetTocVisibility(MainWindow* win, bool tocVisible, SidebarResizeFrame resiz
 
 // --- view and zoom ----------------------------------------------------------
 
-void SwitchToDisplayMode(MainWindow* win, DisplayMode displayMode, bool keepContinuous) {
-    if (!win->IsDocLoaded()) {
-        return;
-    }
-    win->ctrl->SetDisplayMode(displayMode, keepContinuous);
-}
-
 // if pt is given, it's a position on the canvas that we try to keep put
 void SmartZoom(MainWindow* win, float factor, Point* pt, bool) {
     if (!win->IsDocLoaded()) {
@@ -5193,6 +5207,9 @@ void SmartZoom(MainWindow* win, float factor, Point* pt, bool) {
         pt = nullptr;
     }
     win->ctrl->SetZoomVirtual(factor, pt);
+    if (WindowTab* tab = win->CurrentTab()) {
+        tab->prevZoomVirtual = kInvalidZoom;
+    }
     ShowZoomNotification(win, factor);
 }
 
@@ -5208,6 +5225,10 @@ static void ChangeZoomLevel(MainWindow* win, float newZoom, bool pagesContinuous
     if (mode != newMode || zoom != newZoom) {
         float prevZoom = tab->prevZoomVirtual;
         DisplayMode prevMode = tab->prevDisplayMode;
+        // SwitchToDisplayMode() to a single page mode resets the columns
+        DisplayModel* dm = win->AsFixed();
+        int columns = dm ? dm->GetColumns() : 0;
+        bool automaticColumns = dm && dm->GetAutomaticColumns();
         if (mode != newMode) {
             SwitchToDisplayMode(win, newMode);
         }
@@ -5216,14 +5237,18 @@ static void ChangeZoomLevel(MainWindow* win, float newZoom, bool pagesContinuous
         if (kInvalidZoom == prevZoom) {
             tab->prevZoomVirtual = zoom;
             tab->prevDisplayMode = mode;
+            tab->prevColumns = columns;
+            tab->prevAutomaticColumns = automaticColumns;
         } else {
             tab->prevZoomVirtual = prevZoom;
             tab->prevDisplayMode = prevMode;
         }
     } else if (tab->prevZoomVirtual != kInvalidZoom) {
         float prevZoom = tab->prevZoomVirtual;
-        SwitchToDisplayMode(win, tab->prevDisplayMode);
+        SwitchPageLayout(win, tab->prevDisplayMode, tab->prevColumns, tab->prevAutomaticColumns);
         SmartZoom(win, prevZoom, nullptr, true);
+        // the next use remembers the layout it replaces, not this one
+        tab->prevZoomVirtual = kInvalidZoom;
     }
 }
 
@@ -6052,7 +6077,8 @@ static void ApplyStartupViewFlags(const Flags& flags, MainWindow* win) {
         win->ctrl->GoToPage(flags.pageNumber, false);
     }
     if (flags.startView != DisplayMode::Automatic) {
-        SwitchToDisplayMode(win, flags.startView);
+        // facing means two pages, not the columns remembered for the file
+        SwitchPageLayout(win, flags.startView, 0, false);
     }
     if (flags.startZoom != kInvalidZoom) {
         SmartZoom(win, flags.startZoom, nullptr, false);
@@ -6307,6 +6333,10 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
             RunCommandPalette(win, Str(kPalettePrefixFileHistory), 0);
             break;
 
+        case CmdNavigateAnnotations:
+            RunCommandPalette(win, Str(kPalettePrefixAnnotations), 0);
+            break;
+
         case CmdQuickEditSettings:
             RunCommandPalette(win, Str(kPalettePrefixBoolSettings), 0);
             break;
@@ -6496,6 +6526,11 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
         case CmdFindAnnotation:
             EnablePdfAnnotationsToolbar(win);
             ToggleFloatingAnnotList(win);
+            break;
+
+        case CmdGoToNextAnnotation:
+        case CmdGoToPrevAnnotation:
+            GoToAdjacentAnnotation(win, cmdId == CmdGoToNextAnnotation);
             break;
 
         case CmdShowAnnotationText:
@@ -6719,6 +6754,12 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
             break;
 
         case CmdToggleFullscreen:
+#if OS_DARWIN
+            // The green button enters AppKit's full screen independently of ours.
+            if (!win->IsFullScreenOrPresentation() && AppShellExitNativeFullScreen(win)) {
+                break;
+            }
+#endif
             ToggleFullScreen(win);
             break;
 
@@ -7009,17 +7050,35 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
             break;
 
         case CmdSinglePageView:
-            SwitchToDisplayMode(win, DisplayMode::SinglePage, true);
+            SetPageColumns(win, 1);
             ShowViewModeNotification(win, cmdId);
             break;
 
         case CmdFacingView:
-            SwitchToDisplayMode(win, DisplayMode::Facing, true);
+            SetPageColumns(win, 2);
             ShowViewModeNotification(win, cmdId);
             break;
 
         case CmdBookView:
             SwitchToDisplayMode(win, DisplayMode::BookView, true);
+            ShowViewModeNotification(win, cmdId);
+            break;
+
+        case CmdSetColumns: {
+            int columns = GetCommandIntArg(cmd, kCmdArgN, 0);
+            if (columns >= 1) {
+                SetPageColumns(win, columns);
+                ShowViewModeNotification(win, cmdId);
+            }
+            break;
+        }
+
+        case CmdConfigureView:
+            ShowConfigureViewDialog(win);
+            break;
+
+        case CmdToggleAutomaticColumns:
+            ToggleAutomaticColumns(win);
             ShowViewModeNotification(win, cmdId);
             break;
 
@@ -8087,6 +8146,10 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
             ShowPdfDecryptDialog(win);
             break;
 
+        case CmdPdfRemovePermissions:
+            ShowPdfRemovePermissionsDialog(win);
+            break;
+
         case CmdDocumentExtractText:
             ShowPdfExtractTextDialog(win);
             break;
@@ -8150,6 +8213,10 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
                 ShowProperties(win, ctrl);
             }
             break;
+
+        case CmdDefaultEsc:
+            AppShellDefaultEsc(win);
+            return;
 
         case CmdExit:
             OnMenuExit();
@@ -8859,6 +8926,9 @@ int GpuiMain(int argc, char** argv) {
         }
     }
     LoadSettings();
+#if OS_LINUX
+    gp::SetX11Options((float)std::clamp(gSettings->uiScalePercent, 100, 300) / 100.f, false, false);
+#endif
 #if IS_DEBUG && !OS_WASM
     if (gFlags->testExtractPage) {
         TestExtractPages(*gFlags);

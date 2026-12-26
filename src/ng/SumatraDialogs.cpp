@@ -803,10 +803,16 @@ gp::El* DialogsBuild(MainWindow* win, gp::Ctx* cx) {
     if (gp::El* e = Caj2pdfDownloadDialogBuild(win, cx)) {
         return e;
     }
+    if (gp::El* e = CustomAISettingsBuild(win, cx)) {
+        return e;
+    }
     if (gp::El* e = GetPasswordDialogBuild(win, cx)) {
         return e;
     }
     if (gp::El* e = CustomZoomDialogBuild(win, cx)) {
+        return e;
+    }
+    if (gp::El* e = ConfigureViewDialogBuild(win, cx)) {
         return e;
     }
     if (gp::El* e = ChangeScrollbarDialogBuild(win, cx)) {
@@ -979,15 +985,15 @@ DialogAccels DialogsAccelTable(MainWindow* win) {
                IsSelectionTranslateDialogVisible() || IsAboutWindowVisible() || IsAddFavoriteDialogVisible() ||
                IsCustomizeToolbarDialogVisible() || IsManageStampsDialogVisible() || IsOpenFromUrlDialogVisible() ||
                IsSumatraPDFWebDialogVisible() || IsGoToPageDialogVisible() || IsTabGroupsDialogVisible() ||
-               IsGetPasswordDialogVisible() || IsCustomZoomDialogVisible() || IsChangeScrollbarDialogVisible() ||
-               IsChangeLanguageDialogVisible() || IsChangeThemeDialogVisible() || IsChangeColorDialogVisible() ||
-               IsBrightnessContrastDialogVisible() || IsSignatureDialogVisible() || IsPDFScriptDialogVisible() ||
-               IsInverseSearchDialogVisible() || IsSignDocumentDialogVisible() || IsPdfToolDialogVisible() ||
-               IsImageEditWindowVisible() || IsSetScreenshotHotkeyDialogVisible() || IsEbookSettingsDialogVisible() ||
-               IsSettingsDialogVisible() || IsAdvancedSettingsDialogVisible() ||
-               IsConfigureRestrictedUseDialogVisible() || IsPageGridDialogVisible() || IsKeyboardHelpVisible() ||
-               IsUnsavedAnnotationsDialogVisible() || IsSavePathDialogVisible() || IsRenameStripGroupDialogVisible() ||
-               IsCaj2pdfDownloadDialogVisible();
+               IsCustomAISettingsVisible() || IsGetPasswordDialogVisible() || IsCustomZoomDialogVisible() ||
+               IsConfigureViewDialogVisible() || IsChangeScrollbarDialogVisible() || IsChangeLanguageDialogVisible() ||
+               IsChangeThemeDialogVisible() || IsChangeColorDialogVisible() || IsBrightnessContrastDialogVisible() ||
+               IsSignatureDialogVisible() || IsPDFScriptDialogVisible() || IsInverseSearchDialogVisible() ||
+               IsSignDocumentDialogVisible() || IsPdfToolDialogVisible() || IsImageEditWindowVisible() ||
+               IsSetScreenshotHotkeyDialogVisible() || IsEbookSettingsDialogVisible() || IsSettingsDialogVisible() ||
+               IsAdvancedSettingsDialogVisible() || IsConfigureRestrictedUseDialogVisible() ||
+               IsPageGridDialogVisible() || IsKeyboardHelpVisible() || IsUnsavedAnnotationsDialogVisible() ||
+               IsSavePathDialogVisible() || IsRenameStripGroupDialogVisible() || IsCaj2pdfDownloadDialogVisible();
 #if OS_DARWIN
     any = any || IsFileAssociationsDialogVisible();
 #endif
@@ -1056,6 +1062,10 @@ bool DialogsOnEnter(MainWindow* win) {
     }
     if (IsCustomZoomDialogVisible()) {
         CustomZoomOk();
+        return true;
+    }
+    if (IsConfigureViewDialogVisible()) {
+        ConfigureViewApply();
         return true;
     }
     if (IsChangeScrollbarDialogVisible()) {
@@ -1402,12 +1412,20 @@ bool DialogsOnEscape(MainWindow* win) {
         CloseCaj2pdfDownloadDialog();
         return true;
     }
+    if (IsCustomAISettingsVisible()) {
+        CloseCustomAISettings();
+        return true;
+    }
     if (IsGetPasswordDialogVisible()) {
         CloseGetPasswordDialog();
         return true;
     }
     if (IsCustomZoomDialogVisible()) {
         CloseCustomZoomDialog();
+        return true;
+    }
+    if (IsConfigureViewDialogVisible()) {
+        CloseConfigureViewDialog();
         return true;
     }
     if (IsChangeScrollbarDialogVisible()) {

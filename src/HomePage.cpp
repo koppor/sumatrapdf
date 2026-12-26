@@ -1171,6 +1171,7 @@ static void EnsureHomeSearchCreated(MainWindow* win) {
     Edit::CreateArgs args;
     args.parent = parent;
     args.font = font;
+    args.isRtl = IsUIRtl();
     // the home page draws the box around it, so the edit has no border of its own
     auto* e = new HomeSearchEdit();
     e->win = win;
@@ -2352,6 +2353,7 @@ void HomeTipCtrl::SetTipLine(Str line, PlatformFont* font) {
     }
     rich = ParseTip(line);
     rich->font = font;
+    rich->SetRtl(IsUIRtl());
     rich->hwndForCmds = hwndForCmds;
     AddChild(rich);
 }
@@ -3193,6 +3195,22 @@ void HomePageCreate(MainWindow* win) {
     }
     EnsureHomeChrome(win);
     EnsureHomeSearchCreated(win);
+}
+
+void HomePageLanguageChanged(MainWindow* win) {
+    HomeChromeCtrl* chrome = HomeChrome(win);
+    if (chrome) {
+        chrome->thumbView->SetTooltip(Tr("Show as thumbnails"));
+        chrome->listView->SetTooltip(Tr("Show as list"));
+        for (auto* child : chrome->entries->children) {
+            auto* entry = (HomeEntryCtrl*)child;
+            entry->removeBtn->SetTooltip(Tr("Remove from Frequently Read"));
+        }
+    }
+    if (HomePageShouldShow(win)) {
+        HomePageRelayout(win);
+        HwndInvalidate(win->hwndCanvas);
+    }
 }
 
 void HomePageRelayout(MainWindow* win) {

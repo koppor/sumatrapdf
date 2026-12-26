@@ -13676,8 +13676,8 @@ static void ShiftElTree(El* e, float dx, float dy) {
 
 static void WriteBackChildren(LayoutCache* lc, PaintCtx* ctx, El* e) {
 
-    float inFlowX = e->x - e->PhysicalScrollX();
-    float inFlowY = e->y - e->PhysicalScrollY();
+    float inFlowX = e->x - e->PhysicalScrollX(ctx);
+    float inFlowY = e->y - e->PhysicalScrollY(ctx);
     for (El* c = e->first; c; c = c->next) {
         if (c->style.fixed) {
             continue;
@@ -13690,10 +13690,10 @@ static void WriteBackChildren(LayoutCache* lc, PaintCtx* ctx, El* e) {
     }
 }
 
-void LayoutSetScrollY(El* e, float offset) {
-    float oldScroll = e->PhysicalScrollY();
+void LayoutSetScrollY(PaintCtx* ctx, El* e, float offset) {
+    float oldScroll = e->PhysicalScrollY(ctx);
     e->scrollY = offset;
-    float delta = oldScroll - e->PhysicalScrollY();
+    float delta = oldScroll - e->PhysicalScrollY(ctx);
     if (delta == 0) return;
     for (El* child = e->first; child; child = child->next) {
         if (!child->style.fixed && !child->style.absolute)
@@ -14815,8 +14815,36 @@ static float EdgeEnd(PaintCtx* ctx, float v) {
 
 float SnapToDevice(float v, float scale) {
     float px = v * scale;
+
+    if (fabsf(px) >= 8388608.f) return v;
     float r = px >= 0 ? ceilf(px - 0.5f) : floorf(px + 0.5f);
     return r / scale;
+}
+
+float ScrollPainted(const PaintCtx* ctx, float offset) {
+    if (!ctx) return offset;
+    float scale = ctx->dpi > 0 ? (float)ctx->dpi / 96.f : 1.f;
+
+    if (scale == 1.f && ctx->deviceScale > 0) scale = ctx->deviceScale;
+    return SnapToDevice(offset, scale);
+}
+
+float El::PaintedScrollX(const PaintCtx* ctx) const {
+    return input || scrollExact ? scrollX : ScrollPainted(ctx, scrollX);
+}
+
+float El::PaintedScrollY(const PaintCtx* ctx) const {
+    return input || scrollExact ? scrollY : ScrollPainted(ctx, scrollY);
+}
+
+float El::PhysicalScrollX(const PaintCtx* ctx) const {
+    float painted = PaintedScrollX(ctx);
+    return scrollOriginReversedX ? -painted : painted;
+}
+
+float El::PhysicalScrollY(const PaintCtx* ctx) const {
+    float painted = PaintedScrollY(ctx);
+    return scrollOriginReversedY ? -painted : painted;
 }
 
 static Bounds SnapQuad(PaintCtx* ctx, Bounds b) {
@@ -16469,7 +16497,7 @@ static void PaintElNodeInner(PaintCtx* ctx, El* e, bool skipOverlay) {
         if (e->style.overflowX == Overflow::Scroll ||
             e->style.overflowY == Overflow::Scroll) {
             scene::RecScroll(ctx, clipBox.x, clipBox.y, clipBox.w, clipBox.h,
-                             e->PhysicalScrollX(), e->PhysicalScrollY());
+                             e->PhysicalScrollX(ctx), e->PhysicalScrollY(ctx));
         }
     }
 
@@ -21413,6 +21441,12 @@ void PlatLocaleListAdd(StrBuilder* out, Str locale) {
 
 #line 1 "src/gpui/paint_backend.cpp"
 
+#if defined(GPUI_PAINT_SSE2)
+#include <emmintrin.h>
+#elif defined(GPUI_PAINT_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace gpui {
 
 static uint64_t gNextPaintResourceGeneration = 1;
@@ -21436,8 +21470,15 @@ bool PaintSceneFinish(PaintCtx* ctx, bool replayUnchanged) {
     }
     Bounds damage = {};
     bool draw = scene::FrameEnd(ctx, &damage);
+    if (ctx && ctx->retained && !replayUnchanged) {
+        ctx->retained->damage = damage;
+        ctx->retained->valid = true;
+    }
     if (draw) {
-        if (!scene::ReplayScroll(ctx)) {
+        if (ctx->retained && replayUnchanged) {
+
+            scene::Replay(ctx, nullptr);
+        } else if (!scene::ReplayScroll(ctx)) {
             scene::Replay(ctx, &damage);
         }
     } else if (replayUnchanged) {
@@ -21446,11 +21487,115 @@ bool PaintSceneFinish(PaintCtx* ctx, bool replayUnchanged) {
     return draw;
 }
 
+#if defined(GPUI_PAINT_SSE2)
+static inline __m128i PremultiplyTwoPixels(__m128i pixels) {
+    __m128i a = _mm_shufflehi_epi16(_mm_shufflelo_epi16(pixels, 255), 255);
+    __m128i mask = _mm_set_epi16(255, 0, 0, 0, 255, 0, 0, 0);
+    __m128i p = _mm_mullo_epi16(_mm_or_si128(pixels, mask), a);
+    return _mm_mulhi_epu16(_mm_add_epi16(p, _mm_set1_epi16(128)),
+                           _mm_set1_epi16(257));
+}
+#elif defined(GPUI_PAINT_NEON)
+
+static inline uint8x8_t PremultiplyChannel(uint8x8_t c, uint8x8_t a) {
+    uint16x8_t t = vmlal_u8(vdupq_n_u16(128), c, a);
+    return vshrn_n_u16(vsraq_n_u16(t, t, 8), 8);
+}
+#endif
+
 void PaintCopyBgraRows(uint8_t* dst, size_t dstStride, const uint8_t* src,
-                       size_t srcStride, int w, int h) {
-    for (int y = 0; y < h; y++) {
-        memcpy(dst + (size_t)y * dstStride, src + (size_t)y * srcStride,
-               (size_t)w * 4);
+                       size_t srcStride, int w, int h, BgraFormat format) {
+    size_t row = (size_t)w * 4;
+    switch (format) {
+    case BgraFormat::Premultiplied:
+        if (dstStride == srcStride && h > 0) {
+
+            memcpy(dst, src, (size_t)(h - 1) * srcStride + row);
+            return;
+        }
+        for (int y = 0; y < h; y++) {
+            memcpy(dst + (size_t)y * dstStride, src + (size_t)y * srcStride,
+                   row);
+        }
+        return;
+    case BgraFormat::Opaque: {
+
+        const uint8_t alpha[] = {0, 0, 0, 255};
+        uint32_t mask;
+        memcpy(&mask, alpha, sizeof(mask));
+        for (int y = 0; y < h; y++) {
+            const uint8_t* s = src + (size_t)y * srcStride;
+            uint8_t* d = dst + (size_t)y * dstStride;
+            for (int x = 0; x < w; x++, s += 4, d += 4) {
+                uint32_t pixel;
+                memcpy(&pixel, s, sizeof(pixel));
+                pixel |= mask;
+                memcpy(d, &pixel, sizeof(pixel));
+            }
+        }
+        return;
+    }
+    case BgraFormat::Bgr24:
+        for (int y = 0; y < h; y++) {
+            const uint8_t* s = src + (size_t)y * srcStride;
+            uint8_t* d = dst + (size_t)y * dstStride;
+            int x = 0;
+#if defined(GPUI_PAINT_SSE2)
+
+            for (; x <= w - 6; x += 4, s += 12, d += 16) {
+                __m128i v = _mm_loadu_si128((const __m128i*)s);
+                __m128i p0 = _mm_and_si128(v, _mm_set_epi32(0, 0, 0, -1));
+                __m128i p1 = _mm_and_si128(_mm_slli_si128(v, 1),
+                                           _mm_set_epi32(0, 0, -1, 0));
+                __m128i p2 = _mm_and_si128(_mm_slli_si128(v, 2),
+                                           _mm_set_epi32(0, -1, 0, 0));
+                __m128i p3 = _mm_and_si128(_mm_slli_si128(v, 3),
+                                           _mm_set_epi32(-1, 0, 0, 0));
+                __m128i rgb = _mm_or_si128(_mm_or_si128(p0, p1),
+                                           _mm_or_si128(p2, p3));
+                _mm_storeu_si128((__m128i*)d,
+                                 _mm_or_si128(rgb, _mm_set1_epi32((int)0xff000000)));
+            }
+#endif
+            for (; x < w; x++, s += 3, d += 4) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            }
+        }
+        return;
+    case BgraFormat::Straight:
+        for (int y = 0; y < h; y++) {
+            const uint8_t* s = src + (size_t)y * srcStride;
+            uint8_t* d = dst + (size_t)y * dstStride;
+            int x = 0;
+#if defined(GPUI_PAINT_SSE2)
+            for (; x <= w - 4; x += 4, s += 16, d += 16) {
+                __m128i v = _mm_loadu_si128((const __m128i*)s);
+                __m128i z = _mm_setzero_si128();
+                __m128i lo = PremultiplyTwoPixels(_mm_unpacklo_epi8(v, z));
+                __m128i hi = PremultiplyTwoPixels(_mm_unpackhi_epi8(v, z));
+                _mm_storeu_si128((__m128i*)d, _mm_packus_epi16(lo, hi));
+            }
+#elif defined(GPUI_PAINT_NEON)
+            for (; x <= w - 8; x += 8, s += 32, d += 32) {
+                uint8x8x4_t v = vld4_u8(s);
+                for (int i = 0; i < 3; i++) {
+                    v.val[i] = PremultiplyChannel(v.val[i], v.val[3]);
+                }
+                vst4_u8(d, v);
+            }
+#endif
+            for (; x < w; x++, s += 4, d += 4) {
+                int a = s[3];
+                d[0] = (uint8_t)((s[0] * a + 127) / 255);
+                d[1] = (uint8_t)((s[1] * a + 127) / 255);
+                d[2] = (uint8_t)((s[2] * a + 127) / 255);
+                d[3] = s[3];
+            }
+        }
+        return;
     }
 }
 
@@ -21513,6 +21658,27 @@ uint64_t TextLayoutGeneration(const TextLayout* tl) {
 
 int TextLayoutTextLen(const TextLayout* tl) {
     return tl ? TextLayoutHeadOf(tl)->textLen : 0;
+}
+
+RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* pixels, int w,
+                                 int h) {
+    if (w <= 0 || w > INT_MAX / 4) return nullptr;
+    return RenderImageFromBgra(pa, pixels, w, h, w * 4,
+                               BgraFormat::Premultiplied);
+}
+
+RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* pixels, int w,
+                                 int h, int stride, BgraFormat format) {
+    (void)pa;
+    if (!pixels || w <= 0 || h <= 0 || w > INT_MAX / 4 / h ||
+        format > BgraFormat::Bgr24) {
+        return nullptr;
+    }
+    int row = w * (format == BgraFormat::Bgr24 ? 3 : 4);
+    if (stride < row || (uint64_t)(h - 1) * stride + row > SIZE_MAX) {
+        return nullptr;
+    }
+    return PaintBackendImageFromBgra(pixels, w, h, stride, format);
 }
 
 RenderImage* RenderImageAlloc(RenderImageStatus status) {
@@ -23696,6 +23862,77 @@ static ScrollPlan ScrollMakePlan(const ScrollSnap& oldSnap,
     return plan;
 }
 
+static Bounds VisibleTile(const Vec<Prim>& list, int idx) {
+    Bounds r = Intersect(list[idx].bbox, list[idx].imageBounds);
+    for (int j = idx + 1; j < len(list); j++) {
+        if (list[j].kind == kPScroll) continue;
+        Bounds t = Intersect(r, list[j].bbox);
+        if (t.w <= 0 || t.h <= 0) continue;
+        Bounds sides[] = {{r.x, r.y, t.x - r.x, r.h},
+                          {t.Right(), r.y, r.Right() - t.Right(), r.h},
+                          {r.x, r.y, r.w, t.y - r.y},
+                          {r.x, t.Bottom(), r.w, r.Bottom() - t.Bottom()}};
+        r = {};
+        for (auto b : sides)
+            if (b.w * b.h > r.w * r.h) r = b;
+    }
+    return r;
+}
+
+static ScrollPlan TilePlan(Bounds damage, RetainedFrame* frame, float scale) {
+    ScrollPlan plan;
+    Bounds kept = {};
+    float step = 0;
+    for (int i = 0; i < len(gCur); i++) {
+        const auto& p = gCur[i];
+        if (p.kind != kPImage || !p.resourceGeneration || p.e0 || p.e2 ||
+            p.bbox.w * p.bbox.h < 65536 || !frame->opaque((RenderImage*)p.ref))
+            continue;
+        for (int j = 0; j < len(gPrev); j++) {
+            const auto& old = gPrev[j];
+            if (old.kind != kPImage ||
+                old.resourceGeneration != p.resourceGeneration || old.e0 ||
+                old.e2 || old.e1 != p.e1 ||
+                old.imageBounds.x != p.imageBounds.x ||
+                old.imageBounds.w != p.imageBounds.w ||
+                old.imageBounds.h != p.imageBounds.h)
+                continue;
+            float dy = p.imageBounds.y - old.imageBounds.y;
+
+            float px = dy * scale;
+            if (fabsf(px) < .5f || fabsf(px - roundf(px)) > .01f) continue;
+            dy = roundf(px) / scale;
+            Bounds before = VisibleTile(gPrev, j);
+            before.y += dy;
+            Bounds hit =
+                Intersect(Intersect(before, VisibleTile(gCur, i)), damage);
+            if (hit.w * hit.h > kept.w * kept.h) {
+                kept = hit;
+                step = dy;
+            }
+        }
+    }
+    if (kept.w * kept.h < damage.w * damage.h * .15f || kept.w < 12 ||
+        kept.h < 12)
+        return plan;
+
+    float in = ceilf(2 * scale);
+    float x = (ceilf(kept.x * scale) + in) / scale;
+    float y = (ceilf(kept.y * scale) + in) / scale;
+    float right = (floorf(kept.Right() * scale) - in) / scale;
+    float bottom = (floorf(kept.Bottom() * scale) - in) / scale;
+    plan.clip = {x, y - std::max(step, 0.f), right - x,
+                 bottom - y + fabsf(step)};
+    plan.shiftY = step;
+    plan.want = true;
+    ScrollAddRect(&plan, {damage.x, damage.y, damage.w, y - damage.y});
+    ScrollAddRect(&plan,
+                  {damage.x, bottom, damage.w, damage.Bottom() - bottom});
+    ScrollAddRect(&plan, {damage.x, y, x - damage.x, bottom - y});
+    ScrollAddRect(&plan, {right, y, damage.Right() - right, bottom - y});
+    return plan;
+}
+
 static void ScrollCommit() {
     if (!gActive) {
         return;
@@ -23780,7 +24017,8 @@ static bool EndOrderedFrame(PaintCtx* ctx, Bounds* damage) {
             changed = 0;
         }
     }
-    if (!identical && gHavePrev && SceneDamageSupported()) {
+    auto* retained = ctx ? ctx->retained : nullptr;
+    if (!identical && gHavePrev && (retained || SceneDamageSupported())) {
         changed = 0;
         Bounds d = {};
         BagBuild(gBagA, gPrev);
@@ -23800,11 +24038,17 @@ static bool EndOrderedFrame(PaintCtx* ctx, Bounds* damage) {
             d = Union(d, gPrev[i].bbox);
         }
         float scale = ctx && ctx->dpi > 0 ? ctx->dpi / 96.f : 1.f;
-        dmg = Intersect(SnapOutToPixels(d, scale), whole);
+        if (!retained) {
+            dmg = Intersect(SnapOutToPixels(d, scale), whole);
+        } else if (changed && d.w > 0 && d.h > 0) {
+
+            d = {d.x - 2, d.y - 2, d.w + 4, d.h + 4};
+            dmg = Intersect(SnapOutToPixels(d, scale), whole);
+        }
     }
     gStats.primsChanged = changed;
 
-    if (SceneDamageSupported() && !identical) {
+    if (!retained && SceneDamageSupported() && !identical) {
         Bounds acc = dmg;
         for (int i = 0; i < kBufferDepth; i++) {
             acc = Union(acc, gDamageRing[i]);
@@ -23828,7 +24072,15 @@ static bool EndOrderedFrame(PaintCtx* ctx, Bounds* damage) {
     }
 
     if (!skip) {
-        ScrollCommit();
+        if (retained) {
+            ScrollPlan plan;
+            if (retained->opaque && retained->move && gHavePrev)
+                plan = TilePlan(dmg, retained,
+                                ctx->dpi > 0 ? ctx->dpi / 96.f : 1.f);
+            gActive->scrollPlan = plan;
+        } else {
+            ScrollCommit();
+        }
     } else {
 
         ScrollPlan* plan = &gActive->scrollPlan;
@@ -24144,14 +24396,21 @@ bool ReplayScroll(PaintCtx* ctx) {
     gActive = s;
     ScrollPlan plan = s->scrollPlan;
     s->scrollPlan.want = false;
-    if (!CanvasScrollRect(ctx, plan.clip.x, plan.clip.y, plan.clip.w,
-                          plan.clip.h, plan.shiftX, plan.shiftY)) {
+    bool moved =
+        ctx->retained
+            ? ctx->retained->move &&
+                  ctx->retained->move(ctx, plan.clip, plan.shiftX, plan.shiftY)
+            : CanvasScrollRect(ctx, plan.clip.x, plan.clip.y, plan.clip.w,
+                               plan.clip.h, plan.shiftX, plan.shiftY);
+    if (!moved) {
         gStats.scrollRejects++;
         return false;
     }
     for (int i = 0; i < plan.n; i++) {
         Replay(ctx, &plan.rects[i]);
     }
+    if (ctx->retained)
+        ctx->retained->damage = Union(ctx->retained->damage, plan.clip);
     gStats.scrollBlits++;
     ScrollVerify(ctx, plan.clip);
     return true;
@@ -27948,6 +28207,14 @@ bool ClipboardSetPaths(Window* win, Str paths, bool cut) {
     return PlatClipboardSetPaths(win, paths, cut);
 }
 
+bool ClipboardHasImage(Window* win) {
+    ClipboardItem simulated;
+    if (TestPlatformClipboardRead(GetTempArena(), &simulated)) {
+        return simulated.HasImage();
+    }
+    return PlatClipboardHasImage(win);
+}
+
 bool ClipboardHasPaths(Window* win) {
     ClipboardItem simulated;
     if (TestPlatformClipboardRead(GetTempArena(), &simulated)) {
@@ -30919,6 +31186,17 @@ PenTool PenToolOf(Str deviceName, bool hasTouch, bool hasPressure) {
         return PenTool::NotPen;
     }
     return eraser ? PenTool::Eraser : PenTool::Pen;
+}
+
+float ScrollAxisNotches(ScrollAxisState* axis, double value) {
+    bool known = axis->known;
+    double last = axis->last;
+    axis->known = true;
+    axis->last = value;
+    if (!known || axis->increment == 0) {
+        return 0;
+    }
+    return (float)((last - value) / axis->increment);
 }
 
 void PenContactTip(PenContact* pc, uint32_t pointerId, bool eraser,
@@ -38624,18 +38902,21 @@ El* DockBindTabStrip(const DockTabGroup* g, El* strip) {
         bool measured = n.activeTabBoundsIx == n.pendingScrollIx &&
                         n.tabStripBounds.w > 0 && n.activeTabBounds.w > 0;
         if (measured) {
+            float painted = ScrollPainted(
+                g->cx->win ? &g->cx->win->paint : nullptr, n.tabScrollX);
             if (LayoutIsRtl(g->cx->app) && n.activeTabBounds
                                                    .w > n.tabStripBounds.w) {
-                float next = DockTabScrollToRtlStart(
-                    n.tabScrollX, n.tabStripBounds, n.activeTabBounds);
+                float next = DockTabScrollToRtlStart(painted, n.tabStripBounds,
+                                                     n.activeTabBounds);
                 if (DockTabGeom* geom = DockTabGeomGet(s, g->node)) {
                     float maxOff = geom->contentW - n.tabStripBounds.w;
                     if (maxOff > 0 && next > maxOff) next = maxOff;
                 }
                 n.tabScrollX = next;
             } else {
-                n.tabScrollX = DockTabScrollTo(n.tabScrollX, n.tabStripBounds,
-                                               n.activeTabBounds);
+                float next = DockTabScrollTo(painted, n.tabStripBounds,
+                                             n.activeTabBounds);
+                if (next != painted) n.tabScrollX = next;
             }
             n.pendingScrollIx = -1;
             n.revealFrameAsked = false;
@@ -95841,19 +96122,21 @@ static bool RevealVisible(Bounds line, Bounds visible, bool block) {
                        line.Bottom() <= visible.Bottom() + 0.5f;
 }
 
-static float RevealScrollOffset(El* element, Bounds line, Bounds visible,
-                                float at) {
+static float RevealScrollOffset(PaintCtx* ctx, El* element, Bounds line,
+                                Bounds visible, float at) {
     float delta = line.y < visible.y ? line.y - visible.y
                                      : line.Bottom() - visible.Bottom();
     if (at >= 0.f) delta = line.y - (visible.y + visible.h * at);
-    return std::min(std::max(element->scrollY + delta, 0.f),
+    return std::min(std::max(element->PaintedScrollY(ctx) + delta, 0.f),
                     std::max(element->contentH - element->h, 0.f));
 }
 
-static bool RevealSettled(El* element, const TextViewReveal& reveal,
-                          Bounds line, Bounds visible) {
+static bool RevealSettled(PaintCtx* ctx, El* element,
+                          const TextViewReveal& reveal, Bounds line,
+                          Bounds visible) {
     if (element && reveal.always && reveal.at >= 0.f) {
-        float offset = RevealScrollOffset(element, line, visible, reveal.at);
+        float offset =
+            RevealScrollOffset(ctx, element, line, visible, reveal.at);
         return fabsf(offset - element->scrollY) < 0.5f;
     }
     return RevealVisible(line, visible, reveal.block);
@@ -95887,12 +96170,14 @@ void TextView::RevealArranged(PaintCtx* ctx, El* element, void* data) {
     Bounds visible = view->scrollable ? element->Bounds() : ctx->hitMask;
     if (view->scrollable && ctx->hasHitMask)
         visible = BoundsIntersect(visible, ctx->hitMask);
-    if (visible.h <= 0 || RevealSettled(view->scrollable ? element : nullptr,
-                                        reveal, line, visible))
+    if (visible.h <= 0 ||
+        RevealSettled(ctx, view->scrollable ? element : nullptr, reveal, line,
+                      visible))
         return;
     if (view->scrollable) {
-        float offset = RevealScrollOffset(element, line, visible, reveal.at);
-        LayoutSetScrollY(element, offset);
+        float offset =
+            RevealScrollOffset(ctx, element, line, visible, reveal.at);
+        LayoutSetScrollY(ctx, element, offset);
         managed->scrollY = offset;
         if (view->revealBounceOffset) *view->revealBounceOffset = offset;
     } else {
@@ -95924,15 +96209,15 @@ void TextView::RevealPainted(PaintCtx* ctx, El* element, void* data) {
     Bounds visible = reveal.hasMask    ? reveal.mask
                      : ctx->hasHitMask ? ctx->hitMask
                                        : Bounds{0, 0, size.dipW, size.dipH};
-    if (RevealSettled(view->scrollable ? element : nullptr, reveal, line,
+    if (RevealSettled(ctx, view->scrollable ? element : nullptr, reveal, line,
                       visible)) {
         reveal.pending = false;
         return;
     }
     reveal.attempts++;
     if (view->scrollable) {
-        managed
-            ->scrollY = RevealScrollOffset(element, line, visible, reveal.at);
+        managed->scrollY =
+            RevealScrollOffset(ctx, element, line, visible, reveal.at);
     } else {
         WindowRequestAutoscroll(ctx->window, line);
         if (view->onReveal.IsValid()) {
@@ -100989,7 +101274,7 @@ static void VirtualListAfterPaint(PaintCtx* ctx, El* e, void* user) {
     float top = e->y + o.pad;
     float height = std::max(e->h - o.pad * 2, 0.f);
     float inset = VirtualListAlignmentInset(o, height, o.handle->contentSize);
-    float contentTop = top + inset - e->scrollY;
+    float contentTop = top + inset - e->PaintedScrollY(ctx);
     float contentH = inset > 0 ? o.handle->contentSize : e->contentH;
 
     bool overlaps = want.x < e->x + e->w && want.Right() > e->x &&
@@ -101002,7 +101287,8 @@ static void VirtualListAfterPaint(PaintCtx* ctx, El* e, void* user) {
     float delta = want.y < top || want.h > height
                       ? want.y - top
                       : std::max(want.y + want.h - (top + height), 0.f);
-    float next = std::min(std::max(e->scrollY + delta, 0.f),
+    float from = delta != 0 ? e->PaintedScrollY(ctx) : e->scrollY;
+    float next = std::min(std::max(from + delta, 0.f),
                           std::max(e->contentH - e->h, 0.f));
     if (next != o.handle->offset) {
         o.handle->offset = next;
@@ -101135,6 +101421,9 @@ static void VirtualListBindRows(PaintCtx* ctx, El* e, VirtualListPaint* paint,
         return;
     }
 
+    offset = axis == Axis::Horizontal ? e->PaintedScrollX(ctx)
+                                      : e->PaintedScrollY(ctx);
+
     bool uniform = !o.sizes && o.rowH > 0;
     float stride = len(layout->sizes) ? layout->sizes[0] : 0;
     VirtualRange vis =
@@ -101195,6 +101484,8 @@ static void VirtualListPrePaint(PaintCtx* ctx, El* e, void* user) {
                         scale);
     float offset = axis == Axis::Horizontal ? e->scrollX : e->scrollY;
     if (o.logicalScroll) {
+
+        e->scrollExact = true;
         offset =
             VirtualListPixelFromLogical(o.sizes, o.count, o.topItem, o.topInto);
         if (axis == Axis::Horizontal)
@@ -101300,8 +101591,8 @@ static void VirtualListPrePaint(PaintCtx* ctx, El* e, void* user) {
         float top = e->y + pad;
         float bottom = top + innerH;
         float extent = layout.contentSize.h;
-        float contentTop =
-            top + VirtualListAlignmentInset(o, innerH, extent) - offset;
+        float contentTop = top + VirtualListAlignmentInset(o, innerH, extent) -
+                           e->PaintedScrollY(ctx);
 
         bool inside = want.x < e->x + e->w && want.Right() > e->x &&
                       want.y < contentTop + extent &&
@@ -101319,7 +101610,8 @@ static void VirtualListPrePaint(PaintCtx* ctx, El* e, void* user) {
             delta = want.y - top;
         }
         float most = extent > innerH ? extent - innerH : 0.f;
-        float next = std::min(std::max(offset + delta, 0.f), most);
+        float from = delta != 0 ? e->PaintedScrollY(ctx) : offset;
+        float next = std::min(std::max(from + delta, 0.f), most);
         if (next != offset) {
             offset = next;
             o.handle->offset = next;
@@ -130389,11 +130681,13 @@ static void PopupMenuScrollSelectionIntoView(PopupMenuState* s, Ctx* cx,
     } else if (b.y + b.h > v.y + v.h) {
         delta = (b.y + b.h) - (v.y + v.h);
     }
-    float next = s->scrollY + delta;
+    float painted =
+        ScrollPainted(cx && cx->win ? &cx->win->paint : nullptr, s->scrollY);
+    float next = delta != 0 ? painted + delta : s->scrollY;
     int last = len(s->itemBounds) - 1;
     float span = (s->itemBounds.els[last].y + s->itemBounds.els[last].h) -
                  s->itemBounds.els[0].y;
-    float topPad = s->itemBounds.els[0].y + s->scrollY - v.y;
+    float topPad = s->itemBounds.els[0].y + painted - v.y;
     if (topPad < 0) {
         topPad = 0;
     }
@@ -137724,7 +138018,7 @@ struct SearchableListPane {
     ScrollBounceMetrics* scroll;
     El* reveal;
 
-    static void PrePaint(PaintCtx*, El* body, void* data) {
+    static void PrePaint(PaintCtx* ctx, El* body, void* data) {
         auto* self = (SearchableListPane*)data;
         auto* list = self->state;
         if (list->open && list->menuItemsMaxH < 0 &&
@@ -137733,12 +138027,13 @@ struct SearchableListPane {
         }
         if (self->reveal && self->scroll && body->h > 0) {
 
-            float origin = self->reveal->y - body->y + body->PhysicalScrollY();
+            float origin =
+                self->reveal->y - body->y + body->PhysicalScrollY(ctx);
             float offset = VirtualListScrollTo(
                 origin, self->reveal->h, body->scrollY, body->h, body->contentH,
                 ScrollStrategy::Top);
             self->scroll->offset = offset;
-            LayoutSetScrollY(body, offset);
+            LayoutSetScrollY(ctx, body, offset);
         }
     }
 };
@@ -141109,7 +141404,7 @@ static void SidebarRevealInViewport(PaintCtx* paint, El* viewport, void* user) {
     Bounds target;
     if (!WindowTakeAutoscroll(paint->window, &target)) return;
     Bounds view = viewport->Bounds();
-    float contentTop = view.y - viewport->scrollY;
+    float contentTop = view.y - viewport->PaintedScrollY(paint);
     if (target.Right() <= view.x || target.x >= view.Right() ||
         target.Bottom() <= contentTop ||
         target.y >= contentTop + viewport->contentH) {
@@ -141120,8 +141415,10 @@ static void SidebarRevealInViewport(PaintCtx* paint, El* viewport, void* user) {
                       ? target.y - view.y
                       : std::max(target.Bottom() - view.Bottom(), 0.f);
     float maxY = std::max(viewport->contentH - view.h, 0.f);
-    scroll->y = std::min(std::max(viewport->scrollY + delta, 0.f), maxY);
-    LayoutSetScrollY(viewport, scroll->y);
+    float from =
+        delta != 0 ? viewport->PaintedScrollY(paint) : viewport->scrollY;
+    scroll->y = std::min(std::max(from + delta, 0.f), maxY);
+    LayoutSetScrollY(paint, viewport, scroll->y);
 }
 
 struct SidebarNavigationRow {
@@ -267131,12 +267428,12 @@ static bool NodeIsInSubtree(const Window* win, int index, int root) {
     return false;
 }
 
-static int NodeAtPoint(Window* win, int root, int x, int y) {
+static int NodeAtPoint(Window* win, int root, Point pt) {
     int found = -1;
     for (int i = 0; win && i < len(win->accessibility); i++) {
         const Bounds& b = win->accessibility[i].bounds;
-        if (NodeIsInSubtree(win, i, root) && x >= b.x && x <= b.Right() &&
-            y >= b.y && y <= b.Bottom()) {
+        if (NodeIsInSubtree(win, i, root) && pt.x >= b.x && pt.x <= b.Right() &&
+            pt.y >= b.y && pt.y <= b.Bottom()) {
             found = i;
         }
     }
@@ -267163,13 +267460,20 @@ static Point ComponentCoordOrigin(const LinuxAccessible& object,
     return origin;
 }
 
+static Bounds BoundsInDevicePixels(Window* win, Bounds b) {
+    float scale = WindowScaleFactor(win);
+    return {b.x * scale, b.y * scale, b.w * scale, b.h * scale};
+}
+
 static Bounds BoundsInComponentCoordinates(const LinuxAccessible& object,
                                            Bounds bounds, uint32_t coordType) {
     Point origin = ComponentCoordOrigin(object, coordType);
     if (coordType == 2) {
         bounds.x -= origin.x;
         bounds.y -= origin.y;
-    } else {
+    }
+    bounds = BoundsInDevicePixels(object.win, bounds);
+    if (coordType == 0) {
         bounds.x += origin.x;
         bounds.y += origin.y;
     }
@@ -267208,12 +267512,16 @@ static Point ComponentPointInWindow(const LinuxAccessible& object, int x, int y,
                                     uint32_t coordType) {
     Point point = {(float)x, (float)y};
     Point origin = ComponentCoordOrigin(object, coordType);
+    if (coordType == 0) {
+        point.x -= origin.x;
+        point.y -= origin.y;
+    }
+    float scale = WindowScaleFactor(object.win);
+    point.x /= scale;
+    point.y /= scale;
     if (coordType == 2) {
         point.x += origin.x;
         point.y += origin.y;
-    } else {
-        point.x -= origin.x;
-        point.y -= origin.y;
     }
     return point;
 }
@@ -267236,9 +267544,9 @@ static bool HandleComponent(const Incoming& in, const LinuxAccessible& object) {
         int y = ReadI32(in.body, in.bodyLen, &at);
         uint32_t coordType = ReadU32(in.body, in.bodyLen, &at);
         Point point = ComponentPointInWindow(object, x, y, coordType);
-        int found = object.part >= 0 ? -1
-                                     : NodeAtPoint(object.win, object.nodeIndex,
-                                                   (int)point.x, (int)point.y);
+        int found = object.part >= 0
+                        ? -1
+                        : NodeAtPoint(object.win, object.nodeIndex, point);
         PutHitRef(&body, object, found, point);
         signature = "(so)";
     } else if (StrIs(in.member, "GetExtents")) {
@@ -268289,8 +268597,9 @@ static void SendLinuxNodeChanges(Window* win, const LinuxNodeSnapshot& before,
     if (bounds.x != oldBounds.x || bounds.y != oldBounds.y ||
         bounds.w != oldBounds.w || bounds.h != oldBounds.h) {
 
-        SendWireEvent(win, after.wireId, "BoundsChanged", "", 0,
-                      AtspiEventValue::Extents(bounds));
+        SendWireEvent(
+            win, after.wireId, "BoundsChanged", "", 0,
+            AtspiEventValue::Extents(BoundsInDevicePixels(win, bounds)));
     }
 }
 
@@ -275559,10 +275868,8 @@ RenderImage* RenderImageDecode(PaintApp* pa, const uint8_t* bytes, int len) {
     return img;
 }
 
-RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* bgra, int w,
-                                 int h) {
-    (void)pa;
-    if (!bgra || w <= 0 || h <= 0 || w > 0x7fffffff / 4 / h) return nullptr;
+RenderImage* PaintBackendImageFromBgra(const uint8_t* src, int w, int h,
+                                       int srcStride, BgraFormat format) {
     cairo_surface_t* surface =
         cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
     if (!surface || cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
@@ -275571,13 +275878,78 @@ RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* bgra, int w,
     }
     uint8_t* dst = cairo_image_surface_get_data(surface);
     int stride = cairo_image_surface_get_stride(surface);
-    PaintCopyBgraRows(dst, (size_t)stride, bgra, (size_t)w * 4, w, h);
+    PaintCopyBgraRows(dst, (size_t)stride, src, (size_t)srcStride,
+                      w, h, format);
     cairo_surface_mark_dirty(surface);
     ImageFrame frame = {};
     frame.surface = surface;
     frame.w = w;
     frame.h = h;
     return RenderImageWithFrame(frame);
+}
+
+bool LinuxMovePixels(PaintCtx* ctx, Bounds clip, float dx, float dy) {
+    if (!ctx || !ctx->rt || !ctx->rt->cr || dx != 0 || dy == 0) return false;
+    auto* target = cairo_get_target(ctx->rt->cr);
+    double scale, sy;
+    cairo_surface_get_device_scale(target, &scale, &sy);
+    if (scale != sy) return false;
+    int x = (int)roundf(clip.x * scale), y = (int)roundf(clip.y * scale);
+    int w = (int)roundf(clip.w * scale), h = (int)roundf(clip.h * scale);
+    int shift = (int)roundf(dy * scale);
+    if (fabs(shift - dy * scale) > .01 || !shift || abs(shift) >= h || x < 0 ||
+        y < 0 || w <= 0 || x + w > roundf(ctx->viewW * scale) ||
+        y + h > roundf(ctx->viewH * scale))
+        return false;
+    int from = y + (shift < 0 ? -shift : 0), to = from + shift,
+        n = h - abs(shift);
+    cairo_surface_flush(target);
+    if (cairo_surface_get_type(target) == CAIRO_SURFACE_TYPE_XLIB) {
+        auto* display = cairo_xlib_surface_get_display(target);
+        auto drawable = cairo_xlib_surface_get_drawable(target);
+        XGCValues v = {};
+        v.graphics_exposures = False;
+        GC gc = XCreateGC(display, drawable, GCGraphicsExposures, &v);
+        if (!gc) return false;
+        XCopyArea(display, drawable, drawable, gc, x, from, w, n, x, to);
+        XFreeGC(display, gc);
+    } else if (cairo_surface_get_type(target) == CAIRO_SURFACE_TYPE_IMAGE) {
+        int stride = cairo_image_surface_get_stride(target);
+        auto* buf = cairo_image_surface_get_data(target) + 4 * x;
+        for (int i = 0; i < n; i++) {
+            int j = shift > 0 ? n - 1 - i : i;
+            memmove(buf + (to + j) * stride, buf + (from + j) * stride, 4 * w);
+        }
+    } else
+        return false;
+    cairo_surface_mark_dirty_rectangle(target, x, to, w, n);
+    return true;
+}
+
+bool LinuxOpaqueImage(RenderImage* img) {
+    if (!img || len(img->frames) != 1) return false;
+    auto* surf = img->frames[0].surface;
+    if (!surf || cairo_surface_get_type(surf) != CAIRO_SURFACE_TYPE_IMAGE ||
+        cairo_image_surface_get_format(surf) != CAIRO_FORMAT_ARGB32)
+        return false;
+    static cairo_user_data_key_t opaqueKey;
+    static int yes = 1, no = 0;
+    if (void* cached = cairo_surface_get_user_data(surf, &opaqueKey))
+        return cached == &yes;
+    cairo_surface_flush(surf);
+    const auto* data = cairo_image_surface_get_data(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+    bool solid = true;
+    for (int y = 0; solid && y < img->frames[0].h; y++) {
+        const auto* row = (const uint32_t*)(data + y * stride);
+        for (int x = 0; x < img->frames[0].w; x++)
+            if ((row[x] >> 24) != 255) {
+                solid = false;
+                break;
+            }
+    }
+    cairo_surface_set_user_data(surf, &opaqueKey, solid ? &yes : &no, nullptr);
+    return solid;
 }
 
 static cairo_surface_t* ImageSurface(ImageFrame* frame, bool grayscale) {
@@ -275616,6 +275988,42 @@ void PaintBackendRenderImageDraw(PaintCtx* ctx, RenderImage* img, Bounds bounds,
     frameIndex = RenderImageFrameIndex(img, frameIndex);
     ImageFrame* frame = &img->frames[frameIndex];
     cairo_surface_t* surface = ImageSurface(frame, grayscale);
+
+    double sx, sy;
+    cairo_surface_get_device_scale(cairo_get_target(cr), &sx, &sy);
+    bool native = sx > 1 && fabs(imageBounds.w * sx - frame->w) <= 2 &&
+                  fabs(imageBounds.h * sy - frame->h) <= 2;
+
+    bool shrunk = !native && (imageBounds.w * sx < frame->w ||
+                              imageBounds.h * sy < frame->h);
+
+    static cairo_user_data_key_t tileKey;
+    cairo_surface_t* dest = cairo_get_target(cr);
+    if (ctx->retained && surface && !shrunk && frame->w >= 256 &&
+        frame->h >= 256 && frame->w <= 8192 && frame->h <= 8192 &&
+        cairo_surface_get_type(dest) == CAIRO_SURFACE_TYPE_XLIB) {
+        auto* tile =
+            (cairo_surface_t*)cairo_surface_get_user_data(surface, &tileKey);
+        if (!tile) {
+            tile = cairo_surface_create_similar(dest, CAIRO_CONTENT_COLOR_ALPHA,
+                                                frame->w, frame->h);
+            cairo_surface_set_device_scale(tile, 1, 1);
+            cairo_t* upload = cairo_create(tile);
+            cairo_set_operator(upload, CAIRO_OPERATOR_SOURCE);
+            cairo_set_source_surface(upload, surface, 0, 0);
+            cairo_paint(upload);
+            bool ok = cairo_status(upload) == CAIRO_STATUS_SUCCESS;
+            cairo_destroy(upload);
+            if (!ok || cairo_surface_set_user_data(
+                           surface, &tileKey, tile, [](void* p) {
+                               cairo_surface_destroy((cairo_surface_t*)p);
+                           }) != CAIRO_STATUS_SUCCESS) {
+                cairo_surface_destroy(tile);
+                tile = nullptr;
+            }
+        }
+        if (tile) surface = tile;
+    }
     if (!surface || frame->w <= 0 || frame->h <= 0) {
         return;
     }
@@ -275640,7 +276048,8 @@ void PaintBackendRenderImageDraw(PaintCtx* ctx, RenderImage* img, Bounds bounds,
     cairo_scale(cr, imageBounds.w / (double)frame->w,
                 imageBounds.h / (double)frame->h);
     cairo_set_source_surface(cr, surface, 0, 0);
-    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+    cairo_pattern_set_filter(cairo_get_source(cr),
+                             native ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_GOOD);
     cairo_rectangle(cr, 0, 0, frame->w, frame->h);
     cairo_clip(cr);
     cairo_paint_with_alpha(cr, ctx->opacity < 0 ? 0 : ctx->opacity);
@@ -275685,7 +276094,7 @@ bool TextLayoutClusterWidths(TextLayout* tl, Str s, float* widths) {
 static const char* kSans = "Sans";
 static const char* kMono = "Monospace";
 
-static PangoWeight PangoWeightFor(uint16_t weight, float fontSize) {
+static PangoWeight PangoWeightFor(uint16_t weight) {
     switch (weight & kFontWeightMask) {
         case kFontWeightThin:
             return PANGO_WEIGHT_THIN;
@@ -275709,7 +276118,7 @@ static PangoWeight PangoWeightFor(uint16_t weight, float fontSize) {
             break;
     }
 
-    return fontSize >= 18.f ? PANGO_WEIGHT_SEMIBOLD : PANGO_WEIGHT_NORMAL;
+    return PANGO_WEIGHT_NORMAL;
 }
 
 TextLayout* TextLayoutShape(PaintCtx* ctx, Str s, float fontSize, float maxW,
@@ -275750,7 +276159,7 @@ TextLayout* TextLayoutShape(PaintCtx* ctx, Str s, float fontSize, float maxW,
         if (families.els) face = Str(families.els, len(families));
     }
     pango_font_description_set_family(fd, face.s);
-    pango_font_description_set_weight(fd, PangoWeightFor(weight, fontSize));
+    pango_font_description_set_weight(fd, PangoWeightFor(weight));
     if (weight & kFontItalic) {
         pango_font_description_set_style(fd, PANGO_STYLE_ITALIC);
     }
@@ -275778,8 +276187,8 @@ TextLayout* TextLayoutShape(PaintCtx* ctx, Str s, float fontSize, float maxW,
         for (int i = 0; i < fonts.count; i++) {
             const TextFontRange& span = fonts.ranges[i];
             if (span.weight) {
-                PangoAttribute* attr = pango_attr_weight_new(
-                    PangoWeightFor(span.weight, fontSize));
+                PangoAttribute* attr =
+                    pango_attr_weight_new(PangoWeightFor(span.weight));
                 attr->start_index = (guint)span.lo;
                 attr->end_index = (guint)span.hi;
                 pango_attr_list_insert(attrs, attr);
@@ -276676,14 +277085,13 @@ static void ReleaseRawImageData(void*, const void* data, size_t) {
     Free(nullptr, (void*)data);
 }
 
-RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* bgra, int w,
-                                 int h) {
-    (void)pa;
-    if (!bgra || w <= 0 || h <= 0 || w > 0x7fffffff / 4 / h) return nullptr;
+RenderImage* PaintBackendImageFromBgra(const uint8_t* src, int w, int h,
+                                       int srcStride, BgraFormat format) {
     size_t bytes = (size_t)w * (size_t)h * 4;
     uint8_t* copy = (uint8_t*)Alloc(nullptr, (int)bytes);
     if (!copy) return nullptr;
-    memcpy(copy, bgra, bytes);
+    PaintCopyBgraRows(copy, (size_t)w * 4, src, (size_t)srcStride,
+                      w, h, format);
     CGDataProviderRef provider =
         CGDataProviderCreateWithData(nullptr, copy, bytes, ReleaseRawImageData);
     if (!provider) {
@@ -276900,7 +277308,7 @@ bool TextLayoutClusterWidths(TextLayout* tl, Str s, float* widths) {
     return utf16 == line.len;
 }
 
-static NSFontWeight WeightFor(uint16_t weight, float fontSize) {
+static NSFontWeight WeightFor(uint16_t weight) {
     switch (weight & kFontWeightMask) {
         case kFontWeightThin:
             return NSFontWeightThin;
@@ -276924,7 +277332,7 @@ static NSFontWeight WeightFor(uint16_t weight, float fontSize) {
             break;
     }
 
-    return fontSize >= 18.f ? NSFontWeightSemibold : NSFontWeightRegular;
+    return NSFontWeightRegular;
 }
 
 static CTFontRef FontFor(PaintApp* pa, float fontSize, uint16_t weight) {
@@ -276933,7 +277341,7 @@ static CTFontRef FontFor(PaintApp* pa, float fontSize, uint16_t weight) {
             return pa->fonts[i].font;
         }
     }
-    NSFontWeight w = WeightFor(weight, fontSize);
+    NSFontWeight w = WeightFor(weight);
     NSFont* font = nil;
 
     Str family = FontFamilyName(FontFamilyOf(weight));
@@ -278249,7 +278657,8 @@ EM_JS(void, GpJsPathFree, (int id), {
     G.release(G.paths, G.pathFree, id);
 });
 
-EM_JS(int, GpJsImageFromBgra, (const uint8_t* bgra, int w, int h), {
+EM_JS(int, GpJsImageFromBgra, (const uint8_t* bgra, int w, int h, int stride,
+                               int step, int opaque, int premul), {
     const G = globalThis.__gpui;
 
     if (typeof OffscreenCanvas === "undefined" &&
@@ -278265,14 +278674,24 @@ EM_JS(int, GpJsImageFromBgra, (const uint8_t* bgra, int w, int h), {
     const c = canvas.getContext("2d");
     if (!c) return 0;
     const data = c.createImageData(w, h);
-    for (let i = 0; i < w * h; i++) {
-        const at = bgra + i * 4;
-        const a = HEAPU8[at + 3];
-        const out = i * 4;
-        data.data[out] = a ? Math.min(255, Math.round(HEAPU8[at + 2] * 255 / a)) : 0;
-        data.data[out + 1] = a ? Math.min(255, Math.round(HEAPU8[at + 1] * 255 / a)) : 0;
-        data.data[out + 2] = a ? Math.min(255, Math.round(HEAPU8[at] * 255 / a)) : 0;
-        data.data[out + 3] = a;
+
+    const dst = data.data;
+    let out = 0;
+    for (let y = 0; y < h; y++) {
+        let at = bgra + y * stride;
+        for (let x = 0; x < w; x++, at += step, out += 4) {
+            const a = opaque ? 255 : HEAPU8[at + 3];
+            if (premul && a !== 255) {
+                dst[out] = a ? Math.round(HEAPU8[at + 2] * 255 / a) : 0;
+                dst[out + 1] = a ? Math.round(HEAPU8[at + 1] * 255 / a) : 0;
+                dst[out + 2] = a ? Math.round(HEAPU8[at] * 255 / a) : 0;
+            } else {
+                dst[out] = HEAPU8[at + 2];
+                dst[out + 1] = HEAPU8[at + 1];
+                dst[out + 2] = HEAPU8[at];
+            }
+            dst[out + 3] = a;
+        }
     }
     c.putImageData(data, 0, 0);
     return G.alloc(G.images, G.imageFree,
@@ -278447,9 +278866,6 @@ EM_JS(int, GpJsTextNew,
     const wb = weightBits & 15;
     if (wb > 0) {
         w = wb * 100;
-    } else if (fontSize >= 18) {
-
-        w = 600;
     }
 
     const fallback = mono
@@ -279205,11 +279621,12 @@ RenderImage* RenderImageDecode(PaintApp* pa, const uint8_t* bytes, int len) {
     return img;
 }
 
-RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* bgra, int w,
-                                 int h) {
-    (void)pa;
-    if (!bgra || w <= 0 || h <= 0 || w > 0x7fffffff / 4 / h) return nullptr;
-    int id = GpJsImageFromBgra(bgra, w, h);
+RenderImage* PaintBackendImageFromBgra(const uint8_t* src, int w, int h,
+                                       int srcStride, BgraFormat format) {
+    bool bgr = format == BgraFormat::Bgr24;
+    int id = GpJsImageFromBgra(src, w, h, srcStride, bgr ? 3 : 4,
+                               bgr || format == BgraFormat::Opaque,
+                               format == BgraFormat::Premultiplied);
     if (!id) return nullptr;
     RenderImage* img = RenderImageAlloc(RenderImageStatus::Ready);
     img->js = id;
@@ -279497,10 +279914,9 @@ struct PaintTarget {
 static void FreeWinDibTarget(OffscreenTarget* target);
 
 static void MakeFontFamily(PaintApp* pa, const wchar_t* family, float px,
-                           int weight, IDWriteTextFormat** out) {
-    DWRITE_FONT_WEIGHT w =
-        weight ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
-    pa->dwrite->CreateTextFormat(family, nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                           IDWriteTextFormat** out) {
+    pa->dwrite->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                 DWRITE_FONT_STYLE_NORMAL,
                                  DWRITE_FONT_STRETCH_NORMAL, px, L"en-us", out);
     if (*out) {
         (*out)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -279522,13 +279938,13 @@ PaintApp* PaintAppNew() {
         delete pa;
         return nullptr;
     }
-    MakeFontFamily(pa, L"Segoe UI", 12.f, 0, &pa->font12);
-    MakeFontFamily(pa, L"Segoe UI", 14.f, 0, &pa->font14);
-    MakeFontFamily(pa, L"Segoe UI", 16.f, 0, &pa->font16);
-    MakeFontFamily(pa, L"Segoe UI", 20.f, 1, &pa->font20);
-    MakeFontFamily(pa, L"Segoe UI", 24.f, 1, &pa->font24);
+    MakeFontFamily(pa, L"Segoe UI", 12.f, &pa->font12);
+    MakeFontFamily(pa, L"Segoe UI", 14.f, &pa->font14);
+    MakeFontFamily(pa, L"Segoe UI", 16.f, &pa->font16);
+    MakeFontFamily(pa, L"Segoe UI", 20.f, &pa->font20);
+    MakeFontFamily(pa, L"Segoe UI", 24.f, &pa->font24);
 
-    MakeFontFamily(pa, L"Consolas", 12.f, 0, &pa->fontMono);
+    MakeFontFamily(pa, L"Consolas", 12.f, &pa->fontMono);
     return pa;
 }
 
@@ -281144,10 +281560,8 @@ RenderImage* RenderImageDecode(PaintApp* pa, const uint8_t* bytes, int len) {
     return img;
 }
 
-RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* bgra, int w,
-                                 int h) {
-    (void)pa;
-    if (!bgra || w <= 0 || h <= 0 || w > 0x7fffffff / 4 / h) return nullptr;
+RenderImage* PaintBackendImageFromBgra(const uint8_t* src, int w, int h,
+                                       int srcStride, BgraFormat format) {
     ImageFrame frame = {};
     frame.w = w;
     frame.h = h;
@@ -281155,7 +281569,8 @@ RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* bgra, int w,
     if (!frame.bgra) {
         return nullptr;
     }
-    memcpy(frame.bgra, bgra, (size_t)w * (size_t)h * 4);
+    PaintCopyBgraRows(frame.bgra, (size_t)w * 4, src, (size_t)srcStride,
+                      w, h, format);
     return RenderImageWithFrame(frame);
 }
 
@@ -281849,6 +282264,24 @@ bool PlatAutoHideScrollbars() {
 namespace gpui {
 
 using XWindow = ::Window;
+
+static float gUiScale = 1.f;
+static bool gServerPixmap = false;
+static bool gPartialRedraw = false;
+
+void SetX11Options(float scale, bool serverPixmap, bool partialRedraw) {
+    gUiScale = scale >= 1 && scale <= 3 ? scale : 1;
+    gServerPixmap = serverPixmap;
+    gPartialRedraw = partialRedraw;
+}
+
+static int ToDip(int v) {
+    return (int)roundf(v / gUiScale);
+}
+static int ToPixel(int v) {
+    return (int)roundf(v * gUiScale);
+}
+
 using XDisplay = ::Display;
 
 #if defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
@@ -281892,10 +282325,14 @@ static int gOverlayDamageEvent = 0;
 
 struct PlatWindow {
     XWindow xwin = 0;
+    bool mappedOnce = false;
+    bool maximizeOnMap = false;
     bool accessibilityFocused = false;
     Str accessibilityTitle;
     cairo_surface_t* surf = nullptr;
     cairo_surface_t* back = nullptr;
+    int retainedW = 0, retainedH = 0;
+    bool exposed = true;
 #if defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
     LinuxNativeOverlay nativeOverlay;
 #endif
@@ -281924,8 +282361,9 @@ struct PlatWindow {
     bool xdndInside = false;
     bool xdndAsked = false;
     bool xdndDrop = false;
-    int xdndX = 0;
-    int xdndY = 0;
+
+    float xdndX = 0;
+    float xdndY = 0;
 
     ScreenBounds lastFrame = {};
 
@@ -282299,6 +282737,8 @@ cairo_surface_t* LinuxWindowNativeOverlay(Window* win) {
     if (!compositor && !PrepareOverlayRedirect(pw)) return nullptr;
     if (compositor) StopOverlayRedirect(overlay);
 #endif
+
+    cairo_surface_set_device_scale(overlay.back, gUiScale, gUiScale);
     return overlay.back;
 }
 
@@ -282440,15 +282880,30 @@ static void EnsureSurfaces(Window* win) {
         cairo_xlib_surface_set_size(pw->surf, pw->pxW, pw->pxH);
     }
     if (pw->back) {
-        if (cairo_image_surface_get_width(pw->back) != pw->pxW ||
-            cairo_image_surface_get_height(pw->back) != pw->pxH) {
+        if (pw->retainedW != pw->pxW || pw->retainedH != pw->pxH) {
             cairo_surface_destroy(pw->back);
             pw->back = nullptr;
         }
     }
     if (!pw->back) {
-        pw->back =
-            cairo_image_surface_create(CAIRO_FORMAT_RGB24, pw->pxW, pw->pxH);
+        pw->retainedW = pw->pxW;
+        pw->retainedH = pw->pxH;
+        pw->exposed = true;
+        scene::Invalidate(&win->paint);
+        int opcode, event, error;
+        if (gServerPixmap &&
+            XQueryExtension(gDpy, "RENDER", &opcode, &event, &error)) {
+            pw->back = cairo_surface_create_similar(
+                pw->surf, CAIRO_CONTENT_COLOR, pw->pxW, pw->pxH);
+            if (cairo_surface_status(pw->back) != CAIRO_STATUS_SUCCESS ||
+                cairo_surface_get_type(pw->back) != CAIRO_SURFACE_TYPE_XLIB) {
+                cairo_surface_destroy(pw->back);
+                pw->back = nullptr;
+            }
+        }
+        if (!pw->back)
+            pw->back = cairo_image_surface_create(CAIRO_FORMAT_RGB24, pw->pxW,
+                                                  pw->pxH);
     }
 }
 
@@ -282462,14 +282917,45 @@ static void Redraw(Window* win) {
     if (!pw->surf || !pw->back) {
         return;
     }
-    win->paint.dpi = 96;
+
+    win->paint.dpi = 96 * gUiScale;
 #if defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
     pw->nativeOverlay.ready = false;
 #endif
-    WindowDrawFrame(win, pw->back, pw->pxW, pw->pxH, (float)pw->pxW,
-                    (float)pw->pxH);
+    RetainedFrame frame;
+    if (gPartialRedraw) {
+        frame.move = LinuxMovePixels;
+        frame.opaque = LinuxOpaqueImage;
+        win->paint.retained = &frame;
+    }
+    cairo_surface_set_device_scale(pw->back, gUiScale, gUiScale);
+    WindowDrawFrame(win, pw->back, pw->pxW, pw->pxH, pw->pxW / gUiScale,
+                    pw->pxH / gUiScale);
 
-    PresentX11Surface(pw->surf, pw->back);
+    cairo_surface_set_device_scale(pw->back, 1, 1);
+#if defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
+    if (pw->nativeOverlay.back) {
+        cairo_surface_set_device_scale(pw->nativeOverlay.back, 1, 1);
+    }
+#endif
+
+    win->paint.retained = nullptr;
+    Bounds damage = frame.damage;
+    if (pw->exposed || !frame.valid) {
+        PresentX11Surface(pw->surf, pw->back);
+    } else if (damage.w > 0 && damage.h > 0) {
+        cairo_t* cr = cairo_create(pw->surf);
+        cairo_rectangle(
+            cr, floor(damage.x * gUiScale), floor(damage.y * gUiScale),
+            ceil(damage.w * gUiScale) + 1, ceil(damage.h * gUiScale) + 1);
+        cairo_clip(cr);
+        cairo_set_source_surface(cr, pw->back, 0, 0);
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        cairo_paint(cr);
+        cairo_destroy(cr);
+        cairo_surface_flush(pw->surf);
+    }
+    pw->exposed = false;
 #if defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
     PresentNativeOverlay(pw);
 #endif
@@ -283149,8 +283635,8 @@ static int ResizeEdge(Window* win, int x, int y) {
     Tiling tiling = win->tiling;
     float inset = win->clientInset >= 0 ? win->clientInset : 0;
     Edges insets = WindowBorderInsets(inset, tiling);
-    return (int)WindowResizeEdge((float)x, (float)y, (float)pw->pxW,
-                                 (float)pw->pxH, insets, tiling,
+    return (int)WindowResizeEdge(x / gUiScale, y / gUiScale, pw->pxW / gUiScale,
+                                 pw->pxH / gUiScale, insets, tiling,
                                  win->resizeHitSize);
 }
 
@@ -283442,7 +283928,7 @@ void PlatAccessibilityAddWindowRoot(Window* win) {
     AccessibilityNode root;
     root.info.role = AccessibilityRole::Window;
     root.info.label = StrDup(win->frameArena, win->plat->accessibilityTitle);
-    root.bounds = {0, 0, (float)win->plat->pxW, (float)win->plat->pxH};
+    root.bounds = {0, 0, win->plat->pxW / gUiScale, win->plat->pxH / gUiScale};
     if (!VecInsertAt(win->accessibility, 0, root)) return;
     for (int i = 1; i < len(win->accessibility); i++) {
         ++win->accessibility[i].parent;
@@ -284273,6 +284759,17 @@ ClipboardItem PlatClipboardGetItem(Arena* a, Window* win) {
     return out;
 }
 
+bool PlatClipboardHasImage(Window* win) {
+    if (!win || !win->plat || !gDpy) {
+        return false;
+    }
+    XWindow xwin = win->plat->xwin;
+    if (XGetSelectionOwner(gDpy, aClipboard) == xwin) {
+        return gClipboardPng.s != nullptr;
+    }
+    return ReadClipboardTargets(xwin).image != None;
+}
+
 bool PlatClipboardHasPaths(Window* win) {
     if (!win || !win->plat || !gDpy) {
         return false;
@@ -284511,13 +285008,13 @@ static void XdndPosition(Window* win, int rootX, int rootY) {
     int x = 0, y = 0;
     XWindow child = 0;
     XTranslateCoordinates(gDpy, gRoot, pw->xwin, rootX, rootY, &x, &y, &child);
-    pw->xdndX = x;
-    pw->xdndY = y;
+    pw->xdndX = x / gUiScale;
+    pw->xdndY = y / gUiScale;
     if (!pw->xdndInside) {
         return;
     }
     PlatformInput in =
-        InputFileDrop(FileDropPhase::Pending, (float)x, (float)y, {});
+        InputFileDrop(FileDropPhase::Pending, pw->xdndX, pw->xdndY, {});
     WindowDispatchInput(win, &in);
 }
 
@@ -284541,9 +285038,8 @@ static void OnXdndSelection(Window* win, const XSelectionEvent* ev) {
                 list =
                     FileUriListToPaths(scratch, Str((char*)data, (int)items));
                 Str owned = len(list) > 0 ? StrDup(list) : Str{};
-                PlatformInput in =
-                    InputFileDrop(FileDropPhase::Entered, (float)pw->xdndX,
-                                  (float)pw->xdndY, owned);
+                PlatformInput in = InputFileDrop(FileDropPhase::Entered,
+                                                 pw->xdndX, pw->xdndY, owned);
                 WindowDispatchInput(win, &in);
                 StrFree(owned);
                 ArenaDelete(scratch);
@@ -284557,8 +285053,8 @@ static void OnXdndSelection(Window* win, const XSelectionEvent* ev) {
     if (pw->xdndDrop) {
         bool accepted = pw->xdndInside;
         if (accepted) {
-            PlatformInput in = InputFileDrop(
-                FileDropPhase::Submit, (float)pw->xdndX, (float)pw->xdndY, {});
+            PlatformInput in =
+                InputFileDrop(FileDropPhase::Submit, pw->xdndX, pw->xdndY, {});
             WindowDispatchInput(win, &in);
         }
         XdndFinish(pw, accepted);
@@ -284594,8 +285090,8 @@ static void OnXdndClient(Window* win, const XClientMessageEvent* ev) {
             return;
         }
         if (pw->xdndInside) {
-            PlatformInput in = InputFileDrop(
-                FileDropPhase::Exited, (float)pw->xdndX, (float)pw->xdndY, {});
+            PlatformInput in =
+                InputFileDrop(FileDropPhase::Exited, pw->xdndX, pw->xdndY, {});
             WindowDispatchInput(win, &in);
         }
         XdndReset(pw);
@@ -284606,8 +285102,8 @@ static void OnXdndClient(Window* win, const XClientMessageEvent* ev) {
             return;
         }
         if (pw->xdndInside) {
-            PlatformInput in = InputFileDrop(
-                FileDropPhase::Submit, (float)pw->xdndX, (float)pw->xdndY, {});
+            PlatformInput in =
+                InputFileDrop(FileDropPhase::Submit, pw->xdndX, pw->xdndY, {});
             WindowDispatchInput(win, &in);
             XdndFinish(pw, true);
             XdndReset(pw);
@@ -284662,7 +285158,7 @@ static FrameExtentsPx ReadFrameExtents(XWindow xwin) {
     return e;
 }
 
-static FrameExtentsPx PlacementExtents(const WinOpts& opts, XWindow xwin) {
+static FrameExtentsPx PhysicalExtents(const WinOpts& opts, XWindow xwin) {
     if (!WindowOptsTitled(opts)) {
         return {};
     }
@@ -284674,6 +285170,11 @@ static FrameExtentsPx PlacementExtents(const WinOpts& opts, XWindow xwin) {
         return gSeenExtents;
     }
     return {kBorderGuess, kBorderGuess, kTitleGuess, kBorderGuess};
+}
+
+static FrameExtentsPx PlacementExtents(const WinOpts& opts, XWindow xwin) {
+    auto e = PhysicalExtents(opts, xwin);
+    return {ToDip(e.left), ToDip(e.right), ToDip(e.top), ToDip(e.bottom)};
 }
 
 static bool PointerButtonsDown() {
@@ -284755,7 +285256,28 @@ static bool gXiTouch = false;
 static XiPen gXiPens[kMaxPens];
 static int gXiPenCount = 0;
 
-static void XiScanPens() {
+struct XiWheelAxis {
+    int deviceId = 0;
+    int number = 0;
+    bool vertical = false;
+    ScrollAxisState state;
+};
+
+constexpr int kMaxWheelAxes = 64;
+static XiWheelAxis gXiWheelAxes[kMaxWheelAxes];
+static int gXiWheelAxisCount = 0;
+
+static Time gXiWheelTime = 0;
+static XWindow gXiWheelWindow = 0;
+
+static void XiForgetWheelPositions() {
+    for (int i = 0; i < gXiWheelAxisCount; i++) {
+        gXiWheelAxes[i].state.known = false;
+    }
+}
+
+static void XiScanDevices() {
+    gXiWheelAxisCount = 0;
     gXiPenCount = 0;
     Atom pressure = XInternAtom(gDpy, "Abs Pressure", True);
     int n = 0;
@@ -284769,6 +285291,15 @@ static void XiScanPens() {
         bool hasPressure = false;
         for (int k = 0; k < d->num_classes; k++) {
             XIAnyClassInfo* c = d->classes[k];
+            if (c->type == XIScrollClass && gXiWheelAxisCount < kMaxWheelAxes) {
+                auto* scroll = (XIScrollClassInfo*)c;
+                XiWheelAxis axis;
+                axis.deviceId = d->deviceid;
+                axis.number = scroll->number;
+                axis.vertical = scroll->scroll_type == XIScrollTypeVertical;
+                axis.state.increment = scroll->increment;
+                gXiWheelAxes[gXiWheelAxisCount++] = axis;
+            }
             if (c->type == XITouchClass) {
                 hasTouch = true;
             }
@@ -284796,6 +285327,7 @@ static void XiSelect(XWindow xwin, const XiPen* old, int nOld) {
     XIEventMask masks[1 + kMaxPens * 2] = {};
     int n = 0;
     if (gXiTouch) {
+        XISetMask(bits[n], XI_Motion);
         XISetMask(bits[n], XI_TouchBegin);
         XISetMask(bits[n], XI_TouchUpdate);
         XISetMask(bits[n], XI_TouchEnd);
@@ -284841,14 +285373,14 @@ static void XiInit() {
     XISetMask(bits, XI_HierarchyChanged);
     XIEventMask mask = {XIAllDevices, (int)sizeof(bits), bits};
     XISelectEvents(gDpy, gRoot, &mask, 1);
-    XiScanPens();
+    XiScanDevices();
 }
 
 static void XiRescan(App* app) {
     XiPen old[kMaxPens];
     int nOld = gXiPenCount;
     memcpy(old, gXiPens, sizeof(old));
-    XiScanPens();
+    XiScanDevices();
     for (int i = 0; i < len(app->windows); i++) {
         Window* w = app->windows[i];
         if (w->plat) {
@@ -284907,8 +285439,8 @@ static void XiTouch(App* app, const XIDeviceEvent* de) {
                   : de->evtype == XI_TouchEnd ? TouchPhase::Ended
                                               : TouchPhase::Moved;
         t.pointerId = (uint32_t)de->detail;
-        t.x = (float)de->event_x;
-        t.y = (float)de->event_y;
+        t.x = (float)de->event_x / gUiScale;
+        t.y = (float)de->event_y / gUiScale;
 
         t.primary = emulating;
         t.modifiers = ModsOf((unsigned)de->mods.effective);
@@ -284920,6 +285452,55 @@ static void XiTouch(App* app, const XIDeviceEvent* de) {
     }
 }
 
+static void XiMotion(App* app, const XIDeviceEvent* de) {
+
+    if (de->valuators.mask_len > 0 && (XIMaskIsSet(de->valuators.mask, 0) ||
+                                       XIMaskIsSet(de->valuators.mask, 1))) {
+        unsigned state = (unsigned)de->mods.effective;
+        for (int b = 1; b <= 5 && b < de->buttons.mask_len * 8; b++) {
+            if (XIMaskIsSet(de->buttons.mask, b)) {
+                state |= Button1Mask << (b - 1);
+            }
+        }
+        XiCoreEvent(app, de, MotionNotify, state);
+    }
+
+    float dx = 0;
+    float dy = 0;
+    const double* values = de->valuators.values;
+    for (int i = 0; i < de->valuators.mask_len * 8; i++) {
+        if (!XIMaskIsSet(de->valuators.mask, i)) {
+            continue;
+        }
+        double value = *values++;
+        for (int k = 0; k < gXiWheelAxisCount; k++) {
+            XiWheelAxis& axis = gXiWheelAxes[k];
+            if (axis.deviceId == de->sourceid && axis.number == i) {
+                (axis.vertical ? dy : dx) +=
+                    ScrollAxisNotches(&axis.state, value);
+            }
+        }
+    }
+
+    Window* win = FindWindow(app, de->event);
+    if (!win || (dx == 0 && dy == 0)) {
+        return;
+    }
+    gXiWheelTime = de->time;
+    gXiWheelWindow = de->event;
+
+    float notch = WheelNotchPixels(app);
+    PlatformInput in = InputScrollWheel(
+        (float)de->event_x / gUiScale, (float)de->event_y / gUiScale,
+        dx * notch, dy * notch, false, ModsOf((unsigned)de->mods.effective),
+        TouchPhase::Moved);
+    WindowDispatchInput(win, &in);
+}
+
+static bool XiWheelHandled(const XButtonEvent* ev) {
+    return gXiWheelWindow == ev->window && gXiWheelTime == ev->time;
+}
+
 static void HandleXi(App* app, XEvent* ev) {
     XGenericEventCookie* cookie = &ev->xcookie;
     if (cookie->extension != gXiOpcode || !XGetEventData(gDpy, cookie)) {
@@ -284927,6 +285508,9 @@ static void HandleXi(App* app, XEvent* ev) {
     }
     auto* de = (XIDeviceEvent*)cookie->data;
     switch (cookie->evtype) {
+        case XI_Motion:
+            XiMotion(app, de);
+            break;
         case XI_HierarchyChanged:
             XiRescan(app);
             break;
@@ -284954,6 +285538,10 @@ static void HandleXi(App* app, XEvent* ev) {
 static void XiInit() {}
 static void XiSelect(XWindow, const void*, int) {}
 static void HandleXi(App*, XEvent*) {}
+static void XiForgetWheelPositions() {}
+static bool XiWheelHandled(const XButtonEvent*) {
+    return false;
+}
 
 #endif
 
@@ -284986,7 +285574,15 @@ static void HandleEvent(App* app, XEvent* ev) {
     }
     PlatWindow* pw = win->plat;
     switch (ev->type) {
+        case MapNotify:
+            pw->mappedOnce = true;
+            if (pw->maximizeOnMap) {
+                pw->maximizeOnMap = false;
+                WindowRequestMaximize(win);
+            }
+            break;
         case Expose:
+            pw->exposed = true;
             if (ev->xexpose.count == 0) {
                 win->dirty = true;
             }
@@ -285021,38 +285617,45 @@ static void HandleEvent(App* app, XEvent* ev) {
             break;
         case MotionNotify: {
             if (PenContactCore(win, &gPen, TouchPhase::Moved,
-                               (uint32_t)ev->xmotion.time, (float)ev->xmotion.x,
-                               (float)ev->xmotion.y,
+                               (uint32_t)ev->xmotion.time,
+                               (float)ev->xmotion.x / gUiScale,
+                               (float)ev->xmotion.y / gUiScale,
                                ModsOf(ev->xmotion.state))) {
                 break;
             }
             MouseButton held = MouseButton::Left;
             bool any = PressedButton(ev->xmotion.state, &held);
             PlatformInput in =
-                InputMouseMove((float)ev->xmotion.x, (float)ev->xmotion.y, any,
-                               held, ModsOf(ev->xmotion.state));
+                InputMouseMove((float)ev->xmotion.x / gUiScale,
+                               (float)ev->xmotion.y / gUiScale, any, held,
+                               ModsOf(ev->xmotion.state));
             WindowDispatchInput(win, &in);
             SetEdgeCursor(win, ResizeEdge(win, ev->xmotion.x, ev->xmotion.y));
             break;
         }
         case LeaveNotify: {
+            XiForgetWheelPositions();
             MouseButton held = MouseButton::Left;
             bool any = PressedButton(ev->xcrossing.state, &held);
             PlatformInput in =
-                InputMouseExited((float)ev->xcrossing.x, (float)ev->xcrossing.y,
-                                 any, held, ModsOf(ev->xcrossing.state));
+                InputMouseExited((float)ev->xcrossing.x / gUiScale,
+                                 (float)ev->xcrossing.y / gUiScale, any, held,
+                                 ModsOf(ev->xcrossing.state));
             WindowDispatchInput(win, &in);
 
             pw->edge = -1;
             break;
         }
         case ButtonPress: {
-            float x = (float)ev->xbutton.x;
-            float y = (float)ev->xbutton.y;
+            float x = (float)ev->xbutton.x / gUiScale;
+            float y = (float)ev->xbutton.y / gUiScale;
             unsigned b = ev->xbutton.button;
             Modifiers mods = ModsOf(ev->xbutton.state);
 
             if (b >= Button4 && b <= 7) {
+                if (XiWheelHandled(&ev->xbutton)) {
+                    break;
+                }
                 float notch = WheelNotchPixels(win->app);
                 float dx = b == 6 ? notch : b == 7 ? -notch : 0.f;
                 float dy = b == Button4 ? notch : b == Button5 ? -notch : 0.f;
@@ -285129,16 +285732,19 @@ static void HandleEvent(App* app, XEvent* ev) {
             if (!ButtonOf(ev->xbutton.button, &button)) {
                 break;
             }
+            XiForgetWheelPositions();
             if (button == MouseButton::Left &&
                 PenContactCore(win, &gPen, TouchPhase::Ended,
-                               (uint32_t)ev->xbutton.time, (float)ev->xbutton.x,
-                               (float)ev->xbutton.y,
+                               (uint32_t)ev->xbutton.time,
+                               (float)ev->xbutton.x / gUiScale,
+                               (float)ev->xbutton.y / gUiScale,
                                ModsOf(ev->xbutton.state))) {
                 break;
             }
             PlatformInput in = InputMouseUp(
-                button, (float)ev->xbutton.x, (float)ev->xbutton.y,
-                ModsOf(ev->xbutton.state), WindowCurrentClickCount(win));
+                button, (float)ev->xbutton.x / gUiScale,
+                (float)ev->xbutton.y / gUiScale, ModsOf(ev->xbutton.state),
+                WindowCurrentClickCount(win));
             WindowDispatchInput(win, &in);
             break;
         }
@@ -285154,6 +285760,7 @@ static void HandleEvent(App* app, XEvent* ev) {
         case FocusOut:
 
             if (ev->xfocus.detail != NotifyInferior) {
+                XiForgetWheelPositions();
                 if (pw->xic) {
                     XUnsetICFocus(pw->xic);
                 }
@@ -285225,7 +285832,7 @@ bool WindowClientDecorated(Window* win) {
 }
 
 float WindowScaleFactor(Window*) {
-    return 1;
+    return gUiScale;
 }
 
 static bool CaptureFrameRect(Window* w, int* x, int* y) {
@@ -285307,7 +285914,7 @@ TempStr WindowCapturePngTemp(Window* win, Str path, bool allWindows) {
     if (st != CAIRO_STATUS_SUCCESS) {
         return StrL("ERR write");
     }
-    return WindowCaptureOkTemp(w, h, 1, len(shots), 0);
+    return WindowCaptureOkTemp(w, h, gUiScale, len(shots), 0);
 }
 
 void AppActivate(Window* win) {
@@ -285342,7 +285949,7 @@ ScreenBounds WindowContentBounds(Window* win) {
     if (!XTranslateCoordinates(gDpy, xwin, gRoot, 0, 0, &x, &y, &child)) {
         return {};
     }
-    return {x, y, attr.width, attr.height};
+    return {ToDip(x), ToDip(y), ToDip(attr.width), ToDip(attr.height)};
 }
 
 ScreenBounds WindowFrameBounds(Window* win) {
@@ -285368,13 +285975,14 @@ void WindowSetFrameBounds(Window* win, ScreenBounds outer) {
     int h = std::max(outer.h - e.top - e.bottom, 1);
 
     if (!win->opts.resizable) {
-        SetFixedSizeHints(xwin, w, h);
+        SetFixedSizeHints(xwin, ToPixel(w), ToPixel(h));
     }
     win->plat->requested = outer;
     win->plat->settling = true;
     win->plat->settleCount = 0;
-    XMoveResizeWindow(gDpy, xwin, outer.x + e.left, outer.y + e.top,
-                      (unsigned)w, (unsigned)h);
+    XMoveResizeWindow(gDpy, xwin, ToPixel(outer.x + e.left),
+                      ToPixel(outer.y + e.top), (unsigned)ToPixel(w),
+                      (unsigned)ToPixel(h));
     XFlush(gDpy);
 }
 
@@ -285393,7 +286001,8 @@ ScreenBounds WindowDisplayBounds(Window* win) {
     if (!gDpy) {
         return {};
     }
-    return {0, 0, DisplayWidth(gDpy, gScreen), DisplayHeight(gDpy, gScreen)};
+    return {0, 0, ToDip(DisplayWidth(gDpy, gScreen)),
+            ToDip(DisplayHeight(gDpy, gScreen))};
 }
 
 ScreenBounds WindowDisplayVisibleBounds(Window* win) {
@@ -285403,7 +286012,7 @@ ScreenBounds WindowDisplayVisibleBounds(Window* win) {
     }
     ScreenBounds r;
     X11WorkArea(&r.x, &r.y, &r.w, &r.h);
-    return r;
+    return {ToDip(r.x), ToDip(r.y), ToDip(r.w), ToDip(r.h)};
 }
 
 static XWindow TopLevelOf(XWindow xwin) {
@@ -285433,8 +286042,8 @@ Window* WindowAtPoint(Window* win, Point pt, Point* out) {
     int ox = 0, oy = 0;
     XWindow child = 0;
     XTranslateCoordinates(gDpy, xwin, gRoot, 0, 0, &ox, &oy, &child);
-    float sx = (float)ox + pt.x;
-    float sy = (float)oy + pt.y;
+    float sx = (float)ox + pt.x * gUiScale;
+    float sy = (float)oy + pt.y * gUiScale;
     int rx = 0, ry = 0;
     child = 0;
     XTranslateCoordinates(gDpy, gRoot, gRoot, (int)floorf(sx), (int)floorf(sy),
@@ -285451,7 +286060,7 @@ Window* WindowAtPoint(Window* win, Point pt, Point* out) {
             int cx = 0, cy = 0;
             XWindow unused = 0;
             XTranslateCoordinates(gDpy, oxwin, gRoot, 0, 0, &cx, &cy, &unused);
-            *out = {sx - (float)cx, sy - (float)cy};
+            *out = {(sx - (float)cx) / gUiScale, (sy - (float)cy) / gUiScale};
         }
         return other;
     }
@@ -285583,14 +286192,14 @@ static void UpdateSizeHints(Window* win) {
     hints.flags &= ~(PMinSize | PMaxSize);
     if (mn.w > 0 && mn.h > 0) {
         hints.flags |= PMinSize;
-        hints.min_width = (int)mn.w;
-        hints.min_height = (int)mn.h;
+        hints.min_width = ToPixel((int)mn.w);
+        hints.min_height = ToPixel((int)mn.h);
     }
     if (mx.w > 0 || mx.h > 0) {
         constexpr int kUnbounded = 1 << 20;
         hints.flags |= PMaxSize;
-        hints.max_width = mx.w > 0 ? (int)mx.w : kUnbounded;
-        hints.max_height = mx.h > 0 ? (int)mx.h : kUnbounded;
+        hints.max_width = mx.w > 0 ? ToPixel((int)mx.w) : kUnbounded;
+        hints.max_height = mx.h > 0 ? ToPixel((int)mx.h) : kUnbounded;
     }
     XSetWMNormalHints(gDpy, xwin, &hints);
     XFlush(gDpy);
@@ -285627,6 +286236,16 @@ void WindowSetFrameAppearance(Window* win, FrameAppearance appearance) {
     XFlush(gDpy);
 }
 
+void WindowRequestMaximize(Window* win) {
+    if (!win || !win->plat) return;
+
+    if (!win->plat->mappedOnce) {
+        win->plat->maximizeOnMap = true;
+        return;
+    }
+    SendWmState(win, aNetWmStateMaxVert, aNetWmStateMaxHorz, 1);
+}
+
 void AppToggleMaximize(Window* win) {
     if (win && win->plat) {
         SendWmState(win, aNetWmStateMaxVert, aNetWmStateMaxHorz, 2);
@@ -285635,6 +286254,7 @@ void AppToggleMaximize(Window* win) {
 
 void WindowSetFullScreen(Window* win, bool fullScreen) {
     if (win && win->plat) {
+        if (fullScreen) win->plat->maximizeOnMap = false;
         SendWmState(win, aNetWmStateFullscreen, None, fullScreen ? 1 : 0);
     }
 }
@@ -285806,8 +286426,9 @@ static void UpdateImePosition(Window* win) {
     }
     InputState* in = win->input;
     XPoint spot;
-    spot.x = (short)(in->lastBounds.x + in->caretX - in->scrollX);
-    spot.y = (short)(in->lastBounds.y - in->scrollY + in->lastLineH);
+    spot.x = (short)((in->lastBounds.x + in->caretX - in->scrollX) * gUiScale);
+    spot.y =
+        (short)((in->lastBounds.y - in->scrollY + in->lastLineH) * gUiScale);
     XVaNestedList preedit =
         XVaCreateNestedList(0, XNSpotLocation, &spot, nullptr);
     if (!preedit) {
@@ -285980,7 +286601,9 @@ Window* WindowOpen(App* app, Str title, int dipW, int dipH, WinOpts opts) {
 
     int wx = 0, wy = 0, sw = 0, sh = 0;
     X11WorkArea(&wx, &wy, &sw, &sh);
-    WindowClampToDisplay(&dipW, &dipH, sw, sh);
+    WindowClampToDisplay(&dipW, &dipH, ToDip(sw), ToDip(sh));
+    dipW = ToPixel(dipW);
+    dipH = ToPixel(dipH);
 
     int x = wx + (sw - dipW) / 2;
     int y = wy + (sh - dipH) / 2;
@@ -285988,10 +286611,10 @@ Window* WindowOpen(App* app, Str title, int dipW, int dipH, WinOpts opts) {
     bool placed = !opts.bounds.IsEmpty();
     if (placed) {
         FrameExtentsPx e = PlacementExtents(opts, 0);
-        x = opts.bounds.x + e.left;
-        y = opts.bounds.y + e.top;
-        dipW = std::max(opts.bounds.w - e.left - e.right, 1);
-        dipH = std::max(opts.bounds.h - e.top - e.bottom, 1);
+        x = ToPixel(opts.bounds.x + e.left);
+        y = ToPixel(opts.bounds.y + e.top);
+        dipW = ToPixel(std::max(opts.bounds.w - e.left - e.right, 1));
+        dipH = ToPixel(std::max(opts.bounds.h - e.top - e.bottom, 1));
     }
 
     auto* pw = new PlatWindow();
@@ -290199,6 +290822,12 @@ bool PlatClipboardSetPaths(Window* win, Str paths, bool cut) {
     return true;
 }
 
+bool PlatClipboardHasImage(Window* win) {
+    (void)win;
+    NSPasteboard* pb = [NSPasteboard generalPasteboard];
+    return [pb availableTypeFromArray:@[ NSPasteboardTypePNG, NSPasteboardTypeTIFF ]] != nil;
+}
+
 bool PlatClipboardHasPaths(Window* win) {
     (void)win;
     return [[NSPasteboard generalPasteboard]
@@ -292150,6 +292779,11 @@ bool PlatClipboardSetImage(Window* win, const uint8_t* png, int pngLen) {
 bool PlatClipboardSetPaths(Window* win, Str paths, bool cut) {
     (void)win, (void)paths, (void)cut;
     return false;
+}
+
+bool PlatClipboardHasImage(Window* win) {
+    (void)win;
+    return gInPasteEvent && GpJsClipboardImageLen() > 0;
 }
 
 bool PlatClipboardHasPaths(Window* win) {
@@ -296245,6 +296879,11 @@ bool PlatClipboardSetPaths(Window* win, Str paths, bool cut) {
     bool ok = hs[0] && ClipboardPut(Hwnd(win), formats, hs, 2);
     GlobalsFree(hs, 2);
     return ok;
+}
+
+bool PlatClipboardHasImage(Window* win) {
+    (void)win;
+    return IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB);
 }
 
 bool PlatClipboardHasPaths(Window* win) {

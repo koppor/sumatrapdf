@@ -47,6 +47,11 @@ void HwndInvalidateRect(HWND hwnd, Rect rect, bool erase) {
     InvalidateRect(hwnd, &r, toBOOL(erase));
 }
 
+// rect is in client coordinates where x=0 is the physical left edge
+void HwndInvalidateLtrRect(HWND hwnd, Rect rect, bool erase) {
+    HwndInvalidateRect(hwnd, HwndMirrorRtlRect(hwnd, rect), erase);
+}
+
 void HwndInvalidate(HWND hwnd, bool erase) {
     InvalidateRect(hwnd, nullptr, toBOOL(erase));
 }
@@ -274,11 +279,18 @@ int HwndMapChildXForRtlParent(HWND parent, int ltrX, int childDx) {
     return HwndClientRect(parent).dx - ltrX - childDx;
 }
 
+// Converts between client coordinates measured from the physical left edge and
+// the window's own, which a WS_EX_LAYOUTRTL window measures from the right.
+// The same in both directions; does nothing for a left-to-right window.
+Rect HwndMirrorRtlRect(HWND hwnd, Rect r) {
+    r.x = HwndMapChildXForRtlParent(hwnd, r.x, r.dx);
+    return r;
+}
+
 Rect ChildPosWithinParent(HWND hwnd) {
-    Point pt = HwndClientToScreen(GetParent(hwnd), Point());
-    Rect rc = HwndWindowRect(hwnd);
-    rc.Offset(-pt.x, -pt.y);
-    return rc;
+    // Map both corners so the result uses the parent's SetWindowPos coordinates
+    // even when WS_EX_LAYOUTRTL puts the client origin on the right.
+    return HwndMapRectToWindow(HwndWindowRect(hwnd), nullptr, GetParent(hwnd));
 }
 
 Point HwndMapWindowPoint(HWND hwndFrom, HWND hwndTo, Point p) {
@@ -503,6 +515,52 @@ static void HwndSetWindowExStyle(HWND hwnd, DWORD flags, bool enable) {
 
 void HwndSetRtl(HWND hwnd, bool isRtl) {
     HwndSetWindowExStyle(hwnd, WS_EX_LAYOUTRTL | WS_EX_NOINHERITLAYOUT, isRtl);
+    if (isRtl) {
+        return;
+    }
+    // An edit control replaces WS_EX_LAYOUTRTL with these styles and flips
+    // ES_RIGHT, so clearing the layout style alone leaves its text and cue on
+    // the right (#6785)
+    WCHAR cls[16]{};
+    GetClassNameW(hwnd, cls, dimof(cls));
+    if (_wcsicmp(cls, L"Edit") != 0) {
+        return;
+    }
+    constexpr DWORD kEditRtl = WS_EX_RIGHT | WS_EX_RTLREADING | WS_EX_LEFTSCROLLBAR;
+    if ((GetWindowLongW(hwnd, GWL_EXSTYLE) & kEditRtl) != kEditRtl) {
+        return;
+    }
+    HwndSetWindowExStyle(hwnd, kEditRtl, false);
+    if (!HwndIsWindowStyleSet(hwnd, ES_CENTER)) {
+        HwndSetWindowStyle(hwnd, ES_RIGHT, !HwndIsWindowStyleSet(hwnd, ES_RIGHT));
+    }
+    InvalidateRect(hwnd, nullptr, TRUE);
+}
+
+static BOOL CALLBACK SetRtlTreeCallback(HWND hwnd, LPARAM lp) {
+    HwndSetRtl(hwnd, lp != 0);
+    return TRUE;
+}
+
+static BOOL CALLBACK ResizeComboCallback(HWND hwnd, LPARAM) {
+    WCHAR cls[16]{};
+    GetClassNameW(hwnd, cls, dimof(cls));
+    if (_wcsicmp(cls, L"ComboBox") == 0) {
+        Size sz = HwndWindowRect(hwnd).Size();
+        uint flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+        SetWindowPos(hwnd, nullptr, 0, 0, sz.dx + 1, sz.dy, flags);
+        SetWindowPos(hwnd, nullptr, 0, 0, sz.dx, sz.dy, flags);
+    }
+    return TRUE;
+}
+
+// changes the direction of a window and everything in it
+void HwndSetRtlTree(HWND hwnd, bool isRtl) {
+    HwndSetRtl(hwnd, isRtl);
+    EnumChildWindows(hwnd, SetRtlTreeCallback, (LPARAM)isRtl);
+    // a combo box only moves its edit to the other side when its size changes
+    ResizeComboCallback(hwnd, 0);
+    EnumChildWindows(hwnd, ResizeComboCallback, 0);
 }
 
 void HwndSetWindowStyle(HWND hwnd, DWORD flags, bool enable) {
@@ -2160,6 +2218,19 @@ void ChangeCurrDirToDocuments() {
     TempStr dir = GetSpecialFolderTemp(CSIDL_MYDOCUMENTS);
     WCHAR* dirW = CWStrTemp(dir);
     SetCurrentDirectoryW(dirW);
+}
+
+TempStr DragQueryFileTemp(HDROP hDrop, int i) {
+    // can be longer than MAX_PATH; a smaller buffer cuts off the end
+    int n = (int)DragQueryFileW(hDrop, (UINT)i, nullptr, 0);
+    if (n <= 0) {
+        return {};
+    }
+    WCHAR* pathW = AllocArrayTemp<WCHAR>(n + 1);
+    if (DragQueryFileW(hDrop, (UINT)i, pathW, (UINT)n + 1) == 0) {
+        return {};
+    }
+    return ToUtf8Temp(pathW);
 }
 
 TempStr ResolveLnkTemp(Str path) {

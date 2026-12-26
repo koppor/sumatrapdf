@@ -811,11 +811,13 @@ TempStr AppShellTestInputGpui(gp::Window* gw, Str kind, int a, int b, int c, int
         gp::WindowDispatchInput(gw, &in);
         return StrL("OK");
     }
-    if (str::Eq(kind, StrL("wheelxy"))) {
+    bool startScroll = str::Eq(kind, StrL("wheelxy-start"));
+    if (startScroll || str::Eq(kind, StrL("wheelxy"))) {
         float notch = gp::WheelNotchPixels(gw->app);
         float dy = (float)c / 120.f * notch;
         float dx = (float)d / 120.f * notch;
-        gp::PlatformInput in = gp::InputScrollWheel(x, y, dx, dy, true, gp::Modifiers{}, gp::TouchPhase::Moved);
+        auto phase = startScroll ? gp::TouchPhase::Started : gp::TouchPhase::Moved;
+        gp::PlatformInput in = gp::InputScrollWheel(x, y, dx, dy, true, gp::Modifiers{}, phase);
         gp::WindowDispatchInput(gw, &in);
         return StrL("OK");
     }
@@ -1227,12 +1229,16 @@ bool AppShellPlaceWindow(MainWindow* win, Rect r, bool maximize) {
         gp::WindowSetFrameBounds(gw, ToGpuiScreen(r));
     }
     if (maximize) {
+#if OS_LINUX
+        gp::WindowRequestMaximize(gw);
+#else
         gp::ScreenBounds work = gp::WindowDisplayVisibleBounds(gw);
         if (!work.IsEmpty()) {
             gp::WindowSetFrameBounds(gw, work);
         }
         win->isMaximized = true;
         gw->maximized = true;
+#endif
     }
     return true;
 }
@@ -1322,7 +1328,7 @@ void AppShellSyncDirection() {
 }
 
 bool AppShellSidebarOnRight() {
-    return IsUIRtl() || (gSettings && gSettings->sidebarOnRight);
+    return IsUIRtl() != (gSettings && gSettings->sidebarOnOppositeSide);
 }
 
 void AppShellSetApp(gp::App* app) {
@@ -2539,6 +2545,8 @@ static void AddSidebarOverlay(ShellView* self, gp::Ctx* cx, gp::El* canvasCol, g
     canvasCol->Child(el);
 }
 
+constexpr int kPageInfoBarDy = 22;
+
 static gp::El* BuildPageInfoBar(MainWindow* win, gp::Ctx* cx);
 
 // the sidebar, the splitter and the canvas; orig's RelayoutFrame puts the same
@@ -2564,7 +2572,7 @@ static gp::El* BuildBody(ShellView* self, gp::Ctx* cx, bool overlayUp) {
     if (!floats) {
         win->sidebarOverlayShown = false;
     }
-    gp::El* aiChat = AIChatPanelBuild(win, cx);
+    gp::El* aiChat = BuildForDirection(AIChatPanelBuild, win, cx);
     // orig docks the folder picker's window beside the frame; here it is the
     // frame's last column
     gp::El* navFiles = NavFilesUIBuild(win, cx);
@@ -2573,6 +2581,11 @@ static gp::El* BuildBody(ShellView* self, gp::Ctx* cx, bool overlayUp) {
     }
     const gp::Theme& th = gp::ThemeNow(cx->app);
     gp::El* row = gp::Div(cx->a)->FlexRow()->Flex1()->W(gp::kFill)->MinH(0);
+    // the AI chat is on the trailing side
+    if (aiChat && IsUIRtl()) {
+        row->Child(aiChat);
+        aiChat = nullptr;
+    }
     gp::El* sidebarBox = nullptr;
     gp::El* splitter = nullptr;
     if (sidebar && !floats) {
@@ -2671,9 +2684,17 @@ static gp::El* BuildNotifSpans(gp::Ctx* cx, NotificationWnd* n, Color colText, C
         return row;
     }
     const Vec<TipSpan>& spans = *n->spans;
+    // punctuation next to a link takes the direction of the message
+    bool rtlMsg = false;
+    for (const TipSpan& sp : spans) {
+        rtlMsg = rtlMsg || (gp::LayoutIsRtl(cx->app) && HasRtlLetter(sp.text));
+    }
     for (int i = 0; i < len(spans); i++) {
         const TipSpan& sp = spans[i];
         gp::El* el = gp::TextEl(cx->a, GpuiDup(cx->a, sp.text))->Font(14)->Fg(ToGpui(colText));
+        if (rtlMsg && GuessTextDirection(sp.text) != TextDirection::Ltr) {
+            el->TextDirection(gp::TextDir::Rtl)->TextRight();
+        }
         switch (sp.kind) {
             case TipSpanKind::Text:
                 break;
@@ -2744,6 +2765,8 @@ static gp::El* BuildNotifCard(gp::Ctx* cx, NotificationWnd* n) {
 // full-size overlay, which would win every hit test over the canvas under it
 static void BuildNotifications(MainWindow* win, gp::Ctx* cx, gp::El* parent) {
     gp::El* stacks[(int)NotifCorner::Count] = {};
+    // the ones at the bottom sit above the page info bar when that is over the canvas
+    float insetBottom = PageInfoBarOverlays(win) ? (float)kPageInfoBarDy : 0;
     for (NotificationWnd* n : GetNotifications()) {
         if (!NotifShownNow(win, n)) {
             continue;
@@ -2754,7 +2777,7 @@ static void BuildNotifications(MainWindow* win, gp::Ctx* cx, gp::El* parent) {
             bool atBottom = n->corner != NotifCorner::TopLeft && n->corner != NotifCorner::TopRight;
             gp::El* st = gp::Div(cx->a)->FlexCol()->Gap((float)kNotifStackGap)->Absolute();
             if (n->corner == NotifCorner::BottomBar) {
-                st->Left(0)->Right(0)->Bottom(0);
+                st->Left(0)->Right(0)->Bottom(insetBottom);
             } else {
                 float mx = (float)DpiScale(n->xMargin);
                 float my = (float)DpiScale(n->yMargin);
@@ -2765,7 +2788,7 @@ static void BuildNotifications(MainWindow* win, gp::Ctx* cx, gp::El* parent) {
                     st->Left(mx)->ItemsStart();
                 }
                 if (atBottom) {
-                    st->Bottom(my);
+                    st->Bottom(insetBottom + my);
                 } else {
                     st->Top(my);
                 }
@@ -3027,6 +3050,9 @@ void ShellView::OnSidebarResize(ShellView* self, gp::Ctx* cx, const gp::DragMove
     gOverlayScrollbarSuppressThick = true;
     int border = AppShellFrameBorder(win);
     int sidebarDx = (AppShellSidebarOnRight() ? win->frameRc.dx - (int)ev->event.x : (int)ev->event.x) - border;
+    if (AppShellSidebarOnRight() != IsUIRtl()) {
+        sidebarDx -= AIChatPanelDx(win); // it is between the sidebar and the edge
+    }
     // note: without the min/max(..., curDx), the sidebar will be
     //       stuck at its width if it accidentally got too wide or too narrow
     int curDx = win->sidebarDx;
@@ -3154,9 +3180,89 @@ void ShellView::OnMouseDown(ShellView* self, gp::Ctx* cx, const gp::MouseDownEve
     gp::Notify(cx);
 }
 
-// ng: the keys that are not commands. orig handles them in its canvas /
-// frame WndProc: Escape cancels a drag and drops the selection, and the
-// keyboard link-hint mode eats plain letters while it is on.
+void AppShellDefaultEsc(MainWindow* win) {
+    if (win->InBlankPresentation()) {
+        win->ChangePresentationMode(WindowMode::Presentation);
+        return;
+    }
+    if (IsFormFieldEditActive()) {
+        CommitFormFieldEdit(false);
+    } else if (ContentEditIsEditing(win)) {
+        ContentEditFinishTextEdit(win, false, {});
+    } else if (IsEditingFreeTextInPlace(win)) {
+        EndFreeTextInPlaceEdit(false);
+    } else if (IsEditingAnnotContents(win)) {
+        EndAnnotContentsEdit(false);
+    } else if (IsAnnotationTextPopupShown(win)) {
+        Annotation* annot = AnnotationTextPopupAnnot(win);
+        HideAnnotationTextPopup(win);
+        CommentHoverDismissed(win, annot);
+    } else if (AnnotFilterOnEscape(win)) {
+        // the annotation list is closed now
+    } else if (ToolbarOnEscape(win)) {
+        // the page box gave the focus back
+    } else if (DialogsOnEscape(win)) {
+        // the topmost dialog is gone now
+    } else if (win->IsCurrentTabAbout() && HomePageClearSelection(win)) {
+        // Home's selected file group is cleared
+    } else if (ReadingAutoScrollIsOn(win)) {
+        // orig's PreTranslate: these two take Esc before the frame does
+        ReadingAutoScrollStop(win);
+    } else if (ReadingBarIsOn(win)) {
+        ReadingBarHide(win);
+    } else if (win->measurementToolbar) {
+        // the first Esc drops the measurement being clicked, the next closes the tool
+        if (!MeasurementCancel(win)) {
+            CloseMeasurement(win);
+        }
+    } else if (IsFindEditFocused(win)) {
+        // orig's FindBarWnd::OnKeyDown: Esc goes to the focused window
+        HideFindBar(win);
+    } else {
+        // orig's FrameOnKeydown: the drag is cancelled and a selected
+        // annotation leaves its edit mode (issue #5933), and the WM_CHAR
+        // that follows still runs OnFrameKeyEsc
+        CanvasCancelDrag(win);
+        WindowTab* tabEsc = win->CurrentTab();
+        if (tabEsc && tabEsc->selectedAnnotation) {
+            SetSelectedAnnotation(tabEsc, nullptr);
+        }
+        if (StopKeyboardLinkFollowing(win)) {
+            // the mode is off now
+        } else if (StopSelectTextWithKeyboard(win)) {
+            // so is the caret
+        } else if (CancelAnnotationPlacement(win)) {
+            // the placement mode is off now
+        } else if (CancelPlacingSignature(win)) {
+            // so is the signature rectangle
+        } else if (IsFindUIVisible(win)) {
+            HideFindBar(win);
+        } else if (AbortFinding(win, true)) {
+            // the search is stopped now
+        } else if (DismissNotificationsOnEsc(win)) {
+            // one group of tips is gone now
+        } else if (win->showSelection) {
+            // clear the user's text/rect selection (ClearSearchResult only clears
+            // find-match highlights since issue #5737, so it can't do this anymore)
+            DeleteOldSelectionInfo(win, true);
+            ClearSearchResult(win); // repaints; also drops any find-match highlights
+            ToolbarUpdateStateForWindow(win, false);
+        } else if (win->IsFullScreenOrPresentation()) {
+            // orig's OnFrameKeyEsc: Escape leaves the mode it put us in
+            ToggleFullScreen(win, win->InPresentation());
+#if OS_DARWIN
+        } else if (AppShellExitNativeFullScreen(win)) {
+            return;
+#endif
+        } else if (!win->pdfAnnotationsToolbarEnabled && gSettings->escToExit) {
+            // Esc is the cancel key while the Edit PDF toolbar is up, so it
+            // must not also quit (issue #6118)
+            CloseWindowIfCan(win, true);
+            return;
+        }
+    }
+}
+
 void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) {
     CanvasSetKeyModifiers(ev->shift, ev->ctrl, ev->platform);
     MainWindow* win = self->win;
@@ -3167,6 +3273,9 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     // clearing propagate is what stops the command from also firing
     auto* mut = const_cast<gp::KeyEvent*>(ev);
     gChordKey = 0;
+    if (ev->vk != 0) {
+        AcceleratorsOnKeyDown(ev->vk);
+    }
     if (gIgnoreRepeatKey && ev->vk == gIgnoreRepeatKey) {
         if (ev->held && !ev->ctrl && !ev->alt) {
             mut->propagate = false;
@@ -3466,86 +3575,12 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
             return;
         }
     }
-    // orig translates accelerators before its Esc handling, so a Shift + Esc
-    // shortcut (e.g. CmdMinimizeWindow, #6491) runs instead
-    bool escShortcut =
-        (ev->shift || ev->ctrl || ev->alt) &&
-        SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform, GetMarkupSelection(win)) != 0;
-    if (ev->vk == VK_ESCAPE && !escShortcut) {
-        if (IsFormFieldEditActive()) {
-            CommitFormFieldEdit(false);
-        } else if (ContentEditIsEditing(win)) {
-            ContentEditFinishTextEdit(win, false, {});
-        } else if (IsEditingFreeTextInPlace(win)) {
-            EndFreeTextInPlaceEdit(false);
-        } else if (IsEditingAnnotContents(win)) {
-            EndAnnotContentsEdit(false);
-        } else if (IsAnnotationTextPopupShown(win)) {
-            Annotation* annot = AnnotationTextPopupAnnot(win);
-            HideAnnotationTextPopup(win);
-            CommentHoverDismissed(win, annot);
-        } else if (AnnotFilterOnEscape(win)) {
-            // the annotation list is closed now
-        } else if (ToolbarOnEscape(win)) {
-            // the page box gave the focus back
-        } else if (DialogsOnEscape(win)) {
-            // the topmost dialog is gone now
-        } else if (win->IsCurrentTabAbout() && HomePageClearSelection(win)) {
-            // Home's selected file group is cleared
-        } else if (ReadingAutoScrollIsOn(win)) {
-            // orig's PreTranslate: these two take Esc before the frame does
-            ReadingAutoScrollStop(win);
-        } else if (ReadingBarIsOn(win)) {
-            ReadingBarHide(win);
-        } else if (win->measurementToolbar) {
-            // the first Esc drops the measurement being clicked, the next closes the tool
-            if (!MeasurementCancel(win)) {
-                CloseMeasurement(win);
-            }
-        } else if (IsFindEditFocused(win)) {
-            // orig's FindBarWnd::OnKeyDown: Esc goes to the focused window
-            HideFindBar(win);
-        } else {
-            // orig's FrameOnKeydown: the drag is cancelled and a selected
-            // annotation leaves its edit mode (issue #5933), and the WM_CHAR
-            // that follows still runs OnFrameKeyEsc
-            CanvasCancelDrag(win);
-            WindowTab* tabEsc = win->CurrentTab();
-            if (tabEsc && tabEsc->selectedAnnotation) {
-                SetSelectedAnnotation(tabEsc, nullptr);
-            }
-            if (StopKeyboardLinkFollowing(win)) {
-                // the mode is off now
-            } else if (StopSelectTextWithKeyboard(win)) {
-                // so is the caret
-            } else if (CancelAnnotationPlacement(win)) {
-                // the placement mode is off now
-            } else if (CancelPlacingSignature(win)) {
-                // so is the signature rectangle
-            } else if (IsFindUIVisible(win)) {
-                HideFindBar(win);
-            } else if (AbortFinding(win, true)) {
-                // the search is stopped now
-            } else if (DismissNotificationsOnEsc(win)) {
-                // one group of tips is gone now
-            } else if (win->showSelection) {
-                // clear the user's text/rect selection (ClearSearchResult only clears
-                // find-match highlights since issue #5737, so it can't do this anymore)
-                DeleteOldSelectionInfo(win, true);
-                ClearSearchResult(win); // repaints; also drops any find-match highlights
-                ToolbarUpdateStateForWindow(win, false);
-            } else if (win->IsFullScreenOrPresentation()) {
-                // orig's OnFrameKeyEsc: Escape leaves the mode it put us in
-                ToggleFullScreen(win, win->InPresentation());
-            } else if (!win->pdfAnnotationsToolbarEnabled && gSettings->escToExit) {
-                // Esc is the cancel key while the Edit PDF toolbar is up, so it
-                // must not also quit (issue #6118)
-                mut->propagate = false;
-                CloseWindowIfCan(win, true);
-                return;
-            }
-        }
+    // Dialogs suppress frame commands. Also keep the usual Esc behavior
+    // for an unbound modified Escape (e.g. Shift + Esc).
+    if (ev->vk == VK_ESCAPE && (gCmdSuppressed || SafeAcceleratorCmd(VK_ESCAPE, ev->ctrl, ev->shift, ev->alt,
+                                                                     ev->platform, GetMarkupSelection(win)) == 0)) {
         mut->propagate = false;
+        AppShellDefaultEsc(win);
         gp::Notify(cx);
         return;
     }
@@ -3660,7 +3695,8 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     // key event of its own, without a virtual key
     if (ev->vk == 0 && ev->ch != 0) {
         // orig's TranslateAccelerator on WM_CHAR: '.', the palette prefixes
-        int cmd = frameKeys && !IsTextFieldFocused(cx) ? AsciiAcceleratorCmd(ev->ch, GetMarkupSelection(win)) : 0;
+        bool asciiAccels = frameKeys && !IsTextFieldFocused(cx) && !IsKeypadMultiplyChar(ev->ch);
+        int cmd = asciiAccels ? AsciiAcceleratorCmd(ev->ch, GetMarkupSelection(win)) : 0;
         if (cmd != 0) {
             ExecuteCmd(win, cmd);
             mut->propagate = false;
@@ -4070,8 +4106,6 @@ static void WakeForUiTasks() {
 }
 
 // the page info bar (#6494): a row under everything, or over the canvas
-constexpr int kPageInfoBarDy = 22;
-
 static gp::El* BuildPageInfoBar(MainWindow* win, gp::Ctx* cx) {
     TempStr left;
     TempStr right;
@@ -4149,7 +4183,7 @@ static Rect CanvasRcForFrame(MainWindow* win, int frameDx, int frameDy, bool men
     int navFilesDx = NavFilesPanelDx(win);
     int bodyDx = frameDx - 2 * border;
     bool sidebarOnRight = AppShellSidebarOnRight();
-    int canvasX = border + (sidebarOnRight ? 0 : sidebarDx);
+    int canvasX = border + (sidebarOnRight ? 0 : sidebarDx) + (IsUIRtl() ? aiChatDx : 0);
     return Rect{canvasX, border + chromeDy, bodyDx - sidebarDx - aiChatDx - navFilesDx, bodyDy};
 }
 
@@ -4362,9 +4396,9 @@ gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
     }
     // what sits over the canvas is built first: a browser-hosted document is a
     // native child window, so the canvas has to know it must step aside
-    gp::El* dlg = DialogsBuild(win, cx);
+    gp::El* dlg = BuildForDirection(DialogsBuild, win, cx);
     gp::El* palette = CommandPaletteBuild(win, cx);
-    gp::El* annotList = AnnotFilterListBuild(win, cx);
+    gp::El* annotList = BuildForDirection(AnnotFilterListBuild, win, cx);
     self->overlayUp = dlg || palette || annotList;
     bool dialogWasUp = self->dialogUp;
     self->dialogUp = dlg != nullptr;
@@ -4373,7 +4407,7 @@ gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
     if (dialogWasUp && !self->overlayUp && win->shell && IsDialogTrapFocused(cx->win)) {
         gp::FocusHandleFocus(cx->win, win->shell->frameFocus);
     }
-    if (gp::El* sigBar = SigBarBuild(win, cx)) {
+    if (gp::El* sigBar = BuildForDirection(SigBarBuild, win, cx)) {
         root->Child(sigBar);
     }
     root->Child(BuildBody(self, cx, self->overlayUp));
@@ -4504,7 +4538,7 @@ MainWindow* AppShellCreateWindow(gp::App* app, int dipW, int dipH, bool hiddenUn
     win->shell = ui;
     win->tabsInTitlebar = opts.clientTitleBar;
     // orig's IsMenubarVisible()
-    win->isMenuBarVisible = SettingsUseTabs() ? gSettings->showMenubarWithTabs : gSettings->showMenubar;
+    win->isMenuBarVisible = gSettings->showMenubar;
     VecAppend(gWindows, win);
     gp::WindowOnShouldClose(gw, OnWindowShouldClose, win);
     gp::WindowOnBoundsChanged(gw, OnWindowBounds, win);

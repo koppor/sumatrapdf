@@ -66,6 +66,14 @@ static void EscapeStr(str::Builder& out, Str s) {
     }
 }
 
+void AppendEscapedSetting(str::Builder& out, Str value) {
+    if (NeedsEscaping(value)) {
+        EscapeStr(out, value);
+    } else {
+        out.Append(value);
+    }
+}
+
 static Str UnescapeStr(Str s) {
     if (str::IsNull(s)) {
         return {};
@@ -251,11 +259,7 @@ static bool SerializeField(str::Builder& out, const u8* base, const FieldInfo& f
             if (len(str) == 0) {
                 return false; // skip empty strings
             }
-            if (!NeedsEscaping(str)) {
-                out.Append(str);
-            } else {
-                EscapeStr(out, str);
-            }
+            AppendEscapedSetting(out, str);
             return true;
         }
         case SettingType::Compact:
@@ -300,7 +304,7 @@ static bool SerializeField(str::Builder& out, const u8* base, const FieldInfo& f
 }
 
 // boolean true are "true", "yes" and any non-zero integer
-static bool parseBool(Str value) {
+bool ParseSettingBool(Str value) {
     if (str::IsNull(value)) {
         return false;
     }
@@ -329,14 +333,14 @@ static bool ParseSettingsFloat(Str s, float* value) {
     return true;
 }
 
-static void deserializeField(const FieldInfo& field, u8* base, Str value) {
+void DeserializeSettingField(const FieldInfo& field, u8* base, Str value) {
     u8* fieldPtr = base + field.offset;
 
     switch (field.type) {
         case SettingType::Bool: {
             bool* boolPtr = (bool*)fieldPtr;
             if (!str::IsNull(value)) {
-                *boolPtr = parseBool(value);
+                *boolPtr = ParseSettingBool(value);
             } else {
                 *boolPtr = field.value != 0;
             }
@@ -402,7 +406,7 @@ static void deserializeField(const FieldInfo& field, u8* base, Str value) {
                         token = off < end ? Str(value.s + off, end - off) : Str{};
                         off = end;
                     }
-                    deserializeField(GetSubstruct(field)->fields[i], fieldPtr, token);
+                    DeserializeSettingField(GetSubstruct(field)->fields[i], fieldPtr, token);
                 }
             }
             break;
@@ -637,19 +641,34 @@ static void* DeserializeStructRec(const StructInfo* info, SquareTreeNode* node, 
         } else if (field.type != SettingType::Comment) {
             Str value = node ? node->GetValue(fieldNameStr) : Str{};
             if (useDefaults || !str::IsNull(value)) {
-                deserializeField(field, base, value);
+                DeserializeSettingField(field, base, value);
             }
         }
     }
     return base;
 }
 
-Str SerializeStruct(const StructInfo* info, const void* strct, Str prevData, SerializeOpt opt) {
+Str SerializeStruct(const StructInfo* info, const void* strct, Str prevData, SerializeOpt opt,
+                    SeqStrings obsoleteKeys) {
     str::Builder out;
     // UTF-8 BOM and CRLF. Windows 7 Notepad only breaks lines on CRLF and
     // only treats the file as UTF-8 when a BOM is present (issue #6264).
     out.Append(StrL(kUtf8Bom));
     SquareTreeNode* root = ParseSquareTree(prevData);
+    // Preserve unknown fields except for keys the caller has migrated.
+    for (Str obsoleteKey = SeqStrFirst(obsoleteKeys); root && len(obsoleteKey); obsoleteKey = SeqStrNext(obsoleteKey)) {
+        SquareTreeNode* node = root;
+        Str key = obsoleteKey;
+        int dot = str::IndexOfChar(obsoleteKey, '.');
+        if (dot >= 0) {
+            node = root->GetChild(Str(obsoleteKey.s, dot));
+            key = Str(obsoleteKey.s + dot + 1, len(obsoleteKey) - dot - 1);
+        }
+        int off = 0;
+        while (node && !str::IsNull(node->GetValue(key, &off))) {
+            node->RemoveDataAt(--off);
+        }
+    }
     SerializeStructRec(out, info, strct, root, opt);
     delete root;
     return out.TakeStr();

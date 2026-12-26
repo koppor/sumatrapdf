@@ -85,6 +85,7 @@ void PrintAdvancedDefaultsTest();
 void ParseFileArgsTest();
 void ParseCommandLineTest();
 void RestrictedUseConfigTest();
+void CustomAIContextSettingsTest();
 void CrashReportSettingsTest();
 void ControlFrameActionTest();
 void HexViewTest();
@@ -170,6 +171,7 @@ bool EbookDoc_UnitTestLinearNo();
 bool EbookDoc_UnitTestUtf16BeTwice();
 bool GumboHtmlParser_UnitTest();
 bool DisplayMode_UnitTestZoom();
+bool DocumentLayout_UnitTestColumns();
 bool ExternalViewers_UnitTestPDFXChangePaths();
 bool ExternalViewers_UnitTestExtInList();
 bool Canvas_UnitTestScrollLineAmount();
@@ -190,6 +192,8 @@ bool Accelerators_UnitTestCustomShortcutShown();
 bool AnnotSearch_UnitTests();
 void ReadAloudHighlight_UnitTests();
 bool RenderCache_UnitTestCookieUnlocked();
+bool RenderCache_UnitTestPredictiveRows();
+bool RenderCache_UnitTestBitmapBudget();
 bool RenderCache_UnitTestFullOfOneVisiblePage();
 bool RenderCache_UnitTestFullOfOldZoom();
 bool RenderCache_UnitTestReduceTileSize();
@@ -197,6 +201,7 @@ bool DisplayModel_UnitTestZoomFallback();
 bool EngineEbook_UnitTestUrlLink();
 bool DisplayModel_UnitTestFreePanFirstPage();
 bool DocController_UnitTestDestroyHook();
+bool AdvancedSettings_UnitTestPolicyEdits();
 bool Commands_UnitTestIdLimit();
 bool PathFromFileUriTemp(Str uri, TempStr* pathOut, Str* fragmentOut);
 
@@ -323,12 +328,11 @@ static void GhostButtonDisabledTest() {
         Color enabled = b.TextColor(bg);
         b.SetFlag(vwfEnabled, false);
         Color disabled = b.TextColor(bg);
-        // Solarized Dark's own text and disabled colors are only ~24 apart
         float delta = GetLightness(enabled) - GetLightness(disabled);
         utassert(delta > 20 || delta < -20);
 
         // secondary text (dialog labels, hints) and disabled text stay readable;
-        // neither has to beat the theme's own text (Solarized Dark's is 4.1)
+        // neither has to beat the theme's own text
         Color ctlBg = ThemeWindowControlBackgroundColor();
         float textRatio = ContrastRatio(ThemeWindowTextColor(), ctlBg);
         utassert(ContrastRatio(ThemeWindowDarkerTextColor(), ctlBg) >= std::min(4.5f, textRatio) - 0.05f);
@@ -1026,8 +1030,10 @@ static void InstallRegistryRollbackTest() {
 
     // Wine doesn't implement registry transactions (ERROR_CALL_NOT_IMPLEMENTED)
     // and a hive whose transaction resource manager is down fails them with
-    // ERROR_RM_NOT_ACTIVE: install without one
-    for (LSTATUS err : {(LSTATUS)ERROR_CALL_NOT_IMPLEMENTED, (LSTATUS)ERROR_RM_NOT_ACTIVE}) {
+    // ERROR_RM_NOT_ACTIVE, or ERROR_SHARING_VIOLATION when another program has
+    // its log files open: install without one
+    for (LSTATUS err :
+         {(LSTATUS)ERROR_CALL_NOT_IMPLEMENTED, (LSTATUS)ERROR_RM_NOT_ACTIVE, (LSTATUS)ERROR_SHARING_VIOLATION}) {
         utassert(WriteRegStr(root, uninstallKey, valueName, previousDir));
         utassert(WriteRegStr(root, mimeKey, StrL("Extension"), previousExt));
         utassert(DeleteRegValue(root, uninstallKey, StrL(kRegDesktopShortcut)));
@@ -1184,6 +1190,7 @@ static void SumatraPDF_UnitTests() {
     StripGroupIconTest();
     OnlineURLAllowedTest();
     RestrictedUseConfigTest();
+    CustomAIContextSettingsTest();
     CrashReportSettingsTest();
     ControlFrameActionTest();
     HexViewTest();
@@ -1745,6 +1752,7 @@ int RunAppUnitTests(bool forAi) {
     utassert(EbookDoc_UnitTestUtf16BeTwice());
     utassert(GumboHtmlParser_UnitTest());
     utassert(DisplayMode_UnitTestZoom());
+    utassert(DocumentLayout_UnitTestColumns());
     utassert(ExternalViewers_UnitTestPDFXChangePaths());
     utassert(ExternalViewers_UnitTestExtInList());
     utassert(Canvas_UnitTestScrollLineAmount());
@@ -1764,6 +1772,8 @@ int RunAppUnitTests(bool forAi) {
     utassert(Accelerators_UnitTestCustomShortcutShown());
     utassert(AnnotSearch_UnitTests());
     utassert(RenderCache_UnitTestCookieUnlocked());
+    utassert(RenderCache_UnitTestPredictiveRows());
+    utassert(RenderCache_UnitTestBitmapBudget());
     utassert(RenderCache_UnitTestFullOfOneVisiblePage());
     utassert(RenderCache_UnitTestFullOfOldZoom());
     utassert(RenderCache_UnitTestReduceTileSize());
@@ -1771,6 +1781,7 @@ int RunAppUnitTests(bool forAi) {
     utassert(EngineEbook_UnitTestUrlLink());
     utassert(DisplayModel_UnitTestFreePanFirstPage());
     utassert(DocController_UnitTestDestroyHook());
+    utassert(AdvancedSettings_UnitTestPolicyEdits());
     utassert(Commands_UnitTestIdLimit());
     ReadAloudHighlight_UnitTests();
 #endif

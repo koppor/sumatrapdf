@@ -459,9 +459,18 @@ enum {
     CmdToggleTrimHeadersFooters = 653,
     CmdTrimHeadersFootersDialog = 654,
     CmdToggleEditContent = 655,
-    CmdRefHoverPushToJabRef = 656,
+    CmdNavigateAnnotations = 656,
+    CmdDefaultEsc = 657,
+    CmdSetColumns = 658,
+    CmdToggleAutomaticColumns = 661,
+    CmdConfigureView = 662,
+    CmdGoToNextAnnotation = 663,
+    CmdGoToPrevAnnotation = 664,
+    CmdPdfRemovePermissions = 665,
+    CmdConfigureEnforcedSettings = 666,
+    CmdRefHoverPushToJabRef = 667,
 
-    CmdLast = 656,
+    CmdLast = 667,
     CmdFirstCustom = CmdLast + 100,
 
     // aliases, at the end to not mess ordering

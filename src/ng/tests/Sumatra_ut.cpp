@@ -56,6 +56,7 @@ void HexViewTest();
 void SumatraPDFWebTest();
 void HttpTransferTest();
 void RestrictedUseConfigTest();
+void CustomAIContextSettingsTest();
 void CrashReportSettingsTest();
 void ControlFrameActionTest();
 void OpenDdeCmdTest();
@@ -68,6 +69,8 @@ void CachedObjects_UnitTests();
 void CommandPaletteModel_UnitTests();
 void ImageReader_UnitTests();
 bool RenderCache_UnitTestCookieUnlocked();
+bool RenderCache_UnitTestPredictiveRows();
+bool RenderCache_UnitTestBitmapBudget();
 bool RenderCache_UnitTestFullOfOneVisiblePage();
 bool RenderCache_UnitTestFullOfOldZoom();
 bool RenderCache_UnitTestReduceTileSize();
@@ -272,6 +275,7 @@ static void PageAspectViewTest() {
 
 void SumatraPDF_UnitTests() {
     RestrictedUseConfigTest();
+    CustomAIContextSettingsTest();
     CrashReportSettingsTest();
     ControlFrameActionTest();
     OpenDdeCmdTest();
@@ -283,6 +287,8 @@ void SumatraPDF_UnitTests() {
     CommandPaletteModel_UnitTests();
     ImageReader_UnitTests();
     utassert(RenderCache_UnitTestCookieUnlocked());
+    utassert(RenderCache_UnitTestPredictiveRows());
+    utassert(RenderCache_UnitTestBitmapBudget());
     utassert(RenderCache_UnitTestFullOfOneVisiblePage());
     utassert(RenderCache_UnitTestFullOfOldZoom());
     utassert(RenderCache_UnitTestReduceTileSize());

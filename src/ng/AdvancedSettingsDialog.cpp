@@ -134,6 +134,7 @@ static gp::Window* AdvHostWindow() {
 }
 
 struct AdvancedSettingsView {
+    static void OnApply(AdvancedSettingsView*, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnSave(AdvancedSettingsView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnCancel(AdvancedSettingsView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnOpenFile(AdvancedSettingsView* self, gp::Ctx* cx, const gp::ClickEvent*);
@@ -205,6 +206,7 @@ static void CommitEditValue() {
 
 static void ActivateItem(int lbIdx);
 static void ApplyChangesAndSave();
+static void ApplyPendingSettings();
 
 // text editor is up (orig's editValue hwnd), not the enum dropdown
 static bool AdvEditingValue() {
@@ -265,10 +267,11 @@ TempStr AdvSettingsRowsResultTemp(Str action, int arg, int* exitCodeOut) {
         }
         return finish(0);
     }
-    if (str::Eq(action, StrL("nondefault"))) {
+    bool enums = str::Eq(action, StrL("enums"));
+    if (enums || str::Eq(action, StrL("nondefault"))) {
         int n = 0;
         for (SettingItem* item : gAdv.items) {
-            if (!SettingDiffersFromDefault(item)) {
+            if (enums ? !item->enumValues : !SettingDiffersFromDefault(item)) {
                 continue;
             }
             n++;
@@ -325,6 +328,15 @@ TempStr AdvSettingsRowsResultTemp(Str action, int arg, int* exitCodeOut) {
         gAdv.sel = row;
         bool restored = AdvRestoreDefault();
         out.Append(fmt("restored=%s changed=%d\n", restored ? RowItem(row)->name : StrL(""), CountChangedSettings()));
+        return finish(0);
+    }
+    if (str::Eq(action, StrL("cancel"))) {
+        CloseAdvancedSettingsDialog();
+        return finish(0);
+    }
+    if (str::Eq(action, StrL("apply"))) {
+        ApplyPendingSettings();
+        out.Append(fmt("changed=%d\n", CountChangedSettings()));
         return finish(0);
     }
     if (str::Eq(action, StrL("save"))) {
@@ -516,7 +528,7 @@ static void ActivateItem(int lbIdx) {
         StrVec vals;
         int currSel = 0;
         for (int i = 0; item->enumValues[i]; i++) {
-            vals.Append(Str(item->enumValues[i]));
+            vals.Append(SettingChoiceLabel(item, Str(item->enumValues[i])));
             if (str::EqI(item->strVal, Str(item->enumValues[i]))) {
                 currSel = i;
             }
@@ -618,6 +630,26 @@ static bool AdvOnEnter() {
 
 void AdvancedSettingsView::OnCancel(AdvancedSettingsView*, gp::Ctx* cx, const gp::ClickEvent*) {
     CloseAdvancedSettingsDialog();
+    gp::Notify(cx);
+}
+
+static void ApplyPendingSettings() {
+    CommitEditValue();
+    if (CountChangedSettings() == 0) {
+        return;
+    }
+    ApplyChangesAndSave();
+    if (!gAdv.visible) {
+        return;
+    }
+    EndPreviewSettingChange();
+    gAdv.sel = RefreshAppliedSettings(gAdv.items, gAdv.sections, gAdv.filterWords, gAdv.rows, gAdv.sel);
+    gAdv.wantFocus = true;
+    AppShellInvalidate(gAdv.win);
+}
+
+void AdvancedSettingsView::OnApply(AdvancedSettingsView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    ApplyPendingSettings();
     gp::Notify(cx);
 }
 
@@ -812,12 +844,16 @@ static gp::El* AdvSettingRow(gp::Ctx* cx, int i, float valDx, Color colBg, Color
                        ->Bg(ToGpui(swatch))
                        ->Border(1, ToGpui(ThemeEdgeColor())));
     }
-    Color valCol = SettingDiffersFromDefault(item) ? colText : colMuted;
-    val->Child(gp::TextEl(cx->a, GpuiDup(cx->a, FormatSettingValueTemp(item)))
-                   ->Font(kAdvTextFontPx)
-                   ->Fg(ToGpui(valCol))
-                   ->Truncate()
-                   ->MinW(0));
+    bool customized = SettingDiffersFromDefault(item);
+    auto* value = gp::TextEl(cx->a, GpuiDup(cx->a, FormatSettingValueTemp(item)))
+                      ->Font(kAdvTextFontPx)
+                      ->Fg(ToGpui(customized ? colText : colMuted))
+                      ->Truncate()
+                      ->MinW(0);
+    if (customized) {
+        value->Bold();
+    }
+    val->Child(value);
     row->Child(val);
     return row;
 }
@@ -848,7 +884,7 @@ static gp::El* AdvList(gp::Ctx* cx, float viewDy, float rowDx) {
     rows->valDx = AdvValueDx(rowDx - 2 * kAdvInsetDx);
     rows->colBg = ThemeWindowControlBackgroundColor();
     rows->colText = ThemeWindowTextColor();
-    rows->colMuted = ThemeWindowTextDisabledColor();
+    rows->colMuted = ThemeWindowDarkerTextColor();
     return VirtualRows(cx, GStrL("adv-list"), n, kAdvRowDy, 0, gAdv.scrollY, AdvListRow, rows)
         ->W(gp::kFill)
         ->OnScroll(gp::ListenTo(gAdvView, &AdvancedSettingsView::OnScroll));
@@ -856,7 +892,7 @@ static gp::El* AdvList(gp::Ctx* cx, float viewDy, float rowDx) {
 
 // the filter line: a bare input with the count at its right end
 static gp::El* AdvQueryLine(gp::Ctx* cx) {
-    Color colMuted = ThemeWindowTextDisabledColor();
+    Color colMuted = ThemeWindowDarkerTextColor();
     TempStr count = AdvSettingsCountTemp(CountSettingRows(gAdv.rows), len(gAdv.items));
     return gp::Div(cx->a)
         ->FlexRow()
@@ -878,7 +914,7 @@ static gp::El* AdvQueryLine(gp::Ctx* cx) {
 // the help strip: the selected setting's name and default over its doc comment
 static gp::El* AdvHelpStrip(gp::Ctx* cx) {
     Color colText = ThemeWindowTextColor();
-    Color colMuted = ThemeWindowTextDisabledColor();
+    Color colMuted = ThemeWindowDarkerTextColor();
     SettingItem* item = RowItem(gAdv.sel);
     gp::El* head = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->ItemsCenter()->Gap(kAdvPadDx)->Shrink0();
     head->Child(gp::TextEl(cx->a, GpuiDup(cx->a, item ? item->name : Str{}))
@@ -911,10 +947,11 @@ static gp::El* AdvHelpStrip(gp::Ctx* cx) {
 
 // the footer's width without the stretch between its halves, as laid out last frame
 static float AdvFooterContentDx() {
-    return gAdv.footSave.Right() + kAdvPadDx - gAdv.footRow.x - gAdv.footSpacer.w;
+    float dx = IsUIRtl() ? gAdv.footRow.Right() - gAdv.footSave.x : gAdv.footSave.Right() - gAdv.footRow.x;
+    return dx + kAdvPadDx - gAdv.footSpacer.w;
 }
 
-// the key hints go first when the footer is too narrow: Cancel and Save must
+// the key hints go first when the footer is too narrow: Cancel, Apply and Save must
 // stay (#6581). A flex row knows its children's widths only after layout, so
 // this works from the last frame and asks for another when the choice changes
 static void AdvFitFooter(gp::Ctx* cx) {
@@ -922,7 +959,8 @@ static void AdvFitFooter(gp::Ctx* cx) {
         return;
     }
     bool hide = gAdv.hideHints;
-    if (gAdv.footHadHints && gAdv.footSave.Right() > gAdv.footRow.Right() - kAdvPadDx + 0.5f) {
+    float saveInset = IsUIRtl() ? gAdv.footSave.x - gAdv.footRow.x : gAdv.footRow.Right() - gAdv.footSave.Right();
+    if (gAdv.footHadHints && saveInset < kAdvPadDx - 0.5f) {
         hide = true;
         gAdv.hintsDx = gAdv.footHints.w + kAdvGapDx;
     } else if (!gAdv.footHadHints && gAdv.footSpacer.w >= gAdv.hintsDx) {
@@ -966,11 +1004,11 @@ static void AdvFitFooter(gp::Ctx* cx) {
 }
 
 // the footer: the key hints and the quiet actions on the left, the unsaved
-// count, Cancel and Save on the right
+// count, Cancel, Apply and Save on the right
 static gp::El* AdvFooter(gp::Ctx* cx) {
     AdvFitFooter(cx);
     Color colText = ThemeWindowTextColor();
-    Color colMuted = ThemeWindowTextDisabledColor();
+    Color colMuted = ThemeWindowDarkerTextColor();
     gp::El* row = gp::Div(cx->a)
                       ->FlexRow()
                       ->W(gp::kFill)
@@ -1034,6 +1072,15 @@ static gp::El* AdvFooter(gp::Ctx* cx) {
                    ->OnClick(gp::ListenTo(gAdvView, &AdvancedSettingsView::OnCancel))
                    ->IntoEl()
                    ->BoundsOut(&gAdv.footCancel));
+    bool editing = gAdv.editIdx >= 0 && !gAdv.editIsEnum &&
+                   !str::Eq(FromGpui(gp::InputValue(gAdv.editValue)), FormatSettingValueTemp(gAdv.items[gAdv.editIdx]));
+    row->Child(gpc::Button::New(cx, GStrL("adv-apply"))
+                   ->Label(ToGpui(Tr("Apply")))
+                   ->Outline()
+                   ->WithSize(gp::UiSize::Small)
+                   ->Disabled(nChanged == 0 && !editing)
+                   ->OnClick(gp::ListenTo(gAdvView, &AdvancedSettingsView::OnApply))
+                   ->IntoEl());
     row->Child(DlgFilledButton(cx, GStrL("adv-save"), Tr("Save"), gp::ListenTo(gAdvView, &AdvancedSettingsView::OnSave))
                    ->BoundsOut(&gAdv.footSave));
     return row;
@@ -1046,7 +1093,7 @@ static void AdvBeginBuild(gp::Ctx* cx) {
     }
     if (gAdv.editIsEnum && gAdv.editIdx >= 0 && gAdv.ddValue.PollChanged(cx->app)) {
         SettingItem* item = gAdv.items[gAdv.editIdx];
-        str::ReplaceWithCopy(&item->strVal, gAdv.ddValue.SelText());
+        str::ReplaceWithCopy(&item->strVal, Str(item->enumValues[gAdv.ddValue.sel]));
         SetItemChanged(item);
         // browsing the list previews each value in turn, as orig does
         PreviewSettingChange(item);

@@ -76,11 +76,11 @@ void ApplyCompactInts(const StructInfo* info, u8* base, Str s) {
     }
 }
 
-static bool StrValsEq(Str a, Str b) {
+static bool StrValsEq(SettingItem* item, Str a, Str b) {
     if (len(a) == 0 && len(b) == 0) {
         return true;
     }
-    return str::Eq(a, b);
+    return item->enumValues ? str::EqI(a, b) : str::Eq(a, b);
 }
 
 // true if the pending value differs from the setting's default value
@@ -93,8 +93,20 @@ bool SettingDiffersFromDefault(SettingItem* item) {
         case SettingType::Float:
             return item->floatVal != item->defFloat;
         default:
-            return !StrValsEq(item->strVal, item->defStr);
+            return !StrValsEq(item, item->strVal, item->defStr);
     }
+}
+
+// Only the label is localized. An empty override must stay empty on disk.
+Str SettingChoiceLabel(SettingItem* item, Str value) {
+    if (!item->enumValues || len(value) != 0) {
+        return value;
+    }
+    if (str::Eq(item->name, StrL("EBookUI.DefaultDisplayMode")) ||
+        str::Eq(item->name, StrL("ComicBookUI.DefaultDisplayMode"))) {
+        return Tr("Use global default");
+    }
+    return Tr("Default behavior");
 }
 
 // value of the setting formatted for display; the result is temp-allocated
@@ -107,7 +119,7 @@ TempStr FormatSettingValueTemp(SettingItem* item) {
         case SettingType::Float:
             return fmt("%g", item->floatVal);
         default:
-            return str::DupTemp(item->strVal);
+            return str::DupTemp(SettingChoiceLabel(item, item->strVal));
     }
 }
 
@@ -120,7 +132,7 @@ TempStr FormatSettingDefaultTemp(SettingItem* item) {
         case SettingType::Float:
             return fmt("%g", item->defFloat);
         default:
-            return str::DupTemp(item->defStr);
+            return str::DupTemp(SettingChoiceLabel(item, item->defStr));
     }
 }
 
@@ -143,7 +155,7 @@ void EndPreviewSettingChange() {
 }
 
 // the pending value goes back to the default from the settings metadata
-void RestoreSettingDefault(SettingItem* item) {
+void RestoreSettingDefault(SettingItem* item, bool preview) {
     switch (item->type) {
         case SettingType::Bool:
             item->boolVal = item->defBool;
@@ -155,11 +167,13 @@ void RestoreSettingDefault(SettingItem* item) {
             item->floatVal = item->defFloat;
             break;
         default:
-            str::ReplaceWithCopy(&item->strVal, FormatSettingDefaultTemp(item));
+            str::ReplaceWithCopy(&item->strVal, item->defStr);
             break;
     }
     SetItemChanged(item);
-    PreviewSettingChange(item);
+    if (preview) {
+        PreviewSettingChange(item);
+    }
 }
 
 void SetItemChanged(SettingItem* item) {
@@ -175,12 +189,10 @@ void SetItemChanged(SettingItem* item) {
             item->changed = item->floatVal != *(float*)p;
             break;
         case SettingType::Compact:
-            item->changed = !StrValsEq(item->strVal, FormatCompactIntsTemp(item->compactInfo, p, false));
+            item->changed = !StrValsEq(item, item->strVal, FormatCompactIntsTemp(item->compactInfo, p, false));
             break;
         default: {
-            Str curr = *(Str*)p;
-            bool bothEmpty = len(item->strVal) == 0 && len(curr) == 0;
-            item->changed = !bothEmpty && !str::Eq(item->strVal, curr);
+            item->changed = !StrValsEq(item, item->strVal, *(Str*)p);
             break;
         }
     }
@@ -240,13 +252,16 @@ static int SectionIdxForPath(Vec<SettingSection*>& sections, Str path) {
 }
 
 // one dialog item per editable setting, seeded with the current value
-void CollectSettings(Vec<SettingItem*>& items, Vec<SettingSection*>& sections) {
+void CollectSettings(Vec<SettingItem*>& items, Vec<SettingSection*>& sections, bool forPolicy) {
     Vec<SettingField> fields;
-    CollectSettingFields(fields);
+    CollectSettingFields(fields, forPolicy);
     for (const SettingField& sf : fields) {
         const FieldInfo& field = *sf.field;
         u8* fieldPtr = SettingFieldPtr(sf.offset);
         if (field.type == SettingType::Compact) {
+            if (forPolicy) {
+                continue;
+            }
             // only all-int compact structs; the "Open Settings File" button
             // covers the rest
             const auto* sub = (const StructInfo*)field.value;
@@ -272,6 +287,7 @@ void CollectSettings(Vec<SettingItem*>& items, Vec<SettingSection*>& sections) {
         item->type = field.type;
         item->fieldOffset = sf.offset;
         item->sectionIdx = SectionIdxForPath(sections, sf.path);
+        item->enforced = IsSettingEnforced(sf.offset);
         // field.value holds the default: the value itself for Bool/Int,
         // a string pointer for Float/String/Color (null == empty). It's
         // NOT a valid pointer for Bool/Int, so only deref it for the
@@ -297,6 +313,20 @@ void CollectSettings(Vec<SettingItem*>& items, Vec<SettingSection*>& sections) {
         }
         VecAppend(items, item);
     }
+}
+
+// Reload values derived during Apply and sort customized rows again. The
+// underlying settings are always collected in metadata order.
+int RefreshAppliedSettings(Vec<SettingItem*>& items, Vec<SettingSection*>& sections, const StrVec& words,
+                           Vec<SettingRow>& rows, int selected) {
+    int idx = selected >= 0 && selected < len(rows) ? rows[selected].itemIdx : -1;
+    DeleteVecMembers(items);
+    VecReset(items);
+    DeleteVecMembers(sections);
+    VecReset(sections);
+    CollectSettings(items, sections);
+    CollectFilteredSettings(items, words, rows);
+    return idx >= 0 ? FindSettingRow(rows, idx) : -1;
 }
 
 // Match setting name against a pre-split filter so "use tabs" hits "UseTabs".

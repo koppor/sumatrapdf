@@ -621,7 +621,8 @@ void UpdateDeltaPerLine() {
 ///// methods needed for FixedPageUI canvases with document loaded /////
 
 static void OnVScroll(MainWindow* win, WPARAM wp) {
-    if (ReportIf(!win->AsFixed())) {
+    DisplayModel* dm = win->AsFixed();
+    if (ReportIf(!dm)) {
         return;
     }
 
@@ -644,19 +645,13 @@ static void OnVScroll(MainWindow* win, WPARAM wp) {
     bool scrollDown = (msg == SB_LINEDOWN || msg == SB_PAGEDOWN || msg == kSbHalfPageDown || msg == SB_BOTTOM);
     bool scrollUp = (msg == SB_LINEUP || msg == SB_PAGEUP || msg == kSbHalfPageUp || msg == SB_TOP);
     auto* ctrl = win->ctrl;
-    bool dmIsSinglePage = (ctrl->GetDisplayMode() == DisplayMode::SinglePage);
-    // scrollbarInSinglePage is false by default
-    // if true, we show scrollbar in single page mode and make its position correspond to page number, so user can
-    // scroll through pages using scrollbar even in single page mode
-    bool singlePageWithScrollbar = gSettings->scrollbarInSinglePage && dmIsSinglePage;
-
     int lineHeight = DpiScale(ScrollLineAmount(gSettings->scrollLineAmount));
     bool isFitPage = (kZoomFitPage == ctrl->GetZoomVirtual());
     if (!IsContinuous(ctrl->GetDisplayMode()) && isFitPage) {
         lineHeight = 1;
     }
 
-    if (singlePageWithScrollbar) {
+    if (dm->UsesPageScrollbar()) {
         // In SinglePage mode, scrollbar position directly corresponds to page number
         int targetPage = ctrl->CurrentPageNo();
 
@@ -703,7 +698,6 @@ static void OnVScroll(MainWindow* win, WPARAM wp) {
 
     // Read Columns: line and page steps go column by column; the thumb still
     // drags anywhere
-    DisplayModel* dm = win->AsFixed();
     if (dm && dm->ReadsColumnsNow()) {
         int step = 0;
         int page = (int)si.nPage;
@@ -3386,13 +3380,13 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
     ThemeDocumentColors(colPlaceholder);
     // until the first page of this tab has been painted, use the theme's
     // window background instead: e.g. restoring a session into a maximized
-    // window can take a while to render the first page and a white
-    // placeholder (+ white doc background) flashes in dark themes
+    // window can take a while to render the first page. Only for the page: the
+    // paint that shows the first page can be the last one, and the canvas around
+    // it would keep the wrong color
     bool firstDocPaint = curTab && !curTab->everPaintedPage && !isImage;
     if (firstDocPaint) {
-        colDocBg = ThemeMainWindowBackgroundColor();
         colDocTxt = ThemeWindowTextColor();
-        colPlaceholder = colDocBg;
+        colPlaceholder = ThemeMainWindowBackgroundColor();
     }
 
     // at startup there is no earlier page to keep on screen while the first
@@ -4211,24 +4205,13 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
 
-    // Handle page-by-page navigation for non-continuous modes and SinglePage mode
-    bool isSinglePageMode =
-        gSettings->scrollbarInSinglePage && (win->ctrl->GetDisplayMode() == DisplayMode::SinglePage);
-
-    // For SinglePage mode with content requiring scrolling, use continuous scrolling behavior
-    if (isSinglePageMode && vScroll) {
-        if (dm && dm->NeedVScroll()) {
-            // Content is larger than viewport, use continuous scrolling
-            // Fall through to the default scrolling behavior below
-        } else {
-            // Content fits in viewport, use page-by-page navigation
-            WheelTurnPage(win, WheelPageTurnDir(win, delta, WheelPageTurnDelta(win, delta)));
-            return 0;
-        }
+    bool pageScrollbar = dm && dm->UsesPageScrollbar();
+    if (pageScrollbar && vScroll && !dm->NeedVScroll()) {
+        WheelTurnPage(win, WheelPageTurnDir(win, delta, WheelPageTurnDelta(win, delta)));
+        return 0;
     }
 
-    // Handle page-by-page navigation for other non-continuous modes (but not SinglePage mode)
-    if (vScroll && !isCont && !isSinglePageMode) {
+    if (vScroll && !isCont && !pageScrollbar) {
         // in fit content we might show vert scrollbar but we want to flip the whole page on mouse wheel
         bool flipPage = FitContentWheelFlipsPage(dm);
         if (dm && !dm->NeedVScroll()) {
@@ -4248,7 +4231,7 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
     }
 
     // For SinglePage mode with zoomed content, use continuous scrolling with page transitions
-    if (isSinglePageMode && vScroll && dm) {
+    if (pageScrollbar && vScroll) {
         if (dm->NeedVScroll()) {
             // Use continuous scrolling that handles page transitions at boundaries
             SCROLLINFO si{};
@@ -4907,6 +4890,8 @@ void ScrollCanvasFromTouchpad(MainWindow* win, Point delta) {
 }
 
 struct TouchpadGesture {
+    TouchpadScroll scroll;
+    bool inertia = false;
     bool manipulating = false;
     u64 lastContactMs = 0;
 
@@ -4929,6 +4914,23 @@ struct TouchpadGesture {
 
 #if IS_DEBUG
 bool TouchpadGesture_UnitTest() {
+    TouchpadScroll scroll;
+    if (!scroll.Filter({1, 0}, false).IsEmpty() || !scroll.Filter({0, 2}, false).IsEmpty() ||
+        !scroll.Filter({1, 2}, false).Eq(0, 4) || !scroll.Filter({3, 5}, false).Eq(0, 5) ||
+        !scroll.Filter({15, 1}, false, true).Eq(0, 1) || !scroll.Filter({}, true).IsEmpty()) {
+        return false;
+    }
+    // A wobble, then a sustained turn with a timer tick between samples.
+    if (!scroll.Filter({-8, 2}, false).Eq(-8, 0) || !scroll.Filter({1, 6}, false).Eq(1, 0) ||
+        !scroll.Filter({4, 2}, false).Eq(4, 0) || !scroll.Filter({0, -6}, false).IsEmpty() ||
+        !scroll.Filter({}, false).IsEmpty() || !scroll.Filter({0, -5}, false).Eq(0, -11) ||
+        !scroll.Filter({2, -3}, true).Eq(0, -3)) {
+        return false;
+    }
+    if (!scroll.Filter({3, 5}, false).Eq(3, 5) || !scroll.Filter({1, 8}, true).Eq(1, 8) ||
+        !scroll.Filter({0, 2}, true).Eq(0, 2)) {
+        return false;
+    }
     TouchpadGesture gesture;
     if (gesture.ShouldEnd(DIRECTMANIPULATION_ENABLED, 490)) {
         return false;
@@ -5065,7 +5067,16 @@ void CanvasTouchpad::Tick(MainWindow* win) {
     }
 
     // The viewport reports when a gesture and its inertia have finished.
-    if (gesture.ShouldEnd(status, GetTickCount64())) {
+    bool ending = gesture.ShouldEnd(status, GetTickCount64());
+    if (gesture.inertia && status == DIRECTMANIPULATION_RUNNING) {
+        gesture.scroll = {};
+    }
+    gesture.inertia = status == DIRECTMANIPULATION_INERTIA;
+    if (!pinching && dm->NeedHScroll() && dm->NeedVScroll()) {
+        PointF move = gesture.scroll.Filter(PointF((float)delta.x, (float)delta.y), ending, gesture.inertia);
+        delta = Point((int)move.x, (int)move.y);
+    }
+    if (ending) {
         End();
     }
     if (zoom > 0.f && zoom != dm->GetZoomVirtual(true)) {
@@ -5668,10 +5679,11 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
 
 static void GetDropFilesResolved(HDROP hDrop, bool dragFinish, StrVec& files) {
     int nFiles = DragQueryFile(hDrop, DRAGQUERY_NUMFILES, nullptr, 0);
-    WCHAR pathW[MAX_PATH]{};
     for (int i = 0; i < nFiles; i++) {
-        DragQueryFile(hDrop, i, pathW, dimof(pathW));
-        Str path = ToUtf8Temp(pathW);
+        Str path = DragQueryFileTemp(hDrop, i);
+        if (len(path) == 0) {
+            continue;
+        }
         if (str::EndsWithI(path, StrL(".lnk"))) {
             TempStr resolved = ResolveLnkTemp(path);
             if (resolved) {

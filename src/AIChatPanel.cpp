@@ -29,6 +29,8 @@
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "SumatraPDF.h"
+#include "SumatraDialogs.h"
+#include "SvgIcons.h"
 #include "Translations.h"
 #include "Theme.h"
 #include "DarkMode.h"
@@ -158,6 +160,23 @@ static void LayoutAIChatBox(MainWindow* win) {
     }
 }
 
+// The panel itself stays left-to-right, like the sidebar's: it holds a browser,
+// and its rows reverse their own children.
+void UpdateAIChatPanelRtl(MainWindow* win, bool rtl) {
+    if (!win->hwndAiChatBox) {
+        return;
+    }
+    HwndSetRtl(win->hwndAiChatBox, false);
+    HWND browser = win->aiChatWebView ? win->aiChatWebView->hwnd : nullptr;
+    for (HWND h = GetWindow(win->hwndAiChatBox, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (h != browser) {
+            HwndSetRtlTree(h, rtl);
+        }
+    }
+    LayoutSetRtl(win->aiChatLayout, rtl);
+    LayoutAIChatBox(win);
+}
+
 // --- Session combo ---
 
 void AIChatSetSessionItems(MainWindow* win, StrVec& items, int sel) {
@@ -209,9 +228,18 @@ static void OnSessionComboChange(MainWindow* win) {
 static void PopulateModelCombo(MainWindow* win, AIChatProvider* p) {
     StrVec models;
     p->BuildModelsList(models);
+    bool isAPI = p->backend == AIChatBackend::CustomAPI;
+    bool showLabel = isAPI && len(models) < 2;
+    win->aiChatModelCombo->SetIsVisible(!showLabel);
+    win->aiChatModelLabel->SetIsVisible(showLabel);
+    if (showLabel) {
+        Str text = len(models) ? models[0] : Tr("No model set");
+        win->aiChatModelLabel->SetText(text);
+        win->aiChatModelLabel->SetTooltip(text);
+    }
     StrVec items;
     for (int i = 0; i < len(models); i++) {
-        items.Append(AIChatModelDisplayNameTemp(models[i], {}));
+        items.Append(isAPI ? models[i] : AIChatModelDisplayNameTemp(models[i], {}));
     }
     win->aiChatModelCombo->SetItems(items);
 }
@@ -252,7 +280,8 @@ void AIChatModelsChanged(AIChatProvider* p) {
         if (!win->aiChatModelCombo || CurrentProvider(win) != p) {
             continue;
         }
-        TempStr cur = HwndGetTextTemp(win->aiChatModelCombo->hwnd);
+        bool isAPI = p->backend == AIChatBackend::CustomAPI;
+        Str cur = isAPI ? p->GetModel() : HwndGetTextTemp(win->aiChatModelCombo->hwnd);
         PopulateModelCombo(win, p);
         StrVec models;
         p->BuildModelsList(models);
@@ -262,6 +291,9 @@ void AIChatModelsChanged(AIChatProvider* p) {
             idx = std::max(AIChatFindModelInList(models, model), 0);
         }
         CbSetCurrentSelection(win->aiChatModelCombo, idx);
+        if (isAPI) {
+            LayoutAIChatBox(win);
+        }
     }
 }
 
@@ -291,6 +323,24 @@ static void SyncAIChatSettingsFromUI(MainWindow* win) {
 
 // --- Working state ---
 
+static void OnContextChanged(MainWindow* win) {
+    auto* st = GetTabState(win->CurrentTab(), win->aiChatProvider);
+    for (int i = 0; i < dimofi(win->aiChatContext); i++) {
+        if (win->aiChatContext[i]->IsChecked()) {
+            SetAIContext(st, (AIContext)i);
+            break;
+        }
+    }
+    UpdateAIChatPanelForCurrentTab(win);
+    if (win->aiChatRange->IsVisible()) SetFocus(win->aiChatRange->hwnd);
+}
+
+static void OnRangeChanged(MainWindow* win) {
+    if (win->aiChatProvider == (int)AIChatBackend::CustomAPI) {
+        SetAIPageRange(GetTabState(win->CurrentTab(), win->aiChatProvider), win->aiChatRange->GetTextTemp());
+    }
+}
+
 void UpdateAIChatPanelForCurrentTab(MainWindow* win) {
     if (!win || !win->hwndAiChatBox) {
         return;
@@ -315,7 +365,31 @@ void UpdateAIChatPanelForCurrentTab(MainWindow* win) {
     if (win->aiChatOptionCombo) {
         EnableWindow(win->aiChatOptionCombo->hwnd, enableInput);
     }
+    if (win->aiChatSettingsBtn) {
+        win->aiChatSettingsBtn->SetIsEnabled(enableInput);
+        win->aiChatSettingsBtn->SetTooltip(Tr("Settings..."));
+        if (win->aiChatModelLabel->IsVisible() && len(win->aiChatModelCombo->items) == 0) {
+            win->aiChatModelLabel->SetText(Tr("No model set"));
+            win->aiChatModelLabel->SetTooltip(Tr("No model set"));
+        }
+    }
     if (win->aiChatCheckbox) {
+        bool custom = win->aiChatProvider == (int)AIChatBackend::CustomAPI;
+        win->aiChatCheckbox->SetIsVisible(!custom);
+        AIContext mode = custom ? GetAIContext(st) : AIContext::None;
+        for (int i = 0; i < dimofi(win->aiChatContext); i++) {
+            auto* radio = win->aiChatContext[i];
+            radio->SetIsVisible(custom);
+            radio->SetIsEnabled(enableInput);
+            radio->SetIsChecked(mode == (AIContext)i);
+            HwndSetText(radio->hwnd, AIContextLabel((AIContext)i));
+        }
+        auto* range = win->aiChatRange;
+        range->SetIsVisible(mode == AIContext::Range);
+        range->SetIsEnabled(enableInput);
+        if (mode == AIContext::Range && !str::Eq(range->GetTextTemp(), st->apiRange)) {
+            range->SetText(st->apiRange);
+        }
         EnableWindow(win->aiChatCheckbox->hwnd, enableInput);
         AIChatProvider* p = CurrentProvider(win);
         if (p) {
@@ -323,7 +397,7 @@ void UpdateAIChatPanelForCurrentTab(MainWindow* win) {
         }
     }
     if (win->aiChatStopBtn) {
-        win->aiChatStopBtn->SetText(Tr("Stop"));
+        win->aiChatStopBtn->SetText(AIChatStopLabel(st));
         win->aiChatStopBtn->SetIsVisible(working);
         win->aiChatStopBtn->SetIsEnabled(working);
     }
@@ -702,7 +776,7 @@ static void OnAIChatSplitterMove(VirtSplitter::MoveEvent* ev) {
     }
     Point pcur = HwndGetCursorPos(win->hwndFrame);
     Rect rFrame = HwndClientRect(win->hwndFrame);
-    int dx = rFrame.dx - pcur.x;
+    int dx = gSettings->sidebarOnOppositeSide ? pcur.x : rFrame.dx - pcur.x;
     if (dx < kAIChatMinDx || dx > rFrame.dx / 2) {
         ev->resizeAllowed = false;
         return;
@@ -848,6 +922,10 @@ static void SetPanelProvider(MainWindow* win, int providerId) {
         return;
     }
     win->aiChatProvider = providerId;
+    // Custom AI has only one protocol. Use its option slot for settings.
+    bool showSettings = p->backend == AIChatBackend::CustomAPI && HasPermission(Perm::SavePreferences);
+    win->aiChatOptionCombo->SetIsVisible(!showSettings);
+    win->aiChatSettingsBtn->SetIsVisible(showSettings);
     if (win->aiChatCheckbox) {
         HwndSetText(win->aiChatCheckbox->hwnd, Tr(p->checkboxLabel));
     }
@@ -874,11 +952,17 @@ void UpdateAIChatTheme(MainWindow* win) {
     }
     Color bgCol = ThemeControlBackgroundColor();
     Color txtCol = ThemeWindowTextColor();
+    if (win->aiChatSettingsBtn) {
+        int dpi = win->frameDpi > 0 ? win->frameDpi : DpiGet();
+        SetDlgButtonIcon(win->aiChatSettingsBtn, Str(gIconSettings), dpi);
+    }
     if (win->aiChatInput) {
         win->aiChatInput->SetColors(txtCol, bgCol);
     }
     if (win->aiChatCheckbox) {
         win->aiChatCheckbox->SetColors(txtCol, bgCol);
+        for (auto* radio : win->aiChatContext) radio->SetColors(txtCol, bgCol);
+        win->aiChatRange->SetColors(txtCol, bgCol);
     }
     // the panel is created after the frame-wide dark mode pass, so its
     // controls (e.g. the checkbox) need their own subclass + theme pass
@@ -944,6 +1028,7 @@ void CreateAIChatPanel(MainWindow* win) {
         args.isRtl = IsUIRtl();
         win->aiChatModelCombo = new DropDown();
         win->aiChatModelCombo->Create(args);
+        win->aiChatModelLabel = NewVirtText({.font = font, .isRtl = IsUIRtl(), .ellipsis = true});
     }
 
     // effort / sandbox combo
@@ -956,6 +1041,16 @@ void CreateAIChatPanel(MainWindow* win) {
         win->aiChatOptionCombo->Create(args);
     }
 
+    // Custom AI settings replace the option combo.
+    {
+        auto* b = new VirtIconButton();
+        b->name = StrL("custom-ai-settings");
+        b->SetTooltip(Tr("Settings..."));
+        b->SetFlag(vwfPrimaryClickOnly, true);
+        b->onClick = MkFunc0(ShowCustomAISettings, win->hwndFrame);
+        win->aiChatSettingsBtn = b;
+    }
+
     // skip-permissions / always-approve / skip-sandbox checkbox
     {
         Checkbox::CreateArgs args;
@@ -965,6 +1060,24 @@ void CreateAIChatPanel(MainWindow* win) {
         args.isRtl = IsUIRtl();
         win->aiChatCheckbox = new Checkbox();
         win->aiChatCheckbox->Create(args);
+    }
+
+    for (int i = 0; i < dimofi(win->aiChatContext); i++) {
+        auto* radio = NewDlgRadio(win->hwndAiChatBox, AIContextLabel((AIContext)i), font, false, i == 0);
+        radio->onStateChanged = MkFunc0(OnContextChanged, win);
+        radio->SetIsVisible(false);
+        win->aiChatContext[i] = radio;
+    }
+    {
+        Edit::CreateArgs args;
+        args.parent = win->hwndAiChatBox;
+        args.font = font;
+        args.withBorder = true;
+        args.cueText = StrL("1-5,8,12-15");
+        win->aiChatRange = new Edit();
+        win->aiChatRange->Create(args);
+        win->aiChatRange->onTextChanged = MkFunc0(OnRangeChanged, win);
+        win->aiChatRange->SetIsVisible(false);
     }
 
     // stop button (hidden by default, shown when agent is working)
@@ -1004,8 +1117,10 @@ void CreateAIChatPanel(MainWindow* win) {
         auto* optionsRow = new HBox();
         optionsRow->alignCross = CrossAxisAlign::CrossCenter;
         optionsRow->AddChild(win->aiChatModelCombo, 1);
+        optionsRow->AddChild(win->aiChatModelLabel, 1);
         optionsRow->AddChild(new Spacer(2, 0));
         optionsRow->AddChild(win->aiChatOptionCombo, 1);
+        optionsRow->AddChild(win->aiChatSettingsBtn);
         optionsRow->AddChild(new Spacer(8, 0));
         optionsRow->AddChild(win->aiChatCheckbox, 1);
 
@@ -1018,8 +1133,16 @@ void CreateAIChatPanel(MainWindow* win) {
         vbox->AddChild(inputRow);
         vbox->AddChild(new Spacer(0, 4));
         vbox->AddChild(optionsRow);
+        for (int i = 0; i < dimofi(win->aiChatContext); i += 2) {
+            auto* row = new HBox();
+            row->AddChild(win->aiChatContext[i], 1);
+            row->AddChild(win->aiChatContext[i + 1], 1);
+            vbox->AddChild(row);
+        }
+        vbox->AddChild(win->aiChatRange);
         win->aiChatLayout = vbox;
     }
+    UpdateAIChatPanelRtl(win, IsUIRtl());
 
     // initialize provider-specific parts (default: Claude)
     win->aiChatProvider = -1;
@@ -1038,10 +1161,14 @@ void UpdateAIChatDpi(MainWindow* win, int dpi) {
     win->aiChatLabel->font = labelFont;
     win->aiChatSessionCombo->SetFont(font);
     win->aiChatModelCombo->SetFont(font);
+    win->aiChatModelLabel->font = font;
     win->aiChatOptionCombo->SetFont(font);
     win->aiChatCheckbox->SetFont(font);
+    for (auto* radio : win->aiChatContext) radio->SetFont(font);
+    win->aiChatRange->SetFont(font);
     win->aiChatInput->SetFont(font);
     win->aiChatStopBtn->font = font;
+    SetDlgButtonIcon(win->aiChatSettingsBtn, Str(gIconSettings), dpi);
     int padY = DpiScaleByDpi(dpi, 5);
     int padX = DpiScaleByDpi(dpi, 12);
     win->aiChatStopBtn->textPadding = Insets{padY, padX, padY, padX};
@@ -1197,9 +1324,13 @@ void DestroyAIChatPanel(MainWindow* win) {
     win->aiChatLabel = nullptr;
     win->aiChatSessionCombo = nullptr;
     win->aiChatModelCombo = nullptr;
+    win->aiChatModelLabel = nullptr;
     win->aiChatOptionCombo = nullptr;
     win->aiChatCheckbox = nullptr;
+    for (auto& radio : win->aiChatContext) radio = nullptr;
+    win->aiChatRange = nullptr;
     win->aiChatStopBtn = nullptr;
+    win->aiChatSettingsBtn = nullptr;
     win->aiChatInput = nullptr;
 
     if (win->aiChatSplitter) {

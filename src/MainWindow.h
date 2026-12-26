@@ -42,6 +42,7 @@ struct VirtCaptionButton;
 struct DropDown;
 struct Checkbox;
 struct VirtButton;
+struct VirtIconButton;
 struct TabsCtrl;
 struct TocTree;
 struct TocItem;
@@ -212,6 +213,8 @@ struct AnnotPlacement {
     RectF rect;
     Vec<PointF> points;
     Vec<int> strokeCounts;
+    u64 inkGroupId = 0;
+    u64 inkReleasedAt = 0;
     bool circle = false;
     bool mouseDown = false;
     bool didDrag = false;
@@ -353,9 +356,13 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     VirtRoot* aiChatRoot = nullptr;
     DropDown* aiChatSessionCombo = nullptr;
     DropDown* aiChatModelCombo = nullptr;
+    VirtText* aiChatModelLabel = nullptr;
     DropDown* aiChatOptionCombo = nullptr; // effort / sandbox
-    Checkbox* aiChatCheckbox = nullptr;    // skip permissions / always approve / skip sandbox
+    Checkbox* aiChatContext[4]{};
+    Edit* aiChatRange = nullptr;
+    Checkbox* aiChatCheckbox = nullptr; // skip permissions / always approve / skip sandbox
     VirtButton* aiChatStopBtn = nullptr;
+    VirtIconButton* aiChatSettingsBtn = nullptr;
     Edit* aiChatInput = nullptr;
     WebviewWnd* aiChatWebView = nullptr;
     bool aiChatWebViewReady = false;
@@ -640,11 +647,10 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
             bool showMenuBarRebar = false;
             bool aiChatVisible = false;
             int aiChatDx = 0;
-            bool sidebarOnRight = false;
+            bool sidebarOnOppositeSide = false;
             bool sidebarAutoHide = false;
         };
-        Layout layout;    // last applied layout state
-        Rect lastFrameRc; // previous frame client size; a change skips WM_SETREDRAW
+        Layout layout; // last applied layout state
         // desired visibility of the sidebar / AI chat panels; applied
         // (HwndSetVisible) by RelayoutFrame
         bool sidebarTopVisible = false;

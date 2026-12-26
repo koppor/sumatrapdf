@@ -91,6 +91,8 @@ void SetCurrentLanguageAndRefreshUI(Str langCode) {
     SetCurrentLang(langCode);
 }
 
+void RefreshUIForLanguage() {}
+
 #if !OS_WIN
 // AppShell.cpp (gpui) asks the OS; the tools go by $LANG alone
 void GetSystemPreferredLocales(StrVec&) {}
@@ -249,3 +251,4 @@ bool ApplyReadAloudVoiceFromSettings() {
 // the MouseMode commands are in SumatraPDFCommon.cpp, app-target only
 void CreateMouseModeCommands() {}
 void CreateToolbarModeCommands() {}
+void CreateColumnMenuCommands() {}

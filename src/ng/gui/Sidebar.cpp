@@ -144,6 +144,7 @@ struct SidebarUI {
     bool thumbSelectionPinned = false;
     // view icons, Bookmarks / Thumbnails / Favorites / Signatures / Layers, for each panel
     gpui::Bounds viewIconBounds[3][5]{};
+    gpui::Bounds locateBounds{};
     // pixel sizes at the current frame DPI (96 DPI keeps the constants above)
     int viewIconPx = kSidebarIconPx;
     int filterFontPx = kSidebarFilterFontPx;
@@ -212,6 +213,7 @@ struct SidebarView {
     static void OnTocRowHover(SidebarView* self, gp::Ctx* cx, const gp::HoverEvent* ev, int64_t rowIdx);
     static void OnFavRowHover(SidebarView* self, gp::Ctx* cx, const gp::HoverEvent* ev, int64_t rowIdx);
     static void OnTocClose(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*);
+    static void OnTocLocate(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnTocAction(SidebarView* self, gp::Ctx* cx, const gp::ActionEvent* ev);
 
     static void OnFavRowClick(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t rowIdx);
@@ -338,6 +340,25 @@ static void DetachThumbCache(SidebarUI* ui) {
     }
     if (cache->job.Detach()) {
         DeleteThumbCache(cache);
+    }
+}
+
+bool SidebarLanguageMatches(MainWindow* win) {
+    SidebarUI* ui = win->sidebar;
+    if (!ui) {
+        return true;
+    }
+    return (!ui->tocFilter || str::Eq(FromGpui(ui->tocFilter->placeholder), Tr("Search Bookmarks"))) &&
+           (!ui->favFilter || str::Eq(FromGpui(ui->favFilter->placeholder), Tr("Search Favorites")));
+}
+
+void SidebarLanguageChanged(MainWindow* win) {
+    SidebarUI* ui = win->sidebar;
+    if (ui && ui->tocFilter) {
+        gp::InputSetPlaceholder(ui->tocFilter, ToGpui(Tr("Search Bookmarks")));
+    }
+    if (ui && ui->favFilter) {
+        gp::InputSetPlaceholder(ui->favFilter, ToGpui(Tr("Search Favorites")));
     }
 }
 
@@ -1847,6 +1868,11 @@ void SidebarView::OnTocClose(SidebarView* self, gp::Ctx* cx, const gp::ClickEven
     gp::Notify(cx);
 }
 
+void SidebarView::OnTocLocate(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*) {
+    ExpandTocToCurrentPage(self->win);
+    gp::Notify(cx);
+}
+
 void SidebarView::OnTocAction(SidebarView* self, gp::Ctx* cx, const gp::ActionEvent* ev) {
     MainWindow* win = self->win;
     TocContextMenuCommand(win, Ui(win)->tocRightClick, (int)ev->arg);
@@ -2104,6 +2130,19 @@ static gp::El* PaneHeader(MainWindow* win, gp::Ctx* cx, bool selectors, SidebarS
             row->Child(button->IntoEl()->BoundsOut(&Ui(win)->viewIconBounds[slotIdx][i]));
         }
         row->Child(gp::Div(cx->a)->Flex1());
+        if (selected == SidebarContent::Bookmarks) {
+            auto* locate = gpc::Button::New(cx, GpuiDup(cx->a, fmt("toc-locate-%d", slotIdx)))
+                               ->Icon(gpc::ButtonIcon::New(
+                                   cx, gpc::Icon::New(cx, gp::IconName::None)->Data(ToGpui(Str(gIconCurrentLocation)))))
+                               ->Ghost()
+                               ->Compact()
+                               ->WithSize(gp::UiSize::XSmall)
+                               ->Size((float)iconPx)
+                               ->Disabled(!ContentAvailable(win, SidebarContent::Bookmarks))
+                               ->Tooltip(ToGpui(Tr("Expand to Current Page")))
+                               ->OnClick(gp::ListenTo(Ui(win)->view, &SidebarView::OnTocLocate));
+            row->Child(locate->IntoEl()->BoundsOut(&Ui(win)->locateBounds));
+        }
     } else {
         row->Child(gp::TextEl(cx->a, GpuiDup(cx->a, title))
                        ->Font(12)
@@ -2580,6 +2619,10 @@ TempStr SidebarThumbnailsResultTemp(int* exitCodeOut) {
         int dy = (int)((b.y + b.h) / s + 0.5f) - y;
         sb.Append(fmt("%d:%d,%d,%d,%d;", pageNo, x, y, dx, dy));
     }
+    bool canLocate = ui && panelVis[0] && panelContent[0] == SidebarContent::Bookmarks;
+    gp::Bounds lb = canLocate ? ui->locateBounds : gp::Bounds{};
+    sb.Append(fmt(" locate=%d,%d,%d,%d", (int)(lb.x / s + 0.5f), (int)(lb.y / s + 0.5f), (int)(lb.w / s + 0.5f),
+                  (int)(lb.h / s + 0.5f)));
     sb.Append(StrL(" selectedPages="));
     if (ui) {
         for (int page : ui->thumbOcrPages) {
@@ -2689,9 +2732,7 @@ static gp::El* TocListRow(void* user, gp::Ctx* cx, int i) {
     }
     Color bgCol, txtCol;
     TreeRowColors(isSel || isMatch, isSel && u->hasFocus, &bgCol, &txtCol);
-    if (!(isSel && u->hasFocus) && item->color != kColorUnset) {
-        txtCol = item->color;
-    }
+    txtCol = TocItemTextColor(item, bgCol, txtCol, isSel && u->hasFocus);
     row->Child(RowChevron(cx, item->child != nullptr, item->IsExpanded(), txtCol, ui->tocRtl));
     gp::El* labelBox = TreeRowLabelBox(cx, row, bgCol, ui->tocRtl);
     gp::Rgba fg = ToGpui(txtCol);

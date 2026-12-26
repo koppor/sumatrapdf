@@ -841,7 +841,8 @@ static Str HandleSetViewCmd(HWND hwnd, Str cmd, bool* ack) {
 #endif
     DisplayMode mode = DisplayModeFromString(viewModeOwned, DisplayMode::Automatic);
     if (mode != DisplayMode::Automatic) {
-        SwitchToDisplayMode(win, mode);
+        // facing means two pages, not the columns remembered for the file
+        SwitchPageLayout(win, mode, 0, false);
     }
 
     // a zoom of 0 means "keep the current zoom". Re-applying a fit zoom (-1/-2/-3)
@@ -3271,7 +3272,7 @@ void FindScrollMarkers(MainWindow* win, Vec<float>& out, float* current) {
     TextSearch* ts = dm->textSearch;
     bool hasCurrent = ts && len(ts->result) > 0;
     u64 currentKey = hasCurrent ? MatchKey(ts->startPage, ts->startGlyph) : 0;
-    bool byPage = gSettings->scrollbarInSinglePage && dm->GetDisplayMode() == DisplayMode::SinglePage;
+    bool byPage = dm->UsesPageScrollbar();
     bool continuous = IsContinuous(dm->GetDisplayMode());
 
     FindScrollMarkersCache& c = gFindScrollMarkers;

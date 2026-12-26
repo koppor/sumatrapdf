@@ -189,6 +189,7 @@ void ShowFileInFolder(MainWindow* win, Str path);
 void DeleteFilesFromHomePage(MainWindow* win, const StrVec& paths);
 enum class DisplayMode;
 void SwitchToDisplayMode(MainWindow* win, DisplayMode displayMode, bool keepContinuous = false);
+void SwitchPageLayout(MainWindow* win, DisplayMode mode, int columns, bool automatic);
 
 // if pt is given (a point on the canvas) that point stays put across the zoom
 void SmartZoom(MainWindow* win, float factor, Point* pt, bool smartZoom);
@@ -209,6 +210,7 @@ bool AnnotationsAreDisabled();
 bool IsUIRtl();
 
 void SetCurrentLanguageAndRefreshUI(Str langCode);
+void RefreshUIForLanguage();
 #if OS_WIN
 // SumatraPDFCommon.cpp: a reused instance gets the launch's settings options
 void ApplySettingsFlagsFromCmdLine(WStr cmdLine);
@@ -226,7 +228,6 @@ void UpdateFixedPageScrollbarsVisibility();
 struct SettingsApplyState {
     bool useTabs = false;
     bool showMenubar = false;
-    bool showMenubarWithTabs = false;
     bool disableAntiAlias = false;
     bool chmUseFixedPageUI = false;
     bool explorerQuickLook = false;

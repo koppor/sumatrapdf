@@ -957,6 +957,7 @@ export const targets: Target[] = [
       // JPEG XL images and PDF /JXLDecode streams through jxldec
       "src/mupdf/load-jxl.cpp",
       "src/mupdf/pades-revisions.cpp",
+      "src/mupdf/docx.c",
       "ext/mupdf/source/cbz/*.c",
       "ext/mupdf/source/fitz/*.c",
       "ext/mupdf/source/html/*.c",
@@ -1002,6 +1003,7 @@ export const targets: Target[] = [
     includes: [
       "src/ng",
       "src/ng/mupdf",
+      "src/mupdf",
       "ext/mupdf/source/fitz",
       "ext/jxldec",
       "ext/mupdf/include",
@@ -1580,6 +1582,8 @@ export const targets: Target[] = [
       "src/ng/SumatraDialogs.cpp",
       "src/ng/GetPasswordDialog.cpp",
       "src/ng/CustomZoomDialog.cpp",
+      "src/ng/ConfigureViewDialog.cpp",
+      "src/ng/ConfigureViewCommon.cpp",
       "src/ng/ChangeScrollbarDialog.cpp",
       "src/ng/ChangeLanguageDialog.cpp",
       "src/ng/ChangeThemeDialog.cpp",
@@ -1625,6 +1629,7 @@ export const targets: Target[] = [
       "src/ng/AIChatCommon.cpp",
       "src/ng/AIChatAPI.cpp",
       "src/ng/AIChatPanel.cpp",
+      "src/ng/CustomAISettingsDialog.cpp",
       "src/ng/AIChatPanelCommon.cpp",
       "src/ng/AIClaudeCode.cpp",
       "src/ng/AIGrokBuild.cpp",

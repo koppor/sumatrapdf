@@ -409,6 +409,13 @@ struct FileState {
     // fraction of every page's height trimmed off its bottom by hand (0 to
     // 0.45)
     float trimBottom;
+    // number of pages shown side by side in facing / multi-column layouts:
+    // 0 uses the mode default (1 single page, 2 facing), 2 to 8 is an
+    // explicit column count (View / Columns)
+    int columns;
+    // if true, show as many pages side by side as fit in the window at the
+    // current zoom (View / Columns)
+    bool automaticColumns;
 };
 
 // a subset of FileState required for restoring the state of a single
@@ -446,6 +453,11 @@ struct TabState {
     ParsedColor groupColor;
     // if true, the tab's group was collapsed
     bool groupCollapsed;
+    // number of pages shown side by side (see FileStates -> Columns)
+    int columns;
+    // if true, the number of columns follows the window and zoom (see
+    // FileStates -> AutomaticColumns)
+    bool automaticColumns;
 };
 
 // windows and tabs still open when SumatraPDF was last closed; reopened
@@ -640,13 +652,15 @@ struct CustomAI {
     // API key stored in this file. Provide a key here or in the variable
     // named by ApiKeyEnv. Crash report settings omit this field
     Str apiKey;
+    // use the Windows credential saved for this API endpoint
+    bool useCredentialManager;
     // model ID accepted by the provider
     Str model;
     // additional model IDs, comma-separated
     Str models;
-    // send the current page's text to the configured provider with each
-    // question
-    bool includeCurrentPage;
+    // text to send with each question: none or current page. Entire
+    // document and page range are tab-only choices
+    Str context;
     // background color of the custom AI chat panel
     ParsedColor bgColor;
 };
@@ -908,6 +922,10 @@ struct Annotations {
     Str inkColors;
     // width of the stroke of new ink annotations, in points
     int inkBorderWidth;
+    // maximum pause in milliseconds between ink strokes on the same page
+    // with the same pen to group them into one annotation. Set to 0 to
+    // keep each stroke separate
+    int inkGroupDelay;
     // color of newly created stamp annotations. If not set, the PDF
     // engine's default (red) is used
     ParsedColor stampColor;
@@ -988,6 +1006,12 @@ struct HtmlUI {
 
 // Preferences are persisted in SumatraPDF-settings.txt
 struct Settings {
+    // if true, documents opened for the first time have Step One Page on:
+    // next / previous page moves by one page when two or more pages are
+    // shown side by side. Has no effect in single page and continuous
+    // layouts, so also set DefaultDisplayMode to e.g. facing. A remembered
+    // FileState still wins
+    bool defaultFacingStepOne;
     // DDE server of an application to tell about text you select and pages
     // you click, with TextSelected and PageClicked DDE commands. Empty:
     // none
@@ -1110,8 +1134,8 @@ struct Settings {
     // to that directory. Clearing the cache deletes only thumbnail files
     // from it
     Str thumbnailCacheDir;
-    // file open dialog used by Open File: empty or os (standard Windows
-    // file picker), or sumatrapdf (Navigate Files in Folder). Toggled by
+    // file open dialog used by Open File: os (standard Windows file
+    // picker), or sumatrapdf (Navigate Files in Folder). Toggled by
     // Settings / SumatraPDF File Picker
     Str filePicker;
     // up to 13 custom colors for the background color picker, separated by
@@ -1207,11 +1231,11 @@ struct Settings {
     // marker meaning "use the theme's color", so setting any other value
     // also colorizes the toolbar and sidebars
     ParsedColor mainWindowBackground;
-    // which dialog Print (Ctrl+P) opens: empty or auto (the Windows 11
-    // dialog with print preview where it's available, the classic one
-    // everywhere else), modern (the Windows 11 dialog), or classic (the
-    // classic dialog, whose Preferences button opens the printer driver's
-    // own property sheet). modern falls back to the classic dialog when
+    // which dialog Print (Ctrl+P) opens: auto (the Windows 11 dialog with
+    // print preview where it's available, the classic one everywhere
+    // else), modern (the Windows 11 dialog), or classic (the classic
+    // dialog, whose Preferences button opens the printer driver's own
+    // property sheet). modern falls back to the classic dialog when
     // Windows can't show the modern one
     Str printerUI;
     // these override the default settings in the Print dialog
@@ -1304,13 +1328,15 @@ struct Settings {
     // default. Drop-down menus and dialogs keep their own size. Not scaled
     // by the display scaling
     int uIFontSize;
-    // how much a single zoom in / zoom out step changes the zoom, as a
-    // percentage of the current zoom level. If 0 or negative, zooming
-    // steps through ZoomLevels instead
+    // how much Zoom In and Zoom Out (Ctrl+=, Ctrl+-, toolbar buttons)
+    // change the zoom, as a percentage of the current zoom level. If 0 or
+    // negative, they step through ZoomLevels instead. For the mouse wheel,
+    // see ZoomWheelIncrement
     float zoomIncrement;
-    // percentage per Ctrl+wheel or right-button+wheel notch, e.g. 5 or
-    // 2.5. If 0 or negative, the wheel uses ZoomLevels when ZoomIncrement
-    // is 0 or negative, and 10% otherwise
+    // how much one mouse wheel notch (with Ctrl or the right button held)
+    // changes the zoom, as a percentage of the current zoom level, e.g. 5
+    // or 2.5. If 0 or negative, the wheel steps through ZoomLevels, or by
+    // 10% if ZoomIncrement is above 0
     float zoomWheelIncrement;
     // Fit Width (and Fit Visible) fit the pages to this percentage of the
     // window's width, centered: e.g. 40 to read in the middle of a wide
@@ -1426,11 +1452,9 @@ struct Settings {
     // document again on the current desktop. a new window always opens on
     // the current desktop (Windows 10+)
     Str openOnOtherDesktop;
-    // if true, show the menu bar (F9 toggles it; the choice is remembered
-    // across sessions)
+    // show the menu bar with or without tabs. F9 toggles it. Fullscreen
+    // has its own setting
     bool showMenubar;
-    // if true, show the menu bar when using tabs (useTabs = true)
-    bool showMenubarWithTabs;
     // if true, show tips on the home page
     bool showTips;
     // if true, show the current page as n/N after the file name on tabs
@@ -1474,18 +1498,18 @@ struct Settings {
     // if true, a document without bookmarks (and with more than one page)
     // opens with the sidebar showing page thumbnails
     bool showThumbnailsIfNoToc;
-    // if true, put the bookmarks / favorites sidebar on the right of the
-    // window (left is the default; right-to-left UI languages already put
-    // it on the right)
-    bool sidebarOnRight;
+    // if true, move the sidebar to the opposite side of the window. The
+    // default is left for left-to-right languages and right for
+    // right-to-left languages.
+    bool sidebarOnOppositeSide;
     // if true, the bookmarks / favorites sidebar takes no space: it slides
     // over the document when the mouse reaches the window's edge and hides
     // when the mouse leaves it
     bool sidebarAutoHide;
     // what showing / hiding the bookmarks / favorites sidebar does to the
-    // window: empty or keep (the window keeps its size and position, the
-    // document area shrinks), or grow (the window grows by the sidebar
-    // width where the document can't spare it, and shrinks back on hide)
+    // window: keep (the window keeps its size and position, the document
+    // area shrinks), or grow (the window grows by the sidebar width where
+    // the document can't spare it, and shrinks back on hide)
     Str sidebarWindowSize;
     // if true, draw a blue border around links in the document
     bool showLinks;
@@ -1656,7 +1680,7 @@ struct FieldInfo;
 struct StructInfo;
 extern const StructInfo gFavoriteInfo;
 extern const StructInfo gFileEBookUIInfo;
-extern const FieldInfo gFileStateFields[43];
+extern const FieldInfo gFileStateFields[45];
 extern StructInfo gFileStateInfo;
 extern const StructInfo gTabStateInfo;
 extern const StructInfo gSessionDataInfo;

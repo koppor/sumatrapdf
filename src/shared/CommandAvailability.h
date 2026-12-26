@@ -28,6 +28,7 @@ struct AppCommandCtx {
     int pageCount = 0;
     bool isPdf = false;
     bool isPdfEncrypted = false;
+    bool isPdfRestricted = false;
     bool isChm = false;
     bool isMarkdown = false;
     bool isCbx = false;
@@ -69,7 +70,8 @@ struct AppCommandCtx {
     bool hasUserRedactMarks = false;
     bool canUndo = false;
     bool canRedo = false;
-    bool clipboardHasImage = false;
+    // A clipboard query can involve a round trip to another process.
+    bool (*clipboardHasImage)(MainWindow*) = nullptr;
     bool clipboardReadAsync = false;
     // checked and found signatures; only the Windows app checks
     bool hasSignatures = false;
@@ -114,6 +116,7 @@ using BuildMenuCtx = AppCommandCtx;
 
 AppCommandCtx NewAppCommandCtx(MainWindow* win, Point cursorPos = {});
 
+bool CommandChangesEnforcedSetting(int cmdId);
 CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, CommandSurface surface);
 
 bool CmdWorksWithoutDocument(int cmdId);

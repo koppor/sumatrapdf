@@ -103,6 +103,7 @@ struct DocCanvasView;
 // ng: the canvas state orig keeps on MainWindow; one per window (step 10b)
 struct DocCanvasUI {
     gp::Entity<DocCanvasView> view;
+    TouchpadScroll touchpad;
     // the last wheel page turn, so queued notches don't skip unread comic pages
     TimeStamp wheelPageTurnTime{};
     bool wheelDidTurnPage = false;
@@ -153,12 +154,24 @@ float CanvasScale(MainWindow*) {
 
 // --- page bitmaps -----------------------------------------------------------
 
-// ng: a page bitmap goes to gpui as raw pixels (RenderImageFromBgra: tightly
-// packed, premultiplied BGRA). It used to be wrapped in a BMP header and
-// decoded, which the browser does asynchronously: the page stayed blank on
-// wasm until something else repainted.
-
-static gp::RenderImage* RenderImageFromBgraPixmap(gp::PaintApp* pa, Pixmap* px);
+// GPUI copies or converts each row directly into its own image storage.
+static gp::RenderImage* RenderImageFromBgraPixmap(gp::PaintApp* pa, Pixmap* px) {
+    if (!pa || !px) {
+        return nullptr;
+    }
+    gp::BgraFormat format;
+    if (px->format == PixmapFormat::BGR8) {
+        format = gp::BgraFormat::Bgr24;
+    } else if (px->format != PixmapFormat::BGRA8) {
+        return nullptr;
+    } else if (!px->hasAlpha) {
+        // Opaque DIBs can have zero or undefined alpha bytes.
+        format = gp::BgraFormat::Opaque;
+    } else {
+        format = px->premultiplied ? gp::BgraFormat::Premultiplied : gp::BgraFormat::Straight;
+    }
+    return gp::RenderImageFromBgra(pa, px->data, px->width, px->height, px->stride, format);
+}
 
 // EngineMupdf hands back an 8-bit palette DIB when a page has few enough
 // colors (TryRenderAsPaletteImage). Only the HBITMAP knows how to read those,
@@ -181,57 +194,6 @@ gp::RenderImage* RenderImageFromPixmap(gp::PaintApp* pa, Pixmap* px) {
 #else
     return nullptr;
 #endif
-}
-
-static gp::RenderImage* RenderImageFromBgraPixmap(gp::PaintApp* pa, Pixmap* px) {
-    if (!pa || !px || !px->data || px->width <= 0 || px->height <= 0) {
-        return nullptr;
-    }
-    bool isBgra = px->format == PixmapFormat::BGRA8;
-    if (!isBgra && px->format != PixmapFormat::BGR8) {
-        // RGBA8 needs a swizzle and Native only the platform bitmap knows how
-        // to read; neither comes out of the page renderers we have
-        return nullptr;
-    }
-    int w = px->width;
-    int h = px->height;
-    i64 total = (i64)w * h * 4;
-    if (total > INT_MAX) {
-        return nullptr;
-    }
-    u8* buf = (u8*)malloc((size_t)total);
-    if (!buf) {
-        return nullptr;
-    }
-    // an opaque pixmap may have anything in its alpha bytes (a DIB's are 0),
-    // and one with alpha is not always premultiplied
-    bool copyRows = isBgra && px->hasAlpha && px->premultiplied;
-    for (int y = 0; y < h; y++) {
-        const u8* src = px->data + ((size_t)y * px->stride);
-        u8* dst = buf + ((size_t)y * w * 4);
-        if (copyRows) {
-            memcpy(dst, src, (size_t)w * 4);
-            continue;
-        }
-        int srcBpp = isBgra ? 4 : 3;
-        for (int x = 0; x < w; x++, src += srcBpp, dst += 4) {
-            if (!isBgra || !px->hasAlpha) {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-                dst[3] = 0xff;
-                continue;
-            }
-            int alpha = src[3];
-            dst[0] = (u8)((src[0] * alpha + 127) / 255);
-            dst[1] = (u8)((src[1] * alpha + 127) / 255);
-            dst[2] = (u8)((src[2] * alpha + 127) / 255);
-            dst[3] = (u8)alpha;
-        }
-    }
-    gp::RenderImage* img = gp::RenderImageFromBgra(pa, buf, w, h);
-    free(buf);
-    return img;
 }
 
 // how long handing the page bitmaps to gpui has cost so far (a copy each)
@@ -880,11 +842,12 @@ static bool DrawDocument(MainWindow* win, gp::PaintCtx* ctx, Rect rcArea) {
     // placeholder painted where a page's bitmap isn't rendered yet
     Color colPlaceholder;
     ThemeDocumentColors(colPlaceholder);
+    // the theme's color until the first page is painted. Only for the page, so the
+    // canvas around it doesn't change color when the page appears
     bool firstDocPaint = curTab && !curTab->everPaintedPage && !isImage;
     if (firstDocPaint) {
-        colDocBg = ThemeMainWindowBackgroundColor();
         colDocTxt = ThemeWindowTextColor();
-        colPlaceholder = colDocBg;
+        colPlaceholder = ThemeMainWindowBackgroundColor();
     }
 
     bool paintOnBlackWithoutShadow = win->InPresentation() || isImage;
@@ -1049,9 +1012,8 @@ void CanvasUpdateScrollbars(MainWindow* win, DisplayModel* dm, Size canvas) {
     win->scrollH = si;
 
     si = CanvasScrollInfo();
-    bool isSinglePageMode = gSettings->scrollbarInSinglePage && (dm->GetDisplayMode() == DisplayMode::SinglePage);
     bool showVScroll = true;
-    if (isSinglePageMode) {
+    if (dm->UsesPageScrollbar()) {
         si.nPos = dm->CurrentPageNo() - 1; // 0-based position
         si.nMin = 0;
         si.nMax = dm->PageCount() - 1;
@@ -1082,9 +1044,9 @@ void CanvasUpdateScrollbars(MainWindow* win, DisplayModel* dm, Size canvas) {
 }
 
 // what SetScrollInfo would have clamped the new position to
-static int ClampScrollPos(const CanvasScrollInfo& si, int pos) {
+static int ClampScrollPos(const CanvasScrollInfo& si, i64 pos) {
     int maxPos = si.nMax - si.nPage + 1;
-    return limitValue(pos, si.nMin, std::max(si.nMin, maxPos));
+    return (int)std::clamp<i64>(pos, si.nMin, std::max(si.nMin, maxPos));
 }
 
 // Empty window: the last document's range would keep a windows-mode bar up.
@@ -1130,18 +1092,13 @@ void DocCanvasSmoothScrollFrame(MainWindow* win, double elapsedMs) {
     }
 }
 
-void CanvasOnVScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
+static void ScrollVertical(MainWindow* win, ScrollMsg msg, int nTrackPos, int lines) {
     DisplayModel* dm = win->AsFixed();
     if (!dm) {
         return;
     }
     CanvasScrollInfo si = win->scrollV;
     auto* ctrl = win->ctrl;
-    bool dmIsSinglePage = (ctrl->GetDisplayMode() == DisplayMode::SinglePage);
-    // if true, the scrollbar position is the page number, so the user can page
-    // through the document with it even in single page mode
-    bool singlePageWithScrollbar = gSettings->scrollbarInSinglePage && dmIsSinglePage;
-
     int lineHeight = DpiScale(ScrollLineAmount(gSettings->scrollLineAmount));
     bool isFitPage = (kZoomFitPage == ctrl->GetZoomVirtual());
     if (!IsContinuous(ctrl->GetDisplayMode()) && isFitPage) {
@@ -1163,7 +1120,7 @@ void CanvasOnVScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
         si.nPos = win->scrollTargetY;
     }
 
-    if (singlePageWithScrollbar) {
+    if (dm->UsesPageScrollbar()) {
         int targetPage = ctrl->CurrentPageNo();
         switch (msg) {
             case ScrollMsg::Top:
@@ -1268,40 +1225,41 @@ void CanvasOnVScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
         }
     }
 
-    int currPos = si.nPos;
+    i64 pos = si.nPos;
     int halfPage = si.nPage / 2;
     switch (msg) {
         case ScrollMsg::Top:
-            si.nPos = si.nMin;
+            pos = si.nMin;
             break;
         case ScrollMsg::Bottom:
-            si.nPos = si.nMax;
+            pos = si.nMax;
             break;
         case ScrollMsg::LineUp:
-            si.nPos -= lineHeight;
+            pos -= (i64)lineHeight * lines;
             break;
         case ScrollMsg::LineDown:
-            si.nPos += lineHeight;
+            pos += (i64)lineHeight * lines;
             break;
         case ScrollMsg::HalfPageUp:
-            si.nPos -= halfPage;
+            pos -= halfPage;
             break;
         case ScrollMsg::HalfPageDown:
-            si.nPos += halfPage;
+            pos += halfPage;
             break;
         case ScrollMsg::PageUp:
-            si.nPos -= si.nPage;
+            pos -= si.nPage;
             break;
         case ScrollMsg::PageDown:
-            si.nPos += si.nPage;
+            pos += si.nPage;
             break;
         case ScrollMsg::ThumbTrack:
-            si.nPos = nTrackPos;
+            pos = nTrackPos;
             break;
         default:
             break;
     }
-    si.nPos = ClampScrollPos(si, si.nPos);
+    int currPos = si.nPos;
+    si.nPos = ClampScrollPos(si, pos);
     if (useSmoothScroll) {
         // the thumb would run ahead of the view, so it is left to the ticks
         StartOrUpdateSmoothScrollY(win, si.nPos);
@@ -1316,6 +1274,10 @@ void CanvasOnVScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
         OnDocumentVerticalScrollIntent(win, scrollDown);
     }
     ReadAloudOnUserViewChanged(win);
+}
+
+void CanvasOnVScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
+    ScrollVertical(win, msg, nTrackPos, 1);
 }
 
 void CanvasOnHScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
@@ -1554,17 +1516,16 @@ static void CanvasOnMouseWheel(MainWindow* win, int delta, bool isCtrl, bool isS
         return;
     }
 
-    bool isSinglePageMode =
-        gSettings->scrollbarInSinglePage && (win->ctrl->GetDisplayMode() == DisplayMode::SinglePage);
+    bool pageScrollbar = dm && dm->UsesPageScrollbar();
 
     // in SinglePage mode a document that fits the viewport pages instead
-    if (isSinglePageMode && vScroll && (!dm || !dm->NeedVScroll())) {
+    if (pageScrollbar && vScroll && !dm->NeedVScroll()) {
         WheelTurnPage(win, WheelPageTurnDir(win, delta, WheelPageTurnDelta(win, delta)));
         return;
     }
 
     // page-by-page navigation for the other non-continuous modes
-    if (vScroll && !isCont && !isSinglePageMode) {
+    if (vScroll && !isCont && !pageScrollbar) {
         // in fit content we may show a vertical scrollbar but still want to
         // flip the whole page on the wheel
         bool flipPage = FitContentWheelFlipsPage(dm);
@@ -1583,7 +1544,7 @@ static void CanvasOnMouseWheel(MainWindow* win, int delta, bool isCtrl, bool isS
     }
 
     // For SinglePage mode with zoomed content, use continuous scrolling with page transitions
-    if (isSinglePageMode && vScroll && dm) {
+    if (pageScrollbar && vScroll) {
         if (dm->NeedVScroll()) {
             // Use continuous scrolling that handles page transitions at boundaries
             const CanvasScrollInfo& si = hScroll ? win->scrollH : win->scrollV;
@@ -1678,6 +1639,16 @@ static void CanvasOnMouseWheel(MainWindow* win, int delta, bool isCtrl, bool isS
             OverlayScrollbarNotifyScroll(contentH ? win->overlayScrollH : win->overlayScrollV);
         }
         ReadAloudOnUserViewChanged(win);
+        return;
+    }
+    // Apply all whole lines in one viewport or animation update. Page and
+    // column transitions still need individual steps at their boundaries.
+    if (isCont && vScroll && dm && !dm->ReadsColumnsNow() && gDeltaPerLine > 0) {
+        int lines = win->wheelAccumDelta / gDeltaPerLine;
+        win->wheelAccumDelta %= gDeltaPerLine;
+        if (lines != 0) {
+            ScrollVertical(win, lines < 0 ? ScrollMsg::LineDown : ScrollMsg::LineUp, 0, std::abs(lines));
+        }
         return;
     }
     // while a smooth scroll runs the view lags the target, so "did this notch
@@ -4055,14 +4026,32 @@ void DocCanvasView::OnWheel(DocCanvasView* self, gp::Ctx* cx, const gp::ScrollWh
     if (notch <= 0) {
         notch = 1;
     }
-    float raw = ev->deltaY != 0 ? ev->deltaY : ev->deltaX;
-    bool isShift = ev->modifiers.shift || ev->deltaY == 0;
+    bool isRightButton = cx->win && cx->win->mouseDown && cx->win->pressedButton == gp::MouseButton::Right;
+    bool zoom = ev->modifiers.control || ev->modifiers.platform || isRightButton || IsRightDragging(win);
+    PointF move(ev->deltaX, ev->deltaY);
+    if (ev->precise) {
+        auto& scroll = Ui(win)->touchpad;
+        DisplayModel* dm = win->AsFixed();
+        if (ev->phase == gp::TouchPhase::Started || ev->phase == gp::TouchPhase::Cancelled) {
+            scroll = {};
+        }
+        if (ev->phase == gp::TouchPhase::Cancelled) {
+            return;
+        }
+        if (!zoom && !ev->modifiers.shift && dm->NeedHScroll() && dm->NeedVScroll()) {
+            move = scroll.Filter(move, ev->phase == gp::TouchPhase::Ended);
+        } else {
+            scroll = {};
+        }
+    }
+    float raw = move.y != 0 ? move.y : move.x;
+    bool isShift = ev->modifiers.shift || move.y == 0;
     int delta = (int)((raw / notch) * kWheelDelta);
     // a diagonal trackpad slide carries both axes: deltaY scrolls, deltaX only
     // pans. One-axis events (Shift+wheel, a tilt wheel) are handled as before.
     int deltaX = 0;
-    if (!ev->modifiers.shift && ev->deltaY != 0) {
-        deltaX = (int)((ev->deltaX / notch) * kWheelDelta);
+    if (!ev->modifiers.shift && move.y != 0) {
+        deltaX = (int)((move.x / notch) * kWheelDelta);
     }
     if (delta == 0 && deltaX == 0) {
         return;
@@ -4072,14 +4061,7 @@ void DocCanvasView::OnWheel(DocCanvasView* self, gp::Ctx* cx, const gp::ScrollWh
     gInMouseWheelScroll = true;
     // orig's CanvasOnMouseHWheel scrolls sideways whatever the modifiers:
     // Ctrl + a horizontal wheel does not zoom
-    // Command is Ctrl. A posted MK_CONTROL arrives as the platform modifier.
-    bool isCtrl = (ev->modifiers.control || ev->modifiers.platform) && ev->deltaY != 0;
-    // orig: isZooming = isCtrl || isRightButton. ng: the wheel event has no
-    // button state; the window knows which button is down
-    bool isRightButton = cx->win && cx->win->mouseDown && cx->win->pressedButton == gp::MouseButton::Right;
-    if ((isRightButton || IsRightDragging(win)) && ev->deltaY != 0) {
-        isCtrl = true;
-    }
+    bool isCtrl = zoom && move.y != 0;
     if (delta != 0) {
         CanvasOnMouseWheel(win, delta, isCtrl, isShift, ev->modifiers.alt, pt);
     }
@@ -5024,18 +5006,18 @@ gp::El* DocCanvasBuild(MainWindow* win, gp::Ctx* cx) {
     if (tip) {
         root->Child(tip);
     }
-    if (gp::El* translateTip = TranslateTipBuild(win, cx)) {
+    if (gp::El* translateTip = BuildForDirection(TranslateTipBuild, win, cx)) {
         root->Child(translateTip);
     }
-    gp::El* selBar = SelectionToolbarBuild(win, cx);
+    gp::El* selBar = BuildForDirection(SelectionToolbarBuild, win, cx);
     if (selBar) {
         root->Child(selBar);
     }
-    gp::El* autoBar = ReadingAutoScrollBarBuild(win, cx);
+    gp::El* autoBar = BuildForDirection(ReadingAutoScrollBarBuild, win, cx);
     if (autoBar) {
         root->Child(autoBar);
     }
-    if (gp::El* readAloudBar = ReadAloudPlaybackBarBuild(win, cx)) {
+    if (gp::El* readAloudBar = BuildForDirection(ReadAloudPlaybackBarBuild, win, cx)) {
         root->Child(readAloudBar);
     }
     if (gp::El* formEdit = FormFieldEditBuild(win, cx)) {
@@ -5047,13 +5029,13 @@ gp::El* DocCanvasBuild(MainWindow* win, gp::Ctx* cx) {
     if (gp::El* freeText = FreeTextInPlaceEditBuild(win, cx)) {
         root->Child(freeText);
     }
-    if (gp::El* annotBar = AnnotEditToolbarBuild(win, cx)) {
+    if (gp::El* annotBar = BuildForDirection(AnnotEditToolbarBuild, win, cx)) {
         root->Child(annotBar);
     }
-    if (gp::El* annotPopup = AnnotTextPopupBuild(win, cx)) {
+    if (gp::El* annotPopup = BuildForDirection(AnnotTextPopupBuild, win, cx)) {
         root->Child(annotPopup);
     }
-    if (gp::El* annotHover = AnnotationHoverOverlayBuild(win, cx)) {
+    if (gp::El* annotHover = BuildForDirection(AnnotationHoverOverlayBuild, win, cx)) {
         root->Child(annotHover);
     }
     if (gp::El* refPopup = RefHoverBuild(win, cx)) {

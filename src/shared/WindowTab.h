@@ -84,6 +84,11 @@ struct AIChatTabState {
     str::Builder apiMessages;
     str::Builder apiReply;
     Str apiIdentity;
+    AIContext apiContext = AIContext::Default;
+    Str apiRange;
+    Str apiProgress;
+    Str apiContextText;
+    int apiContextEngine = 0;
     bool apiFailed = false;
     void* process = nullptr;
     // the running turn, 0 if none: its updates are routed by this
@@ -181,6 +186,8 @@ struct WindowTab {
     // previous View settings, needed when unchecking the Fit Width/Page toolbar buttons
     float prevZoomVirtual{kInvalidZoom};
     DisplayMode prevDisplayMode{DisplayMode::Automatic};
+    int prevColumns = 0;
+    bool prevAutomaticColumns = false;
     // per-document background color from FileState; kColorUnset = use default
     Color bgColor = kColorUnset;
     // per-document tab color from FileState; kColorUnset = use default
@@ -258,6 +265,10 @@ struct WindowTab {
     bool pushedCitationsLoaded = false;
     // pages already auto-scanned for bibliography entries (JabRef existence)
     Vec<int> bibScanPages;
+    // The file as our save left it, -1 while the save is running. When it no
+    // longer matches, another program changed the file and the reload isn't skipped.
+    i64 ownSaveSize = -1;
+    FILETIME ownSaveModTime{};
     // follow the spoken word while reading; disabled when the user scrolls away
     bool readAloudAutoScroll = false;
     AutoScroll autoScroll;
@@ -317,3 +328,5 @@ enum class AutoReloadAction {
     Reload,
 };
 AutoReloadAction DecideAutoReload(WindowTab* tab, AutoReloadTrigger trigger);
+void BeginOwnSave(WindowTab* tab);
+void EndOwnSave(WindowTab* tab);

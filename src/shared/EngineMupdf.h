@@ -209,6 +209,8 @@ class EngineMupdf : public EngineBase {
     // outline at layout (not EPUB, which resolves an entry when asked)
     bool isHtmlDoc = false;
     bool isOfficePreview = false;
+    // the PDF denies printing, copying, editing etc. to whoever opens it
+    bool hasRestrictions = false;
     int pdfBookmarkRevision = 0;
     Vec<u8> chapterBoxMeasured; // 1 once that chapter's box came from fz_bound_page
     fz_outline* outline = nullptr;
@@ -236,6 +238,17 @@ class EngineMupdf : public EngineBase {
     // used to track "dirty" state of annotations. not perfect because if we add and delete
     // the same annotation, we should be back to 0
     bool modifiedAnnotations = false;
+
+    // Only the most recently added annotation can accept another stroke.
+    // Keep no annotation pointer across edits or page reloads.
+    struct {
+        u64 groupId = 0;
+        int objectNo = 0;
+        int pageNo = 0;
+        PdfColor color = 0;
+        int width = 0;
+        int opacity = 0;
+    } lastInk;
 
     // the free text being edited in place: left out of View rendering so the
     // page shows through the edit box (#6534). Guarded by docLock.

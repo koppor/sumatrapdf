@@ -335,6 +335,7 @@ void FindWindowWnd::BuildLayout() {
     auto* tools = new HBox();
     toolsLayout = tools;
     tools->alignCross = CrossAxisAlign::CrossCenter;
+    tools->rtl = IsUIRtl();
     tools->gap = status->font->averageCharWidth;
     statusBox = new MinDxBox(status, FindStatusDx(status->font, 0, false));
     tools->AddChild(statusBox);
@@ -347,11 +348,13 @@ void FindWindowWnd::BuildLayout() {
     header->alignCross = CrossAxisAlign::CrossCenter;
     header->colGap = gap;
     header->rowGap = gap;
+    header->rtl = IsUIRtl();
     header->AddChild(edit, 1);
     header->AddChild(tools);
 
     auto* pagesRow = new HBox();
     pagesRow->alignCross = CrossAxisAlign::CrossCenter;
+    pagesRow->rtl = IsUIRtl();
     pagesRow->AddChild(pagesLabel);
     pagesLabelGap = new Spacer(gap, 0);
     pagesRow->AddChild(pagesLabelGap);
@@ -1042,6 +1045,39 @@ void FindWindowSetMatchCaseChecked(MainWindow* win, bool checked) {
 
 void FindWindowSetMatchWholeWordChecked(MainWindow* win, bool checked) {
     FindWindowSetBtnChecked(win, kBtnMatchWholeWord, checked);
+}
+
+bool FindWindowLanguageMatches(MainWindow* win) {
+    auto* w = win->findWindow;
+    if (!w) {
+        return true;
+    }
+    WCHAR cue[256]{};
+    SendMessageW(w->edit->hwnd, CB_GETCUEBANNER, (WPARAM)cue, dimof(cue));
+    if (!str::Eq(ToUtf8Temp(cue), Tr("Find")) || !str::Eq(HwndGetTextTemp(w->hwnd), Tr("Find"))) {
+        return false;
+    }
+    for (auto* b : w->btns) {
+        if (!str::Eq(b->tooltip, FindWindowButtonTooltip(b->id))) {
+            return false;
+        }
+    }
+    int n = win->ctrl ? std::max(win->ctrl->PageCount(), 1) : 1;
+    return str::Eq(w->pagesLabel->s, fmt(Tr("Limit to pages 1-%d:").s, n));
+}
+
+void FindWindowLanguageChanged(MainWindow* win) {
+    auto* w = win->findWindow;
+    if (!w) {
+        return;
+    }
+    CbSetCueBanner(w->edit, Tr("Find"));
+    for (auto* b : w->btns) {
+        b->SetTooltip(FindWindowButtonTooltip(b->id));
+    }
+    HwndSetText(w->hwnd, Tr("Find"));
+    WindowSetRtl(w, IsUIRtl());
+    FindWindowUpdatePagesLabel(win);
 }
 
 // repopulate the results list from win->findMatches (no-op if not visible).

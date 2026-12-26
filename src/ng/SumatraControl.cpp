@@ -578,7 +578,7 @@ TempStr ResolveUnsavedChangesResultTemp(Str action, Str path, int* exitCodeOut) 
                 if (discard) {
                     tab->askedToSaveAnnotations = true;
                 } else {
-                    tab->ignoreNextAutoReload = true;
+                    BeginOwnSave(tab);
                     if (!EngineMupdfSaveUpdated(engine, {}, {})) {
                         return fail(fmt("ERROR save of '%s' failed", tab->filePath));
                     }
@@ -981,7 +981,7 @@ static TempStr SidebarLayoutResultTemp(int* exitCodeOut) {
     if (!win) {
         return finish(StrL("NOTREADY no-window"), 2);
     }
-    bool pref = gSettings && gSettings->sidebarOnRight;
+    bool pref = gSettings && gSettings->sidebarOnOppositeSide;
     bool topVis = win->uiState.tocVisible;
     bool bottomVis = win->uiState.favVisible;
     WindowTab* tab = win->CurrentTab();
@@ -2946,13 +2946,15 @@ static void ExecuteControlRequest(ControlRequest* req) {
             int wrapCount = 0;
             CanvasBmpWrapStats(wrapMs, wrapCount);
             int nEntries = 0;
-            i64 cacheBytes = gRenderCache ? gRenderCache->CacheBytes(nEntries) : 0;
+            i64 budget = 0;
+            i64 cacheBytes = gRenderCache ? gRenderCache->CacheBytes(nEntries, &budget) : 0;
             const char* shownWhy = "";
             AppendTestResult(req, 0,
-                             fmt("%s bmpWrapMs=%.0f bmpWrapCount=%d cacheEntries=%d/%d cacheKB=%d firstPaintMs=%.0f "
+                             fmt("%s bmpWrapMs=%.0f bmpWrapCount=%d cacheEntries=%d cacheKB=%lld cacheBudgetKB=%lld "
+                                 "firstPaintMs=%.0f "
                                  "windowShownMs=%.0f "
                                  "windowShownWhy=%s",
-                                 frames, wrapMs, wrapCount, nEntries, kMaxBitmapsCached, (int)(cacheBytes / 1024),
+                                 frames, wrapMs, wrapCount, nEntries, cacheBytes / 1024, budget / 1024,
                                  CanvasFirstPaintMs(), AppShellStartupShownMs(&shownWhy), Str(shownWhy)));
             break;
         }
@@ -3172,7 +3174,8 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 AppendTestResult(req, 0, FileHistoryMenuIdsTemp(win));
                 break;
             }
-            AppendTestResult(req, 0, MainMenuResultTemp(win));
+            bool installed = str::EqI(StringArg(req, 0), StrL("installed"));
+            AppendTestResult(req, 0, MainMenuResultTemp(win, installed));
             break;
         }
 
@@ -3318,7 +3321,7 @@ static void ExecuteControlRequest(ControlRequest* req) {
                     break;
                 }
 #if OS_DARWIN
-                // arg: FullScreenTest (0 state, 1 toggle, 2 show / 3 hide the title bar)
+                // arg: FullScreenTest (0 state, 1 toggle, 2 show / 3 hide the title bar, 4 close borderless)
                 if (str::Eq(op, StrL("macfullscreen"))) {
                     AppShellTestFullScreen(FirstWindow(), (FullScreenTest)arg);
                     AppendTestResult(req, 0, AppShellFullScreenStateTemp(FirstWindow()));

@@ -256,6 +256,7 @@ void FindBarWnd::BuildLayout() {
 
     auto* row = new HBox();
     row->alignCross = CrossAxisAlign::CrossCenter;
+    row->rtl = IsUIRtl();
     row->AddChild(edit, 1);
     gapAfterEdit = new Spacer(gap, 0);
     row->AddChild(gapAfterEdit);
@@ -399,13 +400,27 @@ void FindBarWnd::OnGetMinMaxInfo(WindowBase::GetMinMaxInfoEvent* ev) {
     mmi->ptMaxTrackSize.y = barDy;
 }
 
-// The bar is pinned to the right edge of the frame, so only its left edge
-// can be dragged; report that edge as a sizing border and the default
-// handling turns a drag there into a resize.
+// The bar goes to the far end of the window: the right edge, or the left one for
+// a right-to-left UI, unless the sidebar is there (#6785)
+static bool FindBarOnLeft(MainWindow* win) {
+    bool sidebarOnRight = IsUIRtl() != gSettings->sidebarOnOppositeSide;
+    const auto& ui = win->uiState;
+    if (ui.sidebarTopVisible || ui.sidebarMiddleVisible || ui.sidebarBottomVisible) {
+        return sidebarOnRight;
+    }
+    return IsUIRtl();
+}
+
+// One end of the bar is pinned to the frame, so only the other can be dragged;
+// report that edge as a sizing border and the default handling turns a drag
+// there into a resize.
 void FindBarWnd::OnNcHitTest(WindowBase::NcHitTestEvent* ev) {
     Rect wr = HwndWindowRect(hwnd);
-    if (ev->screenPos.x < wr.x + DpiScale(kFindBarResizeGripDx)) {
-        ev->result = HTLEFT;
+    int gripDx = DpiScale(kFindBarResizeGripDx);
+    bool onLeft = FindBarOnLeft(win);
+    bool inGrip = onLeft ? ev->screenPos.x >= wr.Right() - gripDx : ev->screenPos.x < wr.x + gripDx;
+    if (inGrip) {
+        ev->result = onLeft ? HTRIGHT : HTLEFT;
         ev->didHandle = true;
     }
 }
@@ -629,7 +644,7 @@ void RecreateFindBar(MainWindow* win) {
     }
 }
 
-// Position the bar at the right edge of the window so it doesn't cover the
+// Position the bar at the far edge of the window so it doesn't cover the
 // toolbar (issue #5739). The x is always the same as if the toolbar were hidden;
 // only the y follows the toolbar: centered on the search icon when the toolbar
 // is shown, else just below the frame top.
@@ -637,11 +652,11 @@ static void PositionFindBar(FindBarWnd* bar) {
     MainWindow* win = bar->win;
     Rect btn = GetToolbarButtonScreenRect(win, CmdFindFirst);
     Rect fr = HwndWindowRect(win->hwndFrame);
-    // Align to the right edge of the client area, not the outer window rect:
+    // Align to the edge of the client area, not the outer window rect:
     // HwndWindowRect includes the resize border (and sits off-screen when maximized),
     // which pushed the bar a few pixels too far right (#5762).
     Rect frClient = HwndMapLtrClientRectToScreen(win->hwndFrame, HwndClientRect(win->hwndFrame));
-    int cx = frClient.x + frClient.dx - bar->barDx;
+    int cx = FindBarOnLeft(win) ? frClient.x : frClient.Right() - bar->barDx;
     int cy;
     if (btn.IsEmpty()) {
         cy = fr.y + bar->barDy;
@@ -842,6 +857,55 @@ void ToggleFloatingFindUI(MainWindow* win) {
         }
         str::Free(state.text);
         str::Free(state.pages);
+    }
+}
+
+// Inspect the controls themselves, including hidden ones retained for reuse.
+TempStr FindLanguageStateTemp(MainWindow* win) {
+    WCHAR cue[256]{};
+    bool ok = FindWindowLanguageMatches(win);
+    if (auto* bar = win->findBar) {
+        SendMessageW(bar->edit->hwnd, CB_GETCUEBANNER, (WPARAM)cue, dimof(cue));
+        ok &= str::Eq(ToUtf8Temp(cue), Tr("Find"));
+        for (auto* b : bar->btns) {
+            ok &= str::Eq(b->tooltip, FindBarButtonTooltip(b->id));
+        }
+    }
+    auto matches = [&](Edit* edit, Str expected) {
+        if (!edit) {
+            return true;
+        }
+        SendMessageW(edit->hwnd, EM_GETCUEBANNER, (WPARAM)cue, dimof(cue));
+        return str::Eq(ToUtf8Temp(cue), expected);
+    };
+    ok &= matches(win->tocFilterEdit, Tr("Search Bookmarks"));
+    ok &= matches(win->favFilterEdit, Tr("Search Favorites"));
+    if (win->findEdit) {
+        SendMessageW(win->findEdit->hwnd, CB_GETCUEBANNER, (WPARAM)cue, dimof(cue));
+    }
+    return fmt("cue=%s translated=%d\n", ToUtf8Temp(cue), ok ? 1 : 0);
+}
+
+void FindEditGetSelection(MainWindow* win, int& start, int& end) {
+    start = end = 0;
+    if (win->findEdit) {
+        CbEditGetSelection(win->findEdit, start, end);
+    }
+}
+
+void FindBarLanguageChanged(MainWindow* win) {
+    auto* w = win->findBar;
+    if (!w) {
+        return;
+    }
+    CbSetCueBanner(w->edit, Tr("Find"));
+    for (auto* b : w->btns) {
+        b->SetTooltip(FindBarButtonTooltip(b->id));
+    }
+    // the bar is not a child of the frame, which changes its own direction
+    if (WindowSetRtl(w, IsUIRtl())) {
+        w->Layout(w->barDx);
+        FindBarReposition(win);
     }
 }
 

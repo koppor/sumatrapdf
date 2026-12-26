@@ -39,6 +39,7 @@
 #include "AIChatPanel.h"
 #include "AIChatPanelCommon.h"
 #include "AIChatAPI.h"
+#include "SumatraDialogs.h"
 
 #include "SumatraLog.h"
 
@@ -73,6 +74,7 @@ struct AIChatPanel {
     DialogSelect modelSel;
     DialogSelect optionSel;
     gp::InputState* input = nullptr;
+    gp::InputState* range = nullptr;
     bool flagChecked = false;
     // orig's kTimerAutoSelectSession
     Countdown autoSelect;
@@ -277,7 +279,8 @@ static void ApplyAIChatSettingsToUI(MainWindow* win) {
     provider->BuildModelsList(models);
     StrVec items;
     for (int i = 0; i < len(models); i++) {
-        items.Append(AIChatModelDisplayNameTemp(models[i], {}));
+        items.Append(provider->backend == AIChatBackend::CustomAPI ? models[i]
+                                                                   : AIChatModelDisplayNameTemp(models[i], {}));
     }
     Str model = AIChatResolveModel(models, provider->GetModel(), provider->defaultModel);
     int modelIdx = std::max(AIChatFindModelInList(models, model), 0);
@@ -306,12 +309,14 @@ void AIChatModelsChanged(AIChatProvider* provider) {
         if (!p || CurrentProvider(win) != provider) {
             continue;
         }
-        TempStr cur = str::DupTemp(p->modelSel.SelText());
+        Str cur =
+            provider->backend == AIChatBackend::CustomAPI ? provider->GetModel() : str::DupTemp(p->modelSel.SelText());
         StrVec models;
         provider->BuildModelsList(models);
         StrVec items;
         for (int i = 0; i < len(models); i++) {
-            items.Append(AIChatModelDisplayNameTemp(models[i], {}));
+            items.Append(provider->backend == AIChatBackend::CustomAPI ? models[i]
+                                                                       : AIChatModelDisplayNameTemp(models[i], {}));
         }
         int idx = AIChatFindModelInList(models, cur);
         if (idx < 0) {
@@ -691,6 +696,9 @@ void CreateAIChatPanel(MainWindow* win) {
     p->sessionSel.Init(app);
     p->modelSel.Init(app);
     p->optionSel.Init(app);
+    p->range = new gp::InputState();
+    p->range->focus = gp::FocusHandleNew(app);
+    gp::InputSetPlaceholder(p->range, GStrL("1-5,8,12-15"));
     p->input = new gp::InputState();
     p->input->kind = gp::InputKind::Textarea;
     p->input->submitOnEnter = true;
@@ -833,6 +841,8 @@ void DestroyAIChatPanel(MainWindow* win) {
     p->sessionSel.Free();
     p->modelSel.Free();
     p->optionSel.Free();
+    InputBlurWhereFocused(p->range, win->gpuiWin);
+    delete p->range;
     delete p->input;
     delete p;
 }
@@ -846,6 +856,20 @@ struct AIChatView {
     static void OnInput(AIChatView* self, gp::Ctx* cx, const gp::InputEvent* ev);
     static void OnLink(AIChatView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t href);
     static void OnStop(AIChatView* self, gp::Ctx* cx, const gp::ClickEvent*);
+    static void OnSettings(AIChatView* self, gp::Ctx*, const gp::ClickEvent*) { ShowCustomAISettings(self->win); }
+    static void OnContext(AIChatView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t value) {
+        MainWindow* win = self->win;
+        SetAIContext(GetTabState(win->CurrentTab(), win->aiChatProvider), (AIContext)value);
+        if ((AIContext)value == AIContext::Range) gp::InputFocus(PanelOf(win)->range, cx->app, cx->win);
+        gp::Notify(cx);
+    }
+    static void OnRange(AIChatView* self, gp::Ctx*, const gp::InputEvent* ev) {
+        MainWindow* win = self->win;
+        if (ev->kind == gp::InputEventKind::Change && win->aiChatProvider == (int)AIChatBackend::CustomAPI) {
+            SetAIPageRange(GetTabState(win->CurrentTab(), win->aiChatProvider),
+                           FromGpui(gp::InputValue(PanelOf(win)->range)));
+        }
+    }
     static void OnFlag(AIChatView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnSplitterDrag(AIChatView* self, gp::Ctx* cx, const gp::DragMoveEvent* ev);
     static void OnSplitterUp(AIChatView* self, gp::Ctx* cx, const gp::MouseUpEvent*);
@@ -1051,7 +1075,7 @@ void AIChatView::OnSplitterDrag(AIChatView* self, gp::Ctx* cx, const gp::DragMov
     if (!IsMainWindowValidAndNotClosing(win)) {
         return;
     }
-    int dx = win->frameRc.dx - (int)ev->event.x;
+    int dx = IsUIRtl() ? (int)ev->event.x : win->frameRc.dx - (int)ev->event.x;
     int maxDx = std::max(kAIChatMinDx, win->frameRc.dx / 2);
     dx = limitValue(dx, kAIChatMinDx, maxDx);
     if (dx == win->aiChatDx) {
@@ -1129,6 +1153,7 @@ gp::El* AIChatPanelBuild(MainWindow* win, gp::Ctx* cx) {
 
     const gp::Theme& th = gp::ThemeNow(cx->app);
     bool supported = IsAIChatSupportedForTab(win->CurrentTab());
+    auto* st = GetTabState(win->CurrentTab(), win->aiChatProvider);
     bool working = AIChatIsWorking(win);
     bool enableInput = supported && !working;
     p->input->onChange = gp::ListenTo(gAIChatView, &AIChatView::OnInput);
@@ -1166,7 +1191,7 @@ gp::El* AIChatPanelBuild(MainWindow* win, gp::Ctx* cx) {
     if (working) {
         gp::El* buttons = gp::Div(cx->a)->FlexCol()->Gap(4);
         buttons->Child(gpc::Button::New(cx, GStrL("aichat-stop"))
-                           ->Label(ToGpui(Tr("Stop")))
+                           ->Label(GpuiDup(cx->a, AIChatStopLabel(st)))
                            ->WithSize(gp::UiSize::Small)
                            ->OnClick(gp::ListenTo(gAIChatView, &AIChatView::OnStop))
                            ->IntoEl());
@@ -1176,19 +1201,57 @@ gp::El* AIChatPanelBuild(MainWindow* win, gp::Ctx* cx) {
 
     // the options row: model, effort / sandbox, the provider's flag
     gp::El* optionsRow = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->ItemsCenter()->Gap(4);
-    optionsRow->Child(
-        gp::Div(cx->a)->Flex1()->MinW(0)->Child(p->modelSel.Build(cx, StrL("aichat-model"), gp::kFill, !enableInput)));
-    optionsRow->Child(gp::Div(cx->a)->Flex1()->MinW(0)->Child(
-        p->optionSel.Build(cx, StrL("aichat-option"), gp::kFill, !enableInput)));
+    bool custom = provider->backend == AIChatBackend::CustomAPI;
+    if (custom && len(p->modelSel.titles) < 2) {
+        Str model = len(p->modelSel.titles) ? p->modelSel.SelText() : Tr("No model set");
+        optionsRow->Child(gp::TextEl(cx->a, GpuiDup(cx->a, model))->Flex1()->MinW(0)->Truncate()->Fg(th.foreground));
+    } else {
+        optionsRow->Child(gp::Div(cx->a)->Flex1()->MinW(0)->Child(
+            p->modelSel.Build(cx, StrL("aichat-model"), gp::kFill, !enableInput)));
+    }
+    if (custom && CanConfigureCustomAI()) {
+        optionsRow->Child(DlgGhostButton(cx, GStrL("custom-ai-settings"), Tr("Settings..."),
+                                         gp::ListenTo(gAIChatView, &AIChatView::OnSettings), !enableInput));
+    } else {
+        optionsRow->Child(gp::Div(cx->a)->Flex1()->MinW(0)->Child(
+            p->optionSel.Build(cx, StrL("aichat-option"), gp::kFill, !enableInput)));
+    }
     col->Child(optionsRow);
-    col->Child(gpc::Checkbox::New(cx, GStrL("aichat-flag"))
-                   ->Label(ToGpui(Tr(provider->checkboxLabel)))
-                   ->Checked(p->flagChecked)
-                   ->Disabled(!enableInput)
-                   ->OnClick(gp::ListenTo(gAIChatView, &AIChatView::OnFlag))
-                   ->IntoEl());
+    if (custom) {
+        AIContext mode = GetAIContext(st);
+        for (int i = 0; i < 4; i += 2) {
+            gp::El* row = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->Shrink0();
+            for (int j = i; j < i + 2; j++) {
+                auto* radio = gpc::Radio::New(cx, GpuiDup(cx->a, fmt("aichat-context-%d", j)))
+                                  ->Label(ToGpui(AIContextLabel((AIContext)j)))
+                                  ->Checked(mode == (AIContext)j)
+                                  ->Disabled(!enableInput)
+                                  ->WithSize(gp::UiSize::Small)
+                                  ->OnClick(gp::ListenTo(gAIChatView, &AIChatView::OnContext, (int64_t)j))
+                                  ->IntoEl();
+                row->Child(gp::Div(cx->a)->Flex1()->MinW(0)->Child(radio));
+            }
+            col->Child(row);
+        }
+        if (mode == AIContext::Range) {
+            if (!str::Eq(FromGpui(gp::InputValue(p->range)), st->apiRange)) {
+                gp::InputSetValue(p->range, ToGpui(st->apiRange));
+            }
+            p->range->onChange = gp::ListenTo(gAIChatView, &AIChatView::OnRange);
+            col->Child(
+                gpc::Input::New(cx, GStrL("aichat-range"), p->range)->W(gp::kFill)->Disabled(!enableInput)->IntoEl());
+        }
+    } else {
+        col->Child(gpc::Checkbox::New(cx, GStrL("aichat-flag"))
+                       ->Label(ToGpui(Tr(provider->checkboxLabel)))
+                       ->Checked(p->flagChecked)
+                       ->Disabled(!enableInput)
+                       ->OnClick(gp::ListenTo(gAIChatView, &AIChatView::OnFlag))
+                       ->IntoEl());
+    }
 
     // the splitter goes on the left edge: the panel is on the right of the frame
+    // (both are the other way round in a right-to-left UI)
     gp::El* row = gp::Div(cx->a)->FlexRow()->H(gp::kFill)->W((float)AIChatPanelDx(win))->Shrink0();
     row->Child(gp::Div(cx->a)
                    ->W((float)kSplitterDx)
@@ -1218,7 +1281,12 @@ TempStr AIChatPanelStateTemp(MainWindow* win) {
     out.Append(fmt("messages=%d\n", len(p->msgs)));
     if (provider) {
         out.Append(fmt("title=%s\n", PanelTitleTemp(win, provider)));
-        out.Append(fmt("checkbox=%s checked=%d\n", provider->checkboxLabel, p->flagChecked ? 1 : 0));
+        if (provider->backend == AIChatBackend::CustomAPI) {
+            auto* st = GetTabState(win->CurrentTab(), win->aiChatProvider);
+            out.Append(fmt("context=%s\n", AIContextLabel(GetAIContext(st))));
+        } else {
+            out.Append(fmt("checkbox=%s checked=%d\n", provider->checkboxLabel, p->flagChecked ? 1 : 0));
+        }
     }
     out.Append(
         fmt("session=%d model=%s option=%s\n", p->sessionSel.sel, p->modelSel.SelText(), p->optionSel.SelText()));
