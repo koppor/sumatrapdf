@@ -23,6 +23,8 @@ struct ILinkHandler {
     virtual bool GoToPrevPage(bool toBottom = false) = 0;
     virtual void ScrollTo(IPageDestination*) = 0;
     virtual void ScrollTo(int pageNo, RectF rect, float zoom) = 0;
+    // flash a box the document asks to point out after a jump (EPLAN links)
+    virtual void MarkDestination(int pageNo, RectF rect) = 0;
     virtual void LaunchURL(Str) = 0;
     virtual void LaunchFile(Str path, IPageDestination*) = 0;
     // first ToC entry whose title (partially) matches name; nullptr if none
@@ -111,6 +113,11 @@ struct PageText {
     int nCodepoints = 0;    // number of Unicode codepoints and bounding boxes in coords
 };
 
+enum class OcrPageMode {
+    Add,
+    Redo,
+};
+
 void FreePageText(PageText*);
 
 // a link destination
@@ -123,6 +130,7 @@ struct IPageDestination : KindBase {
     Location loc;
     // an EPUB footnote reference: a click shows the note in a popup
     bool isNoteRef = false;
+    bool isBrokenPdfFootnote = false;
 
     virtual ~IPageDestination() = default;
 
@@ -479,6 +487,7 @@ class EngineBase {
     Kind kind = nullptr;
 
     Arena* arena = nullptr;
+    int instanceId = 0;          // distinguish reopened documents even when the allocator reuses an address
     AtomicRefCount refCount = 1; // starts life as acquired
     // the default file extension for a document like
     // the currently loaded one (e.g. L".pdf")
@@ -557,6 +566,8 @@ class EngineBase {
     // the box containing the visible page content (usually RectF(0, 0, pageWidth, pageHeight))
     virtual RectF PageMediabox(int pageNo) = 0;
     virtual RectF PageContentBox(int pageNo, RenderTarget target = RenderTarget::View);
+    // the content box of only what the page draws inside region (page space)
+    virtual RectF PageContentBoxWithin(int pageNo, RectF region);
     virtual void GetPdfPageBoxes(int pageNo, Vec<PdfPageBox>& out);
 
     // renders a page into a cacheable Pixmap
@@ -581,9 +592,14 @@ class EngineBase {
     virtual bool TryExtractPageText(int pageNo, PageText* out);
 
     bool HasTextForPage(int pageNo);
+    bool CanSelectPageText();
     void RequestTextExtraction(int pageNo);
     Str GetTextForPage(int pageNo, int* lenOut = nullptr, Rect** coordsOut = nullptr, QuadF** quadsOut = nullptr);
     bool TryGetTextForPage(int pageNo, int* lenOut = nullptr, Rect** coordsOut = nullptr, QuadF** quadsOut = nullptr);
+    u64 TextCacheRevision();
+    bool HasOcrText(int pageNo);
+    PageText OcrSourceText(int pageNo);
+    bool CacheOcrPageText(int pageNo, u64 revision, const PageText& source, PageText* text, OcrPageMode mode);
     void InvalidateTextForPage(int pageNo);
     virtual void ReleaseTextExtractionThreadContext() {}
     // pages where clipping doesn't help are rendered in larger tiles
@@ -615,7 +631,7 @@ class EngineBase {
 
     int LogicalPageCount();
 
-    virtual TempStr GetPageLabeTemp(int pageNo) const;
+    virtual TempStr GetPageLabelTemp(int pageNo) const;
 
     virtual int GetPageByLabel(Str label) const;
 
@@ -673,6 +689,7 @@ class EnginePdfProxy : public EngineBase {
   public:
     RectF PageMediabox(int pageNo) override;
     RectF PageContentBox(int pageNo, RenderTarget target = RenderTarget::View) override;
+    RectF PageContentBoxWithin(int pageNo, RectF region) override;
     Pixmap* RenderPage(RenderPageArgs& args) override;
     RectF Transform(const RectF& rect, int pageNo, float zoom, int rotation, bool inverse = false) override;
     Str GetFileData() override;
@@ -690,7 +707,7 @@ class EnginePdfProxy : public EngineBase {
     void GetPdfPageBoxes(int pageNo, Vec<PdfPageBox>& out) override;
     int GetOpenActionPageNo() override;
     Location ResolveDest(IPageDestination* dest) override;
-    TempStr GetPageLabeTemp(int pageNo) const override;
+    TempStr GetPageLabelTemp(int pageNo) const override;
     int GetPageByLabel(Str label) const override;
     void GetBitmapRecolorSkipRects(int pageNo, float zoom, int rotation, const RectF& renderPageRect, Size bmpSize,
                                    Vec<Rect>& skipRects) override;

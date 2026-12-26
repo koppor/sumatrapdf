@@ -16,6 +16,7 @@
 #include "DisplayMode.h"
 #include "Translations.h"
 #include "EmbeddedResources.h"
+#include "Installer.h"
 #include "SumatraPDF.h"
 
 // EngineMupdf asks the app how the user configured ebook rendering
@@ -53,6 +54,19 @@ bool CanAccessDisk() {
     return true;
 }
 
+#if OS_WIN
+bool CanInstallPortable() {
+    return false;
+}
+#endif
+
+#if OS_DARWIN
+// FileAssociations_mac.mm, which the tools don't link
+bool CanConfigureFileAssociations() {
+    return false;
+}
+#endif
+
 bool AnnotationsAreDisabled() {
     return false;
 }
@@ -77,6 +91,8 @@ void SetCurrentLanguageAndRefreshUI(Str langCode) {
     SetCurrentLang(langCode);
 }
 
+void RefreshUIForLanguage() {}
+
 #if !OS_WIN
 // AppShell.cpp (gpui) asks the OS; the tools go by $LANG alone
 void GetSystemPreferredLocales(StrVec&) {}
@@ -88,7 +104,7 @@ void UpdateFixedPageScrollbarsVisibility() {}
 
 void ApplySettingsToWindowsUi() {}
 
-void ReloadSettingsUpdateWindows(bool) {}
+void ReloadSettingsUpdateWindows() {}
 
 void MaybeRedrawHomePage() {}
 
@@ -99,7 +115,9 @@ SettingsApplyState GetSettingsApplyState() {
 void ApplyChangedSettingsAndRelayout(const SettingsApplyState&) {}
 
 SeqStrings gScrollbarModeNames = "windows\0smart\0overlay\0hidden\0";
-SeqStrings gToolbarModeNames = "show\0hide\0overlay\0";
+void SetToolbarMode(int) {}
+void SetFullscreenToolbarMode(int) {}
+void SyncLegacyToolbarSettings() {}
 SeqStrings gToolbarPositionNames = "top\0bottom\0";
 
 // ng: bodies copied from orig SumatraPDF.cpp; the model asks for them, the
@@ -124,7 +142,7 @@ bool ShowTransparencyGrid() {
 void GetPrintersInfo(str::Builder&) {}
 
 void ShowTextInWindowDialog(Str, Str) {}
-void ShowTextInWindow(MainWindow*, Str, Str) {}
+void ShowTextInWindow(MainWindow*, Str, Str, const TextWindowOption*) {}
 void SetTextViewWindowText(Str) {}
 bool IsTextViewWindowTitle(Str) {
     return false;
@@ -229,3 +247,8 @@ void ExplorerQuickLookApplyFromSettings() {}
 bool ApplyReadAloudVoiceFromSettings() {
     return false;
 }
+
+// the MouseMode commands are in SumatraPDFCommon.cpp, app-target only
+void CreateMouseModeCommands() {}
+void CreateToolbarModeCommands() {}
+void CreateColumnMenuCommands() {}

@@ -79,6 +79,10 @@ static void ApplyDarkMode(HWND hwnd) {
     DarkModeApplyToWindowAndEraseBg(hwnd);
 }
 
+static bool EscToExit() {
+    return gSettings->escToExit;
+}
+
 static HWND GetOwnerHwnd() {
     return len(gWindows) > 0 ? gWindows[0]->hwndFrame : nullptr;
 }
@@ -91,7 +95,8 @@ void InitImageEditHost() {
     gImageEditHost.Translate = TranslateStr;
     gImageEditHost.ApplyDarkMode = ApplyDarkMode;
     gImageEditHost.GetFont = GetAppFont;
+    gImageEditHost.IsRtl = IsUIRtl;
     gImageEditHost.GetOwnerHwnd = GetOwnerHwnd;
     gImageEditHost.appIconId = GetAppIconID();
-    gImageEditHost.escToExit = gSettings->escToExit;
+    gImageEditHost.EscToExit = EscToExit;
 }

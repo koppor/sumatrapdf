@@ -5,6 +5,7 @@
 #include "base/File.h"
 #include "base/Pixmap.h"
 #include "base/Win.h"
+#include "base/ScopedWin.h"
 #include "base/UITask.h"
 #include "gui/Dpi.h"
 #include <commdlg.h>
@@ -47,12 +48,15 @@ extern "C" {
 #include "FormFields.h"
 #include "FilterHighlightDraw.h"
 #include "AnnotFilterToolbar.h"
+#include "AnnotPlacement.h"
+#include "AnnotPlacementCommon.h"
 #include "SvgIcons.h"
 #include "ImageReader.h"
 #include "CommandPalette.h"
 
 #include "AnnotEditToolbar.h"
 #include "AnnotEditToolbarCommon.h"
+#include "AnnotationsExport.h"
 #include "AnnotTextPopup.h"
 
 // Compact property row under the selected annotation in Edit PDF mode.
@@ -549,6 +553,15 @@ void AnnotEditChip::Paint(VirtPaintCtx& ctx) {
         case AnnotEditKind::VAlign:
             PaintVAlign(ctx.gfx, r, item.number, textCol);
             break;
+        case AnnotEditKind::Cloud: {
+            // highlighted while on, like the style toggles
+            Color bg = item.number != 0 ? BarActiveBg() : BarBg();
+            if (item.number != 0) {
+                ctx.gfx->FillRoundedRect(r, DpiScale(kButtonRadius), bg);
+            }
+            PaintSvgChip(ctx.gfx, r, item.number == 2 ? gIconCloudLarge : gIconCloudSmall, textCol, bg);
+            break;
+        }
         case AnnotEditKind::Bold:
         case AnnotEditKind::Italic:
         case AnnotEditKind::Underline:
@@ -827,6 +840,12 @@ static bool ConfirmFontEmbedding(HWND hwnd) {
     return res == IDOK;
 }
 
+// After a modal dialog: a reload in its message loop frees the annotation, so
+// compare pointers before AnnotationIsLive() dereferences it
+static bool StillEditingAnnot(AnnotEditToolbar* tb, WindowTab* tab, Annotation* annot) {
+    return tb->annot == annot && tb->tab == tab && tab->selectedAnnotation == annot && AnnotationIsLive(annot);
+}
+
 // Font chip menu: the base 14 fonts and any other font from the Windows font dialog
 static void PickFreeTextFont(AnnotEditToolbar* tb, Annotation* annot, Point screen, Rect chipScreen) {
     HMENU menu = CreatePopupMenu();
@@ -879,8 +898,7 @@ static void PickFreeTextFont(AnnotEditToolbar* tb, Annotation* annot, Point scre
             family = SeqStrByIndex(gBase14FontFamilies, cmd - 1);
             break;
     }
-    // the dialogs ran a message loop, in which the annotation could have gone
-    if (!AnnotationIsLive(annot) || tab->selectedAnnotation != annot) {
+    if (!StillEditingAnnot(tb, tab, annot)) {
         return;
     }
     SetFreeTextFont(annot, family, style);
@@ -977,6 +995,11 @@ static void OnChipClick(AnnotEditChip* chip, VirtMouseEvent*) {
             SetFreeTextFont(annot, FreeTextFontFamily(annot), NextVAlignStyle(FreeTextFontStyle(annot)));
             AnnotChanged(tab);
             break;
+        case AnnotEditKind::Cloud:
+            // plain, small scallops, large scallops
+            SetBorderCloudiness(annot, (BorderCloudiness(annot) + 1) % 3);
+            AnnotChanged(tab);
+            break;
         case AnnotEditKind::Alignment: {
             int idx = PopupPickSeq(tb->win, screen, gQuaddingNames, chip->item.number, chipScreen,
                                    PopupGlyphKind::Alignment, false);
@@ -1036,6 +1059,9 @@ static void OnChipClick(AnnotEditChip* chip, VirtMouseEvent*) {
             if (!GetOpenFileNameW(&ofn)) {
                 break;
             }
+            if (!StillEditingAnnot(tb, tab, annot)) {
+                break;
+            }
             if (SetEmbeddedFileFromPath(annot, ToUtf8Temp(pathW))) {
                 AnnotChanged(tab);
             }
@@ -1077,6 +1103,7 @@ static Size ChipSizeFor(const AnnotEditItem& item, PlatformFont* font, int rowDy
         case AnnotEditKind::TextColor:
         case AnnotEditKind::Alignment:
         case AnnotEditKind::VAlign:
+        case AnnotEditKind::Cloud:
         case AnnotEditKind::Bold:
         case AnnotEditKind::Italic:
         case AnnotEditKind::Underline:
@@ -1117,7 +1144,8 @@ static void LayoutToolbar(AnnotEditToolbar* tb, const Vec<AnnotEditItem>& items)
     VecReset(tb->chips);
     auto* box = new HBox();
     box->alignCross = CrossAxisAlign::Stretch;
-    bool isFirst = true;
+    box->gap = gap;
+    box->rtl = IsUIRtl();
     for (const AnnotEditItem& item : items) {
         auto* chip = new AnnotEditChip();
         chip->tb = tb;
@@ -1128,12 +1156,7 @@ static void LayoutToolbar(AnnotEditToolbar* tb, const Vec<AnnotEditItem>& items)
         chip->onClick = MkFunc1(OnChipClick, chip);
         VecAppend(tb->kinds, item.kind);
         VecAppend(tb->chips, chip);
-        ILayout* child = chip;
-        if (!isFirst) {
-            child = new Padding(chip, Insets{0, 0, 0, gap});
-        }
-        isFirst = false;
-        box->AddChild(child);
+        box->AddChild(chip);
     }
     auto* content = new Padding(box, Insets{margin, margin, margin, margin});
     tb->size = tb->host->SetLayoutSizedToContent(content);
@@ -1275,6 +1298,7 @@ static void EndContentsEdit(AnnotEditToolbar* tb, bool accept) {
     if (!tb || !tb->editingContents) {
         return;
     }
+    AnnotContentsEditEnded(tb->win);
     WindowTab* tab = tb->tab;
     Annotation* annot = LiveToolbarAnnot(tb);
     TempStr newText{};
@@ -1291,6 +1315,18 @@ static void EndContentsEdit(AnnotEditToolbar* tb, bool accept) {
     }
     if (tab && tab->win) {
         UpdateAnnotEditToolbar(tab->win);
+    }
+}
+
+bool IsEditingAnnotContents(MainWindow* win) {
+    AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
+    return tb && tb->editingContents;
+}
+
+// Ends the contents edit of whichever window has one (focus allows only one).
+void EndAnnotContentsEdit(bool accept) {
+    for (MainWindow* win : gWindows) {
+        EndContentsEdit(win->annotEditToolbar, accept);
     }
 }
 
@@ -1479,6 +1515,7 @@ static ButtonWithKbd* NewButtonWithKbd(HWND hwndForDpi, Str label, Str shortcut,
     b->textPadding = DpiScaledInsets(2, 10);
     auto* rich = new VirtRichText();
     rich->font = font;
+    rich->SetRtl(IsUIRtl());
     ParseTipInto(rich, fmt("%s (Kbd/%s)", label, shortcut));
     b->kbdLabel = rich;
     return b;
@@ -1503,6 +1540,7 @@ static void LayoutContentsEditor(AnnotEditToolbar* tb) {
     buttons->alignMain = MainAxisAlign::MainStart;
     buttons->alignCross = CrossAxisAlign::CrossCenter;
     buttons->gap = gap;
+    buttons->rtl = IsUIRtl();
     auto* btnAccept = NewButtonWithKbd(tb->host->native, Tr("Accept"), StrL("Ctrl + Enter"), tb->font, true);
     btnAccept->onClick = MkFunc1(OnAcceptContentsClick, tb);
     auto* btnCancel = NewButtonWithKbd(tb->host->native, Tr("Cancel"), StrL("Esc"), tb->font, false);
@@ -1526,6 +1564,13 @@ static void LayoutContentsEditor(AnnotEditToolbar* tb) {
 }
 
 // Contents editor on the property row (openedit after create, Contents chip).
+void SetAnnotContentsEditTextForTest(MainWindow* win, Str text) {
+    AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
+    if (tb && tb->editingContents && tb->contentsEdit) {
+        tb->contentsEdit->SetText(text);
+    }
+}
+
 void StartSelectedAnnotContentsEdit(MainWindow* win) {
     AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
     if (!tb) {
@@ -1648,7 +1693,8 @@ struct FreeTextInPlaceEdit {
     // what MuPDF will lay the text out with
     int textSize = 12;
     int borderWidth = 0;
-    int fontPx = 0;
+    int lineDy = 0;
+    int originalLines = 1;
     float scale = 1.f;
     // the annotation's text color, for the typed text and the box's border
     Color textCol = kColBlack;
@@ -1659,9 +1705,6 @@ struct FreeTextInPlaceEdit {
     HBITMAP bgBmp = nullptr;
 };
 
-// MuPDF stacks free text lines 1.2 * the font size apart and wraps at the
-// rect width less 2 * (2 * border width) (pdf_write_free_text_appearance).
-constexpr float kFreeTextLineHeight = 1.2f;
 static FreeTextInPlaceEdit gInPlace;
 static WNDPROC gInPlaceDefProc = nullptr;
 static bool gInPlaceEnding = false;
@@ -1686,15 +1729,23 @@ bool IsEditingFreeTextInPlace(MainWindow* win) {
     return !win || gInPlace.win == win;
 }
 
-static Size MeasureInPlaceText(Str text) {
-    if (!gInPlace.hwnd) {
-        return {};
-    }
-    HDC hdc = GetDC(gInPlace.hwnd);
-    uint format = DT_CALCRECT | DT_NOPREFIX | DT_EDITCONTROL | DT_NOCLIP;
-    Size s = HdcMeasureText(hdc, text, 0, format, gInPlace.font);
-    ReleaseDC(gInPlace.hwnd, hdc);
-    return s;
+static int InPlaceLineCount() {
+    return std::max(1, (int)SendMessageW(gInPlace.hwnd, EM_GETLINECOUNT, 0, 0));
+}
+
+static void UpdateInPlaceTextRect() {
+    RECT rect{};
+    GetClientRect(gInPlace.hwnd, &rect);
+    int pad = std::max(gInPlace.padding - 1, 0); // the frame already takes one pixel
+    int dx = std::max(0, std::min(pad, (int)(rect.right - 1) / 2));
+    int dy = std::max(0, std::min(pad, (int)(rect.bottom - 1) / 2));
+    InflateRect(&rect, -dx, -dy);
+    SendMessageW(gInPlace.hwnd, EM_SETRECTNP, 0, (LPARAM)&rect);
+}
+
+static int InPlaceMinHeight() {
+    int lineHeight = gInPlace.lineDy + 2 * std::max(gInPlace.padding, 1);
+    return std::max(gInPlace.minSize.dy, lineHeight);
 }
 
 // Font and box metrics for the annotation drawn `rc` big on screen. Called
@@ -1729,7 +1780,17 @@ static bool SetInPlaceEditScale(Annotation* annot, RectF pageRect, Rect rc) {
     gInPlace.minSize = rc.Size();
     gInPlace.textSize = textSize;
     gInPlace.borderWidth = std::max(BorderWidth(annot), 0);
-    gInPlace.fontPx = fontPx;
+    HDC hdc = GetDC(gInPlace.hwnd);
+    TEXTMETRICW metrics{};
+    if (hdc) {
+        {
+            ScopedSelectFont selected(hdc, font);
+            GetTextMetricsW(hdc, &metrics);
+        }
+        ReleaseDC(gInPlace.hwnd, hdc);
+    }
+    gInPlace.lineDy = std::max((int)metrics.tmHeight, fontPx);
+    gInPlace.padding = (int)ceilf(FreeTextPadding(gInPlace.borderWidth) * scale);
     gInPlace.scale = scale;
     return true;
 }
@@ -1770,54 +1831,24 @@ void FreeTextInPlaceEditCanvasPainted(MainWindow* win) {
     }
 }
 
-// The size `text` needs: room for the edit control to show it, and for MuPDF
-// to lay it out the same way once the box is gone. Lines don't wrap.
-static Size InPlaceTextFit(Str text) {
-    Size ts = MeasureInPlaceText(text);
-    int pad = gInPlace.padding;
-    // room for the caret past the last glyph
-    int caret = std::max(DpiScale(3), 2);
-    // big enough for the edit control to show the text...
-    Size want;
-    want.dx = ts.dx + (2 * pad) + caret;
-    want.dy = ts.dy + (2 * pad);
-
-    // ...and big enough for MuPDF to lay it out the same way once the box is
-    // gone. It measures in PDF points, so take the pixel measurement back to
-    // ems and re-apply the annotation's own font size: the pixel size is a
-    // rounded version of it, and that rounding alone was enough to make the
-    // annotation wrap a line the box had shown whole.
-    float emDx = gInPlace.fontPx > 0 ? ((float)ts.dx / (float)gInPlace.fontPx) : 0.f;
-    float padPts = 4.f * (float)gInPlace.borderWidth;
-    int nLines = 1;
-    for (int i = 0; i < len(text); i++) {
-        nLines += text.s[i] == '\n' ? 1 : 0;
-    }
-    float dxPts = (emDx * (float)gInPlace.textSize * kInPlaceWidthSlack) + padPts;
-    float dyPts = ((float)nLines * kFreeTextLineHeight * (float)gInPlace.textSize) + padPts;
-    want.dx = std::max(want.dx, (int)(dxPts * gInPlace.scale) + caret);
-    want.dy = std::max(want.dy, (int)(dyPts * gInPlace.scale));
-    return want;
-}
-
-// The box follows what has been typed. It never shrinks below the annotation's
-// own box.
 static void SizeInPlaceEditToText() {
     if (!gInPlace.hwnd || !gInPlace.win) {
         return;
     }
-    Size want = InPlaceTextFit(HwndGetTextTemp(gInPlace.hwnd));
-    want.dx = std::max(want.dx, gInPlace.minSize.dx);
-    want.dy = std::max(want.dy, gInPlace.minSize.dy);
+    int lines = InPlaceLineCount();
+    int liveHeight = lines * gInPlace.lineDy + 2 * std::max(gInPlace.padding, 1);
+    int pdfHeight = (int)ceilf(FreeTextWrappedHeight(lines, gInPlace.textSize, gInPlace.borderWidth) * gInPlace.scale);
+    int minHeight = InPlaceMinHeight();
+    int height = std::max(std::max(liveHeight, pdfHeight), minHeight);
     Rect canvas = HwndClientRect(gInPlace.win->hwndCanvas);
     Rect cur = ChildPosWithinParent(gInPlace.hwnd);
-    want.dx = std::min(want.dx, std::max(canvas.dx - cur.x, gInPlace.minSize.dx));
-    want.dy = std::min(want.dy, std::max(canvas.dy - cur.y, gInPlace.minSize.dy));
-    if (want == gInPlace.size) {
+    height = std::min(height, std::max(canvas.dy - cur.y, minHeight));
+    if (height == gInPlace.size.dy) {
         return;
     }
-    gInPlace.size = want;
-    SetWindowPos(gInPlace.hwnd, nullptr, 0, 0, want.dx, want.dy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    gInPlace.size.dy = height;
+    SetWindowPos(gInPlace.hwnd, nullptr, 0, 0, gInPlace.minSize.dx, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    UpdateInPlaceTextRect();
     CaptureInPlaceBackground();
 }
 
@@ -1837,8 +1868,12 @@ void RepositionFreeTextInPlaceEdit(MainWindow* win) {
     if (r.Size() != gInPlace.minSize && !r.IsEmpty()) {
         // a zoom changed the size: the box and its font follow, or accepting
         // the box would grow the annotation to its old pixel size
-        SetWindowPos(gInPlace.hwnd, nullptr, r.x, r.y, r.dx, r.dy, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetInPlaceEditScale(annot, pageRect, r);
+        if (!SetInPlaceEditScale(annot, pageRect, r)) {
+            return;
+        }
+        gInPlace.size.dy = InPlaceMinHeight();
+        SetWindowPos(gInPlace.hwnd, nullptr, r.x, r.y, r.dx, gInPlace.size.dy, SWP_NOZORDER | SWP_NOACTIVATE);
+        UpdateInPlaceTextRect();
         SizeInPlaceEditToText();
         return;
     }
@@ -1859,15 +1894,16 @@ void EndFreeTextInPlaceEdit(bool accept) {
     MainWindow* win = gInPlace.win;
     WindowTab* tab = gInPlace.tab;
     Annotation* annot = gInPlace.annot;
-    float scale = gInPlace.scale;
     TempStr text{};
-    Size grow{};
+    float height = 0;
     if (accept) {
         text = str::DupTemp(HwndGetTextTemp(hwnd));
         str::NormalizeNewlinesToLFInPlace(text);
         if (AnnotationIsLive(annot)) {
-            // the annotation still has the old text
-            grow = FreeTextGrowth(gInPlace.minSize, InPlaceTextFit(Contents(annot)), InPlaceTextFit(text));
+            int lines = InPlaceLineCount();
+            if (lines > gInPlace.originalLines && !str::Eq(Contents(annot), text)) {
+                height = FreeTextWrappedHeight(lines, gInPlace.textSize, gInPlace.borderWidth);
+            }
         }
     }
     bool seeThrough = gInPlace.seeThrough;
@@ -1897,12 +1933,10 @@ void EndFreeTextInPlaceEdit(bool accept) {
     if (accept && AnnotationIsLive(annot)) {
         // the box may be enlarged and the text set: one undo step
         ScopedEngineOperation op(annot->engine, "Edit text");
-        // make room so MuPDF doesn't clip what was just written: to the right
-        // and down, in page units, so the top-left corner stays put
-        if ((grow.dx > 0 || grow.dy > 0) && scale > 0) {
-            RectF r = GetRect(annot);
-            r.dx += (float)grow.dx / scale;
-            r.dy += (float)grow.dy / scale;
+        // Grow downward in page units to make room for the new lines.
+        RectF r = GetRect(annot);
+        if (height > r.dy) {
+            r.dy = height;
             SetRect(annot, r);
         }
         SetContents(annot, text);
@@ -2048,10 +2082,9 @@ bool StartFreeTextInPlaceEdit(MainWindow* win, Annotation* annot) {
         return false;
     }
 
-    // lines don't wrap: the box grows to fit them instead
     // no WS_BORDER: the 1px frame comes from WM_NCCALCSIZE / WM_NCPAINT so it
     // can be drawn in the text color
-    DWORD style = WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_WANTRETURN | ES_AUTOHSCROLL | ES_AUTOVSCROLL;
+    DWORD style = WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL;
     HMODULE hmod = GetModuleHandleW(nullptr);
     HWND hwnd =
         CreateWindowExW(0, WC_EDITW, L"", style, rc.x, rc.y, rc.dx, rc.dy, win->hwndCanvas, nullptr, hmod, nullptr);
@@ -2066,8 +2099,6 @@ bool StartFreeTextInPlaceEdit(MainWindow* win, Annotation* annot) {
     }
     // a themed edit paints its own border over the one we draw in WM_NCPAINT
     SetWindowTheme(hwnd, L"", L"");
-    int pad = std::max(DpiScale(2), 1);
-    SendMessageW(hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(pad, pad));
     TempStr text = str::DupTemp(Contents(annot));
     str::NormalizeNewlinesToLFInPlace(text);
     text = str::LFToCRLFTemp(text);
@@ -2079,7 +2110,6 @@ bool StartFreeTextInPlaceEdit(MainWindow* win, Annotation* annot) {
     gInPlace.win = win;
     gInPlace.tab = win->CurrentTab();
     gInPlace.annot = annot;
-    gInPlace.padding = pad;
     PdfColor pdfTextCol = DefaultAppearanceTextColor(annot);
     if (pdfTextCol != kColorUnset) {
         u8 r, g, b, a;
@@ -2096,7 +2126,10 @@ bool StartFreeTextInPlaceEdit(MainWindow* win, Annotation* annot) {
         gInPlace.bgCol = MkRgb(br, bg, bb);
     }
     // the border was painted before we knew the color
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    gInPlace.size.dy = InPlaceMinHeight();
+    SetWindowPos(hwnd, nullptr, 0, 0, rc.dx, gInPlace.size.dy,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    UpdateInPlaceTextRect();
     if (gInPlace.seeThrough) {
         // the page shows through the box: render it without the annotation
         EngineMupdfSetEditedAnnot(gInPlace.tab ? gInPlace.tab->GetEngine() : nullptr, annot);
@@ -2110,6 +2143,7 @@ bool StartFreeTextInPlaceEdit(MainWindow* win, Annotation* annot) {
     int end = (int)SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0);
     EditSelectText(hwnd, end, end);
     SizeInPlaceEditToText();
+    gInPlace.originalLines = InPlaceLineCount();
     return true;
 }
 
@@ -2148,6 +2182,10 @@ void HideAnnotEditToolbar(MainWindow* win) {
     if (!tb || !tb->host) {
         return;
     }
+    if (tb->editingContents && LiveToolbarAnnot(tb)) {
+        // keep the typing: scrolling the annotation off screen is not cancel
+        EndContentsEdit(tb, true);
+    }
     if (tb->editingContents) {
         RestoreCanvasFocus(tb);
         DestroyContentsEditor(tb);
@@ -2177,6 +2215,11 @@ void UpdateAnnotEditToolbar(MainWindow* win) {
     AnnotEditToolbar* tb = win->annotEditToolbar;
     if (tb && tb->editingContents) {
         if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot) || annot != tb->annot) {
+            if (LiveToolbarAnnot(tb)) {
+                // leaving Edit PDF: keep the typing (this call comes back here)
+                EndContentsEdit(tb, true);
+                return;
+            }
             RestoreCanvasFocus(tb);
             DestroyContentsEditor(tb);
         } else {
@@ -2190,7 +2233,7 @@ void UpdateAnnotEditToolbar(MainWindow* win) {
             return;
         }
     }
-    if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot)) {
+    if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot) || tab->selectedFromList) {
         HideAnnotEditToolbar(win);
         return;
     }
@@ -2243,6 +2286,9 @@ void RefreshAnnotEditToolbar(MainWindow* win) {
     if (!tb || !tb->host || !tb->host->IsVisible()) {
         return;
     }
+    if (tb->editingContents && tb->contentsEdit) {
+        LayoutContentsEditor(tb);
+    }
     UpdateAnnotEditToolbar(win);
 }
 
@@ -2292,9 +2338,9 @@ TempStr AnnotEditToolbarStateTemp(MainWindow* win) {
     Annotation* annot = LiveToolbarAnnot(tb);
     return fmt(
         "annotEditToolbar visible=1 n=%d items=%s placed=%d,%d,%d,%d editing=%d iconName=%s fontStyle=%d "
-        "font=%s chips=%s\n",
+        "cloud=%d font=%s chips=%s\n",
         len(tb->kinds), ToStrTemp(items), r.x, r.y, r.dx, r.dy, tb->editingContents ? 1 : 0, iconName,
-        FreeTextFontStyle(annot), FreeTextFontFamily(annot), ToStrTemp(chips));
+        FreeTextFontStyle(annot), BorderCloudiness(annot), FreeTextFontFamily(annot), ToStrTemp(chips));
 }
 
 // clang-format on
@@ -2313,6 +2359,7 @@ void CloseAnnotationUiForTab(WindowTab* tab) {
     if (!tab) {
         return;
     }
+    tab->pendingAutoOpenAnnotList = false;
     MainWindow* win = tab->win;
     AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
     // a deleted tab is no longer current but the row can still be bound to it
@@ -2368,7 +2415,7 @@ void DrawAnnotationListRow(Gfx* gfx, PlatformFont* font, Rect rc, Annotation* an
         gfx->DrawText(typeName, rcType, gfxTextEllipsis | gfxTextVCenter | gfxTextLeft, font, colText);
     }
 
-    Str contents = Contents(annot);
+    Str contents = AnnotListRowTextTemp(annot);
     if (contents && rcType.dx > 0) {
         TempStr oneLine = str::NormalizeWSTemp(contents);
         if (oneLine) {
@@ -2388,6 +2435,158 @@ void DrawAnnotationListRow(Gfx* gfx, PlatformFont* font, Rect rc, Annotation* an
 
     gfx->FillRect(rcPage, colBg);
     gfx->DrawText(pageStr, rcPage, gfxTextEllipsis | gfxTextVCenter | gfxTextRight, font, colText);
+}
+
+// --- the expanded annotation list rows (AnnotationsWindowExpanded) ----------
+
+// greedy word wrap of LF-normalized `text` into lines at most `dx` wide; a
+// word wider than `dx` gets its own line (the painter elides it). Lines are
+// copies, so they outlive `text`. Explicit blank lines stay, except at the end
+static void WrapTextLines(PlatformFont* font, Str text, int dx, StrVec& out) {
+    int spaceDx = PlatformFontMeasureText(font, StrL(" ")).dx;
+    Str rest = text;
+    for (;;) {
+        int nl = str::IndexOfChar(rest, '\n');
+        Str para = nl < 0 ? rest : Str(rest.s, nl);
+        int i = 0;
+        int n = len(para);
+        int lineStart = -1;
+        int lineEnd = -1;
+        int lineDx = 0;
+        while (i < n) {
+            while (i < n && str::IsWs(para.s[i])) {
+                i++;
+            }
+            if (i >= n) {
+                break;
+            }
+            int wordStart = i;
+            while (i < n && !str::IsWs(para.s[i])) {
+                i++;
+            }
+            int wordDx = PlatformFontMeasureText(font, Str(para.s + wordStart, i - wordStart)).dx;
+            if (lineStart < 0) {
+                lineStart = wordStart;
+                lineDx = wordDx;
+            } else if (lineDx + spaceDx + wordDx > dx) {
+                out.Append(Str(para.s + lineStart, lineEnd - lineStart));
+                lineStart = wordStart;
+                lineDx = wordDx;
+            } else {
+                lineDx += spaceDx + wordDx;
+            }
+            lineEnd = i;
+        }
+        if (lineStart >= 0) {
+            out.Append(Str(para.s + lineStart, lineEnd - lineStart));
+        } else {
+            out.Append(Str{});
+        }
+        if (nl < 0) {
+            break;
+        }
+        rest = Str(rest.s + nl + 1, len(rest) - nl - 1);
+    }
+    while (out.size > 0 && len(out.At(out.size - 1)) == 0) {
+        out.RemoveAt(out.size - 1);
+    }
+}
+
+static TempStr AnnotDateTemp(Annotation* annot) {
+    return FormatPdfDateLocalTimeTemp(ModificationDate(annot));
+}
+
+static void WrapAnnotContents(PlatformFont* font, Annotation* annot, int dx, StrVec& out) {
+    Str contents = AnnotListRowTextTemp(annot);
+    if (len(contents) == 0 || dx <= 0) {
+        return;
+    }
+    TempStr s = str::DupTemp(contents);
+    str::NormalizeNewlinesToLFInPlace(s);
+    WrapTextLines(font, s, dx, out);
+}
+
+int MeasureAnnotListRowExpanded(PlatformFont* font, int dx, Annotation* annot) {
+    int lineDy = PlatformFontLineHeight(font);
+    int textDx = dx - (2 * DpiScale(kExpandedRowPadX));
+    // header (type + page), then author / date when either exists
+    int dy = lineDy;
+    if (len(Author(annot)) > 0 || len(AnnotDateTemp(annot)) > 0) {
+        dy += lineDy;
+    }
+    AutoArenaSavepoint tempScope;
+    StrVec lines;
+    WrapAnnotContents(font, annot, textDx, lines);
+    if (lines.size > 0) {
+        dy += DpiScale(kExpandedTextGap) + (lines.size * lineDy);
+    }
+    return dy + (2 * DpiScale(kExpandedRowPadY)) + DpiScale(1);
+}
+
+// Type + page on the first line, author + date on the second, then the whole
+// comment, wrapped; a rule under the row separates the entries
+void DrawAnnotListRowExpanded(Gfx* gfx, PlatformFont* font, Rect rc, Annotation* annot, const StrVec& filterWords,
+                              Vec<u8>& hlScratch, Color colBg, Color colText, bool selected) {
+    if (!gfx || !annot) {
+        return;
+    }
+    if (IsSpecialColor(colBg)) {
+        colBg = GetSysColor(COLOR_WINDOW);
+    }
+    if (IsSpecialColor(colText)) {
+        colText = GetSysColor(COLOR_WINDOWTEXT);
+    }
+    if (selected) {
+        colBg = AccentColor(colBg, 30);
+    }
+    gfx->FillRect(rc, colBg);
+
+    int lineDy = PlatformFontLineHeight(font);
+    Color colMuted = EnsureContrast(ThemeWindowDarkerTextColor(), colBg);
+    Rect r = rc;
+    r.SubLR(DpiScale(kExpandedRowPadX), DpiScale(kExpandedRowPadX));
+    r.SubTB(DpiScale(kExpandedRowPadY), DpiScale(kExpandedRowPadY));
+    if (r.dx <= 0 || r.dy <= 0) {
+        return;
+    }
+    gfx->PushClip(r);
+    int y = r.y;
+
+    TempStr pageStr = fmt("%d", annot->pageNo);
+    int pageDx = gfx->MeasureText(pageStr, font).dx;
+    Rect rcPage = {r.x + r.dx - pageDx, y, pageDx, lineDy};
+    gfx->DrawText(pageStr, rcPage, gfxTextRight | gfxTextVCenter, font, colMuted);
+    Str typeName = AnnotationReadableNameTemp(annot->type);
+    Rect rcType = {r.x, y, std::max(0, rcPage.x - DpiScale(10) - r.x), lineDy};
+    gfx->DrawText(typeName, rcType, gfxTextEllipsis | gfxTextVCenter | gfxTextLeft, font, colText);
+    y += lineDy;
+
+    Str author = Author(annot);
+    TempStr date = AnnotDateTemp(annot);
+    if (len(author) > 0 || len(date) > 0) {
+        int dateDx = gfx->MeasureText(date, font).dx;
+        Rect rcDate = {r.x + r.dx - dateDx, y, dateDx, lineDy};
+        gfx->DrawText(date, rcDate, gfxTextRight | gfxTextVCenter, font, colMuted);
+        Rect rcAuthor = {r.x, y, std::max(0, rcDate.x - DpiScale(10) - r.x), lineDy};
+        gfx->DrawText(author, rcAuthor, gfxTextEllipsis | gfxTextVCenter | gfxTextLeft, font, colMuted);
+        y += lineDy;
+    }
+
+    AutoArenaSavepoint tempScope;
+    StrVec lines;
+    WrapAnnotContents(font, annot, r.dx, lines);
+    if (lines.size > 0) {
+        y += DpiScale(kExpandedTextGap);
+        for (Str line : lines) {
+            Rect rcLine = {r.x, y, r.dx, lineDy};
+            DrawMaybeHighlightedText(gfx, rcLine, line, filterWords, hlScratch, colBg, false, false,
+                                     gfxTextEllipsis | gfxTextVCenter | gfxTextLeft, font, colText);
+            y += lineDy;
+        }
+    }
+    gfx->PopClip();
+
+    gfx->FillRect({rc.x, rc.y + rc.dy - DpiScale(1), rc.dx, DpiScale(1)}, ThemeEdgeColor());
 }
 
 constexpr const WCHAR* kAnnotationHoverOverlayClassName = L"SumatraAnnotationHoverOverlay";
@@ -2575,6 +2774,11 @@ void UpdateAnnotationHoverOverlay(MainWindow* win) {
         HideAnnotationHoverOverlay(win);
         return;
     }
+    // commented text markup gets its comment's card instead (CommentHoverTick)
+    if (IsCommentHoverTarget(win, annot)) {
+        HideAnnotationHoverOverlay(win);
+        return;
+    }
     AnnotationHoverOverlay* overlay = GetOrCreateAnnotationHoverOverlay(win);
     if (!overlay) {
         return;
@@ -2603,6 +2807,11 @@ void UpdateAnnotationHoverOverlay(MainWindow* win) {
     if (rebuild) {
         overlay->host->Invalidate(false);
     }
+}
+
+bool IsAnnotationHoverOverlayVisible(MainWindow* win) {
+    AnnotationHoverOverlay* overlay = win ? win->annotationHoverOverlay : nullptr;
+    return overlay && overlay->host->IsVisible();
 }
 
 void RepositionAnnotationHoverOverlay(MainWindow* win) {
@@ -2648,8 +2857,9 @@ TempStr AnnotationHoverOverlayStateTemp(MainWindow* win) {
     return ToStrTemp(out);
 }
 
-void SetSelectedAnnotation(WindowTab* tab, Annotation* annot) {
+void SetSelectedAnnotation(WindowTab* tab, Annotation* annot, bool fromList) {
     MainWindow* win = tab->win;
+    tab->selectedFromList = fromList && annot;
     if (annot == tab->selectedAnnotation) {
         MainWindowRerender(win);
         ToolbarUpdateStateForWindow(win, false);

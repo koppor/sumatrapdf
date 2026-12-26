@@ -9,6 +9,9 @@ struct FileArgs;
 struct AnnotCreateArgs;
 struct PropValue;
 struct djvu_text_zone;
+namespace file {
+struct CopyProgress;
+}
 
 bool IsEngineDjVuSupportedFileType(FileType kind);
 EngineBase* CreateEngineDjvuDecFromFile(Str path);
@@ -31,6 +34,16 @@ EngineBase* CreateEngineHtmlFromFile(Str fileName);
 
 void SetDefaultEbookFont(Str name, float size);
 void SetDefaultChmFont(Str name);
+struct WebDocStyle {
+    Str fontName;
+    float fontSize = 0;
+    float lineSpacing = 0;
+    int maxContentWidth = 0;
+    bool preserveLineBreaks = false;
+};
+void SetWebDocStyles(WebDocStyle markdown, WebDocStyle html);
+WebDocStyle GetWebDocStyle(FileType kind);
+TempStr WebDocMetricsCssTemp(const WebDocStyle&, float fontSizePt);
 // Reject characters that would break out of a quoted CSS font-family value.
 inline bool IsSafeEbookFontName(Str name) {
     if (len(name) == 0) {
@@ -117,6 +130,11 @@ class EngineCachedPdf : public EnginePdfProxy {
     bool OpenCachedPdf(Str pdfPath);
 };
 EngineBase* CreateEngineMupdfFromData(Str data, Str nameHint, PasswordUI* pwdUI);
+EngineBase* CreateOfficePreview(Str pdf, Str sourcePath);
+bool CanConvertOfficeDocuments();
+#if OS_WIN
+Str ConvertOfficeToPdf(Str path, FileType kind);
+#endif
 Str LoadEmbeddedPDFFile(Str path);
 TempStr ParseEmbeddedStreamNumber(Str path, int* streamNoOut);
 Annotation* EngineMupdfCreateAnnotation(EngineBase*, int pageNo, PointF pos, AnnotCreateArgs* args);
@@ -125,8 +143,15 @@ bool EngineMupdfTryGetLoadedAnnotations(EngineBase*, Vec<Annotation*>&);
 bool EngineMupdfAnnotsLoadDone(EngineBase*);
 void EngineMupdfStartLoadAllAnnotations(EngineBase*, const Vec<int>& firstPages, const Func0& onProgress);
 void EngineMupdfLoadAnnotsForPage(EngineBase*, int pageNo);
+void EngineMupdfGetPageAnnotations(EngineBase*, int pageNo, Vec<Annotation*>& annotsOut);
 void EngineMupdfCancelLoadAllAnnotations(EngineBase*);
 bool EngineMupdfApplyRedactions(EngineBase*, Vec<Annotation*>& deletedOut);
+bool EngineMupdfInsertBlankPage(EngineBase*, int afterPage);
+int EngineMupdfInsertPdfPages(EngineBase*, int afterPage, Str path, bool* needsPassword);
+bool EngineMupdfRotatePage(EngineBase*, int pageNo, int degrees, Vec<Annotation*>& removedOut);
+// pages were inserted or rotated, so an undo or redo may change the number or
+// size of pages
+bool EngineMupdfPageTreeEdited(EngineBase*);
 void EngineMupdfBeginOperation(EngineBase*, const char* name);
 void EngineMupdfEndOperation(EngineBase*);
 enum class UndoDir {
@@ -141,6 +166,18 @@ bool EngineCanUndoRedo(EngineBase*, UndoDir, EngineWait);
 bool EngineUndoRedo(EngineBase*, UndoDir, Vec<Annotation*>& removedOut);
 void EngineMupdfRefreshModifiedState(EngineBase*);
 void EngineMupdfSetEditedAnnot(EngineBase*, Annotation*);
+enum class PdfPageFlip {
+    None,
+    Horizontal,
+    Vertical,
+    Both
+};
+struct PdfPageAdjustment {
+    float angle = 0;
+    PdfPageFlip flip = PdfPageFlip::None;
+    bool trimCorners = false;
+    bool operator==(const PdfPageAdjustment&) const = default;
+};
 // a PDF EngineMupdfMergePdfs() reads pages from
 struct PdfMergeSource {
     Str path;
@@ -152,6 +189,7 @@ struct PdfMergePage {
     int pageNo = 0;
     // degrees clockwise, on top of the page's own /Rotate
     int rotation = 0;
+    PdfPageAdjustment adjustment;
 };
 bool EngineMupdfMergePdfs(const Vec<PdfMergeSource>& srcs, const Vec<PdfMergePage>& pages, Str destPath);
 
@@ -212,6 +250,7 @@ struct StyledPage {
 // false if the page has no structured text (not a mupdf document, an error)
 bool EngineMupdfGetStyledPage(EngineBase* engine, int pageNo, StyledPage& out);
 bool EngineMupdfIsEncrypted(EngineBase* engine);
+bool EngineMupdfHasRestrictions(EngineBase* engine);
 bool EngineMupdfHeadingTocPending(EngineBase* engine);
 // IfEnabled: only when the AutoGenerateTOC setting is on; Always: on demand
 enum class HeadingTocStart {
@@ -224,6 +263,46 @@ TempStr EngineMupdfToolPasswordTemp(EngineBase* engine, Str srcPath);
 bool EngineMupdfSaveUpdated(EngineBase* engine, Str path, const ShowErrorCb& showErrorFunc);
 bool EngineMupdfSaveCopy(EngineBase* engine, Str path);
 bool EngineMupdfSaveCropped(EngineBase* engine, Str path, const Vec<RectF>& cropBoxes);
+Pixmap* RenderPdfAdjustment(EngineBase*, int pageNo, PdfPageAdjustment, int maxSize);
+bool SaveAdjustedPdf(EngineBase*, const Vec<int>& pages, PdfPageAdjustment, Str destPath);
+enum class PdfOcrResult {
+    Saved,
+    NoText,
+    Cancelled,
+    Failed
+};
+enum class PdfOcrText {
+    Keep,
+    ReplaceInvisible,
+};
+struct OcrEngine;
+PdfOcrResult SaveSearchablePdf(EngineBase*, const Vec<int>& pages, const OcrEngine&, PdfOcrText, Str destPath,
+                               AtomicInt* cancelled, const Func1<int>& onProgress);
+bool RecognizeScanText(const Pixmap*, const OcrEngine&, Str& text);
+bool RecognizePageBitmap(const Pixmap*, const OcrEngine&, PageText& text, AtomicInt* cancelled);
+RectF EngineMupdfScanArea(EngineBase*, int pageNo);
+enum class PdfBookmarkEdit {
+    Add,
+    AddChild,
+    Rename,
+    Delete,
+    SetPage,
+    MoveUp,
+    MoveDown,
+    Indent,
+    Outdent,
+    MoveBefore,
+    MoveAfter,
+    MoveInto
+};
+bool EngineCanEditBookmark(EngineBase*, int bookmarkId, PdfBookmarkEdit);
+// pos: where on pageNo the bookmark goes to (page coordinates); a negative x
+// or y leaves that one unset (keep the reader's horizontal position / the
+// page top)
+bool EngineEditPdfBookmark(EngineBase*, int bookmarkId, PdfBookmarkEdit, Str title, int pageNo,
+                           PointF pos = PointF(-1, -1), int targetId = 0);
+int EnginePdfBookmarkRevision(EngineBase*);
+void EngineRefreshPdfBookmarks(EngineBase*, const Func0& onChanged);
 
 // digitally signing a PDF (SignDocumentDialog.cpp drives this)
 // appearance flag bits match mupdf's PDF_SIGNATURE_SHOW_* (logo is never used)
@@ -343,6 +422,32 @@ void EngineMupdfGetPageWidgets(EngineBase*, int pageNo, Vec<Annotation*>& out);
 Annotation* EngineMupdfGetAdjacentWidget(EngineBase*, Annotation* cur, bool forward);
 void EngineMupdfGetFormFieldHighlightRects(EngineBase*, int pageNo, Annotation* skip, Vec<RectF>& out);
 void EngineMupdfSetDisableJavaScript(bool disable);
+
+// What a PDF's JavaScript asked the app to do: app.alert(), doc.print(),
+// app.launchURL(), doc.mailDoc() (as a mailto: url), app.execMenuItem().
+enum class PdfScriptEventKind {
+    Alert,
+    Print,
+    LaunchUrl,
+    MailDoc,
+    MenuItem,
+};
+struct PdfScriptEvent {
+    PdfScriptEventKind kind = PdfScriptEventKind::Alert;
+    // the document's engine, only to find its tab: an event can outlive it
+    EngineBase* engine = nullptr;
+    Str title;   // Alert
+    Str message; // Alert; menu item name for MenuItem
+    Str url;     // LaunchUrl, MailDoc
+};
+// Called on whichever thread ran the script (document loading, rendering, a
+// form edit), with engine locks held: copy what you need and return. The
+// event's strings are only valid during the call.
+using PdfScriptEventHandler = void (*)(const PdfScriptEvent&);
+// install before loading documents; PdfPreview/PdfFilter install none
+void EngineMupdfSetScriptEventHandler(PdfScriptEventHandler);
+TempStr PdfMailtoUrlTemp(Str to, Str cc, Str bcc, Str subject, Str body);
+
 float EngineMupdfSetEbookLayoutAspect(float dyOverDx);
 void EngineMupdfSetAllowExternalImages(bool allow);
 void EngineMupdfSetAutoHeadingToc(bool enable);
@@ -381,14 +486,32 @@ void EngineMupdfSetLayerStates(EngineBase*, Str states);
 Str EngineMupdfLoadAttachment(EngineBase*, int attachmentNo);
 Str EngineMupdfLoadAnnotAttachment(EngineBase*, int objNum);
 Str EngineMupdfLoadEmbedded(EngineBase*, PageDestination*);
+struct EpubNarrationClip {
+    Str target;
+    Str audio;
+    double begin = 0;
+    double end = -1;
+    int chapter = 0;
+};
+struct EpubNarrationRect {
+    Location loc;
+    RectF rect;
+};
+bool EngineMupdfIsEpub(EngineBase*);
+RectF EngineMupdfEpubLinkPreview(EngineBase*, IPageDestination*);
+void EngineMupdfLoadNarration(EngineBase*, Arena*, Vec<EpubNarrationClip>&);
+int EngineMupdfFindNarration(EngineBase*, const Vec<EpubNarrationClip>&, Location, float y);
+Location EngineMupdfNarrationPage(EngineBase*, Str target, RectF&, Vec<EpubNarrationRect>&);
+Str EngineMupdfNarrationAudio(EngineBase*, Str path);
 TempStr EngineMupdfGetPdfInfo(Str path, Str password);
 TempStr EngineMupdfGetPdfOutline(Str path);
 int EngineMupdfEbookToPdf(Str srcPath, Str dstPath, float pageDx, float pageDy, float fontSize);
-#if !OS_WIN
 struct Pixmap;
 struct IPageElement;
+#if !OS_WIN
 Pixmap* EngineMupdfPageImagePixmap(EngineBase*, IPageElement*);
 #endif
+Pixmap* PageElementImagePixmap(EngineBase*, IPageElement*);
 
 bool IsEnginePsAvailable();
 bool IsEnginePsSupportedFileType(FileType);
@@ -419,7 +542,8 @@ void DeleteStaleCajCache();
 
 bool IsSupportedFileType(FileType kind, bool enableEngineEbooks);
 
-EngineBase* CreateEngineFromFile(Str filePath, PasswordUI* pwdUI, bool enableChmEngine);
+EngineBase* CreateEngineFromFile(Str filePath, PasswordUI* pwdUI, bool enableChmEngine,
+                                 Func1<file::CopyProgress*> copyProgress = {});
 EngineBase* CreateEngineFromData(Str data, Str nameHint, PasswordUI* pwdUI);
 
 bool IsOpenCachePath(Str path);

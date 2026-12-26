@@ -23,6 +23,7 @@
 #include "EngineAll.h"
 #include "DisplayModel.h"
 #include "SumatraPDF.h"
+#include "RenderCache.h"
 #include "DocumentProperties.h"
 #include "MainWindow.h"
 #include "AIChatTypes.h"
@@ -42,9 +43,12 @@
 #include "HomePage.h"
 #include "AppTools.h"
 #include "Tabs.h"
+#include "SumatraDialogs.h"
 #include "MenuDefs.h"
 #include "TabsCommon.h"
 #include "StripGroups.h"
+#include "AnnotPlacement.h"
+#include "ContentEditCommon.h"
 
 void UpdateTabPageText(WindowTab* tab) {
     if (!tab || !tab->win || !tab->win->tabsCtrl) {
@@ -75,6 +79,18 @@ static void UpdateTabTitle(WindowTab* tab) {
     UpdateTabPageText(tab);
 }
 
+// the Home tab is labeled in the UI language
+void TabsLanguageChanged(MainWindow* win) {
+    if (!win->tabsCtrl) {
+        return;
+    }
+    for (WindowTab* tab : win->Tabs()) {
+        if (tab->IsAboutTab()) {
+            UpdateTabTitle(tab);
+        }
+    }
+}
+
 int GetTabbarHeight(HWND hwnd, float factor) {
     DpiSetFromHwnd(hwnd);
     PlatformFont* font = GetAppFont();
@@ -103,7 +119,7 @@ void UpdateTabWidth(MainWindow* win) {
     // (issue #5861). Favorites is a closable tab, so it must remain visible
     // even when it is the only tab left.
     bool onlyHomeTab = nTabs == 1 && win->GetTab(0)->IsAboutTab();
-    bool showSingleTab = SettingsUseTabs() || win->tabsInTitlebar;
+    bool showSingleTab = SettingsUseTabs() || !gSettings->showCaption;
     bool showTabs = !onlyHomeTab && !win->isQuickLook && ((nTabs > 1) || (showSingleTab && (nTabs > 0)));
     // TabWidth is stored in logical (96-DPI) units, same as other layout
     // settings; convert to physical pixels so HiDPI monitors honor the value
@@ -143,11 +159,21 @@ void RemoveTab(WindowTab* tab) {
         // nested close already took this tab out of the strip (DDE CloseAllTabs)
         return;
     }
+    if (IsCurrentTab(win, tab)) {
+        CloseConfigureView(win);
+    }
     UpdateTabFileDisplayStateForTab(tab);
     VecRemove(*win->tabSelectionHistory, tab);
     // ask before removing: afterwards CurrentTab() follows the strip's new
     // selection unless currentTabTemp happens to be set
     bool closedCurrentTab = IsCurrentTab(win, tab);
+    if (closedCurrentTab) {
+        // while win->ctrl still matches this tab: once it is nulled below, the
+        // toolbar update these do sees the next selected tab loaded but no
+        // win->ctrl (a tab dragged to another window gets here without CloseTab)
+        CancelAnnotationPlacement(win);
+        ExitContentEdit(win);
+    }
     WindowTab* tab2 = win->tabsCtrl->RemoveTab<WindowTab*>(idx);
     ReportIf(tab != tab2);
     if (closedCurrentTab) {
@@ -208,12 +234,37 @@ static void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin, Point releasePt)
         return;
     }
 
-    auto* engine = tab->GetEngine();
+    // Migration re-opens the document in the new window. Unsaved annotations
+    // live only in the open engine, so hand that engine over instead of reading
+    // the file again (#6711, #4740). The old tab must be gone first: its
+    // controller cancels the engine's background work and callbacks when it is
+    // deleted, which must not hit the new tab's.
+    EngineBase* engine = tab->GetEngine();
     if (EngineHasUnsavedAnnotations(engine)) {
-        return;
+        engine->AddRef();
+    } else {
+        engine = nullptr;
     }
+    // not temp: creating a window reuses the temp arena
+    Str path = str::Dup(tab->filePath);
+    Str displayName = str::Dup(tab->displayName);
+    defer {
+        str::Free(path);
+        str::Free(displayName);
+    };
 
     RemoveTab(tab);
+    if (engine) {
+        // with no render in flight ~WindowTab deletes the controller right away
+        // rather than later, when the new tab already uses the engine
+        if (DisplayModel* dm = tab->AsFixed()) {
+            gRenderCache->CancelRenderingBlocking(dm);
+        }
+        // the new tab takes the file: don't let ~WindowTab delete an open-cache copy
+        str::FreePtr(&tab->filePath);
+        delete tab;
+        tab = nullptr;
+    }
 
     if (!newWin) {
         if (IsZoomed(oldWin->hwndFrame)) {
@@ -231,15 +282,18 @@ static void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin, Point releasePt)
             Rect rect = ShiftRectToWorkArea(Rect(x, y, dx, dy), oldWin->hwndFrame, true);
             newWin = CreateAndShowMainWindow(nullptr, false);
             if (!newWin) {
-                return;
+                // re-open it where it was rather than lose it
+                newWin = oldWin;
             }
-            HwndMoveWindow(newWin->hwndFrame, &rect);
-            ShowMainWindow(newWin, WIN_STATE_NORMAL);
+            if (newWin != oldWin) {
+                HwndMoveWindow(newWin->hwndFrame, &rect);
+                ShowMainWindow(newWin, WIN_STATE_NORMAL);
+            }
         } else {
             newWin = CreateAndShowMainWindow(nullptr);
         }
         if (!newWin) {
-            return;
+            newWin = oldWin;
         }
     }
 
@@ -256,18 +310,22 @@ static void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin, Point releasePt)
     // newWin->RedrawAll(true);
     // TabsOnChangedDoc(newWin);
     WindowTab* newTab = new WindowTab(newWin);
-    newTab->SetFilePath(tab->filePath);
-    newTab->SetDisplayName(tab->displayName);
+    newTab->SetFilePath(path);
+    newTab->SetDisplayName(displayName);
     newWin->currentTabTemp = AddTabToWindow(newWin, newTab);
     newWin->ctrl = nullptr;
-    LoadArgs args(tab->filePath, newWin);
-    args.SetDisplayName(tab->displayName);
+    LoadArgs args(path, newWin);
+    args.SetDisplayName(displayName);
     args.forceReuse = true;
     args.noSavePrefs = true;
+    // LoadDocument takes over the reference
+    args.engine = engine;
     LoadDocument(&args);
-    // newTab owns the file now: don't let ~WindowTab delete an open-cache copy
-    str::FreePtr(&tab->filePath);
-    delete tab;
+    if (tab) {
+        // newTab owns the file now: don't let ~WindowTab delete an open-cache copy
+        str::FreePtr(&tab->filePath);
+        delete tab;
+    }
 
     CloseWindowIfNoDocuments(oldWin);
 }
@@ -453,6 +511,11 @@ static void TabsContextMenu(TabsCtrl* tabsCtrl, VirtMouseEvent* ev) {
     if (!IsMainWindowValidAndNotClosing(win)) {
         return;
     }
+    // the menu loop pumps messages: the tab may have closed or moved meanwhile
+    tabIdx = win->GetTabIdx(tabUnderMouse);
+    if (tabIdx < 0) {
+        return;
+    }
     if (StripGroupCmd(win, tabUnderMouse, cmdId)) {
         return;
     }
@@ -604,6 +667,9 @@ void CreateTabbar(MainWindow* win) {
     tabsCtrl->onGroupClick = MkFunc1(MainWindowGroupClick, win);
     tabsCtrl->onPlusClick = MkFunc0<MainWindow>(OnTabsPlusClick, win);
     tabsCtrl->Create(args);
+    // Match the initial tabsVisible state. A tabless caption still lays out
+    // the slot for the window title, so a visible control would cover it.
+    tabsCtrl->SetIsVisible(false);
     win->tabsCtrl = tabsCtrl;
     win->tabSelectionHistory = new Vec<WindowTab*>();
 }
@@ -650,6 +716,10 @@ void SaveCurrentWindowTab(MainWindow* win) {
     // results so the next tab can't show or navigate into the old document's
     // matches)
     HideFindBar(win);
+    CloseConfigureView(win);
+    if (DisplayModel* dm = win->AsFixed()) {
+        AtomicBoolSet(&dm->backgroundTab, true);
+    }
     HideSelectionToolbar(win);
     ReadingAutoScrollHideBar(win);
     ReadingBarCancelDrag(win);
@@ -669,6 +739,10 @@ void SaveCurrentWindowTab(MainWindow* win) {
     }
     VerifyWindowTab(win, tab);
 
+    if (tab->ctrl && tab->ctrl->HasChapters()) {
+        UpdateTabFileDisplayStateForTab(tab);
+    }
+
     // update the selection history
     VecRemove(*win->tabSelectionHistory, tab);
     VecAppend(*win->tabSelectionHistory, tab);
@@ -678,7 +752,7 @@ static WindowTab* InsertHomeTab(MainWindow* win, int idx, HomeTabKind kind, bool
     WindowTab* homeTab = NewHomeTab(win, kind);
     bool isPinned = kind == HomeTabKind::Pinned;
     TabInfo* newTab = new TabInfo();
-    newTab->text = str::Dup(StrL("Home"));
+    newTab->text = str::Dup(Tr("Home"));
     newTab->tooltip = {};
     newTab->isPinned = isPinned;
     newTab->canClose = true;
@@ -823,6 +897,11 @@ void TabsOnChangedDoc(MainWindow* win) {
     }
     VerifyWindowTab(win, tab);
     UpdateTabTitle(tab);
+    // a document that took over a lone Home tab added no tab, so nothing has
+    // shown the tab bar that UpdateTabWidth() hides for it (#6464)
+    if (!win->tabsVisible && !tab->IsAboutTab()) {
+        UpdateTabWidth(win);
+    }
 }
 
 // Called when we're closing an entire window (quitting)

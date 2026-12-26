@@ -10,6 +10,7 @@ enum {
 };
 
 extern bool gDontSaveSettings;
+extern bool gAppQuitting;
 
 extern Vec<SessionData*>* gInitialSessionData;
 extern int gInitialSessionDataGen;
@@ -37,11 +38,12 @@ int GetAppFontSizeForDpi(int dpi);
 PlatformFont* GetAppFont();
 PlatformFont* GetAppFontForDpi(int dpi);
 int GetAppMenuFontSizeForDpi(int dpi);
-bool IsAppFontSizeDefault();
 PlatformFont* GetAppMenuFont();
 PlatformFont* GetAppMenuFontForDpi(int dpi);
 PlatformFont* GetAppBiggerFont();
 int GetAnnotPopupFontSize();
+int GetUserUiFontSize();
+int GetUserTreeFontSize();
 PlatformFont* GetAnnotPopupFontForDpi(int dpi);
 PlatformFont* GetAppBiggerFontForDpi(int dpi);
 PlatformFont* GetAppTreeFont();
@@ -79,12 +81,15 @@ struct SettingField {
     const FieldInfo* field = nullptr;
     int offset = 0;
 };
-void CollectSettingFields(Vec<SettingField>& out);
+void CollectSettingFields(Vec<SettingField>& out, bool forPolicy = false);
+TempStr EnforcedSettingsPathTemp();
+bool IsSettingEnforced(int offset);
+bool IsSettingEnforced(const void* field);
+void RestoreEnforcedSettings();
 u8* SettingFieldPtr(int offset);
 
 FileState* NewFileState(Str);
 void DeleteFileState(FileState*);
-void DeleteFileStates(Vec<FileState*>*);
 
 // a document's per-file ebook settings are read on the thread that loads it,
 // so a load that doesn't run on the UI thread needs its own copy (#4600).
@@ -133,3 +138,26 @@ void FreeParsedThemes(Themes*);
 
 #define GetPrefsColor(name) GetParsedColor(name)
 ParsedColor& CanvasBgColSetting(EngineBase* engine);
+
+// the Manage Stamps dialog edits a copy of Settings > Stamps; both apps
+// draw it, these are its lists and edits
+struct ManageStampsItem {
+    Str text;  // as in the settings: \n (backslash n) starts a new line
+    Str color; // e.g. "#d40000", empty for the default
+    Str key;   // keyboard shortcut, kept as is
+};
+
+struct ManageStampsModel {
+    Vec<ManageStampsItem> items;
+    int sel = -1;
+    ~ManageStampsModel();
+};
+
+void ManageStampsInit(ManageStampsModel*);
+bool ManageStampsAdd(ManageStampsModel*, Str text, Str color);
+bool ManageStampsUpdate(ManageStampsModel*, Str text, Str color);
+void ManageStampsRemove(ManageStampsModel*);
+bool ManageStampsCanMove(ManageStampsModel*, int dir);
+void ManageStampsMove(ManageStampsModel*, int dir);
+void ManageStampsApply(ManageStampsModel*);
+TempStr ManageStampsStateTemp(ManageStampsModel*);

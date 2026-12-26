@@ -84,7 +84,9 @@
 #define GPUI_HAVE_MACH_TASK_INFO (GPUI_OS_MAC || GPUI_OS_IOS)
 
 #if GPUI_OS_WINDOWS
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <windowsx.h>
 
@@ -154,6 +156,7 @@ TempStr StrDupTemp(Str s);
 TempStr ReadBoundedFileTemp(Str path, int limit);
 
 FILE* PlatFileOpen(Str path, const char* mode);
+FILE* PlatFileOpenRegular(Str path);
 bool PlatFileRemove(Str path);
 
 bool PlatFileRename(Str from, Str to);
@@ -182,6 +185,7 @@ void StrCopyZ(char* dst, int cap, const char* src);
 
 bool PlatDirExists(const char* path);
 bool PlatFileExists(const char* path);
+bool PlatFileIsRegular(const char* path);
 void PlatGetCwd(char* out, int cap);
 bool PlatCanonicalPath(const char* path, char* out, int cap);
 void PlatGetExeDir(char* out, int cap);
@@ -211,7 +215,8 @@ struct DirEntry {
     uint64_t modified = 0;
 };
 
-int PlatListDir(const char* dir, DirEntry* out, int max);
+int PlatListDir(const char* dir, DirEntry* out, int max,
+                bool* failed = nullptr);
 int PlatCoreCount();
 bool PlatSelfUsage(uint64_t* cpu100ns, uint64_t* memBytes);
 
@@ -222,7 +227,11 @@ struct PlatFacts {
 
     bool secondaryIsCommand = false;
 
+    bool kbdApple = false;
+
     bool wordDeleteStopsAtWhitespace = true;
+
+    bool plainVerticalMoveReachesEdge = false;
 
     bool showsWindowControls = true;
 
@@ -240,6 +249,8 @@ struct PlatFacts {
 
     bool autoHideScrollbars = true;
     const char* monoFontName = "DejaVu Sans Mono";
+    const char* monoFontAlternates[4] = {"Noto Sans Mono", "Liberation Mono",
+                                         "Ubuntu Mono", nullptr};
 
     const char* shellDataDir = "/.local/share";
 
@@ -266,7 +277,9 @@ char PlatPathSep();
 bool PlatPathsCaseFold();
 bool PlatIsWindows();
 bool PlatSecondaryIsCommand();
+bool PlatKbdApple();
 bool PlatWordDeleteStopsAtWhitespace();
+bool PlatPlainVerticalMoveReachesEdge();
 bool PlatShowsWindowControls();
 bool PlatTitleBarCloseIsElement();
 float PlatCaretWidth();
@@ -275,6 +288,7 @@ bool PlatCleanOnEscape();
 bool PlatScrollBounceTouch();
 bool PlatOverscrollPhaselessStops();
 const char* PlatMonoFontName();
+const char* const* PlatMonoFontAlternates();
 const char* PlatShellDataDir();
 const char* PlatShellPlatformName();
 bool PlatBlockSelectUsesControl();
@@ -700,6 +714,18 @@ struct Vec {
         return *this;
     }
 
+    Vec(Vec&& other GPUI_VEC_DBG_ARGS) noexcept GPUI_VEC_DBG_INIT('V') {
+        MoveFrom(other);
+    }
+
+    Vec& operator=(Vec&& other) noexcept {
+        if (this != &other) {
+            VecReset(*this);
+            MoveFrom(other);
+        }
+        return *this;
+    }
+
     ~Vec() {
 #if defined(DEBUG)
         VecDbgDeath(dbgId, len, VecAbsCap(cap));
@@ -715,6 +741,21 @@ struct Vec {
     const_iterator begin() const { return els; }
     iterator end() { return els ? els + len : nullptr; }
     const_iterator end() const { return els ? els + len : nullptr; }
+
+    void MoveFrom(Vec& other) noexcept {
+        if (other.cap < 0) {
+            VecCopyFromNT(VecNT(*this), (int)sizeof(T), other.len,
+                          (const void*)other.els, false);
+            other.len = 0;
+            return;
+        }
+        len = other.len;
+        cap = other.cap;
+        els = other.els;
+        other.len = 0;
+        other.cap = 0;
+        other.els = nullptr;
+    }
 };
 
 static_assert(offsetof(Vec<char>, len) == offsetof(VecNonTemplated, len));
@@ -1491,6 +1532,36 @@ inline void logf(const char* format, const TArgs&... args) {
 
 #endif
 
+#line 1 "src/base/value_mapping.h"
+
+namespace gpui {
+
+enum class ValueMappingKind : uint8_t {
+    Linear,
+    Logarithmic,
+    Custom
+};
+
+using ValueMappingFn = float (*)(float value, const void* data);
+
+struct ValueMapping {
+    ValueMappingKind kind = ValueMappingKind::Linear;
+    ValueMappingFn toNormalized = nullptr;
+    ValueMappingFn fromNormalized = nullptr;
+    const void* data = nullptr;
+
+    static const ValueMapping Linear;
+    static const ValueMapping Logarithmic;
+
+    static ValueMapping Custom(ValueMappingFn toNormalized,
+                               ValueMappingFn fromNormalized,
+                               const void* data = nullptr);
+    bool IsLinear() const { return kind == ValueMappingKind::Linear; }
+    bool IsLogarithmic() const { return kind == ValueMappingKind::Logarithmic; }
+};
+
+}
+
 #line 1 "src/taffy/geometry.h"
 
 #include <cmath>
@@ -1504,6 +1575,22 @@ using base::RectF;
 using base::SizeF;
 using base::Str;
 using base::Vec;
+
+enum class FloatDirection : uint8_t;
+
+struct FloatInsets {
+    float left = 0.0f;
+    float right = 0.0f;
+
+    constexpr float Sum() const { return left + right; }
+    FloatInsets Max(FloatInsets other) const;
+    constexpr float& operator[](FloatDirection direction);
+    constexpr float operator[](FloatDirection direction) const;
+};
+
+inline constexpr FloatInsets operator+(FloatInsets a, FloatInsets b) {
+    return {a.left + b.left, a.right + b.right};
+}
 
 using Optf = float;
 
@@ -1567,6 +1654,10 @@ inline float F32Min(float a, float b) {
         return a;
     }
     return a < b ? a : b;
+}
+
+inline FloatInsets FloatInsets::Max(FloatInsets other) const {
+    return {F32Max(left, other.left), F32Max(right, other.right)};
 }
 
 inline float F32Round(float v) {
@@ -1829,6 +1920,23 @@ Slice<T> SliceOne(Arena* a, const T& v) {
 
 namespace taffy {
 
+struct CalcHandle {
+    static CalcHandle FromPtr(const void* ptr) {
+        return FromBits((uint64_t)(uintptr_t)ptr);
+    }
+
+    static constexpr CalcHandle FromBits(uint64_t bits) {
+        return CalcHandle(bits);
+    }
+
+    constexpr uint64_t Bits() const { return bits; }
+    const void* Ptr() const { return (const void*)(uintptr_t)bits; }
+
+  private:
+    uint64_t bits;
+    explicit constexpr CalcHandle(uint64_t bits) : bits(bits) {}
+};
+
 struct CompactLength {
     uint64_t bits = 0;
 
@@ -1864,9 +1972,10 @@ struct CompactLength {
         return __builtin_bit_cast(float, (uint32_t)(bits >> 32));
     }
 
-    const void* CalcValue() const {
-        return (const void*)(uintptr_t)(bits & ~kCalcTagMask);
+    CalcHandle CalcHandleValue() const {
+        return CalcHandle::FromBits(bits & ~kCalcTagMask);
     }
+    const void* CalcValue() const { return CalcHandleValue().Ptr(); }
 
     bool IsCalc() const { return (bits & kCalcTagMask) == 0; }
     bool IsFitContentCalc() const {
@@ -1877,6 +1986,10 @@ struct CompactLength {
     bool IsLengthOrPercentage() const {
         uint64_t t = Tag();
         return t == kLengthTag || t == kPercentTag;
+    }
+    bool IsLengthPercentageOrCalc() const {
+        uint64_t t = Tag();
+        return t == kLengthTag || t == kPercentTag || t == kCalcTag;
     }
     bool IsAuto() const { return Tag() == kAutoTag; }
     bool IsMinContent() const { return Tag() == kMinContentTag; }
@@ -1956,10 +2069,16 @@ struct CompactLength {
     static CompactLength Content() { return FromTag(kContentTag); }
     static CompactLength Zero() { return Length(0.0f); }
 
-    static CompactLength Calc(const void* p) { return FromPtr(p); }
+    static CompactLength Calc(CalcHandle handle) { return {handle.Bits()}; }
+    static CompactLength Calc(const void* p) {
+        return Calc(CalcHandle::FromPtr(p));
+    }
 
+    static CompactLength FitContentCalc(CalcHandle handle) {
+        return CompactLength{handle.Bits() | kFitContentCalcTag};
+    }
     static CompactLength FitContentCalc(const void* p) {
-        return CompactLength{(uint64_t)(uintptr_t)p | kFitContentCalcTag};
+        return FitContentCalc(CalcHandle::FromPtr(p));
     }
 };
 
@@ -1973,13 +2092,24 @@ inline bool operator!=(CompactLength a, CompactLength b) {
 
 using CalcResolverFn = float (*)(const void* handle, float parentSize,
                                  void* ctx);
+using CalcHandleResolverFn = float (*)(CalcHandle handle, float parentSize,
+                                       void* ctx);
 
 struct CalcResolver {
     CalcResolverFn fn = nullptr;
     void* ctx = nullptr;
+    CalcHandleResolverFn handleFn = nullptr;
+
+    float Resolve(CalcHandle handle, float parentSize) const {
+        if (handleFn) {
+            return handleFn(handle, parentSize, ctx);
+        }
+        bool fitsPointer = handle.Bits() == (uint64_t)(uintptr_t)handle.Bits();
+        return fn && fitsPointer ? fn(handle.Ptr(), parentSize, ctx) : 0.0f;
+    }
 
     float Resolve(const void* handle, float parentSize) const {
-        return fn ? fn(handle, parentSize, ctx) : 0.0f;
+        return Resolve(CalcHandle::FromPtr(handle), parentSize);
     }
 };
 
@@ -1989,7 +2119,7 @@ inline Optf ResolvedPercentageSize(CompactLength cl, float parentSize,
         return Some(cl.Value() * parentSize);
     }
     if (cl.IsCalc()) {
-        return Some(calc.Resolve(cl.CalcValue(), parentSize));
+        return Some(calc.Resolve(cl.CalcHandleValue(), parentSize));
     }
     return None();
 }
@@ -2003,8 +2133,11 @@ struct LengthPercentage {
     static LengthPercentage Percent(float v) {
         return {CompactLength::Percent(v)};
     }
+    static LengthPercentage Calc(CalcHandle handle) {
+        return {CompactLength::Calc(handle)};
+    }
     static LengthPercentage Calc(const void* p) {
-        return {CompactLength::Calc(p)};
+        return Calc(CalcHandle::FromPtr(p));
     }
     static LengthPercentage Zero() { return {CompactLength::Zero()}; }
 };
@@ -2019,8 +2152,11 @@ struct LengthPercentageAuto {
         return {CompactLength::Percent(v)};
     }
     static LengthPercentageAuto Auto() { return {CompactLength::Auto()}; }
+    static LengthPercentageAuto Calc(CalcHandle handle) {
+        return {CompactLength::Calc(handle)};
+    }
     static LengthPercentageAuto Calc(const void* p) {
-        return {CompactLength::Calc(p)};
+        return Calc(CalcHandle::FromPtr(p));
     }
     static LengthPercentageAuto Zero() { return {CompactLength::Zero()}; }
     static LengthPercentageAuto From(LengthPercentage lp) { return {lp.raw}; }
@@ -2050,13 +2186,21 @@ struct Dimension {
     static Dimension FitContentPercent(float limit) {
         return {CompactLength::FitContentPercent(limit)};
     }
+    static Dimension FitContentCalc(CalcHandle handle) {
+        return {CompactLength::FitContentCalc(handle)};
+    }
     static Dimension FitContentCalc(const void* p) {
-        return {CompactLength::FitContentCalc(p)};
+        return FitContentCalc(CalcHandle::FromPtr(p));
     }
     static Dimension Stretch() { return {CompactLength::Stretch()}; }
 
     static Dimension Content() { return {CompactLength::Content()}; }
-    static Dimension Calc(const void* p) { return {CompactLength::Calc(p)}; }
+    static Dimension Calc(CalcHandle handle) {
+        return {CompactLength::Calc(handle)};
+    }
+    static Dimension Calc(const void* p) {
+        return Calc(CalcHandle::FromPtr(p));
+    }
     static Dimension Zero() { return {CompactLength::Zero()}; }
     static Dimension From(LengthPercentage lp) { return {lp.raw}; }
     static Dimension From(LengthPercentageAuto lp) { return {lp.raw}; }
@@ -2477,6 +2621,19 @@ enum class FloatDirection : uint8_t {
     Left = 0,
     Right = 1
 };
+
+constexpr FloatDirection OppositeFloatDirection(FloatDirection direction) {
+    return direction == FloatDirection::Left ? FloatDirection::Right
+                                             : FloatDirection::Left;
+}
+
+constexpr float& FloatInsets::operator[](FloatDirection direction) {
+    return direction == FloatDirection::Left ? left : right;
+}
+
+constexpr float FloatInsets::operator[](FloatDirection direction) const {
+    return direction == FloatDirection::Left ? left : right;
+}
 
 constexpr bool IsFloated(Float f) {
     return f == Float::Left || f == Float::Right;
@@ -2940,15 +3097,18 @@ struct MaxTrackSizingFunction {
     static MaxTrackSizingFunction FitContentPercent(float v) {
         return {CompactLength::FitContentPercent(v)};
     }
+    static MaxTrackSizingFunction FitContentCalc(CalcHandle handle) {
+        return {CompactLength::FitContentCalc(handle)};
+    }
     static MaxTrackSizingFunction FitContentCalc(const void* p) {
-        return {CompactLength::FitContentCalc(p)};
+        return FitContentCalc(CalcHandle::FromPtr(p));
     }
     static MaxTrackSizingFunction FitContent(LengthPercentage lp) {
         if (lp.raw.Tag() == CompactLength::kPercentTag) {
             return FitContentPercent(lp.raw.Value());
         }
         if (lp.raw.IsCalc()) {
-            return FitContentCalc(lp.raw.CalcValue());
+            return FitContentCalc(lp.raw.CalcHandleValue());
         }
         return FitContentPx(lp.raw.Value());
     }
@@ -2991,7 +3151,7 @@ struct MaxTrackSizingFunction {
                 break;
         }
         if (raw.IsFitContentCalc() && IsSome(parentSize)) {
-            return Some(calc.Resolve(raw.CalcValue(), parentSize));
+            return Some(calc.Resolve(raw.CalcHandleValue(), parentSize));
         }
         return None();
     }
@@ -3104,7 +3264,8 @@ struct TrackSizingFunction {
     MaxTrackSizingFunction MaxSizingFunction() const { return max; }
 
     bool HasFixedComponent() const {
-        return min.raw.IsLengthOrPercentage() || max.raw.IsLengthOrPercentage();
+        return min.raw.IsLengthPercentageOrCalc() ||
+               max.raw.IsLengthPercentageOrCalc();
     }
 };
 
@@ -3238,6 +3399,8 @@ struct Style {
     Dimension flexBasis = Dimension::Auto();
     float flexGrow = 0.0f;
     float flexShrink = 1.0f;
+
+    float flexHangEnd = 0.0f;
 
     Slice<GridTemplateComponent> gridTemplateRows;
     Slice<GridTemplateComponent> gridTemplateColumns;
@@ -3606,13 +3769,60 @@ struct OofPositioningArea {
     PointF offset;
 };
 
+struct ScrollOrigin {
+    bool x = false;
+    bool y = false;
+};
+
+struct ScrollableOverflow {
+    static ScrollableOverflow New(RectF rect, ScrollOrigin reversed = {}) {
+        ScrollableOverflow out;
+        out.packed = rect;
+        out.packed.right = WithSign(rect.right, reversed.x);
+        out.packed.bottom = WithSign(rect.bottom, reversed.y);
+        return out;
+    }
+
+    RectF Rect() const { return {Left(), Right(), Top(), Bottom()}; }
+    float Left() const { return packed.left; }
+    float Right() const { return WithSign(packed.right, false); }
+    float Top() const { return packed.top; }
+    float Bottom() const { return WithSign(packed.bottom, false); }
+    ScrollOrigin Reversed() const {
+        return {IsNegative(packed.right), IsNegative(packed.bottom)};
+    }
+    ScrollableOverflow Transpose() const {
+        ScrollableOverflow out;
+        out.packed = {packed.top, packed.bottom, packed.left, packed.right};
+        return out;
+    }
+    bool operator==(ScrollableOverflow other) const {
+        return Bits(packed.left) == Bits(other.packed.left) &&
+               Bits(packed.right) == Bits(other.packed.right) &&
+               Bits(packed.top) == Bits(other.packed.top) &&
+               Bits(packed.bottom) == Bits(other.packed.bottom);
+    }
+
+  private:
+    RectF packed;
+    static constexpr uint32_t kSign = 0x80000000u;
+    static uint32_t Bits(float value) {
+        return __builtin_bit_cast(uint32_t, value);
+    }
+    static bool IsNegative(float value) { return (Bits(value) & kSign) != 0; }
+    static float WithSign(float value, bool negative) {
+        uint32_t bits = (Bits(value) & ~kSign) | (negative ? kSign : 0u);
+        return __builtin_bit_cast(float, bits);
+    }
+};
+
 struct LayoutOutput {
 
     LayoutOutput() = default;
 
     SizeF size;
 
-    RectF scrollableOverflowRect;
+    ScrollableOverflow scrollableOverflowRect;
 
     Baselines baselines;
 
@@ -3629,13 +3839,21 @@ struct LayoutOutput {
     static LayoutOutput Hidden() { return {}; }
 
     static LayoutOutput FromSizesAndBaselines(SizeF size,
-                                              RectF scrollableOverflowRect,
+                                              ScrollableOverflow overflow,
                                               Baselines baselines) {
         LayoutOutput out;
         out.size = size;
-        out.scrollableOverflowRect = scrollableOverflowRect;
+        out.scrollableOverflowRect = overflow;
         out.baselines = baselines;
         return out;
+    }
+    static LayoutOutput FromSizesAndBaselines(SizeF size, RectF rect,
+                                              Baselines baselines) {
+        return FromSizesAndBaselines(size, ScrollableOverflow::New(rect),
+                                     baselines);
+    }
+    static LayoutOutput FromSizes(SizeF size, ScrollableOverflow overflow) {
+        return FromSizesAndBaselines(size, overflow, BaselinesNone());
     }
     static LayoutOutput FromSizes(SizeF size, RectF scrollableOverflowRect) {
         return FromSizesAndBaselines(size, scrollableOverflowRect,
@@ -3653,7 +3871,7 @@ struct Layout {
     PointF location;
     SizeF size;
 
-    RectF scrollableOverflowRect;
+    ScrollableOverflow scrollableOverflowRect;
 
     SizeF scrollbarSize;
     RectF border;
@@ -3685,12 +3903,18 @@ struct Layout {
     float ContentBoxY() const { return location.y + border.top + padding.top; }
 
     float ScrollWidth() const {
-        return F32Max(0.0f, scrollableOverflowRect.right +
+        if (scrollableOverflowRect.Reversed().x) {
+            return -scrollableOverflowRect.Left();
+        }
+        return F32Max(0.0f, scrollableOverflowRect.Right() +
                                 F32Min(scrollbarSize.w, size.w) - size.w +
                                 border.left + border.right);
     }
     float ScrollHeight() const {
-        return F32Max(0.0f, scrollableOverflowRect.bottom +
+        if (scrollableOverflowRect.Reversed().y) {
+            return -scrollableOverflowRect.Top();
+        }
+        return F32Max(0.0f, scrollableOverflowRect.Bottom() +
                                 F32Min(scrollbarSize.h, size.h) - size.h +
                                 border.top + border.bottom);
     }
@@ -3731,7 +3955,7 @@ struct Cache {
 
     uint16_t presentMask = 0;
 
-    uint16_t recentlyUsedEntries = 0;
+    mutable uint16_t recentlyUsedEntries = 0;
     uint8_t nextMeasureEntry = 0;
 
     bool isEmpty = true;
@@ -3760,10 +3984,10 @@ struct Cache {
         return (uint16_t)(1u << (i + 1));
     }
 
-    bool Get(const LayoutInput& input, LayoutOutput* out);
+    bool Get(const LayoutInput& input, LayoutOutput* out) const;
     void Store(const LayoutInput& input, const LayoutOutput& output);
 
-    bool GetWithKey(CacheKey key, RunMode runMode, LayoutOutput* out);
+    bool GetWithKey(CacheKey key, RunMode runMode, LayoutOutput* out) const;
     void StoreWithKey(CacheKey key, const LayoutInput& input,
                       const LayoutOutput& output);
 
@@ -3819,6 +4043,8 @@ using MeasureFn = LayoutOutput (*)(const LayoutInput& inputs, NodeId node,
                                    void* nodeContext, const Style* style,
                                    void* userData);
 
+using BaselineFn = Optf (*)(void* nodeContext, SizeF size, void* userData);
+
 struct NodeData {
     Style style;
 
@@ -3853,6 +4079,7 @@ struct TaffyTree {
     bool useRounding = true;
 
     MeasureFn measureFn = nullptr;
+    BaselineFn baselineFn = nullptr;
     void* measureUserData = nullptr;
 
     Arena* styleArena = nullptr;
@@ -3907,7 +4134,8 @@ struct TaffyTree {
     bool Dirty(NodeId node) const;
 
     void ComputeLayoutWithMeasure(NodeId node, SizeAvail availableSpace,
-                                  MeasureFn measure, void* userData);
+                                  MeasureFn measure, void* userData,
+                                  BaselineFn baseline = nullptr);
     void ComputeLayout(NodeId node, SizeAvail availableSpace);
 
     void PrintTree(NodeId root);
@@ -3962,6 +4190,10 @@ struct TaffyTree {
 
 #line 1 "src/gpui/gpui.h"
 
+#if GPUI_OS_ANDROID
+#include <jni.h>
+#endif
+
 namespace gpui {
 using namespace base;
 }
@@ -3977,6 +4209,38 @@ struct Window;
 
 using WindowShouldCloseFn = bool (*)(void* data, Window* win);
 struct KeyChord;
+
+enum class Side : uint8_t {
+    Left,
+    Right
+};
+
+enum class GutterColumn : uint8_t {
+    FoldIcons,
+    LineNumbers,
+    Icons,
+    Decorations,
+};
+
+inline constexpr GutterColumn kDefaultGutterOrder[] = {
+    GutterColumn::FoldIcons, GutterColumn::LineNumbers, GutterColumn::Icons,
+    GutterColumn::Decorations};
+inline constexpr int kGutterColumnCount =
+    sizeof(kDefaultGutterOrder) / sizeof(kDefaultGutterOrder[0]);
+
+enum class InputHitArea : uint8_t {
+    Text,
+    Gutter
+};
+
+struct InputHit {
+    InputHitArea area = InputHitArea::Text;
+    int row = -1;
+    bool spacer = false;
+    int offset = -1;
+    GutterColumn column = GutterColumn::LineNumbers;
+    bool hasColumn = false;
+};
 
 struct ClipboardItem {
     Str text = {};
@@ -4109,6 +4373,7 @@ inline bool BackgroundIsSolid(const Background& b) {
 }
 
 struct InputState;
+struct InputContextMenuJob;
 
 struct ScrollOverscroll;
 
@@ -4116,7 +4381,9 @@ struct RangeDecorationsState;
 struct DecorationCollectionsState;
 
 struct GutterDecorationsState;
+struct EditorSpacers;
 struct OverviewRulerDecorationsState;
+struct InputInlayHints;
 
 struct InputSyntaxCache;
 
@@ -4138,6 +4405,12 @@ Rgba RgbaMixOklab(Rgba a, Rgba b, float factor);
 Rgba RgbaOklch(float lightness, float chroma, float hueDegrees);
 
 enum class Axis : uint8_t {
+    Horizontal,
+    Vertical
+};
+
+enum class ScrollWheelAxis : uint8_t {
+    Any,
     Horizontal,
     Vertical
 };
@@ -4297,9 +4570,13 @@ struct MouseButtonEvent {
 struct MouseDownEvent : MouseButtonEvent {
 
     bool firstMouse = false;
+
+    bool fromNativeSurface = false;
 };
 
-struct MouseUpEvent : MouseButtonEvent {};
+struct MouseUpEvent : MouseButtonEvent {
+    bool canceled = false;
+};
 
 struct MouseMoveEvent {
     float x = 0;
@@ -4322,6 +4599,12 @@ struct DragPayload {
     void* data = nullptr;
 
     bool IsValid() const { return kind.s != nullptr; }
+};
+
+inline constexpr Str kDraggedPathsKind = StrL("DraggedPaths");
+struct DraggedPaths {
+    const Str* paths = nullptr;
+    int count = 0;
 };
 
 struct DragMoveEvent {
@@ -4432,6 +4715,9 @@ struct ScrollWheelEvent {
     TouchPhase phase = TouchPhase::Moved;
 
     bool propagate = true;
+
+    EntityId bounceOwner = {};
+    bool bounceHeld = false;
 };
 
 struct TouchDragEvent {
@@ -4591,6 +4877,8 @@ struct KeyEvent {
     bool imeInProgress = false;
 
     bool propagate = true;
+
+    bool keepChar = false;
 };
 
 enum class CursorKind : uint8_t {
@@ -4690,7 +4978,8 @@ struct TimerSub {
 enum class ElKind : uint8_t {
     Div,
     Text,
-    Chart,
+
+    Canvas,
     Progress,
     Icon,
 
@@ -4730,15 +5019,23 @@ struct ImageSource {
     const uint8_t* bytes = nullptr;
     RenderImage* render = nullptr;
     ImageSourceLoader loader = nullptr;
-    void* user = nullptr;
+    union {
+
+        void* user = nullptr;
+
+        uint64_t imageId;
+    };
     int bytesLen = 0;
     ImageSourceKind kind = ImageSourceKind::Resource;
 
     static ImageSource FromResource(Str resource);
     static ImageSource FromRender(RenderImage* image);
-    static ImageSource FromImage(const uint8_t* bytes, int len);
+    static ImageSource FromImage(const uint8_t* bytes, int len,
+                                 uint64_t id = 0);
     static ImageSource FromCustom(ImageSourceLoader loader, void* user);
 };
+
+uint64_t ImageContentId(const uint8_t* bytes, int len);
 
 Bounds ObjectFitBounds(ObjectFit fit, Bounds bounds, Size imageSize);
 
@@ -4791,6 +5088,13 @@ enum class ScrollbarMode : uint8_t {
     Scrolling
 };
 
+enum class ScrollbarPlacement : uint8_t {
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+};
+
 struct RuntimeStyle {
     Rgba background{Rgb(0xfa, 0xfa, 0xfa)};
     Rgba foreground{Rgb(0x17, 0x17, 0x17)};
@@ -4817,6 +5121,7 @@ struct RuntimeStyle {
     Rgba legacySecondaryActive{Rgb(0xd4, 0xd4, 0xd4)};
 
     float radius = 6.f;
+    float windowRadius = 0.f;
     float fontSize = 16.f;
     ScrollbarMode scrollbarMode = ScrollbarMode::Scrolling;
     bool focusRing = true;
@@ -4831,9 +5136,13 @@ const int kPaintLayerTree = 0;
 
 const int kPaintLayerPopup = 1;
 
-const int kPaintLayerTooltip = 2;
+const int kPaintLayerDialog = 2;
 
-const int kPaintLayerInspector = 3;
+const int kPaintLayerNotification = 240;
+
+const int kPaintLayerTooltip = 241;
+
+const int kPaintLayerInspector = 242;
 
 enum class ScrollbarEntrance : uint8_t {
 
@@ -4905,6 +5214,9 @@ float ScrollbarSlideOffset(float trackWidth, float position);
 
 void WindowScrollFadeSweep(Window* win);
 void WindowScrollFadeFree(Window* win);
+
+void WindowListPaintedInput(Window* win, InputState* input);
+void WindowsForgetInput(InputState* input);
 
 enum class IconName : uint8_t {
     None = 0,
@@ -5014,6 +5326,7 @@ enum class IconName : uint8_t {
     WindowMaximize,
     WindowMinimize,
     WindowRestore,
+    WholeWord,
 
     X,
     AtSign,
@@ -5028,6 +5341,9 @@ void InputPaintOverviewRuler(InputState* s, PaintCtx* ctx, float trackX,
                              double contentHeight, float paddingTop,
                              float lineHeight);
 
+enum class FontWeight : uint16_t;
+enum class HighlightFontStyle : uint8_t;
+
 struct TextSpan {
     int lo = 0;
     int hi = 0;
@@ -5038,6 +5354,14 @@ struct TextSpan {
     bool underline = false;
 
     bool wavy = false;
+
+    FontWeight fontWeight = {};
+    HighlightFontStyle fontStyle = {};
+
+    Rgba underlineColor = {0, 0, 0, 0};
+    float underlineThickness = 1.f;
+    float strikeThickness = 0.f;
+    float fadeOut = 0.f;
 };
 
 struct TextFade {
@@ -5051,6 +5375,8 @@ Rgba TextFadeColor(Rgba c, float fadeOut);
 int TextFadeSpans(Arena* a, int textLen, Rgba base, const TextSpan* spans,
                   int nSpans, const TextFade* fades, int nFades,
                   const TextSpan** out);
+void HoveredLinkSpans(Arena* a, TextSpan hover, Rgba base,
+                      const TextSpan** spans, int* count);
 
 struct WhitespaceMark {
     int off = 0;
@@ -5070,190 +5396,6 @@ int WhitespaceMarksVisit(Str s, float spaceMarkW, WhitespaceRectsFn rects,
 
 int IndentGuideXs(float indentWidth, int indentCount, int tabSize, float* out,
                   int max);
-
-enum class ChartKind : uint8_t {
-    Area,
-    Line,
-    Bar,
-    Candlestick,
-    Radar
-};
-
-enum class ChartStroke : uint8_t {
-    Natural,
-    Linear,
-    StepAfter
-};
-
-enum class BarAlign : uint8_t {
-    Bottom,
-    Top,
-    Left,
-    Right
-};
-
-struct ChartSeriesExtra {
-    const float* ys = nullptr;
-    Rgba stroke = {};
-    Rgba fillTop = {};
-    Rgba fillBot = {};
-
-    Str name = {};
-};
-
-enum class AxisLabelPlacement : uint8_t {
-    Outside,
-    Inside
-};
-
-using ChartTickFormatFn = Str (*)(Arena* a, double value, void* user);
-
-using ChartTooltipTitleFn = Str (*)(Arena* a, const void* d, void* user);
-using ChartTooltipValueFn = Str (*)(Arena* a, const void* d, int row,
-                                    double value, void* user);
-using ChartTooltipValueColorFn = Rgba (*)(const void* d, int row, double value,
-                                          void* user);
-
-using ChartTooltipContentFn = El* (*)(Ctx * cx, const void* d, void* user);
-
-struct ChartTooltipContent {
-    ChartTooltipTitleFn title = nullptr;
-    void* titleUser = nullptr;
-    ChartTooltipValueFn value = nullptr;
-    void* valueUser = nullptr;
-    ChartTooltipValueColorFn valueColor = nullptr;
-    void* valueColorUser = nullptr;
-    ChartTooltipContentFn content = nullptr;
-    void* contentUser = nullptr;
-
-    const void* data = nullptr;
-    int dataStride = 0;
-
-    const void* Datum(int index, const float* own) const;
-
-    bool TitleText(Arena* a, const void* d, Str fallback, bool hasFallback,
-                   Str* out) const;
-
-    Str ValueText(Arena* a, const void* d, int row, double value,
-                  bool f64 = false) const;
-
-    bool ValueColor(const void* d, int row, double value, Rgba* out) const;
-};
-
-Str ChartFormatValue(Arena* a, double value, bool f64 = false);
-
-struct ChartSeries;
-
-Rgba ChartBarTooltipColor(const ChartSeries& c, int index);
-
-struct ChartAxisOptions {
-
-    bool yAxis = false;
-
-    AxisLabelPlacement axisLabelPlacement = AxisLabelPlacement::Outside;
-
-    int yTickCount = 5;
-
-    ChartTickFormatFn tickFormat = nullptr;
-    void* tickFormatUser = nullptr;
-
-    int xTickCount = -1;
-
-    int gridColumns = 0;
-
-    bool gridDashed = true;
-
-    float yPaddingTop = 10;
-    float yPaddingBottom = 0;
-};
-
-struct ChartSeries : ChartAxisOptions {
-    ChartKind kind = ChartKind::Area;
-    const float* ys = nullptr;
-
-    const double* exact = nullptr;
-    int n = 0;
-
-    const ChartSeriesExtra* more = nullptr;
-    int nMore = 0;
-    int tickMargin = 15;
-
-    const char* const* labels = nullptr;
-
-    bool overlay = false;
-    Rgba stroke = {};
-    Rgba fillTop = {};
-    Rgba fillBot = {};
-
-    float domainMin = 0;
-    float domainMax = 0;
-
-    bool pinnedDomain = false;
-
-    int pointCount = 0;
-
-    const double* referenceLines = nullptr;
-    int nReferenceLines = 0;
-
-    int bandCount = 0;
-
-    const float* opens = nullptr;
-    const float* highs = nullptr;
-    const float* lows = nullptr;
-    Rgba up = {};
-    Rgba down = {};
-
-    float bandPadding = 0.2f;
-    float bandPaddingOuter = 0.1f;
-
-    float maxBandWidth = 30.f;
-    float barRadius = 4;
-    BarAlign barAlign = BarAlign::Bottom;
-
-    const float* bases = nullptr;
-
-    bool barLabels = false;
-
-    const Rgba* barLabelColors = nullptr;
-
-    float barMinLength = 0;
-
-    bool valueAxis = false;
-
-    int valueTickCount = 5;
-
-    const Rgba* barFills = nullptr;
-
-    bool barGradient = false;
-    bool barGradientPerBar = false;
-
-    bool barGradientDiagonal = false;
-    Rgba barFillFrom = {};
-    Rgba barFillTo = {};
-
-    ChartStroke strokeStyle = ChartStroke::Natural;
-    bool dot = false;
-
-    float bodyWidthRatio = 0.8f;
-
-    float radarRadius = 0;
-    int gridLevels = 4;
-
-    bool grid = true;
-
-    bool xAxis = true;
-
-    bool tooltip = false;
-
-    uint32_t id = 0;
-
-    bool appear = false;
-    uint64_t appearGeneration = 0;
-
-    Str name = {};
-
-    ChartTooltipContent tooltipContent = {};
-};
 
 struct Corners {
     float tl = 0;
@@ -5315,10 +5457,21 @@ struct TextFontRange {
     uint8_t padding = 0;
 };
 
+enum class TextDir : uint8_t {
+    Auto,
+    Ltr,
+    Rtl,
+};
+
 struct TextFontRanges {
     const TextFontRange* ranges = nullptr;
     int count = 0;
+    TextDir dir = TextDir::Auto;
 };
+
+inline bool TextFontRangesShape(TextFontRanges fonts) {
+    return fonts.count > 0 || fonts.dir != TextDir::Auto;
+}
 
 enum class TextAlign : uint8_t {
     Left,
@@ -5357,6 +5510,12 @@ AnchoredPosition AnchoredCornerResolve(Anchor anchor, Point at, Size popup,
                                        Size view, float margin);
 AnchoredPosition AnchoredCornerResolve(Anchor anchor, Point at, Size popup,
                                        Size view, Edges margin);
+
+struct AnchoredSideAttachment {
+    Edges outsets;
+    float margin;
+    int8_t placement;
+};
 
 struct AnchoredPlacedHook {
     void (*fn)(void* user, AnchoredPosition position, Bounds trigger) = nullptr;
@@ -5558,7 +5717,11 @@ struct Style {
 
     uint8_t groupHoverBorder : 1 = false;
 
+    uint8_t revealCollapsed : 1 = false;
+
     uint8_t fontFamily = 0;
+
+    uint8_t fontFallbacks = 0;
 
     int tooltipShowDelayMs = -1;
 };
@@ -5584,6 +5747,7 @@ enum : uint16_t {
     kRelMarginB = 1 << 10,
     kRelGapX = 1 << 11,
     kRelGapY = 1 << 12,
+    kRelTextLineH = 1 << 13,
     kRelPad = kRelPadL | kRelPadR | kRelPadT | kRelPadB,
     kRelMargin = kRelMarginL | kRelMarginR | kRelMarginT | kRelMarginB,
     kRelGap = kRelGapX | kRelGapY,
@@ -5631,6 +5795,12 @@ struct SelSource {
     const SelBlock* block = nullptr;
 
     Str inlineSource = {};
+
+    uint8_t marks = 0;
+
+    uint8_t script = 0;
+    Str href = {};
+    bool layered = false;
 };
 
 struct SourceSegment {
@@ -5642,11 +5812,19 @@ struct SourceSegment {
     bool linear = false;
 };
 
+struct SelSourceSpan {
+    int start;
+    int end;
+    const SelSource* source;
+};
+
 struct SelSourceMap {
     const SourceSegment* segments = nullptr;
     int count = 0;
     int offset = 0;
     bool atomic = false;
+    const SelSourceSpan* spans = nullptr;
+    int spanCount = 0;
 };
 
 struct FocusHandle {
@@ -5864,7 +6042,9 @@ enum AccessibilityActionBits : uint8_t {
     AccessibilityActionFocus = 1 << 1,
     AccessibilityActionIncrement = 1 << 2,
     AccessibilityActionDecrement = 1 << 3,
-    AccessibilityActionSetValue = 1 << 4
+    AccessibilityActionSetValue = 1 << 4,
+    AccessibilityActionExpand = 1 << 5,
+    AccessibilityActionCollapse = 1 << 6
 };
 
 enum class AccessibilityAction : uint8_t {
@@ -5872,7 +6052,21 @@ enum class AccessibilityAction : uint8_t {
     Focus,
     Increment,
     Decrement,
-    SetValue
+    SetValue,
+    Expand,
+    Collapse
+};
+
+enum class AccessibilityLive : uint8_t {
+    Off,
+    Polite,
+    Assertive,
+};
+
+struct AccessibilityAnnouncement {
+    uint32_t nodeId = 0;
+    Str text;
+    AccessibilityLive priority = AccessibilityLive::Off;
 };
 
 struct AccessibilityInfo {
@@ -5880,6 +6074,7 @@ struct AccessibilityInfo {
 
     AccessibilityToggled toggled = AccessibilityToggled::Unset;
     AccessibilityOrientation orientation = AccessibilityOrientation::Unset;
+    AccessibilityLive live = AccessibilityLive::Off;
 
     Str authorId = {};
     Str label = {};
@@ -5916,6 +6111,11 @@ struct AccessibilityInfo {
     unsigned int hasExpanded : 1 = false;
     unsigned int activeDescendant : 1 = false;
     unsigned int disabled : 1 = false;
+    unsigned int modal : 1 = false;
+
+    unsigned int zeroBasedGridIndices : 1 = false;
+
+    unsigned int expandCollapse : 1 = false;
 
     Str PlatformName() const {
         return role == AccessibilityRole::Label && !label.s ? value : label;
@@ -5986,12 +6186,85 @@ struct AccessibilityDocumentSource {
     bool (*partRange)(void* data, int part, int* start, int* end) = nullptr;
 };
 
+struct InlineTextAdvances {
+    Str text;
+    TextFontRanges fonts;
+    float* positions = nullptr;
+    bool prepared = false;
+};
+
+struct InlineTextFragment {
+    InlineTextAdvances* advances;
+    int start;
+    int end;
+    Str href;
+    bool strike = false;
+};
+
+struct FocusRingLayer;
+
 struct ElLifecycle {
+    Str alternateDropKind = {};
+
+    Listener observeMouseMove;
+    Listener observeMouseUp;
+    Listener observeSize;
+    double animationDeadline = 0;
+
+    const bool* retainIconRotation = nullptr;
+    double iconRotationEpoch = 0;
+    float iconRotationMs = 0;
     void (*prepareStyle)(PaintCtx* ctx, El* e, Rgba inherited,
                          void* user) = nullptr;
+    void (*afterLayout)(PaintCtx* ctx, El* e, void* user) = nullptr;
     void (*afterPaint)(PaintCtx* ctx, El* e, void* user) = nullptr;
+    TextSpan (*hoveredLinkSpan)(const PaintCtx* ctx, void* user) = nullptr;
     void* user = nullptr;
+
+    const void* virtualListScrollKey = nullptr;
+    ScrollWheelAxis virtualListWheelAxis = ScrollWheelAxis::Any;
     const LinkTooltipTarget* linkTooltip = nullptr;
+
+    Str linkHoverUrl;
+    EntityId linkHoverOwner;
+    Rgba linkHoverColor = {};
+
+    uint32_t linkHoverId = 0;
+    Str tooltipShortcut = {};
+    const InlineTextFragment* inlineTextFragment = nullptr;
+    Str selectionBlockSource;
+    const ArenaVec<Str>* selectionBlockPrefix = nullptr;
+    int selectionBlockIndex = -1;
+
+    uint64_t textSourceRevision = 0;
+
+    uint64_t selectionDocumentOrder = 0;
+    const TextSpan* strikes = nullptr;
+    int strikeCount = 0;
+    bool selectionDocumentOrderSet = false;
+    bool inlineTextGroup = false;
+    bool inlineImageGroup = false;
+    bool inlineCodeBox = false;
+    const Bounds* inlineSelectionRow = nullptr;
+
+    bool inlineHangSpaces = false;
+
+    bool selectionHardLine = false;
+    float inlineHangEnd = 0;
+
+    float inlineCodeDrop = 0;
+    float inlineScriptShiftEm = 0;
+
+    Listener captureScrollWheel;
+
+    float layoutBaselineOffset = 0;
+    float layoutBaselineFraction = -1;
+    bool layoutTextBaseline = false;
+
+    Size (*layoutMeasureSize)(PaintCtx*, const El*, Size known,
+                              Size available) = nullptr;
+    uint64_t layoutMeasureKey = 0;
+    bool layoutIntrinsicHeight = false;
 
     Listener onPinch;
 
@@ -6006,8 +6279,20 @@ struct ElLifecycle {
     AccessibilityDocumentText (*accessibilityDocument)(void*) = nullptr;
     void* accessibilityDocumentData = nullptr;
     const AccessibilityDocumentSource* documentSource = nullptr;
+    const Bounds* paintMask = nullptr;
+    Bounds* anchorBoundary = nullptr;
+    AnchoredSideAttachment* anchorAttachment = nullptr;
+    const Rgba* paintOverlays = nullptr;
+    int paintOverlayCount = 0;
+    FocusRingLayer* focusRingLayer = nullptr;
     bool auxiliaryClick = false;
     bool auxiliaryRightClick = false;
+
+    bool preventDefaultOnMouseDown = false;
+    bool deferOutsideParent = false;
+    Str selectionContainmentName;
+    bool wheelHitOnly = false;
+    bool skipTabsInTabOrder = false;
 };
 
 using LinkTooltipFn = El* (*)(Ctx * cx, Str url, void* data);
@@ -6018,6 +6303,11 @@ struct LinkTooltipTarget {
     void* data;
     EntityId owner;
     const El* rendering = nullptr;
+};
+
+struct ElCanvas {
+    void (*paint)(PaintCtx* ctx, El* e, void* data) = nullptr;
+    void* data = nullptr;
 };
 
 struct El {
@@ -6100,9 +6390,20 @@ struct El {
     El* first = nullptr;
     El* last = nullptr;
     El* next = nullptr;
+    struct ImagePlaceholders {
+        El* loading;
+        El* fallback;
+    };
+    struct NumericId {
+        uint32_t low;
+        uint32_t high;
+    };
 
-    El* imageLoading = nullptr;
-    El* imageFallback = nullptr;
+    union {
+        ImagePlaceholders imagePlaceholders = {};
+        NumericId numericId;
+    };
+
     El* imageReplacement = nullptr;
 
     const TextSpan* spans = nullptr;
@@ -6128,7 +6429,7 @@ struct El {
 
     TextLayout* laidLayout = nullptr;
 
-    ArenaPtr<ChartSeries> chart = {};
+    ArenaPtr<ElCanvas> canvas = {};
     float progress = 0;
     int clickId = 0;
 
@@ -6153,6 +6454,12 @@ struct El {
     float scrollY = 0;
 
     float scrollX = 0;
+
+    float PaintedScrollX(const PaintCtx* ctx) const;
+    float PaintedScrollY(const PaintCtx* ctx) const;
+
+    float PhysicalScrollX(const PaintCtx* ctx) const;
+    float PhysicalScrollY(const PaintCtx* ctx) const;
 
     ScrollbarMotion scrollMotion = {};
     Background scrollTrack = {};
@@ -6272,11 +6579,30 @@ struct El {
     ObjectFit objectFit = ObjectFit::Contain;
     ImageLoadState imageLoadState = ImageLoadState::Loading;
 
-    ScrollbarMode scrollMode = ScrollbarMode::Always;
+    ScrollbarMode scrollMode : 2 = ScrollbarMode::Always;
+    ScrollbarPlacement scrollbarPlacement : 2 = ScrollbarPlacement::BottomRight;
 
-    uint8_t scrollMaskAxes = 0;
-    uint8_t measCount = 0;
-    uint8_t measNext = 0;
+    uint8_t scrollMaskAxes : 3 = 0;
+    uint8_t managesRadioFocus : 1 = false;
+    uint8_t isRadioControl : 1 = false;
+    uint8_t idHasNumber : 1 = false;
+
+    uint8_t focusRingVisible : 1 = false;
+
+    uint8_t focusRingKeyboardOnly : 1 = false;
+
+    uint8_t measCount : 3 = 0;
+    uint8_t measNext : 2 = 0;
+    uint8_t scrollOriginReversedX : 1 = false;
+    uint8_t scrollOriginReversedY : 1 = false;
+
+    uint8_t revealFocus : 1 = false;
+    uint8_t revealAxisSet : 1 = false;
+    uint8_t revealAxisX : 1 = false;
+    uint8_t revealAxisY : 1 = false;
+    uint8_t revealTarget : 1 = false;
+
+    uint8_t scrollExact : 1 = false;
 
     El* Flex();
     El* FlexRow();
@@ -6321,6 +6647,8 @@ struct El {
 
     El* WithPlotAppearScope(uint32_t key);
     El* H(float v);
+
+    El* HTextLine();
     El* SizeFull();
     El* MinH(float v);
     El* MinW(float v);
@@ -6401,15 +6729,18 @@ struct El {
     El* PaintOffset(float dx, float dy);
     El* ClipX();
     El* ScrollMode(ScrollbarMode m);
+    El* ScrollPlacement(ScrollbarPlacement placement);
     El* ScrollId(int v);
     El* Click(int v);
     El* Role(AccessibilityRole role);
     El* AccessibilityId(Str authorId);
     El* AriaLabel(Str label);
+    El* AriaLive(AccessibilityLive live);
 
     El* AccessibilityDocument(const AccessibilityDocumentSource& source);
 
     El* AriaDescription(Str description);
+    El* AriaModal(bool modal);
     El* AriaValue(Str value);
     El* AriaPlaceholder(Str placeholder);
     El* AriaDisabled(bool disabled = true);
@@ -6439,6 +6770,11 @@ struct El {
 
     El* PathClick(Str name);
 
+    El* PathClick(Str name, uint64_t number);
+    uint64_t IdNumber() const {
+        return ((uint64_t)numericId.high << 32) | numericId.low;
+    }
+
     El* PathFocus(Str name);
 
     El* ScrollFromPath();
@@ -6463,7 +6799,9 @@ struct El {
     El* SuppressTextSelection();
 
     El* KeepTextSelection();
-    El* OnDrop(Str acceptKind, Listener l);
+
+    El* ContainTextSelection(Str name);
+    El* OnDrop(Str acceptKind, Listener l, Str alternateKind = {});
 
     El* Refine(const Style& s, uint32_t fields);
 
@@ -6475,8 +6813,6 @@ struct El {
     ElStyleStates* StyleStates();
     const ElStyleStates* StyleStates() const;
     ElStyleStates* EnsureStyleStates();
-    ChartSeries* Chart();
-    const ChartSeries* Chart() const;
     El* BoundsOut(gpui::Bounds* out);
     El* ReportLineSpan(float lineHeight);
     El* LineClamp(float cap, Listener onChange = {});
@@ -6511,6 +6847,8 @@ struct El {
 
     El* Highlights(const TextHighlight* runs, int n);
 
+    El* TextDirection(TextDir dir);
+
     El* MarkRange(int lo, int hi);
     El* Caret(int off, Rgba color, float width = 1,
               bool lineEndAffinity = false);
@@ -6524,6 +6862,7 @@ struct El {
     El* FontFamily(Str name);
 
     El* FontFamilyId(uint8_t family);
+    El* FontFallbacks(const Str* families, int count);
     El* Underline();
     El* Strikethrough();
     El* Italic();
@@ -6541,7 +6880,8 @@ struct El {
     El* DashArray(float on, float off);
     El* Absolute();
     El* Fixed();
-    El* Deferred();
+
+    El* Deferred(bool outsideParent = false);
     El* DeferredLayer(int layer);
     El* ZIndex(int z);
     El* AnchorBelow(float gap = 0);
@@ -6600,7 +6940,8 @@ struct El {
 
     El* OnModifiersChanged(Listener fn);
 
-    El* OnScrollWheel(Listener fn);
+    El* OnScrollWheel(Listener fn, bool wheelHitOnly = false);
+    El* CaptureScrollWheel(Listener fn);
 
     El* OnPinch(Listener fn);
 
@@ -6622,7 +6963,7 @@ struct El {
     El* DebugBelow();
 #endif
     El* TrapId(int v);
-    El* Tip(Str s);
+    El* Tip(Str s, Str shortcut = {});
 
     El* TipPlacement(int placement);
 
@@ -6680,14 +7021,10 @@ El* ImageEl(Arena* a, Str src, Str alt = {});
 El* ImageEl(Arena* a, ImageSource source, Str alt = {});
 El* ProgressEl(Arena* a, float value01to100, float barW, float barH);
 
-void ChartValueDomain(const ChartSeries& c, float* outMin, float* outMax);
+using CanvasPaintFn = void (*)(PaintCtx* ctx, El* e, void* data);
+El* CanvasEl(Arena* a, CanvasPaintFn paint, void* data);
 
-void ChartRadarDomain(const ChartSeries& c, float* outMin, float* outMax);
-
-float ChartRadarFraction(float lo, float hi, float v);
-
-El* ChartEl(Arena* a, const float* ys, int n, Rgba stroke, Rgba fillTop,
-            Rgba fillBot, int tickMargin);
+void* CanvasData(const El* e, CanvasPaintFn paint);
 
 struct PaintDismissScope {
     int focusId = 0;
@@ -6721,22 +7058,28 @@ struct HitRect {
     Listener onMouseUpOut;
 
     Listener onScrollWheel;
+    Listener captureScrollWheel;
 
     Listener onPinch;
     Listener onGesture;
     Listener onTouch;
     Str dropKind = {};
+    Str alternateDropKind = {};
     Listener onDrop;
     CursorKind cursor = CursorKind::Arrow;
 
     CursorImage* cursorImage = nullptr;
 
     Str tooltip = {};
+    Str tooltipShortcut = {};
     int8_t tooltipPlacement = -1;
     int tooltipShowDelayMs = -1;
 
     bool rootTooltip = false;
     const LinkTooltipTarget* linkTooltip = nullptr;
+    Str linkHoverUrl;
+    EntityId linkHoverOwner;
+    uint32_t linkHoverId = 0;
     SliderState* slider = nullptr;
     Axis sliderAxis = Axis::Horizontal;
     InputState* input = nullptr;
@@ -6749,8 +7092,10 @@ struct HitRect {
     bool auxiliaryClick = false;
     bool auxiliaryRightClick = false;
     bool stopMouseDown = false;
+    bool preventDefaultOnMouseDown = false;
     bool focusOnMouseDownBubble = false;
     bool suppressTextSelection = false;
+    bool wheelHitOnly = false;
     bool keepTextSelection = false;
     bool textHoverCursor = false;
 
@@ -6759,12 +7104,22 @@ struct HitRect {
     int sceneContext = 0;
 };
 
+struct PaintIdLink;
+
 struct AccessibilityNode {
     uint32_t id = 0;
+    uint32_t elementPath = 0;
+    uint64_t identity = 0;
+    bool liveChanged = false;
     int parent = -1;
     Bounds bounds = {};
     AccessibilityInfo info = {};
+    Str elementName = {};
+
+    const PaintIdLink* driverPath = nullptr;
     uint8_t actions = AccessibilityActionNone;
+
+    bool expandCollapseTaken = false;
     int clickId = 0;
     int focusId = 0;
     Func0 onClick = {};
@@ -6783,6 +7138,27 @@ struct AccessibilityNode {
     int textSelectionStart = -1;
     int textSelectionEnd = -1;
     AccessibilityDocumentSource document = {};
+    bool documentTextChanged = false;
+    bool documentSelectionChanged = false;
+    Str textExcerpt = {};
+    int textExcerptStart = 0;
+};
+
+struct AccessibilityLiveSnapshot {
+    uint32_t id = 0;
+    uint64_t textHash = 0;
+};
+
+struct AccessibilityIdentity {
+    uint64_t key = 0;
+    uint32_t id = 0;
+    int index = 0;
+};
+
+struct AccessibilityDocumentRevision {
+    uint32_t id;
+    uint64_t text;
+    uint64_t selection;
 };
 
 struct ScrollRect {
@@ -6796,7 +7172,9 @@ struct ScrollRect {
     float viewportW = 0;
     float viewportH = 0;
     float horizontalBarInset = 0;
+    float horizontalBarEndInset = 0;
     ScrollbarMode mode = ScrollbarMode::Always;
+    ScrollbarPlacement placement = ScrollbarPlacement::BottomRight;
 
     bool barX = true;
     bool barY = true;
@@ -6813,6 +7191,8 @@ struct ScrollRect {
     float thumbHoverMinLength = 48;
     float thumbActiveMinLength = 48;
     uint8_t maskAxes = 0;
+    ScrollWheelAxis virtualListWheelAxis = ScrollWheelAxis::Any;
+    const void* virtualListScrollKey = nullptr;
 
     int maskHit = -1;
 
@@ -6821,6 +7201,30 @@ struct ScrollRect {
 
     InputState* input = nullptr;
 };
+
+struct RevealScrollSlot {
+    int scrollIndex = 0;
+    uint8_t axisX = 0;
+    uint8_t axisY = 0;
+};
+
+float RevealAxisShift(float partStart, float partEnd, float viewStart,
+                      float viewEnd);
+
+const int kRevealScrollCap = 12;
+
+struct RevealFocusNote {
+    int focusId = 0;
+    Bounds bounds = {};
+    Bounds clip = {};
+    int scrollCount = 0;
+    int scrollIndex[kRevealScrollCap] = {};
+    uint8_t axisX[kRevealScrollCap] = {};
+    uint8_t axisY[kRevealScrollCap] = {};
+};
+
+void WindowNoteRevealTarget(Window* win, int focusId, Bounds bounds,
+                            Bounds clip);
 
 const float kScrollbarThumbW = 6.f;
 const float kScrollbarThumbActiveW = 8.f;
@@ -6837,14 +7241,22 @@ struct ScrollEvent {
 
 struct TextHit {
     Bounds bounds = {};
+
+    Bounds selectionBounds = {};
     Bounds contentMask = {};
     Str text;
     float font = 14;
+
+    uint16_t weight = 0;
+    float lineH = 0;
     float maxW = 0;
     bool wrap = false;
 
     TextAlign align = TextAlign::Left;
     int docOff = 0;
+
+    uint64_t documentOrder = 0;
+    bool explicitDocumentOrder = false;
     EntityId owner = {};
 
     const SelSource* src = nullptr;
@@ -6858,6 +7270,7 @@ struct TextHit {
     bool blockPlugin = false;
 
     int scope = 0;
+    int containment = 0;
 
     int paintLayer = 0;
 
@@ -6866,7 +7279,17 @@ struct TextHit {
 
     const El* highlightedElement = nullptr;
     const El* paragraph = nullptr;
+
+    const El* hardLine = nullptr;
     bool inlinePlugin = false;
+};
+
+struct PaintedTextSourceView {
+    EntityId owner = {};
+    uint64_t revision = 0;
+    Bounds bounds = {};
+    int first = 0;
+    int end = 0;
 };
 
 struct TextMeasCache {
@@ -6874,6 +7297,7 @@ struct TextMeasCache {
     int cap = 0;
     int used = 0;
     uint32_t frame = 0;
+    float dpi = 0;
 };
 
 struct PaintApp;
@@ -6911,7 +7335,12 @@ enum StyleField : uint32_t {
 
     StyleFieldFontWeight = 1u << 24,
     StyleFieldFontMono = 1u << 25,
-    StyleFieldFontFamily = 1u << 26
+    StyleFieldFontFamily = 1u << 26,
+    StyleFieldFontFeatures = 1u << 27,
+    StyleFieldItalic = 1u << 28,
+    StyleFieldUnderline = 1u << 29,
+    StyleFieldStrike = 1u << 30,
+    StyleFieldFontFallbacks = 1u << 31
 };
 
 void StyleApplyFields(Style* into, const Style& over, uint32_t fields);
@@ -6963,6 +7392,8 @@ struct PaintIdLink {
     Str id = {};
     EntityId view = {};
     const PaintIdLink* parent = nullptr;
+    uint64_t idNumber = 0;
+    bool idHasNumber = false;
 };
 
 Str PaintIdChainDebug(Arena* a, const PaintIdLink* chain);
@@ -6984,7 +7415,30 @@ struct NamedGroupFrame {
     bool active = false;
 };
 
+struct SelectionSourceBlock {
+    Str source;
+    EntityId owner;
+    int scope;
+    int firstHit;
+    int endHit;
+    int start;
+    int end;
+    int index = -1;
+    int containment = 0;
+};
+
+struct TextContainmentRegion {
+    Bounds bounds;
+    int id;
+    int depth;
+    int afterChildHits;
+};
+
+struct TextSelectionReflow;
+
+struct RetainedFrame;
 struct PaintCtx {
+    RetainedFrame* retained = nullptr;
     App* app = nullptr;
     Window* window = nullptr;
     PaintApp* pa = nullptr;
@@ -6992,12 +7446,16 @@ struct PaintCtx {
 
     bool headless = false;
 
+    bool sceneReplayOnly = false;
+
     bool transparent = false;
 
     scene::State* sceneState = nullptr;
 
     float opacity = 1;
     float dpi = 96;
+
+    float deviceScale = 0;
     float viewW = 0;
     float viewH = 0;
 
@@ -7044,19 +7502,49 @@ struct PaintCtx {
     int pickTier = 0;
     InspectorPick pick = {};
     Vec<HitRect> hits;
+    struct MouseObserver {
+        Bounds bounds;
+        Listener move;
+        Listener up;
+    };
+    Vec<MouseObserver> mouseObservers;
     bool hasLinkTooltipHits = false;
+    bool hasLinkHoverColorHits = false;
+    uint32_t hoveredTextLink = 0;
+    uint32_t nextTextLinkHoverId = 0;
 
     struct DeferredPaint {
         El* element;
         const PaintDismissScope* dismissScope;
         const El* paragraph;
+        const El* hardLine;
+        int containment;
+        int containmentDepth;
     };
     Vec<DeferredPaint> deferredPaint;
+    struct NativeSurfacePaint {
+        void (*finish)(void* user, const Bounds* overlayBounds, int count);
+        void* user;
+        int firstOverlay;
+    };
+    Vec<NativeSurfacePaint> nativeSurfacePaints;
+    Vec<Bounds> nativeOverlayBounds;
     const PaintDismissScope* dismissScope = nullptr;
     const PaintDismissScope* popupDismissScope = nullptr;
     Vec<ScrollRect> scrolls;
+
     Vec<TextHit> texts;
+    ArenaVec<EntityId> textViewSelectionReports;
+    Vec<TextHit> textSourceHits;
+    Vec<PaintedTextSourceView> textSourceViews;
+    int textSourceView = -1;
+    Vec<SelectionSourceBlock> selectionSourceBlocks;
+    Vec<const El*> ownScrollExtent;
     const El* selectionParagraph = nullptr;
+    const El* selectionHardLine = nullptr;
+    int textContainment = 0;
+    int textContainmentDepth = 0;
+    Vec<TextContainmentRegion> textContainmentRegions;
 
     Vec<Bounds> tableCells;
     Bounds tableCell = {};
@@ -7067,7 +7555,12 @@ struct PaintCtx {
     int selA = -1;
     int selB = -1;
 
+    const TextSelectionReflow* selectionReflow = nullptr;
+    bool paintVirtualSelection = false;
+
     int selScope = -1;
+    int selContainment = -1;
+    bool selAnchorFollowsText = false;
 
     float selX0 = 0;
     float selY0 = 0;
@@ -7108,6 +7601,14 @@ struct FocusRect {
     Listener accessibilityDecrement = {};
     Func0 accessibilityIncrementDirect = {};
     Func0 accessibilityDecrementDirect = {};
+};
+
+inline constexpr float kFocusRingWidth = 3.f;
+
+enum class FocusTrapEntry : uint8_t {
+    Default,
+    Initial,
+    Preserve,
 };
 
 struct DispatchNode {
@@ -7240,6 +7741,7 @@ struct UndoTransaction {
 struct UndoManager {
     Vec<UndoTransaction> undos;
     Vec<UndoTransaction> redos;
+    bool enabled = true;
     bool ignoring = false;
 
     int transactionDepth = 0;
@@ -7249,6 +7751,8 @@ struct UndoManager {
     bool hasPendingIntent = false;
     EditIntent pendingIntent = EditIntent::Atomic;
     bool coalescingBoundary = false;
+    double groupIntervalMs = -1;
+    double lastChangedAt = -1;
 
     ~UndoManager();
 };
@@ -7262,7 +7766,10 @@ void UndoRecordSelections(UndoManager* m, const CursorSelection* before,
                           int nBefore, const CursorSelection* after,
                           int nAfter);
 void UndoCommitTransaction(UndoManager* m);
+
+void UndoSetGroupInterval(UndoManager* m, double milliseconds);
 void UndoBreakCoalescing(UndoManager* m);
+void UndoSetEnabled(UndoManager* m, bool enabled);
 void UndoSetIgnoring(UndoManager* m, bool ignoring);
 bool UndoIsIgnoring(const UndoManager* m);
 void UndoClear(UndoManager* m);
@@ -7355,6 +7862,7 @@ struct LayoutMode {
     int maxRows = 0;
 
     int tabSize = 2;
+    bool hardTabs = false;
     bool lineNumber = true;
 
     bool folding = false;
@@ -7418,6 +7926,8 @@ struct SearchMatcher {
 
     bool replacing = false;
 
+    bool wholeWord = false;
+
     ~SearchMatcher() {
         VecReset(ranges);
         VecReset(text);
@@ -7429,6 +7939,11 @@ void SearchMatcherReset(SearchMatcher* m);
 
 void SearchMatcherUpdate(SearchMatcher* m, Str text);
 void SearchMatcherUpdateQuery(SearchMatcher* m, Str query, bool insensitive);
+
+void SearchMatcherSetWholeWord(SearchMatcher* m, bool wholeWord);
+inline bool SearchMatcherIsWholeWord(const SearchMatcher* m) {
+    return m && m->wholeWord;
+}
 inline int SearchMatcherLen(const SearchMatcher* m) {
     return len(m->ranges);
 }
@@ -7530,6 +8045,8 @@ struct InputWrapMap {
     uint64_t wrappedLines = 0;
     bool buildingRows = false;
     bool valid = false;
+
+    bool prospective = false;
     uint64_t docVersion = 0;
 
     float width = 0;
@@ -7551,6 +8068,12 @@ struct InputWrapMap {
     float spaceWidth = 0;
 
     Vec<float> tokenWidths;
+
+    Vec<TextFontRange> fontSpans;
+    uint64_t fontSpansDocVersion = 0;
+    uint64_t fontSpansDecorationRevision = 0;
+    bool fontSpansMasked = false;
+    bool fontSpansEstimated = false;
 
     WidthCache* widths = nullptr;
 
@@ -7575,10 +8098,13 @@ struct FoldHiddenRows {
 };
 
 struct FoldMap {
+    uint64_t version = 0;
 
     Vec<FoldRange> candidates;
 
     Vec<FoldRange> folded;
+
+    Vec<int> pendingInitialFolds;
 
     Vec<FoldHiddenRows> hidden;
 
@@ -7647,6 +8173,9 @@ struct SearchSession {
 
 inline bool SearchSessionIsActive(const SearchSession* s) {
     return s && s->active;
+}
+inline bool SearchSessionIsWholeWord(const SearchSession* s) {
+    return s && s->matcher.wholeWord;
 }
 
 void SearchSessionSetQuery(SearchSession* s, Str query, bool insensitive);
@@ -7831,6 +8360,10 @@ struct InlineCompletion {
     Str text = {};
     int at = -1;
 
+    int layoutLine = -1;
+    int layoutBoundary = 0;
+    int layoutRows = 0;
+
     double dueAt = 0;
     bool asked = true;
     Arena* arena = nullptr;
@@ -7860,6 +8393,26 @@ struct SemanticRange {
 
 using SemanticTokensFn = int (*)(void* data, Str text, Selection range,
                                  SemanticToken* out, int cap);
+
+enum class InlayHintKind : uint8_t {
+    Other,
+    Type,
+    Parameter
+};
+
+struct InlayHint {
+
+    RopePoint position = {};
+    Str label = {};
+    const Str* labelParts = nullptr;
+    int nLabelParts = 0;
+    InlayHintKind kind = InlayHintKind::Other;
+    bool paddingLeft = false;
+    bool paddingRight = false;
+};
+
+using InlayHintsFn = int (*)(void* data, Str text, Selection range,
+                             InlayHint* out, int cap);
 
 int SemanticTokensDecode(const SemanticToken* toks, int n, const Str* names,
                          int nNames, SemanticSpan* out, int cap);
@@ -8039,6 +8592,8 @@ struct InputState {
     Str accessibilityLabel = {};
     Str accessibilityPlaceholder = {};
     Str accessibilityAuthorId = {};
+    bool accessibilityHasExpanded = false;
+    bool accessibilityExpanded = false;
     bool accessibilityValueExposed = true;
 
     Vec<char> text;
@@ -8068,6 +8623,7 @@ struct InputState {
     bool selectionReversed = false;
 
     bool hasSelectedWordRange = false;
+    bool selectedRangeIsLine = false;
     Selection selectedWordRange = {};
 
     Vec<CursorSelection> extraCursors;
@@ -8091,6 +8647,8 @@ struct InputState {
     bool enableContextMenu = true;
 
     InputContextMenuFn contextMenuHandler = nullptr;
+    struct Spelling* spelling = nullptr;
+    InputContextMenuJob* contextMenuJobs = nullptr;
     void* contextMenuData = nullptr;
 
     void (*contextMenuDrop)(void* data) = nullptr;
@@ -8099,21 +8657,34 @@ struct InputState {
     bool editorPaddingsSet = false;
 
     EditorScrollbarRenderer scrollbarRenderer = nullptr;
+    ScrollbarPlacement scrollbarPlacement = ScrollbarPlacement::BottomRight;
     void* scrollbarRendererUser = nullptr;
     void (*scrollbarRendererDrop)(void* data) = nullptr;
 
     bool hasPendingContextMenu = false;
     Point pendingContextMenuAt = {};
     int pendingContextMenuOffset = 0;
+    InputHit pendingContextMenuHit = {};
+    bool hasPendingContextMenuHit = false;
     int contextMenuOffset = -1;
+    InputHit contextMenuHit = {};
+    bool hasContextMenuHit = false;
     bool loading = false;
 
     bool numberHasMin = false;
     bool numberHasMax = false;
+    bool numberMinSet = false;
+    bool numberMaxSet = false;
     double numberMin = 0;
     double numberMax = 0;
 
+    bool numberStepSet = false;
+    bool numberHasFixedStep = false;
+    double numberFixedStep = 0;
+
     bool masked = false;
+
+    bool spellingMask = false;
 
     struct InlineTokenStore* tokens = nullptr;
 
@@ -8132,6 +8703,8 @@ struct InputState {
 
     bool autoClose = true;
     bool smartIndent = true;
+
+    bool indentWithTab = true;
 
     Vec<AutoClosedPairRange> autoClosed;
 
@@ -8152,6 +8725,12 @@ struct InputState {
 
     Bounds gutterBox = {};
     float gutterLaneW = 0;
+    float gutterGap = 0;
+    float scrollbarClearance = 0;
+    Side gutterSide = Side::Left;
+    GutterColumn gutterOrder[kGutterColumnCount] = {
+        kDefaultGutterOrder[0], kDefaultGutterOrder[1], kDefaultGutterOrder[2],
+        kDefaultGutterOrder[3]};
     bool softWrap = true;
 
     bool showWhitespaces = false;
@@ -8205,14 +8784,21 @@ struct InputState {
     Selection hoverPending = {};
     bool hoverAsked = true;
 
+    bool hoverWaitForMouse = false;
+    Point hoverMousePosition = {};
+
+    uint64_t hoverRequestVersion = 0;
+
     DocumentColorFn documentColorProvider = nullptr;
     void* documentColorData = nullptr;
     Vec<DocumentColor> documentColors;
     bool documentColorsDirty = true;
+    InputInlayHints* inlayHints = nullptr;
 
     RangeDecorationsState* rangeDecorations = nullptr;
 
     GutterDecorationsState* gutterDecorations = nullptr;
+    EditorSpacers* spacers = nullptr;
     OverviewRulerDecorationsState* overviewDecorations = nullptr;
     float gutterDecorationsWidth = 3.f;
     Rgba editorForeground = {0x17, 0x17, 0x17, 255};
@@ -8290,7 +8876,8 @@ struct InputState {
 
     double layoutOriginY = 0;
     double deferredScrollY = 0;
-    bool hasDeferredScrollY = false;
+    float deferredScrollX = 0;
+    bool hasDeferredScroll = false;
     float viewW = 0;
     float viewH = 0;
 
@@ -8309,6 +8896,8 @@ struct InputState {
     uint16_t longestLineWord = 0;
     int longestLineTab = 0;
     float longestLineW = 0;
+    struct InputLongLineCache* longLines = nullptr;
+    bool revealCellCaret = false;
 
     bool scrollBounce = base::PlatScrollBounce();
 
@@ -8318,6 +8907,8 @@ struct InputState {
 
     Selection imeMarked = {};
     bool imeMarking = false;
+
+    EntityId imeRenderOwner = {};
 
     bool imeAnchorValid = false;
     float imeAnchorOriginX = 0;
@@ -8392,6 +8983,11 @@ float InputClampVerticalScrollOffset(float scroll, float scrollHeight,
 int InputLineNumberLen(int totalLines);
 int InputDisplayedLineNumber(int number);
 
+float InputLineNumberWidth(const InputState* s);
+
+Point InputScrollOffset(const InputState* s);
+void InputSetScrollOffset(InputState* s, App* app, Window* win, Point offset);
+
 double InputScrollYF64(const InputState* s);
 double InputContentHeightF64(const InputState* s);
 void InputSetScrollYF64(InputState* s, App* app, Window* win, double y);
@@ -8406,7 +9002,7 @@ bool InputUpdateScrollOffset(InputState* s, App* app, Window* win,
 
 bool InputOnScrollWheel(InputState* s, App* app, Window* win, float dx,
                         float dy, TouchPhase phase = TouchPhase::Moved,
-                        bool precise = false);
+                        bool precise = false, bool mayStretch = true);
 
 float InputBouncePaint(InputState* s, Window* win);
 void InputSetScrollBounce(InputState* s, bool on);
@@ -8431,6 +9027,10 @@ bool InputIsMultiLine(const InputState* s);
 bool InputIsSingleLine(const InputState* s);
 bool InputIsEditable(const InputState* s);
 
+void InputSetEditability(InputState* s, bool disabled, bool readonly);
+
+bool InputIsComposing(const InputState* s);
+
 struct InputPasteTarget {
     uint64_t documentRevision = 0;
     Selection active = {};
@@ -8451,10 +9051,12 @@ bool InputIsCopyable(const InputState* s);
 int InputCursor(const InputState* s);
 
 int InputContextMenuOffset(const InputState* s);
+bool InputContextMenuHit(const InputState* s, InputHit* out);
 
 RopePoint InputCursorPosition(const InputState* s);
 
 void InputSetValue(InputState* s, Str value);
+void InputSetUndoGroupInterval(InputState* s, double milliseconds);
 
 void InputDefaultValue(InputState* s, Str value);
 
@@ -8516,6 +9118,20 @@ int InputTextLengthUtf16(const InputState* s);
 void InputSelectWord(InputState* s, App* app, Window* win, int offset);
 void InputSelectLine(InputState* s, App* app, Window* win, int offset);
 
+struct InputSelection {
+    Selection range = {};
+    bool reversed = false;
+};
+
+Vec<InputSelection> InputSelections(const InputState* s);
+
+void InputSetSelections(InputState* s, App* app, Window* win,
+                        const InputSelection* selections, int count);
+inline void InputSetSelections(InputState* s, App* app, Window* win,
+                               const Vec<InputSelection>& selections) {
+    InputSetSelections(s, app, win, selections.els, len(selections));
+}
+
 int InputCursorCount(const InputState* s);
 
 void InputRemoveExtraCursors(InputState* s);
@@ -8551,10 +9167,16 @@ enum class InputAction : uint8_t {
     MoveToNextWord,
     MovePageUp,
     MovePageDown,
+
+    ScrollLineUp,
+    ScrollLineDown,
     SelectLeft,
     SelectRight,
     SelectUp,
     SelectDown,
+
+    SelectPageUp,
+    SelectPageDown,
     SelectAll,
     SelectToStart,
     SelectToEnd,
@@ -8581,9 +9203,13 @@ enum class InputAction : uint8_t {
     Outdent,
     Copy,
     Cut,
+
+    CutOrDelete,
     Paste,
     Undo,
     Redo,
+
+    ShowContextMenu,
 
     Search,
     Replace,
@@ -8592,7 +9218,9 @@ enum class InputAction : uint8_t {
 
     ShowCompletions,
 
-    ActivateToken
+    ActivateToken,
+
+    ShowHover
 };
 
 InputAction InputActionForKey(const InputState* s, int vk, bool shift,
@@ -8624,6 +9252,10 @@ void InputPresentCompletionItems(InputState* s, int triggerStart, Str query,
 void InputPresentCodeActions(InputState* s, const CodeActionItem* items, int n);
 
 void InputPresentHover(InputState* s, Selection symbolRange, Str text);
+
+void InputShowHover(InputState* s, App* app, Window* win);
+
+bool InputDismissHover(InputState* s);
 void InputPresentDiagnostic(InputState* s, int index);
 void InputClearDiagnosticPopover(InputState* s);
 
@@ -8690,6 +9322,9 @@ void InputSetAutoClose(InputState* s, bool enabled, App* app,
 void InputSetSmartIndent(InputState* s, bool enabled, App* app,
                          Window* win = nullptr);
 
+void InputSetIndentWithTab(InputState* s, bool enabled, App* app,
+                           Window* win = nullptr);
+
 void InputSetLineNumber(InputState* s, bool lineNumber, App* app,
                         Window* win = nullptr);
 
@@ -8720,6 +9355,9 @@ void InputSetSearchReplaceMode(InputState* s, App* app, Window* win, bool on);
 void InputSetSearchQuery(InputState* s, App* app, Window* win, Str query,
                          bool insensitive);
 
+void InputSetSearchWholeWord(InputState* s, App* app, Window* win,
+                             bool wholeWord);
+
 bool InputSearchNext(InputState* s, App* app, Window* win, Selection* out);
 bool InputSearchPrev(InputState* s, App* app, Window* win, Selection* out);
 
@@ -8736,6 +9374,8 @@ void InputBlur(InputState* s, App* app, Window* win);
 int InputIndexForPosition(const InputState* s, PaintCtx* ctx, float x, float y,
                           bool* lineEndAffinity = nullptr,
                           int* columnsPastLineEnd = nullptr);
+bool InputHitTest(const InputState* s, Window* win, Point position,
+                  InputHit* out);
 
 int InputFoldIconAt(const InputState* s, float x, float y);
 
@@ -8745,6 +9385,10 @@ bool InputUnfoldAt(InputState* s, App* app, Window* win, RopePoint position);
 
 void InputSetFoldCandidates(InputState* s, const FoldRange* ranges, int n);
 const FoldRange* InputFoldCandidates(const InputState* s, int* count);
+void InputSetFolding(InputState* s, App* app, Window* win, bool enabled);
+
+void InputSetInitialFoldedLines(InputState* s, App* app, Window* win,
+                                const int* lines, int count);
 bool InputSetFolded(InputState* s, App* app, Window* win, int startLine,
                     bool folded);
 void InputFoldAll(InputState* s, App* app, Window* win);
@@ -8809,7 +9453,7 @@ struct SliderState {
     float pctHi = 0;
 
     Bounds bounds = {};
-    SliderScale scale = SliderScale::Linear;
+    ValueMapping mapping = {};
 
     bool dragging = false;
 
@@ -8818,12 +9462,18 @@ struct SliderState {
 };
 
 SliderState SliderStateNew(float min, float max, SliderValue value,
-                           float step = 1,
-                           SliderScale scale = SliderScale::Linear);
+                           float step = 1, ValueMapping mapping = {});
+SliderState SliderStateNew(float min, float max, SliderValue value, float step,
+                           SliderScale scale);
 
 void SliderSetLimits(SliderState* s, float min, float max);
 
-void SliderSetStep(SliderState* s, float step);
+void SliderSetMin(SliderState* s, float min, Ctx* cx = nullptr);
+void SliderSetMax(SliderState* s, float max, Ctx* cx = nullptr);
+
+void SliderSetStep(SliderState* s, float step, Ctx* cx = nullptr);
+
+void SliderSetMapping(SliderState* s, ValueMapping mapping);
 
 void SliderSetScale(SliderState* s, SliderScale scale);
 
@@ -8903,10 +9553,14 @@ uint8_t FontWeightBits(FontWeight weight, uint8_t unknown);
 
 uint16_t StyleFontWeightBits(const Style& s, uint16_t unset);
 
+bool TextMeasureAdvance(PaintCtx* ctx, Str text, float fontSize, uint16_t font,
+                        float* out, TextFontRanges fonts = {});
 bool TextPointAt(PaintCtx* ctx, Str s, float fontSize, float maxW, bool wrap,
                  int off, float* outX, float* outY, float* outH,
                  uint16_t font = 0, float lineHeight = 0,
                  bool lineEndAffinity = true);
+bool TextLayoutPointAt(TextLayout* layout, Str text, bool wrap, int offset,
+                       float* x, float* y, float* height, bool lineEndAffinity);
 int TextIndexAt(PaintCtx* ctx, Str s, float fontSize, float maxW, bool wrap,
                 float relX, float relY, uint16_t font = 0, float lineHeight = 0,
                 TextAlign align = TextAlign::Left);
@@ -8941,7 +9595,7 @@ void PaintTextUnderline(PaintCtx* ctx, Str s, float fontSize, float maxW,
                         bool wrap, uint16_t weight, float lineH, float x,
                         float y, int u8a, int u8b, Rgba color,
                         bool wavy = false, TextAlign align = TextAlign::Left,
-                        float thickness = 1.f);
+                        float thickness = 1.f, TextFontRanges fonts = {});
 
 struct LayoutCache;
 
@@ -8979,6 +9633,14 @@ void LayoutEl(PaintCtx* ctx, El* e, float x, float y, float availW,
               float availH, float inheritFont, Rgba inheritFg,
               LayoutCache* lc = nullptr);
 
+void LayoutSetScrollY(PaintCtx* ctx, El* e, float offset);
+
+void LayoutMoveEl(El* e, float x, float y);
+
+void LayoutMarkOwnScrollExtent(PaintCtx* ctx, const El* e);
+bool LayoutOwnsScrollExtent(PaintCtx* ctx, const El* e);
+Bounds BoundsIntersect(Bounds a, Bounds b);
+
 Size MeasureEl(PaintCtx* ctx, El* e, float inheritFont = 0,
                Rgba inheritFg = {});
 
@@ -8990,8 +9652,18 @@ LayoutCache* LayoutRowCache(PaintCtx* ctx, uint64_t list, int index);
 void LayoutRowCachesFree(Window* win);
 void PaintEl(PaintCtx* ctx, El* e);
 
+Bounds ElTextContentBounds(const El* e);
+TextLayout* ElTextLayout(PaintCtx* ctx, const El* e);
+Bounds ElTextRangeBounds(PaintCtx* ctx, const El* e, int lo, int hi);
+Point ElTextCaretPoint(PaintCtx* ctx, const El* e, int offset,
+                       bool lineEndAffinity);
 int ElTextRangeRects(PaintCtx* ctx, const El* e, int lo, int hi, Bounds* out,
                      int cap);
+
+int InlineCodeLineBoxes(Bounds* rects, int count, Bounds box, Bounds content);
+
+void PaintInlineLinkHit(PaintCtx* ctx, const El* link, Bounds bounds,
+                        uint32_t path);
 
 float ElTextSpaceWidth(PaintCtx* ctx, const El* e);
 int HitTest(PaintCtx* ctx, float x, float y);
@@ -9002,9 +9674,16 @@ const ScrollRect* WindowLastScrollRect(const Window* win, int id);
 const HitRect* HitTestDrop(PaintCtx* ctx, float x, float y, Str kind);
 int TextHitOffsetAt(PaintCtx* ctx, float x, float y, bool nearest);
 
+bool TextPointerOverText(PaintCtx* ctx, float x, float y, int minLayer);
 int TextHitOffsetIn(PaintCtx* ctx, float x, float y, bool nearest, int scope,
                     int* outScope, int minLayer = 0,
-                    const Bounds* cell = nullptr);
+                    const Bounds* cell = nullptr, int containment = -1,
+                    int* outContainment = nullptr);
+int TextHitLocal(PaintCtx* ctx, const TextHit* hit, Point relative);
+Bounds TextHitCaretBounds(PaintCtx* ctx, const TextHit& hit, int offset,
+                          bool trailing);
+Point TextHitCaretPoint(PaintCtx* ctx, const TextHit& hit, int offset,
+                        bool trailing);
 
 bool TextTableCellAt(const PaintCtx* ctx, float x, float y, Bounds* out);
 int CopyTextHits(PaintCtx* ctx, int selA, int selB, char* out, int cap);
@@ -9013,21 +9692,28 @@ bool CustomBlockIsSelected(Bounds bounds, Point start, Point end);
 
 int CopyTextHitsIn(PaintCtx* ctx, int selA, int selB, int scope, char* out,
                    int cap, SelectionFormat fmt = SelectionFormat::Plain,
-                   const Bounds* cell = nullptr);
+                   const Bounds* cell = nullptr, int containment = -1);
+int CopyTextHitsIn(PaintCtx* ctx, int selA, int selB, int scope,
+                   StrBuilder* out, SelectionFormat fmt, const Bounds* cell,
+                   int containment = -1);
+bool TextHitsUseSourceAcrossStyles(const PaintCtx* ctx, int a, int b, int scope,
+                                   EntityId owner, int containment = -1);
 int CopyTextHitsInEntity(PaintCtx* ctx, int selA, int selB, int scope,
                          EntityId owner, char* out, int cap,
                          SelectionFormat fmt = SelectionFormat::Plain,
-                         const Bounds* cell = nullptr);
+                         const Bounds* cell = nullptr, int containment = -1,
+                         StrBuilder* builder = nullptr);
 
 bool TextMultiClickRange(PaintCtx* ctx, float x, float y, int clickCount,
                          int* outA, int* outB);
 bool TextMultiClickRangeIn(PaintCtx* ctx, float x, float y, int clickCount,
                            int scope, int* outA, int* outB, int* outScope,
-                           Point* paragraphEnds = nullptr);
+                           Point* paragraphEnds = nullptr,
+                           int containment = -1);
 int HashClickId(Str s);
 
 const uint32_t kFnv1aBasis32 = 2166136261u;
-const uint64_t kFnv1aBasis64 = 1469598103934665603ull;
+const uint64_t kFnv1aBasis64 = 14695981039346656037ull;
 uint32_t Fnv1a32(uint32_t h, const void* p, size_t n);
 uint64_t Fnv1a64(uint64_t h, const void* p, size_t n);
 
@@ -9064,6 +9750,28 @@ struct Tiling {
     bool IsTiled() const { return top || bottom || left || right; }
     bool AllTiled() const { return top && bottom && left && right; }
 };
+
+Edges WindowBorderInsets(float shadowSize, Tiling tiling);
+
+enum class WindowEdge : int8_t {
+    None = -1,
+    TopLeft = 0,
+    Top = 1,
+    TopRight = 2,
+    Right = 3,
+    BottomRight = 4,
+    Bottom = 5,
+    BottomLeft = 6,
+    Left = 7
+};
+
+WindowEdge WindowResizeEdge(float x, float y, float w, float h, Edges insets,
+                            Tiling tiling, float hitSize);
+
+inline bool WindowBorderOffersResize(bool clientDecorated, bool resizable,
+                                     Tiling tiling) {
+    return clientDecorated && resizable && !tiling.AllTiled();
+}
 
 enum class WindowKind : uint8_t {
     Normal,
@@ -9141,6 +9849,9 @@ struct WinOpts {
 
     Size minSize = {};
     Size maxSize = {};
+
+    Str appId;
+    Str iconPng;
 };
 
 struct FrameTiming {
@@ -9228,6 +9939,8 @@ struct App {
 
     void (*onWindowAppearance)(App*, WindowAppearance) = nullptr;
     WindowAppearance lastWindowAppearance = WindowAppearance::Light;
+    bool driverAppearanceOverridden = false;
+    WindowAppearance driverAppearance = WindowAppearance::Light;
 
     void (*onWindowClosed)(void* data, Window* win) = nullptr;
     void* onWindowClosedData = nullptr;
@@ -9246,6 +9959,8 @@ struct App {
     ImageStore* images = nullptr;
 
     bool fallbackPrompts = false;
+
+    bool ownsExecutor = false;
 
     App() = default;
 };
@@ -9276,7 +9991,13 @@ struct ScrollFade;
 struct Window {
     App* app = nullptr;
     PlatWindow* plat = nullptr;
+    Str driverTitle = {};
+    int driverId = 0;
+    bool driverObserved = false;
+    bool driverInputDenied = false;
     PaintCtx paint = {};
+
+    bool listsInputs = false;
     Arena* frameArena = nullptr;
 
     LayoutCache* layout = nullptr;
@@ -9295,6 +10016,12 @@ struct Window {
     EntityId root = {};
 
     Vec<EntityId> rendered;
+    struct PaintedNativeSurface {
+        Listener onOmitted;
+        Listener onMouseDown;
+        uint64_t frame;
+    };
+    Vec<PaintedNativeSurface> paintedNativeSurfaces;
 
     struct DebugViewRoot {
         const El* el = nullptr;
@@ -9325,6 +10052,9 @@ struct Window {
 
     Vec<ScrollRect> prevScrolls;
 
+    Vec<RevealFocusNote> revealNotes;
+    Vec<RevealScrollSlot> revealStack;
+
     NamedGroupBound prevNamedGroups[kNamedGroupCap] = {};
     int prevNamedGroupCount = 0;
     NamedGroupBound namedGroups[kNamedGroupCap] = {};
@@ -9333,6 +10063,16 @@ struct Window {
     Vec<int> scrollbarOccluded;
 
     Vec<AccessibilityNode> accessibility;
+    Vec<AccessibilityIdentity> accessibilityIdentities[2];
+    int accessibilityIdentityFrame = 0;
+    uint64_t accessibilityNextId = 1;
+    Vec<AccessibilityLiveSnapshot> accessibilityLive[2];
+    int accessibilityLiveFrame = 0;
+    Listener onAccessibilityAnnouncement;
+    bool accessibilityAnnouncementInitial = false;
+    Vec<AccessibilityDocumentRevision> accessibilityDocuments[2];
+    int accessibilityDocumentFrame = 0;
+    bool hasLiveRegions = false;
 
     uint64_t accessibilityHash = 0;
 
@@ -9340,11 +10080,15 @@ struct Window {
 
     Bounds tooltipPressedTrigger = {0, 0, -1, 0};
 
+    EntityId linkHoverView;
     bool tooltipOwner = false;
     uint32_t tooltipOwnerPath = 0;
 
     bool lastInputKeyboard = false;
+
+    bool pointerFromTouch = false;
     bool hasRovingTabs = false;
+    bool hasRovingRadios = false;
 
     float remSize = 16;
     int focusId = 0;
@@ -9353,6 +10097,8 @@ struct Window {
 
     Vec<WindowBlurSub> blurSubs;
     int nextBlurSubId = 1;
+
+    Listener onFocusLost = {};
     float mouseX = 0;
     float mouseY = 0;
     bool pointerInWindow = false;
@@ -9365,6 +10111,8 @@ struct Window {
     bool cursorHidden = false;
     bool maximized = false;
 
+    bool fullScreen = false;
+
     bool minimized = false;
 
     float clientInset = -1;
@@ -9373,6 +10121,7 @@ struct Window {
     float resizeHitSize = 4;
 
     bool active = true;
+    Modifiers (*readPointerModifiers)() = nullptr;
     bool running = true;
     WindowShouldCloseFn shouldClose = nullptr;
     void* shouldCloseData = nullptr;
@@ -9387,6 +10136,16 @@ struct Window {
 
     bool animFrame = false;
 
+    Vec<Listener> nextFrame;
+
+    bool displayPaced = false;
+
+    double lastFrameAt = 0;
+
+    double animationDeadline = 0;
+    double sceneAnimationDeadline = 0;
+    bool sceneAnimationPending = false;
+
     int imeCoordinateCallbacks = 0;
     bool inDrawFrame = false;
 
@@ -9400,6 +10159,8 @@ struct Window {
     bool stopPropagation = false;
 
     bool defaultPrevented = false;
+
+    int unclaimedEnterHost = 0;
 
     bool pressTookFocus = false;
 
@@ -9429,6 +10190,7 @@ struct Window {
     int auxiliaryPressedId = 0;
     MouseButton auxiliaryPressedButton = MouseButton::Left;
     DragPayload activeDrag = {};
+    Arena* dragPathStorage = nullptr;
     int dragOverId = 0;
 
     bool fileDrop = false;
@@ -9474,6 +10236,13 @@ struct Window {
     double scrollDragNotifyDue = 0;
     Listener scrollDragNotifyListener = {};
     ScrollEvent scrollDragNotifyEvent = {};
+
+    struct ScrollClampNote {
+        const El* element = nullptr;
+        Listener listener = {};
+        ScrollEvent ev = {};
+    };
+    Vec<ScrollClampNote> scrollClampNotes;
     bool longPressSelection = false;
 
     InputState* longPressInput = nullptr;
@@ -9512,6 +10281,7 @@ struct Window {
     int previousTrap = 0;
 
     int pendingTrapHost = 0;
+    FocusTrapEntry pendingTrapEntry = FocusTrapEntry::Default;
     Vec<KeyedSlot> keyed;
 
     Vec<DispatchNode> dispatch;
@@ -9656,9 +10426,8 @@ inline Listener ListenerArg(Listener l, int64_t arg) {
 }
 
 inline Listener ListenerFill(Listener l, int64_t v) {
-    if (l.IsValid() && !l.ArgBound()) {
+    if (l.IsValid() && l.HasArg() && !l.ArgBound()) {
         l.arg = v;
-        l.SetHasArg();
     }
     return l;
 }
@@ -10064,6 +10833,8 @@ bool ClipboardSetPaths(Window* win, Str paths, bool cut);
 
 bool ClipboardHasPaths(Window* win);
 
+bool ClipboardHasImage(Window* win);
+
 void ClipboardClear(Window* win);
 
 using ClipboardReadFn = void (*)(void* data, App* app, Window* win,
@@ -10213,6 +10984,10 @@ void AppRequestAnim(Window* win, bool on);
 
 void WindowRequestAnimationFrame(Window* win);
 
+void WindowOnNextFrame(Window* win, Listener l);
+void WindowRequestAnimationFrameAt(Window* win, double deadline);
+void WindowRequestSceneAnimationFrameAt(Window* win, double deadline);
+
 void WindowInvalidateCharacterCoordinates(Window* win);
 int WindowFlushImeCoordinates(Window* win);
 
@@ -10232,17 +11007,48 @@ inline float FontPx(const Ctx* cx, float px) {
 void WindowRequestAutoscroll(Window* win, Bounds bounds);
 bool WindowTakeAutoscroll(Window* win, Bounds* out);
 
+void WindowTrackPaintedNativeSurface(Window* win, Listener onOmitted,
+                                     Listener onMouseDown = {});
+
 bool WindowLastInputWasKeyboard(const Window* win);
 
-void FocusCollect(Window* win, El* root);
+struct FocusLostEvent {
+    FocusHandle lost = {};
+    FocusHandle restoreTarget = {};
+};
+
+void FocusCollect(Window* win, El* root, FocusLostEvent* lost = nullptr);
 void IdsCollect(El* root);
 
 void IdsCollectChildren(El* e);
-void AccessibilityCollect(El* root, Vec<AccessibilityNode>* out);
+void AccessibilityCollect(El* root, Vec<AccessibilityNode>* out,
+                          bool includePaths = false);
+
+void DriverDenyInput(Window* win);
+
+void PaintChildFocusRingsAbove(El* group);
+
+bool WindowAccessibilityActive(Window* win);
+
+void WindowOnAccessibilityAnnouncement(Window* win, Listener listener);
+#if GPUI_OS_IOS
+
+void IosPostAccessibilityAnnouncement(const AccessibilityAnnouncement& event);
+#endif
+#if GPUI_OS_ANDROID
+
+jint AndroidAccessibilityLiveRegion(AccessibilityLive priority);
+
+bool AndroidPostAccessibilityAnnouncement(
+    JNIEnv* env, jobject hostView, jint virtualId,
+    const AccessibilityAnnouncement& event);
+#endif
 const AccessibilityNode* WindowAccessibilityNode(const Window* win,
                                                  uint32_t nodeId);
 
 int WindowAccessibilityNodeIndex(const Window* win, uint32_t nodeId);
+
+int WindowAccessibilityFocusIndex(const Window* win);
 
 Str WindowAccessibilityTextValue(const AccessibilityNode& node);
 
@@ -10257,6 +11063,10 @@ bool WindowAccessibilityPartRange(const AccessibilityNode& node, int part,
                                   Selection* out);
 bool WindowAccessibilityTextSelection(const AccessibilityNode& node,
                                       Selection* out);
+bool WindowAccessibilitySetTextSelection(Window* win,
+                                         const AccessibilityNode& node,
+                                         Selection range,
+                                         bool reversed = false);
 int WindowAccessibilityTextCaret(const AccessibilityNode& node);
 
 Selection AccessibilityTextLineAt(Str text, int offset);
@@ -10268,7 +11078,7 @@ bool WindowAccessibilityPerform(Window* win, uint32_t nodeId,
                                 AccessibilityAction action, Str value = {});
 
 bool WindowAccessibilitySetNumericValue(Window* win, uint32_t nodeId,
-                                        float value);
+                                        float value, float* applied = nullptr);
 int FocusNext(Window* win, int trapId, bool backward);
 
 int FocusNextFrom(const Window* win, int fromId, int trapId, bool backward);
@@ -10324,6 +11134,10 @@ bool WindowDispatchAction(Window* win, uint32_t action, int64_t arg = 0);
 
 bool WindowDispatchActionAtFocus(Window* win, FocusHandle focus,
                                  uint32_t action, int64_t arg = 0);
+
+bool WindowIsActionAvailable(Window* win, uint32_t action);
+
+bool WindowIsActionAvailableIn(Window* win, uint32_t action, FocusHandle focus);
 
 bool WindowDispatchKeyEvent(Window* win, KeyEvent* ev);
 
@@ -10382,6 +11196,11 @@ struct WindowButtonSupport {
 
 bool WindowButtonLayoutParse(Str specification, WindowButtonLayout* out);
 #if GPUI_OS_LINUX
+
+#define GPUI_HAS_X11_OPTIONS 1
+void SetX11Options(float scale, bool serverPixmap, bool partialRedraw);
+
+void WindowRequestMaximize(Window* win);
 WindowButtonLayout WindowGetButtonLayout();
 WindowButtonSupport WindowGetButtonSupport(Window* win);
 #else
@@ -10534,6 +11353,7 @@ void AssetsRemoveSource(int id);
 
 void AssetsAddDefaultRoots(Str exampleName);
 bool AssetsLoad(Str relPath, Vec<uint8_t>* out);
+bool AssetsLoadImage(Str relPath, Vec<uint8_t>* out);
 TempStr AssetsLoadTextTemp(Str relPath);
 
 bool AssetsFindDir(Str relDir, char* out, int cap);
@@ -10572,6 +11392,10 @@ enum DrawOp : uint8_t {
     kOpFillStrokePath = 17,
 
     kOpText = 18,
+
+    kOpStrokeRound = 19,
+
+    kOpOpacity = 20,
 };
 
 enum DrawOpTextFlag : uint8_t {
@@ -10591,6 +11415,8 @@ struct DrawOpsTarget {
     Rgba color = {};
     float turns = 0;
     bool grayscale = false;
+
+    bool snapStrokes = false;
 };
 
 bool ExecuteDrawOps(PaintCtx* ctx, const void* data, int dataLen,
@@ -10608,6 +11434,8 @@ struct DrawOpsBuilder {
 
     void ViewBox(float x, float y, float w, float h);
     void StrokeWidth(float w);
+    void StrokeRound(bool round);
+    void Opacity(float o);
     void Color(Rgba c);
     void ColorReset();
     void Line(float x1, float y1, float x2, float y2);
@@ -10629,6 +11457,8 @@ namespace gpui {
 
 bool SvgDraw(PaintCtx* ctx, Str assetPath, float x, float y, float size,
              Rgba color, float turns = 0);
+
+void SvgSetSnapStrokes(bool on);
 
 bool SvgDrawXml(PaintCtx* ctx, Str xml, float x, float y, float size,
                 Rgba color, float turns = 0);
@@ -10733,6 +11563,12 @@ uint32_t SelectPrevColumn();
 uint32_t SelectNextColumn();
 uint32_t SelectPageUp();
 uint32_t SelectPageDown();
+uint32_t ExtendSelectionUp();
+uint32_t ExtendSelectionDown();
+uint32_t ExtendSelectionToFirst();
+uint32_t ExtendSelectionToLast();
+uint32_t ExtendSelectionPageUp();
+uint32_t ExtendSelectionPageDown();
 
 }
 
@@ -10746,6 +11582,8 @@ void CancelInitKeys(const char* context);
 
 void CancelBindKeys(Ctx* cx, El* root, const char* context, Str name,
                     Listener onCancel);
+
+void ClaimEnter(void* self, Ctx* cx, const KeyEvent* ev);
 
 }
 
@@ -10801,7 +11639,10 @@ struct DialogKeys {
 
     Listener onClose = {};
 
+    int hostFocus = 0;
+
     static void OnAction(DialogKeys* self, Ctx* cx, const ActionEvent* ev);
+    static void OnKeyDown(DialogKeys* self, Ctx* cx, const KeyEvent* ev);
 };
 
 void DialogBindKeys(Ctx* cx, El* popup, Str name, Listener onCancel,
@@ -10852,6 +11693,7 @@ struct DialogBuilder {
         d->trap = trapName;
         d->root = Div(a)
                       ->Role(role)
+                      ->AriaModal(true)
                       ->Fixed()
                       ->Top(0)
                       ->Left(0)
@@ -10874,6 +11716,19 @@ struct DialogBuilder {
         trap = name;
         return static_cast<Self*>(this);
     }
+    Self* AccessibilityLabel(Str label) {
+        if (root) root->AriaLabel(label);
+        return static_cast<Self*>(this);
+    }
+    Self* AccessibilityDescription(Str description) {
+        if (root) root->AriaDescription(description);
+        return static_cast<Self*>(this);
+    }
+
+    Self* Topmost(bool topmost) {
+        if (root) root->AriaModal(topmost);
+        return static_cast<Self*>(this);
+    }
     Self* Backdrop(El* backdrop) {
         if (backdrop) {
             root->Child(backdrop);
@@ -10889,8 +11744,6 @@ struct DialogBuilder {
 struct Dialog : DialogBuilder<Dialog> {
     static Dialog* New(Ctx* cx);
     Dialog* Popup(El* popup);
-
-    Dialog* AccessibilityLabel(Str label);
 };
 }
 
@@ -11027,10 +11880,22 @@ struct Avatar {
 
 struct AvatarImage {
     static El* New(Ctx* cx);
+
+    static El* New(Ctx* cx, ImageSource source);
 };
 struct AvatarFallback {
     static El* New(Ctx* cx);
 };
+}
+
+#line 1 "src/base/beyond_window.h"
+
+namespace gpui {
+
+bool PopupsBeyondWindow(const App* app);
+
+void SetPopupsBeyondWindow(bool enabled, App* app);
+
 }
 
 #line 1 "src/base/state_style.h"
@@ -11055,6 +11920,8 @@ enum StateField : uint32_t {
     StateFieldOpacity = StyleFieldOpacity,
     StateFieldPad = StyleFieldPad,
     StateFieldShadow = StyleFieldShadow,
+
+    StateFieldWidth = StyleFieldWidth,
 };
 
 struct StateStyle {
@@ -11073,6 +11940,7 @@ struct StateStyle {
     StateStyle& HoverFg(Rgba c);
     StateStyle& ActiveBg(Background c);
     StateStyle& Opacity(float v);
+    StateStyle& W(float v);
 
     StateStyle& Shadows(const BoxShadow* values, int count);
 
@@ -11208,8 +12076,14 @@ struct CalendarState {
     int yearPageCount = 0;
     int yearMin = 0;
     int yearMax = 0;
-    LocalDate today = {};
     Matcher disabledMatcher = {};
+
+    LocalDate focusedDay = {};
+
+    bool timeZoneSet = false;
+    int timeZoneOffsetMinutes = 0;
+
+    LocalDate Today() const;
 
     static void OnDate(CalendarState* self, Ctx* cx, const ClickEvent* ev,
                        int64_t dateKey);
@@ -11236,6 +12110,12 @@ void CalendarStateSetDisabledMatcher(CalendarState* s, Matcher matcher,
                                      Ctx* cx = nullptr);
 void CalendarStateSetYearRange(CalendarState* s, int minYear, int maxYear,
                                Ctx* cx = nullptr);
+
+void CalendarStateSetTimeZone(CalendarState* s, bool set, int offsetMinutes,
+                              Ctx* cx = nullptr);
+
+void CalendarStateFollowToday(CalendarState* s, LocalDate before,
+                              LocalDate after);
 
 void CalendarPrevMonth(CalendarState* s);
 void CalendarNextMonth(CalendarState* s);
@@ -11305,6 +12185,8 @@ struct CalendarOpts : CalendarListeners {
 
     int firstDayOfWeek = 0;
 
+    bool yearFirst = false;
+
     int yearMin = 0;
     int yearMax = 0;
     int yearPageStart = 0;
@@ -11326,6 +12208,7 @@ struct Calendar {
     static Calendar* New(Ctx* cx, Str id, Entity<CalendarState> state);
     Calendar* NumberOfMonths(int count);
     Calendar* FirstDayOfWeek(int weekday);
+    Calendar* YearFirst(bool yearFirst);
     Calendar* Item(CalendarItemFn fn, void* user = nullptr);
     Calendar* Label(CalendarLabelFn fn, void* user = nullptr);
     Calendar* Refine(const Style& v, uint32_t fields);
@@ -12045,11 +12928,16 @@ MotionStep<T> MotionAdvance(MotionState<T>* st, T target, const Motion& m,
     return out;
 }
 
-float MotionRepeat(Ctx* cx, uint32_t key, float periodMs,
-                   EaseFn ease = nullptr);
+struct MotionCadence {
+    uint32_t steps = 0;
+    float maxFps = 0.0f;
+};
+
+float MotionRepeat(Ctx* cx, uint32_t key, float periodMs, EaseFn ease = nullptr,
+                   MotionCadence cadence = {});
 
 float MotionAppear(Ctx* cx, uint32_t key, float durationMs,
-                   EaseFn ease = nullptr);
+                   EaseFn ease = nullptr, MotionCadence cadence = {});
 
 template <typename T>
 void MotionSeed(Ctx* cx, uint32_t key, T from) {
@@ -12250,10 +13138,13 @@ struct Keyframes {
             return frames[len - 1].value;
         }
         const Keyframe<T>& from = frames[upper - 1];
-        const Keyframe<T>& to = frames[upper];
-        if (from.offset == to.offset) {
-            return to.value;
+
+        int32_t next = upper;
+        while (next + 1 < len && frames[next + 1].offset == frames[upper]
+                                                                .offset) {
+            next++;
         }
+        const Keyframe<T>& to = frames[next];
         float segment = (progress - from.offset) / (to.offset - from.offset);
         return motion::Interpolate<T>::Between(from.value, to.value,
                                                from.easing.Sample(segment));
@@ -12552,7 +13443,8 @@ struct ColorSwatch {
                    bool selected = false, bool disabled = false,
                    Str accessibilityLabel = {}, int tabIndex = 0,
                    bool tabStop = true,
-                   AccessibilityRole role = AccessibilityRole::RadioButton);
+                   AccessibilityRole role = AccessibilityRole::RadioButton,
+                   FocusHandle focus = {});
 };
 
 template <>
@@ -12592,7 +13484,9 @@ struct Select {
 namespace gpui {
 
 struct Combobox {
-    static El* New(Ctx* cx, Str id);
+    static El* New(Ctx* cx, Str id, bool open = false, bool disabled = false,
+                   Str accessibilityLabel = {}, Listener onOpenChange = {},
+                   Str accessibilityValue = {});
 };
 }
 
@@ -12669,11 +13563,6 @@ namespace gpui {
 enum class Placement : uint8_t {
     Top,
     Bottom,
-    Left,
-    Right
-};
-
-enum class Side : uint8_t {
     Left,
     Right
 };
@@ -12860,6 +13749,14 @@ struct ResizeHandle {
 
 ResizeHandle* resize_handle(Ctx* cx, Str id, Axis axis);
 
+struct ResizablePanelMeasurement {
+    float size = 0;
+    float preference = 0;
+    float draggedSize = 0;
+    float draggedPreference = 0;
+    bool hasDrag = false;
+};
+
 struct ResizableState {
     Axis axis = Axis::Horizontal;
 
@@ -12873,6 +13770,8 @@ struct ResizableState {
 
     Vec<float> preferred;
 
+    Vec<ResizablePanelMeasurement> measurement;
+
     Vec<bool> fixed;
 
     Vec<Bounds> laid;
@@ -12881,6 +13780,7 @@ struct ResizableState {
     float lastContainer = 0;
 
     int dragging = -1;
+    bool dragStarted = false;
 
     Listener onResized = {};
 
@@ -12891,6 +13791,7 @@ struct ResizableState {
         VecReset(grows);
         VecReset(shown);
         VecReset(preferred);
+        VecReset(measurement);
         VecReset(fixed);
         VecReset(laid);
     }
@@ -12905,7 +13806,9 @@ struct ResizableState {
     static void OnHandleCanceled(ResizableState* self, Ctx* cx, const void*);
 
     const Vec<float>& Sizes() const { return sizes; }
-    bool IsResizing() const { return dragging >= 0; }
+
+    void LayoutSizes(Vec<float>* out) const;
+    bool IsResizing() const { return dragging >= 0 && dragStarted; }
     float ContainerSize() const {
         return AxisIsHorizontal(axis) ? bounds.w : bounds.h;
     }
@@ -13031,7 +13934,13 @@ const float kClosedBottomStrip = 29.f;
 const float kDockDragPreviewW = 96.f;
 const float kDockDragPreviewH = 30.f;
 
+const float kDockFloatW = 420.f;
+const float kDockFloatH = 300.f;
+const float kDockFloatMinW = 180.f;
+const float kDockFloatMinH = 120.f;
+
 extern const Str kDockPanelDrag;
+extern const Str kDockFloatDrag;
 extern const Str kDockResizeDrag;
 
 struct NodeId {
@@ -13112,6 +14021,8 @@ struct AnyDrag {
 
     uint64_t type = 0;
 };
+
+El* DockBindItemDrag(El* source, AnyDrag* item);
 
 enum class DropTarget : uint8_t {
     Canvas,
@@ -13230,7 +14141,8 @@ void TabRevealCommit(TabRevealRun* run, float sprung);
 
 float TabRevealOffset(float offset, float maxOffset, TabRevealBox viewport,
                       TabRevealBox tab, bool hasPrev, TabRevealBox prev,
-                      bool hasNext, TabRevealBox next, float peek);
+                      bool hasNext, TabRevealBox next, float peek,
+                      bool rtl = false);
 
 float TabRevealStep(Ctx* cx, uint32_t key, TabRevealRun* run, float scrollX,
                     const Spring& spring);
@@ -13260,6 +14172,7 @@ bool DockArmTabReveal(DockState* s, Ctx* cx, int node, int panelIx);
 struct DockNode {
     DockNode() = default;
 
+    NodeId id = {};
     bool used = false;
     bool split = false;
     Axis axis = Axis::Horizontal;
@@ -13271,9 +14184,12 @@ struct DockNode {
     int activeIx = 0;
 
     Bounds bounds = {};
+    Bounds tabBarMergeBounds = {};
 
     float tabScrollX = 0;
     int pendingScrollIx = -1;
+
+    bool revealFrameAsked = false;
 
     TabRevealRun tabReveal = {};
     Bounds tabStripBounds = {};
@@ -13316,22 +14232,29 @@ struct DockSizing {
     Bounds area = {};
     float oppositeDockSize = 0;
 
+    float centerMinW = kDockPanelMinSize;
+    float centerMinH = kDockPanelMinSize;
+
     static DockSizing New(DockPlacement placement);
     DockSizing WithAreaBounds(Bounds value) const;
     DockSizing WithAreaWidth(float value) const;
     DockSizing WithAreaHeight(float value) const;
     DockSizing WithOppositeDockSize(float value) const;
+    DockSizing WithCenterMinSize(float w, float h) const;
     float SizeFromPointer(Point pointer) const;
     float Clamp(float value) const;
 };
 
 enum class DockEventKind : uint8_t {
 
-    LayoutChanged
+    LayoutChanged,
+    DragDrop
 };
 
 struct DockEvent {
     DockEventKind kind = DockEventKind::LayoutChanged;
+    AnyDrag item = {};
+    DropTargetValue target = {};
 };
 
 struct DockToggleEvent {
@@ -13340,6 +14263,12 @@ struct DockToggleEvent {
 
     DockPlacement Placement() const { return placement; }
     bool IsOpen() const { return open; }
+};
+
+struct DockFloat {
+    bool used = false;
+    int node = -1;
+    Bounds bounds = {};
 };
 
 struct DockState {
@@ -13355,12 +14284,19 @@ struct DockState {
 
     bool locked = false;
 
+    bool centerEmptiable = false;
+
+    bool bottomDockSpansSides = false;
+
     DockPanelStyle panelStyle = DockPanelStyle::Auto;
 
     bool toggleButtonVisible = true;
 
     bool closeButtonVisible = false;
     bool collapsedTabBarVisible = true;
+    bool splitDividerLineVisible = true;
+
+    uint8_t tabVariant = 0;
 
     float closedBottomExtent = kClosedBottomStrip;
 
@@ -13368,6 +14304,9 @@ struct DockState {
     int version = 0;
 
     Bounds bounds = {};
+
+    float centerMinW = kDockPanelMinSize;
+    float centerMinH = kDockPanelMinSize;
 
     int dropNode = -1;
     DockDrop dropAt = DockDrop::Center;
@@ -13381,7 +14320,22 @@ struct DockState {
     bool resizing = false;
 
     bool resizeStartedOpen = false;
+    float resizeStartSize = 0;
+    bool resizeStartNoted = false;
     bool resizeTrackUser = false;
+
+    bool floatEnabled = false;
+    Vec<DockFloat> floats;
+    int floatDrag = -1;
+    Point floatDragFrom = {};
+    float floatGrabX = 0;
+    float floatGrabY = 0;
+    int floatResize = -1;
+    Bounds floatResizeFrom = {};
+    float floatResizeX = 0;
+    float floatResizeY = 0;
+
+    bool tabDragActive = false;
 
     Listener onEvent;
 
@@ -13405,6 +14359,8 @@ struct DockState {
 
     static void OnDropTab(DockState* self, Ctx* cx, const DropEvent* ev,
                           int64_t nodeAndIx);
+    static void OnDropTitle(DockState* self, Ctx* cx, const DropEvent* ev,
+                            int64_t node);
     static void OnDropTabBar(DockState* self, Ctx* cx, const DropEvent* ev,
                              int64_t node);
 
@@ -13415,6 +14371,21 @@ struct DockState {
                                int64_t node);
     static void OnResizeDrag(DockState* self, Ctx* cx, const DragMoveEvent* ev);
     static void OnResizeEnd(DockState* self, Ctx* cx, const MouseUpEvent* ev);
+
+    static void OnFloatTitleDrag(DockState* self, Ctx* cx,
+                                 const DragMoveEvent* ev, int64_t ix);
+    static void OnFloatTitleDown(DockState* self, Ctx* cx,
+                                 const MouseDownEvent* ev, int64_t ix);
+    static void OnFloatTitleUp(DockState* self, Ctx* cx, const MouseUpEvent* ev,
+                               int64_t ix);
+    static void OnFloatResizeDrag(DockState* self, Ctx* cx,
+                                  const DragMoveEvent* ev, int64_t ix);
+    static void OnFloatResizeDown(DockState* self, Ctx* cx,
+                                  const MouseDownEvent* ev, int64_t ix);
+    static void OnFloatResizeUp(DockState* self, Ctx* cx,
+                                const MouseUpEvent* ev, int64_t ix);
+    static void OnFloatDockClick(DockState* self, Ctx* cx, const ClickEvent* ev,
+                                 int64_t ix);
 
     ~DockState() {
         for (int i = 0; i < len(tabGeom); i++) {
@@ -13451,7 +14422,8 @@ int DockNewSplit(DockState* s, Axis axis);
 
 void DockTabsAdd(DockState* s, int node, int panelIx);
 
-void DockTabsInsert(DockState* s, int node, int panelIx, int at);
+void DockTabsInsert(DockState* s, int node, int panelIx, int at,
+                    bool activate = true);
 void DockSplitAdd(DockState* s, int node, int childNode, float size);
 
 void DockSetActive(DockState* s, Ctx* cx, int node, int ix);
@@ -13461,20 +14433,45 @@ void DockSelectPanel(DockState* s, Ctx* cx, PanelId panel);
 void DockClosePanel(DockState* s, Ctx* cx, int node, int ix);
 
 void DockMovePanel(DockState* s, Ctx* cx, int panelIx, int to, DockDrop drop,
-                   int atIx = -1);
+                   int atIx = -1, bool activate = true);
 
 bool DockClosePanelAt(DockState* s, int node, int ix);
 bool DockMovePanelTo(DockState* s, int panelIx, int to, DockDrop drop,
-                     int atIx = -1);
+                     int atIx = -1, bool activate = true);
+
+int DockFirstTabs(DockState* s, int node);
+void DockTrackDropZone(DockState* s, Ctx* cx, float x, float y,
+                       int movingFloat = -1);
+int DockFloatOfNode(const DockState* s, int node);
+int DockFloatOfPanel(const DockState* s, int panelIx);
+int DockFloatAt(const DockState* s, float x, float y, int ignored = -1);
+int DockFloatPanel(DockState* s, Ctx* cx, int panelIx, Bounds box);
+void DockUnfloat(DockState* s, Ctx* cx, int floatIx, DockPlacement where);
+void DockUnfloatTo(DockState* s, Ctx* cx, int floatIx, int target,
+                   int atIx = -1);
+void DockNotifyLayout(DockState* s, Ctx* cx);
+void DockFloatPlace(DockState* s, int floatIx, Bounds box);
+void DockFloatDragTo(DockState* s, Ctx* cx, int floatIx, float x, float y);
+void DockFloatDragEnd(DockState* s, Ctx* cx, int floatIx);
+void DockFloatResizeTo(DockState* s, Ctx* cx, int floatIx, float x, float y);
+void DockFloatResizeEnd(DockState* s, Ctx* cx, int floatIx);
+void DockFloatPrune(DockState* s);
+void DockFloatFromDragEnd(DockState* s, Ctx* cx, float x, float y);
 
 float DockTabScrollTo(float scrollX, Bounds strip, Bounds tab);
 
+float DockTabScrollToRtlStart(float scrollX, Bounds strip, Bounds tab);
+
 void DockToggleSide(DockState* s, Ctx* cx, DockPlacement p);
+
+void DockRemoveSide(DockState* s, Ctx* cx, DockPlacement p);
 void DockResizeSide(DockState* s, Ctx* cx, DockPlacement p, float x, float y);
 
 void DockEndSideResize(DockState* s, Ctx* cx, DockPlacement p);
 
 void DockSetDockSize(DockState* s, Ctx* cx, DockPlacement p, float size);
+
+void DockSetCenterMinSize(DockState* s, Ctx* cx, float w, float h);
 
 void DockSetSplitSizes(DockState* s, Ctx* cx, int node, const float* sizes,
                        int count);
@@ -13502,6 +14499,15 @@ bool DockIsLastPanel(const DockState* s, int node);
 bool DockNodeDraggable(const DockState* s, int node);
 bool DockNodeDroppable(const DockState* s, int node);
 
+bool DockNodeRemovable(const DockState* s, int node);
+void DockSetCenterEmptiable(DockState* s, bool emptiable);
+bool DockIsCenterEmptiable(const DockState* s);
+
+void DockSetBottomDockSpansSides(DockState* s, Ctx* cx, bool spans);
+bool DockBottomDockSpansSides(const DockState* s);
+
+int DockGroupIndex(const DockState* s, NodeId id);
+
 int DockLeftTopTabs(const DockState* s, int node);
 int DockRightTopTabs(const DockState* s, int node);
 
@@ -13519,12 +14525,23 @@ struct DockCtx {
 
 using DockContext = DockCtx;
 
+struct DockFloatCtx {
+    Ctx* cx = nullptr;
+    Entity<DockState> state = {};
+    Str id = {};
+    int ix = -1;
+    Bounds bounds = {};
+    bool dragging = false;
+    bool resizing = false;
+};
+
 El* DockFrame(Ctx* cx, const DockCtx* dock, float size);
 
 struct DockHandleCtx {
     Axis axis = Axis::Horizontal;
     bool active = false;
     ResizeHandleState state = ResizeHandleState::Idle;
+    Entity<DockState> dock = {};
 };
 
 struct DockTabGroup {
@@ -13553,6 +14570,8 @@ struct TabGroupConstraints {
     bool collapsed = false;
     bool closable = false;
 
+    bool emptiable = false;
+
     static TabGroupConstraints Sealed() { return {}; }
     static TabGroupConstraints InSplit(bool isAlone) {
         TabGroupConstraints value;
@@ -13576,6 +14595,12 @@ struct TabGroupConstraints {
         copy.closable = value;
         return copy;
     }
+    TabGroupConstraints Emptiable(bool value) const {
+        TabGroupConstraints copy = *this;
+        copy.emptiable = value;
+        return copy;
+    }
+    bool IsEmptiable() const { return emptiable; }
 };
 
 struct TabGroup {
@@ -13600,6 +14625,8 @@ El* DockBindTabStrip(const DockTabGroup* g, El* strip);
 bool DockGroupDroppable(const DockTabGroup* g);
 
 El* DockBindTitleDrag(const DockTabGroup* g, int ix, El* e);
+
+El* DockBindTitleDrop(const DockTabGroup* g, El* row);
 El* DockBindToggle(const DockTabGroup* g, DockPlacement p, El* e);
 El* DockBindZoom(const DockTabGroup* g, int panelIx, El* e);
 El* DockBindClose(const DockTabGroup* g, int ix, El* e);
@@ -13611,6 +14638,10 @@ ResizeHandle* DockBindResizeHandle(const DockCtx* d, ResizeHandle* h);
 El* DockBindResizeStrip(const DockCtx* d, El* e);
 
 void DockGroupOpenMenu(const DockTabGroup* g, bool open);
+
+El* DockBindFloatTitle(const DockFloatCtx* f, El* e);
+El* DockBindFloatResize(const DockFloatCtx* f, El* e);
+El* DockBindFloatDock(const DockFloatCtx* f, El* e);
 
 struct DockRenderer {
     void* data = nullptr;
@@ -13636,6 +14667,9 @@ struct DockRenderer {
     El* (*dragPreview)(Ctx* cx, void* data, const DockPanelDef* def) = nullptr;
 
     float (*closedDockExtent)(void* data, const DockCtx* d) = nullptr;
+
+    El* (*floatFrame)(Ctx* cx, void* data, const DockFloatCtx* f,
+                      El* content) = nullptr;
 };
 
 using DockAreaRenderer = DockRenderer;
@@ -13756,6 +14790,8 @@ struct PaneTree {
     EditResult InsertPanel(PanelId panel, InsertTarget target);
     EditResult RemovePanel(PanelId panel);
     EditResult MovePanel(PanelId panel, InsertTarget target);
+
+    bool CanInsert(InsertTarget target) const;
     EditResult Split(NodeId at, PanelId panel, Placement placement,
                      const float* size = nullptr);
     EditResult SetActive(NodeId node, int ix);
@@ -13826,7 +14862,7 @@ struct JsonValue {
     JsonValue* next = nullptr;
 };
 
-JsonValue* JsonParse(Arena* a, Str text);
+JsonValue* JsonParse(Arena* a, Str text, bool requireComplete = false);
 
 const JsonValue* JsonGet(const JsonValue* v, const char* key);
 
@@ -13837,6 +14873,7 @@ int JsonLen(const JsonValue* v);
 double JsonNumber(const JsonValue* v, double fallback = 0);
 bool JsonBool(const JsonValue* v, bool fallback = false);
 Str JsonString(const JsonValue* v, Str fallback = {});
+int64_t JsonStringEncodedSize(Str value);
 
 struct JsonWriter {
     StrBuilder* out = nullptr;
@@ -13851,6 +14888,7 @@ struct JsonWriter {
     void Number(const char* key, double v);
     void Bool(const char* key, bool v);
     void String(const char* key, Str v);
+    void String(Str key, Str v);
     void Null(const char* key);
 
     void Raw(const char* key, Str json);
@@ -13912,6 +14950,11 @@ struct DockSideState {
     bool open = true;
 };
 
+struct DockFloatState {
+    int node = -1;
+    Bounds bounds = {};
+};
+
 struct DockAreaState {
 
     bool hasVersion = false;
@@ -13921,6 +14964,7 @@ struct DockAreaState {
     DockSideState left = {};
     DockSideState right = {};
     DockSideState bottom = {};
+    Vec<DockFloatState> floats;
 
     int NewNode(Str panelName);
 
@@ -14415,7 +15459,10 @@ struct History {
         return true;
     }
     bool CanBack() const { return len(entries) > 1; }
-    bool CanForward() const { return len(forwardEntries) > 0; }
+
+    bool CanForward() const {
+        return maxEntries > 0 && len(forwardEntries) > 0;
+    }
     bool Back(T* out = nullptr) {
         if (!CanBack()) return false;
         VecAppend(forwardEntries, entries[len(entries) - 1]);
@@ -14502,7 +15549,14 @@ struct UndoHistory {
     bool CanUndo() const { return len(undos) > 0; }
     bool CanRedo() const { return len(redos) > 0; }
     void Push(T item) {
-        if (ignoring || maxUndos == 0) return;
+        if (ignoring) {
+            return;
+        }
+
+        ClearStack(redos);
+        if (maxUndos == 0) {
+            return;
+        }
         double now = TimeNow();
         bool group = grouping || (hasLastChangedAt && hasGroupInterval &&
                                   now - lastChangedAt <= groupInterval);
@@ -14513,7 +15567,6 @@ struct UndoHistory {
         VecAppend(*undos[len(undos) - 1], item);
         lastChangedAt = now;
         hasLastChangedAt = true;
-        ClearStack(redos);
     }
     Vec<T> Undo() { return Move(undos, redos, true); }
     Vec<T> Redo() {
@@ -14576,7 +15629,7 @@ struct HoverCardState {
     static void OnTap(HoverCardState* self, Ctx* cx, const ClickEvent* ev,
                       int64_t open);
     static void OnDismiss(HoverCardState* self, Ctx* cx,
-                          const MouseUpEvent* ev);
+                          const MouseDownEvent* ev, int64_t trigger);
 };
 
 struct HoverCardOpenChangeEvent {
@@ -14598,6 +15651,7 @@ struct HoverCard {
     Arena* a = nullptr;
     Ctx* cx = nullptr;
     El* root = nullptr;
+    El* triggerEl = nullptr;
     Str id = {};
     Entity<HoverCardState> state = {};
 
@@ -14746,6 +15800,7 @@ struct InputPresentation {
     bool masked = false;
     bool multiLine = false;
     bool codeEditor = false;
+    Side gutterSide = Side::Left;
     int textAlign = 0;
     Str placeholder = {};
     Str maskPlaceholder = {};
@@ -14764,6 +15819,37 @@ struct InputStyles {
     InputStyles& Disabled(const Style& style, uint32_t fields);
     void Apply(Style* style, bool isFocused, bool isDisabled) const;
 };
+
+struct SpellChecker {
+    void* data = nullptr;
+    void (*misspelledWords)(void*, Str, const App*, Vec<Selection>*) = nullptr;
+    void (*guesses)(void*, Str, const App*, Arena*, ArenaVec<Str>*) = nullptr;
+    void (*learn)(void*, Str, App*) = nullptr;
+    void (*drop)(void*) = nullptr;
+};
+
+struct CorrectSpelling {
+    Str replacement = {};
+};
+
+struct Misspelling {
+    Selection range = {};
+    Str word = {};
+    ArenaVec<Str> guesses;
+};
+
+void InputSetSpellChecker(InputState* state, SpellChecker checker,
+                          Ctx* cx = nullptr);
+const Vec<Selection>* InputMisspelledWords(InputState* state, const App* app);
+void InputMisspellingsShown(InputState* state, const App* app,
+                            Vec<Selection>* out);
+bool InputMisspellingAt(InputState* state, int offset, const App* app, Arena* a,
+                        Misspelling* out);
+bool InputContextMenuMisspelling(InputState* state, const App* app, Arena* a,
+                                 Misspelling* out);
+bool InputCorrectSpelling(InputState* state, App* app, Window* win,
+                          const CorrectSpelling& action);
+bool InputLearnSpelling(InputState* state, App* app, Window* win);
 
 enum class NativeMenuItemKind : uint8_t {
     Separator,
@@ -14793,6 +15879,8 @@ struct NativeMenu {
 };
 
 void InputDefaultNativeMenu(const InputState* state, NativeMenu* out);
+void InputDefaultNativeMenu(const InputContextMenuCapabilities& capabilities,
+                            NativeMenu* out);
 
 inline void InputSetContextMenuEnabled(InputState* state, bool enabled) {
     if (state) {
@@ -14806,7 +15894,8 @@ void InputOnContextMenu(InputState* state, InputContextMenuFn handler,
                         void* data, void (*drop)(void* data) = nullptr);
 
 void InputHandleRightClickMenu(InputState* state, App* app, Window* win,
-                               Point position, int offset);
+                               Point position, int offset,
+                               const InputHit* hit = nullptr);
 
 }
 
@@ -15008,6 +16097,21 @@ enum class ScrollbarAxis : uint8_t {
 
 using ScrollAxis = ScrollbarAxis;
 
+constexpr bool ScrollbarIsLeft(ScrollbarPlacement placement) {
+    return placement == ScrollbarPlacement::BottomLeft ||
+           placement == ScrollbarPlacement::TopLeft;
+}
+
+constexpr bool ScrollbarIsTop(ScrollbarPlacement placement) {
+    return placement == ScrollbarPlacement::TopLeft ||
+           placement == ScrollbarPlacement::TopRight;
+}
+
+Bounds ScrollbarTrackBounds(Bounds viewport, Axis axis,
+                            ScrollbarPlacement placement, float trackWidth,
+                            float leadingInset = 0, float otherTrackWidth = 0,
+                            float trailingInset = 0);
+
 struct AxisPrepaintState {
     Axis axis = Axis::Vertical;
 
@@ -15037,10 +16141,10 @@ struct PrepaintState {
     int statesLen = 0;
 };
 
-AxisPrepaintState ScrollbarPrepaintAxis(Axis axis, Bounds track, float offset,
-                                        float containerSize, float contentSize,
-                                        const ScrollbarThumbStyle& style,
-                                        float viewportSize = 0);
+AxisPrepaintState ScrollbarPrepaintAxis(
+    Axis axis, Bounds track, float offset, float containerSize,
+    float contentSize, const ScrollbarThumbStyle& style, float viewportSize = 0,
+    ScrollbarPlacement placement = ScrollbarPlacement::BottomRight);
 
 struct Scrollbar {
 
@@ -15057,6 +16161,7 @@ struct Scrollbar {
                      Listener onScroll, ScrollAxis axis, ScrollbarMode mode);
 
     static El* ApplyStyles(Ctx* cx, El* element, const ScrollbarStyles& styles);
+    static El* Placement(El* element, ScrollbarPlacement placement);
 
     static El* Vertical(Ctx* cx, Str id, float scrollY, Listener onScroll);
     static El* Vertical(Ctx* cx, Str id, float scrollY, Listener onScroll,
@@ -15296,6 +16401,89 @@ struct RangeDecorationCollection {
 
 RangeDecorationCollection InputCreateRangeDecorationsCollection(
     InputState* s, const RangeDecoration* decorations, int n);
+void InputBindDecorationOwner(InputState* input, Ctx* cx);
+
+struct LineDecoration {
+    int row = 0;
+    Rgba background = {};
+    bool hasBackground = false;
+    Str gutterIcon = {};
+    Rgba gutterIconColor = {};
+
+    static LineDecoration New(int row) { return {row}; }
+    LineDecoration WithBackground(Rgba color) const {
+        LineDecoration out = *this;
+        out.background = color;
+        out.hasBackground = true;
+        return out;
+    }
+    LineDecoration WithGutterIcon(Str path, Rgba color) const {
+        LineDecoration out = *this;
+        out.gutterIcon = path;
+        out.gutterIconColor = color;
+        return out;
+    }
+};
+
+struct Spacer {
+    int line = 0;
+    int rows = 0;
+    bool above = false;
+    bool hasBackground = false;
+    Rgba background = {};
+
+    static Spacer Above(int line, int rows) { return {line, rows, true}; }
+    static Spacer Below(int line, int rows) { return {line, rows, false}; }
+    Spacer WithBackground(Rgba color) const {
+        return {line, rows, above, true, color};
+    }
+};
+
+struct SpacerProvider {
+
+    void (*query)(const InputState* input, Selection lines, const App* app,
+                  Arena* a, ArenaVec<Spacer>* out, void* data) = nullptr;
+    void* data = nullptr;
+};
+
+void InputSetSpacerProvider(InputState* s, SpacerProvider provider, App* app,
+                            Window* win);
+void InputRefreshSpacers(InputState* s, App* app, Window* win);
+
+struct LineDecorationProvider {
+
+    void (*query)(const InputState* input, Selection rows, const App* app,
+                  Arena* a, ArenaVec<LineDecoration>* out,
+                  void* data) = nullptr;
+    void* data = nullptr;
+    bool hasGutterIcons = false;
+};
+
+struct LineDecorationCollection {
+    RangeDecorationsState* state = nullptr;
+    uint64_t id = 0;
+
+    LineDecorationCollection() = default;
+    LineDecorationCollection(const LineDecorationCollection& other);
+    LineDecorationCollection& operator=(const LineDecorationCollection& other);
+    ~LineDecorationCollection();
+
+    void SetProvider(LineDecorationProvider provider, Ctx* cx = nullptr);
+    void Clear(Ctx* cx = nullptr);
+    void Dispose(Ctx* cx = nullptr);
+    bool HasProvider() const;
+};
+
+LineDecorationCollection InputCreateLineDecorationsCollection(
+    InputState* s, LineDecorationProvider provider, Ctx* cx = nullptr);
+bool InputHasLineDecorationProviders(const InputState* s);
+bool InputHasLineDecorationIcons(const InputState* s);
+void InputLineDecorationsForRows(const InputState* s, Selection rows, Ctx* cx,
+                                 ArenaVec<LineDecoration>* out);
+
+void InputSetDecorations(InputState* s, const TextDecoration* decorations,
+                         int n, Ctx* cx);
+const TextDecoration* InputDecorations(const InputState* s, int* count);
 
 void InputTextareaSetDecorations(InputState* s,
                                  const TextDecoration* decorations, int n,
@@ -15306,6 +16494,10 @@ TextDecorationCollection InputCreateDecorationsCollection(
     InputState* s, const TextDecoration* decorations, int n);
 
 int InputDecorationSpans(const InputState* s, TextSpan* out, int cap);
+uint64_t InputDecorationsRevision(const InputState* s);
+bool InputDecorationFontSpans(const InputState* s, Vec<TextFontRange>* out);
+void AdjustFontSpans(Vec<TextFontRange>* spans, Selection editedRange,
+                     int insertedLen);
 
 int InputRangeDecorations(const InputState* s, const Selection* ranges,
                           int nRanges, const RangeDecoration** out, int cap);
@@ -15786,6 +16978,14 @@ struct DocumentRangeSemanticTokensProvider {
     void Install(InputState* state) const;
 };
 
+struct InlayHintProvider {
+    void* data = nullptr;
+    InlayHintsFn inlayHints = nullptr;
+
+    bool IsValid() const { return inlayHints != nullptr; }
+    void Install(InputState* state) const;
+};
+
 struct ShowDocumentHandler {
     void* data = nullptr;
     ShowDocumentFn show = nullptr;
@@ -15837,6 +17037,7 @@ struct Lsp {
     DefinitionProvider definitionProvider = {};
     DocumentColorProvider documentColorProvider = {};
     DocumentRangeSemanticTokensProvider semanticTokensProvider = {};
+    InlayHintProvider inlayHintProvider = {};
     ShowDocumentHandler showDocument = {};
     CompletionMenuOptions completionMenu = {};
 
@@ -15852,6 +17053,7 @@ struct Lsp {
     Lsp& Definition(const DefinitionProvider& provider);
     Lsp& DocumentColors(const DocumentColorProvider& provider);
     Lsp& SemanticTokens(const DocumentRangeSemanticTokensProvider& provider);
+    Lsp& InlayHints(const InlayHintProvider& provider);
     Lsp& ShowDocuments(const ShowDocumentHandler& handler);
     Lsp& CompletionMenu(const CompletionMenuOptions& options);
 
@@ -15867,6 +17069,36 @@ struct Lsp {
                                const HighlightStyleResolver& resolver,
                                TextSpan* out, int cap) const;
 };
+
+}
+
+#line 1 "src/base/text_boundary.h"
+
+namespace gpui {
+
+CharKind CharKindOf(uint32_t c);
+
+uint32_t CharLowerSimple(uint32_t c);
+
+int CharUpper(uint32_t c, uint32_t out[3]);
+
+int Utf8ClipLeft(Str s, int off);
+
+bool TextIsGraphemeBoundary(Str text, int offset);
+int TextPreviousGraphemeBoundary(Str text, int offset);
+int TextNextGraphemeBoundary(Str text, int offset);
+
+int TextNextUnicodeWordBoundary(Str text, int offset);
+
+bool TextWordRangeAt(Str s, int off, int* outA, int* outB);
+
+int TextOffsetBesideText(Str text, int offset);
+
+bool TextIdentifierWordRangeAt(Str text, int offset, int* start, int* end);
+
+bool TextIsIdentifierWord(uint32_t code);
+
+void TextLineRangeAt(Str s, int off, int* outA, int* outB);
 
 }
 
@@ -16053,10 +17285,355 @@ InlineTokenError InputReplaceRangeWithToken(InputState* s, App* app,
                                             InlineToken token);
 InlineTokenError InputReplaceWithToken(InputState* s, App* app, Window* win,
                                        InlineToken token);
-
-bool TextIsGraphemeBoundary(Str text, int off);
 int InputPreviousStartOfWordAt(const InputState* s, int offset);
 int InputNextEndOfWordAt(const InputState* s, int offset);
+
+}
+
+#line 1 "src/base/theme_tokens.h"
+
+namespace gpui {
+
+struct ColorTokens {
+    Rgba background = {};
+    Rgba foreground = {};
+    Rgba surface = {};
+    Rgba surfaceForeground = {};
+    Rgba primary = {};
+    Rgba primaryForeground = {};
+    Rgba secondary = {};
+    Rgba secondaryForeground = {};
+    Rgba muted = {};
+    Rgba mutedForeground = {};
+    Rgba accent = {};
+    Rgba accentForeground = {};
+    Rgba destructive = {};
+    Rgba destructiveForeground = {};
+    Rgba border = {};
+    Rgba input = {};
+    Rgba ring = {};
+
+    Rgba selection = {};
+
+    ColorTokens();
+
+    static ColorTokens Light();
+    static ColorTokens Dark();
+
+  private:
+
+    struct Empty {};
+    explicit ColorTokens(Empty) {}
+};
+
+bool operator==(const ColorTokens& a, const ColorTokens& b);
+inline bool operator!=(const ColorTokens& a, const ColorTokens& b) {
+    return !(a == b);
+}
+
+struct RadiusTokens {
+    float none = 0;
+    float sm = 3;
+    float md = 6;
+    float lg = 8;
+    float xl = 12;
+    float full = 9999;
+};
+
+struct SpacingTokens {
+    float xxs = 2;
+    float xs = 4;
+    float sm = 8;
+    float md = 12;
+    float lg = 16;
+    float xl = 24;
+    float xxl = 32;
+};
+
+struct TextStyleToken {
+    float size = 16;
+    float lineHeight = 24;
+    FontWeight weight = FontWeight::Normal;
+};
+
+struct TypographyTokens {
+    Str sans = Str(".SystemUIFont");
+    Str mono = Str(PlatMonoFontName());
+    TextStyleToken xs = {12, 16, FontWeight::Normal};
+    TextStyleToken sm = {14, 20, FontWeight::Normal};
+    TextStyleToken md = {16, 24, FontWeight::Normal};
+    TextStyleToken lg = {18, 28, FontWeight::Normal};
+    TextStyleToken xl = {20, 28, FontWeight::Normal};
+    TextStyleToken monoMd = {13, 20, FontWeight::Normal};
+};
+
+using SemanticShadow = BoxShadow;
+
+struct ShadowTokens {
+    Vec<BoxShadow> sm;
+    Vec<BoxShadow> md;
+    Vec<BoxShadow> lg;
+
+    ShadowTokens() = default;
+    static ShadowTokens Elevations(Rgba color);
+};
+
+const float kMonoFontSize = 13.f;
+
+struct SemanticThemeTokens {
+    ColorTokens colors = {};
+    RadiusTokens radius = {};
+    SpacingTokens spacing = {};
+    TypographyTokens typography = {};
+    ShadowTokens shadow;
+
+    SemanticThemeTokens() = default;
+};
+
+using SemanticColorTokens = ColorTokens;
+using SemanticRadiusTokens = RadiusTokens;
+using SemanticSpacingTokens = SpacingTokens;
+using SemanticTextStyle = TextStyleToken;
+using SemanticTypographyTokens = TypographyTokens;
+using SemanticShadowTokens = ShadowTokens;
+
+SemanticShadowTokens SemanticShadowElevations(Rgba color);
+const BoxShadow* ShadowFirst(const Vec<BoxShadow>& level);
+BoxShadow* ShadowFirst(Vec<BoxShadow>& level);
+
+}
+
+#line 1 "src/base/styled.h"
+
+namespace gpui {
+
+#if defined(__clang__) || defined(_MSC_VER)
+inline El* HFlex(Arena* a, const char* file = __builtin_FILE(),
+                 int line = __builtin_LINE(), int column = __builtin_COLUMN()) {
+#else
+inline El* HFlex(Arena* a, const char* file = __builtin_FILE(),
+                 int line = __builtin_LINE(), int column = 0) {
+#endif
+    return Div(a, file, line, column)->FlexRow()->ItemsCenter();
+}
+
+#if defined(__clang__) || defined(_MSC_VER)
+inline El* VFlex(Arena* a, const char* file = __builtin_FILE(),
+                 int line = __builtin_LINE(), int column = __builtin_COLUMN()) {
+#else
+inline El* VFlex(Arena* a, const char* file = __builtin_FILE(),
+                 int line = __builtin_LINE(), int column = 0) {
+#endif
+    return Div(a, file, line, column)->FlexCol();
+}
+
+inline El* CenteredOverlay(Arena* a) {
+    return Div(a)->Absolute()->Inset0()->Flex()->ItemsCenter()->JustifyCenter();
+}
+
+inline BoxShadow box_shadow(float x, float y, float blur, float spread,
+                            Hsla color) {
+    BoxShadow out;
+    out.x = x;
+    out.y = y;
+    out.blur = blur;
+    out.spread = spread;
+    out.color = HslaToRgba(color);
+    out.inset = false;
+    return out;
+}
+
+enum class RoleOverrideKind : uint8_t {
+    Implicit,
+    Presentational,
+    Role
+};
+
+struct RoleOverride {
+    RoleOverrideKind kind = RoleOverrideKind::Implicit;
+    AccessibilityRole role = AccessibilityRole::None;
+
+    static RoleOverride Implicit();
+    static RoleOverride Presentational();
+    static RoleOverride Explicit(AccessibilityRole role);
+    bool Resolve(AccessibilityRole defaultRole, AccessibilityRole* out) const;
+};
+
+struct StyledExt {
+    static El* RefineStyle(El* element, const Style& style, uint32_t fields);
+
+    static El* HFlex(El* element);
+
+    static El* VFlex(El* element);
+    static El* Paddings(El* element, Edges paddings);
+    static El* Margins(El* element, Edges margins);
+    static El* DebugRed(El* element);
+    static El* DebugBlue(El* element);
+    static El* DebugYellow(El* element);
+    static El* DebugGreen(El* element);
+    static El* DebugPink(El* element);
+    static El* DebugFocused(El* element, FocusHandle focus,
+                            const Window* window);
+    static El* FontThin(El* element);
+    static El* FontExtraLight(El* element);
+    static El* FontLight(El* element);
+    static El* FontNormal(El* element);
+    static El* FontMedium(El* element);
+    static El* FontSemibold(El* element);
+    static El* FontBold(El* element);
+    static El* FontExtraBold(El* element);
+    static El* FontBlack(El* element);
+    static El* CornerRadii(El* element, Corners radius);
+};
+
+const char* const* StyledExtReflectionMethods(int* count);
+
+inline RoleOverride RoleOverride::Implicit() {
+    return {};
+}
+
+inline RoleOverride RoleOverride::Presentational() {
+    RoleOverride out;
+    out.kind = RoleOverrideKind::Presentational;
+    return out;
+}
+
+inline RoleOverride RoleOverride::Explicit(AccessibilityRole value) {
+    RoleOverride out;
+    out.kind = RoleOverrideKind::Role;
+    out.role = value;
+    return out;
+}
+
+inline bool RoleOverride::Resolve(AccessibilityRole defaultRole,
+                                  AccessibilityRole* out) const {
+    if (kind == RoleOverrideKind::Presentational) {
+        return false;
+    }
+    if (out) {
+        *out = kind == RoleOverrideKind::Role ? role : defaultRole;
+    }
+    return true;
+}
+
+inline El* StyledExt::RefineStyle(El* element, const Style& style,
+                                  uint32_t fields) {
+    return element ? element->Refine(style, fields) : nullptr;
+}
+
+inline El* StyledExt::HFlex(El* element) {
+    return element ? element->FlexRow()->ItemsCenter() : nullptr;
+}
+
+inline El* StyledExt::VFlex(El* element) {
+    return element ? element->FlexCol() : nullptr;
+}
+
+inline El* StyledExt::Paddings(El* element, Edges value) {
+    return element ? element->PadL(value.left)
+                         ->PadR(value.right)
+                         ->PadT(value.top)
+                         ->PadB(value.bottom)
+                   : nullptr;
+}
+
+inline El* StyledExt::Margins(El* element, Edges value) {
+    return element ? element->MarginL(value.left)
+                         ->MarginR(value.right)
+                         ->MarginT(value.top)
+                         ->MarginB(value.bottom)
+                   : nullptr;
+}
+
+inline El* StyledDebug(El* element, float h, float s, float l) {
+#if defined(DEBUG) || !defined(NDEBUG)
+    return element ? element->Border(1, HslaToRgba(HslaNew(h / 360.f, s / 100.f,
+                                                           l / 100.f, 1.f)))
+                   : nullptr;
+#else
+    (void)h;
+    (void)s;
+    (void)l;
+    return element;
+#endif
+}
+
+inline El* StyledExt::DebugRed(El* element) {
+    return StyledDebug(element, 0.f, 72.2f, 50.6f);
+}
+inline El* StyledExt::DebugBlue(El* element) {
+    return StyledDebug(element, 217.2f, 91.2f, 59.8f);
+}
+inline El* StyledExt::DebugYellow(El* element) {
+    return StyledDebug(element, 47.9f, 95.8f, 53.1f);
+}
+inline El* StyledExt::DebugGreen(El* element) {
+    return StyledDebug(element, 142.1f, 70.6f, 45.3f);
+}
+inline El* StyledExt::DebugPink(El* element) {
+    return StyledDebug(element, 330.4f, 81.2f, 60.4f);
+}
+
+inline El* StyledExt::DebugFocused(El* element, FocusHandle focus,
+                                   const Window* window) {
+#if defined(DEBUG) || !defined(NDEBUG)
+    return FocusHandleContainsFocused(window, focus) ? DebugBlue(element)
+                                                     : element;
+#else
+    (void)focus;
+    (void)window;
+    return element;
+#endif
+}
+
+inline El* StyledExt::FontThin(El* element) {
+    return element ? element->Weight(FontWeight::Thin) : nullptr;
+}
+inline El* StyledExt::FontExtraLight(El* element) {
+    return element ? element->Weight(FontWeight::ExtraLight) : nullptr;
+}
+inline El* StyledExt::FontLight(El* element) {
+    return element ? element->Weight(FontWeight::Light) : nullptr;
+}
+inline El* StyledExt::FontNormal(El* element) {
+    return element ? element->Weight(FontWeight::Normal) : nullptr;
+}
+inline El* StyledExt::FontMedium(El* element) {
+    return element ? element->Weight(FontWeight::Medium) : nullptr;
+}
+inline El* StyledExt::FontSemibold(El* element) {
+    return element ? element->Weight(FontWeight::Semibold) : nullptr;
+}
+inline El* StyledExt::FontBold(El* element) {
+    return element ? element->Weight(FontWeight::Bold) : nullptr;
+}
+inline El* StyledExt::FontExtraBold(El* element) {
+    return element ? element->Weight(FontWeight::ExtraBold) : nullptr;
+}
+inline El* StyledExt::FontBlack(El* element) {
+    return element ? element->Weight(FontWeight::Black) : nullptr;
+}
+
+inline El* StyledExt::CornerRadii(El* element, Corners radius) {
+    return element
+               ? element->Corners(radius.tl, radius.tr, radius.br, radius.bl)
+               : nullptr;
+}
+
+inline const char* const* StyledExtReflectionMethods(int* count) {
+    static const char* methods[] = {
+        "refine_style",    "h_flex",     "v_flex",         "paddings",
+        "margins",         "debug_red",  "debug_blue",     "debug_yellow",
+        "debug_green",     "debug_pink", "debug_focused",  "font_thin",
+        "font_extralight", "font_light", "font_normal",    "font_medium",
+        "font_semibold",   "font_bold",  "font_extrabold", "font_black",
+        "corner_radii",
+    };
+    if (count) {
+        *count = (int)(sizeof(methods) / sizeof(methods[0]));
+    }
+    return methods;
+}
 
 }
 
@@ -16106,6 +17683,9 @@ struct TouchHandle {
     static Bounds KnobBounds(SelectionEdge edge, Bounds caret);
 };
 
+void PaintTouchHandles(PaintCtx* ctx, const TouchSelectionSnapshot& snapshot,
+                       Rgba color);
+
 Bounds TouchCaretLineBox(Point position, float lineHeight);
 bool TouchCaretInView(Bounds caret, Bounds viewport);
 
@@ -16126,14 +17706,56 @@ namespace gpui {
 
 struct SemanticThemeTokens;
 
+TabSize InputIndentTabSize(const InputState* state);
+
+struct InputIndentGuideRow {
+    int count = 0;
+    int active = -1;
+};
+
+InputIndentGuideRow* InputIndentGuideRows(Arena* a, const InputState* state,
+                                          Selection rows, int tabWidth,
+                                          int cursorRow = -1);
+
+bool InputWrapMonospaceWidthsAgree(float table, float shaped);
+bool InputWrapAdditiveCharacter(uint32_t c);
+
+struct InputInlay {
+    int offset = 0;
+    Str label = {};
+    float width = 0;
+    int order = 0;
+    bool caretBefore = true;
+};
+
+struct InputInlayHints {
+    Vec<InputInlay> items;
+    Arena* labels = nullptr;
+    InlayHintsFn provider = nullptr;
+    void* data = nullptr;
+    double dueAt = 0;
+    uint64_t generation = 0;
+    float measuredFont = 0;
+    float measuredDpi = 0;
+    uint16_t measuredWord = 0;
+    bool pending = false;
+
+    ~InputInlayHints();
+};
+
+void InputInstallInlayHints(InputState* state, InlayHintsFn provider,
+                            void* data);
+
 struct EditorScrollbarContext {
     InputState* state = nullptr;
     Bounds viewport = {};
     Size scrollViewport = {};
     Size content = {};
     ScrollbarAxis axis = ScrollbarAxis::Both;
+    ScrollbarPlacement placement = ScrollbarPlacement::BottomRight;
 
     ScrollbarAxis Axis() const { return axis; }
+    ScrollbarPlacement Placement() const { return placement; }
     Size ScrollViewportSize() const { return scrollViewport; }
     Bounds ViewportBounds() const { return viewport; }
 
@@ -16146,6 +17768,12 @@ struct EditorScrollbarContext {
 };
 
 void InputSetEditorPaddings(InputState* s, Edges paddings);
+void InputSetGutterSide(InputState* s, Side side, App* app, Window* win);
+
+void InputSetGutterOrder(InputState* s, const GutterColumn* columns, int count,
+                         App* app, Window* win);
+void InputSetScrollbarPlacement(InputState* s, ScrollbarPlacement placement,
+                                App* app, Window* win);
 void SetScrollbarRenderer(InputState* s, EditorScrollbarRenderer renderer,
                           void* user = nullptr, void (*drop)(void*) = nullptr);
 void EditorScrollbarPrePaint(PaintCtx* ctx, El* e, void* user);
@@ -16154,12 +17782,18 @@ float InputCeilToDevicePixel(float height, float dpi);
 float InputFitContentHeight(float content, float viewport, float dpi);
 double InputFitContentHeightF64(double content, float viewport, float dpi);
 float InputLayoutScrollY(const InputState* s);
+float InputClampHorizontalScrollOffset(float offset, float contentW,
+                                       float viewW, bool aligned);
 
 struct InputBase {
     static El* New(Ctx* cx, Str id, bool interactive = false,
                    AccessibilityRole role = AccessibilityRole::TextInput);
     static El* New(Ctx* cx, Str id, const InputPresentation& presentation,
                    const InputStyles& styles = {});
+
+    static El* WithSemanticOwner(Ctx* cx, Str id, bool interactive,
+                                 const InputState* editor,
+                                 RoleOverride role = {});
 };
 
 struct InputAccessibility {
@@ -16168,12 +17802,16 @@ struct InputAccessibility {
     Str label = {};
     Str placeholder = {};
     Str accessibilityId = {};
+
+    bool hasExpanded = false;
+    bool expanded = false;
     bool valueExposed = true;
 
     static InputAccessibility New(const AccessibilityRole* role);
     InputAccessibility WithLabel(Str value) const;
     InputAccessibility WithPlaceholder(Str value) const;
     InputAccessibility WithAccessibilityId(Str value) const;
+    InputAccessibility WithExpanded(bool value) const;
     InputAccessibility WithValueExposed(bool exposed) const;
 };
 
@@ -16182,6 +17820,8 @@ void InputSetAccessibility(InputState* state, const InputAccessibility& value);
 void InputAccessibilityFocus(InputState* state, Window* win);
 bool InputAccessibilitySetValue(InputState* state, App* app, Window* win,
                                 const Str* value);
+constexpr int kFullAccessibilityTextLimit = 1024 * 1024;
+bool InputExposesFullAccessibilityText(const InputState* state);
 
 struct EditorLineNumberLayout {
     float width = 0;
@@ -16207,9 +17847,21 @@ float InputLineNumberBaseline(Ctx* cx, float font, uint16_t fontWord,
 El* InputRenderLineNumber(Ctx* cx, int number, Rgba color,
                           const EditorLineNumberLayout& layout, float lineH);
 
+inline bool InputSpanStyleEqual(const TextSpan& a, const TextSpan& b) {
+    return RgbaEq(a.color, b.color) && RgbaEq(a.bg, b.bg) &&
+           a.underline == b.underline && a.wavy == b.wavy &&
+           a.fontWeight == b.fontWeight && a.fontStyle == b.fontStyle &&
+           RgbaEq(a.underlineColor, b.underlineColor) &&
+           a.underlineThickness == b.underlineThickness &&
+           a.strikeThickness == b.strikeThickness && a.fadeOut == b.fadeOut;
+}
+
 struct InputEditorStyle {
     Rgba foreground = {0, 0, 0, 0};
     Rgba mutedForeground = {0, 0, 0, 0};
+
+    bool hasWhitespace = false;
+    Rgba whitespace = {0, 0, 0, 0};
     Rgba caret = {0, 0, 0, 0};
     Rgba selection = {0, 0, 0, 0};
     float fontSize = 12;
@@ -16245,9 +17897,11 @@ struct InputEditorStyle {
 
     float activeLineBleedL = 0;
     Rgba indentGuide = {0, 0, 0, 0};
+    Rgba activeIndentGuide = {0, 0, 0, 0};
 
     int indentWidth = 4;
     EditorLineNumberRenderer lineNumbers = {};
+    bool measureAutoGrow = false;
 };
 
 InputEditorStyle InputEditorStyleResolve(const InputEditorStyle& projected,
@@ -16271,6 +17925,9 @@ struct Editor {
 
 int InputLastPaintedRows(const InputState* s, const Window* win, Selection* out,
                          int cap);
+
+bool InputLastWindowedLine(const InputState* s, const Window* win, int start,
+                           Selection* shaped);
 
 int InputLastRangeCorners(const InputState* s, Window* win, Selection range,
                           Vec<RangeCorners>* out);
@@ -16304,6 +17961,15 @@ int InputLastVisualRows(const InputState* s, Window* win,
                         InputPaintedVisualRow* out, int cap);
 
 bool InputLastActiveLine(const InputState* s, const Window* win, Bounds* out);
+bool InputLastTextMask(const InputState* s, const Window* win, Bounds* out);
+
+struct LineDecorationBackground {
+    int row = 0;
+    Bounds bounds = {};
+    Rgba color = {};
+};
+int InputLastLineDecorationBackgrounds(const InputState* s, const Window* win,
+                                       LineDecorationBackground* out, int cap);
 
 void InputUpdateWrapMap(InputState* s, PaintCtx* ctx, float width,
                         float fontSize, uint16_t fontWord);
@@ -16314,6 +17980,28 @@ struct InputDisplayMapRef {
 InputDisplayMapRef InputDisplayMap(const InputState* s);
 
 int InputWrapRowCount(InputDisplayMapRef map);
+void InputAutoGrowCatchUp(InputState* s, PaintCtx* ctx);
+
+void InputAutoGrowPrepare(Ctx* cx, InputState* s,
+                          const InputEditorStyle& style);
+
+uint64_t InputDisplayMapVersion(InputDisplayMapRef map);
+int InputDisplayRowCount(InputDisplayMapRef map);
+
+bool InputBufferLineDisplayRows(InputDisplayMapRef map, int line,
+                                Selection* rows);
+int InputBufferLineDisplayRow(InputDisplayMapRef map, int line);
+int InputDisplayRowBufferLine(InputDisplayMapRef map, int row);
+bool InputIsSpacerRow(InputDisplayMapRef map, int row);
+DisplayPoint InputBufferToDisplayPoint(InputDisplayMapRef map,
+                                       BufferPoint point);
+BufferPoint InputDisplayToBufferPoint(InputDisplayMapRef map,
+                                      DisplayPoint point);
+
+int InputOffsetToDisplayRow(InputDisplayMapRef map, int offset,
+                            bool lineEndAffinity = false);
+
+int InputDisplayRowColumnToOffset(InputDisplayMapRef map, int row, int column);
 
 void InputPrewrap(InputState* s, PaintCtx* ctx, float fontSize,
                   uint16_t fontWord, float width);
@@ -16475,9 +18163,13 @@ uint32_t OutdentInline();
 uint32_t Paste();
 uint32_t Redo();
 uint32_t Replace();
+uint32_t ReplaceAll();
+uint32_t ReplaceNext();
 uint32_t Search();
 uint32_t SelectAll();
 uint32_t SelectDown();
+uint32_t SelectPageDown();
+uint32_t SelectPageUp();
 uint32_t SelectLeft();
 uint32_t SelectRight();
 uint32_t SelectToEnd();
@@ -16490,9 +18182,16 @@ uint32_t SelectToStart();
 uint32_t SelectToStartOfLine();
 uint32_t SelectUp();
 uint32_t Undo();
+uint32_t CutOrDelete();
+uint32_t ScrollLineDown();
+uint32_t ScrollLineUp();
+uint32_t ShowContextMenu();
+uint32_t CorrectSpelling();
+uint32_t LearnSpelling();
 uint32_t Enter();
 uint32_t ToggleCodeActions();
 uint32_t ShowCompletions();
+uint32_t ShowHover();
 
 }
 
@@ -16633,6 +18332,8 @@ struct NavTransit {
     EntityId outgoing = {};
 
     int index = 0;
+
+    int position = 0;
     NavOperation operation = NavOperation::Push;
     NavMotion motion = NavMotion::Animated;
 };
@@ -16641,6 +18342,8 @@ struct NavStackState {
     History<NavEntry> history;
     NavTransit transit = {};
     bool hasTransit = false;
+
+    int evicted = 0;
 
     Entity<NavStackState> self = {};
 
@@ -16761,6 +18464,13 @@ TempStr NumberStepValueTemp(Str value, StepAction action, double step,
                             bool hasMin, double min, bool hasMax, double max);
 
 bool NumberParseValue(Str value, double* out);
+
+void InputSetNumberMin(InputState* state, bool hasBound, double bound, Ctx* cx);
+void InputSetNumberMax(InputState* state, bool hasBound, double bound, Ctx* cx);
+
+void InputSetNumberStep(InputState* state, bool hasFixed, double fixed,
+                        Ctx* cx);
+bool NumberInputStepAtBound(const InputState* state, StepAction action);
 
 bool NumberStepForKey(int key, StepAction* out);
 
@@ -16932,6 +18642,8 @@ struct Positioner {
     gpui::Align align = gpui::Align::Center;
     float offset = 0;
     float margin = 4;
+    Bounds boundary = {};
+    bool hasBoundary = false;
     bool occlude = false;
     bool rtl = false;
     PositionerOnPositionFn onPosition = nullptr;
@@ -16949,6 +18661,8 @@ struct Positioner {
     Positioner* Occlude();
     Positioner* Margin(float value);
 
+    Positioner* Boundary(Bounds value);
+
     Positioner* OnPosition(PositionerOnPositionFn fn, void* user);
     Positioner* Child(El* child);
     El* IntoEl();
@@ -16960,6 +18674,14 @@ ResolvedPosition PositionSide(Bounds trigger, Size popup, Size view,
                               float margin, const Placement* preferred,
                               Align align, float offset);
 
+ResolvedPosition PositionSideWithin(Bounds trigger, Size popup, Bounds area,
+                                    Edges margin, Placement preferred,
+                                    Align align);
+
+void PositionerAttachSide(El* element, Placement placement, Edges outsets,
+                          float margin);
+Bounds PositionerOutset(Bounds bounds, Edges outsets);
+
 ResolvedPosition PositionCorner(Anchor anchor, Point at, Size popup, Size view,
                                 float margin);
 ResolvedPosition PositionCorner(Anchor anchor, Point at, Size popup, Size view,
@@ -16967,6 +18689,9 @@ ResolvedPosition PositionCorner(Anchor anchor, Point at, Size popup, Size view,
 
 Edges PositionerFrameInsets(bool clientDecorated, Tiling tiling,
                             float clientInset);
+
+void PositionerSetBoundary(El* element, Bounds boundary);
+Edges PositionerBoundaryMargin(Edges margin, Bounds boundary, Size viewport);
 
 }
 
@@ -16979,6 +18704,12 @@ using PopupAnchor = Anchor;
 constexpr int kPopupPriority = 100;
 constexpr float kPopupWindowMargin = 8.f;
 
+int DialogHostLayer(int stack);
+
+void PushDialogLayer(int stack);
+void PopDialogLayer();
+void ApplyPopupPriority(El* element);
+
 Point PopupResolvedCorner(PopupAnchor anchor, Bounds triggerBounds);
 
 El* PopupPlaceContent(El* content, PopupAnchor anchor, float offset = 0);
@@ -16989,10 +18720,13 @@ using PopupOnPositionFn = void (*)(void* user, ResolvedPosition position,
 struct Popup {
     Arena* a = nullptr;
     El* root = nullptr;
+    El* placedContent = nullptr;
 
     PopupAnchor anchor = PopupAnchor::TopLeft;
 
     float offset = 0;
+    Bounds boundary = {};
+    bool hasBoundary = false;
     PopupOnPositionFn onPosition = nullptr;
     void* onPositionUser = nullptr;
 
@@ -17008,6 +18742,8 @@ struct Popup {
 
     Popup* AnchorRight(bool on = true);
     Popup* Offset(float offset);
+
+    Popup* Boundary(Bounds value);
 
     Popup* OnPosition(PopupOnPositionFn fn, void* user);
     Popup* Content(El* content);
@@ -17068,6 +18804,8 @@ struct Popover {
     PopupAnchor anchor = PopupAnchor::TopLeft;
 
     float offset = 0;
+    Bounds boundary = {};
+    bool hasBoundary = false;
     PopupOnPositionFn onPosition = nullptr;
     void* onPositionUser = nullptr;
 
@@ -17075,6 +18813,8 @@ struct Popover {
                         MouseButton button = MouseButton::Left);
     Popover* Anchor(PopupAnchor v);
     Popover* Offset(float offset);
+
+    Popover* Boundary(Bounds value);
 
     Popover* OnPosition(PopupOnPositionFn fn, void* user);
 
@@ -17578,6 +19318,8 @@ namespace gpui {
 struct RadioGroup {
     static El* New(Ctx* cx, Str id, Axis axis = Axis::Horizontal);
 };
+
+void RadiosPrepareFocus(Window* win, El* root);
 }
 
 #line 1 "src/base/root.h"
@@ -17599,6 +19341,8 @@ struct RootPlugin {
                     Ctx* cx) = nullptr;
 
     El* (*render)(void* state, Ctx* cx) = nullptr;
+
+    bool (*hasOpenLayers)(void* state, Ctx* cx) = nullptr;
 };
 
 struct RootPluginInstance {
@@ -17779,11 +19523,14 @@ struct ScrollBouncePhysics {
     bool Step(float seconds);
 };
 
+struct ScrollWheelGesture;
+
 struct ScrollOverscroll {
     ScrollBouncePhysics physics;
     double sampledAt = 0;
     double lastPacketAt = 0;
     double movedAt = 0;
+    double wheelHeldAt = -1;
     float velocity = 0;
     Vec<float> moveDy;
     Vec<double> moveAt;
@@ -17794,6 +19541,7 @@ struct ScrollOverscroll {
     bool spent = false;
 
     bool touched = false;
+    ScrollWheelGesture* wheelGesture = nullptr;
 
     void SetMotion(ScrollBounceMotion value);
     float Offset() const { return physics.Offset(); }
@@ -17802,15 +19550,35 @@ struct ScrollOverscroll {
                 float (*scroll)(void* user, float dy), void* user);
 
     void TouchPhase(TouchPhase phase, double now);
+    bool HoldsWheel(gpui::TouchPhase phase, double now) const;
+    void HoldWheel(bool moved, gpui::TouchPhase phase, double now);
+    void TrackWheel(Window* win);
+    void InterruptWheel(double now);
+    void DetachWheel();
     bool Step(double now);
     void Reset();
     ~ScrollOverscroll();
 };
 
+struct ScrollWheelScope {
+    Window* win;
+    const ScrollWheelEvent& event;
+    ScrollWheelScope(Window* window, const ScrollWheelEvent& packet);
+    ~ScrollWheelScope();
+    void TookPacket();
+};
+
+bool ScrollWheelTakeStart(Window* win, gpui::TouchPhase phase);
+
+bool ScrollWheelHasRoom(double offset, double max, float delta);
+
+bool ScrollRectTakesVerticalWheel(const ScrollRect& rect,
+                                  const ScrollWheelEvent& event);
+
 bool ScrollBounceOwnedWheel(ScrollOverscroll* over, OngoingScroll* lock,
                             ScrollbarHandle handle, bool enabled,
                             const ScrollWheelEvent* ev, Ctx* cx,
-                            Listener onScroll);
+                            Listener onScroll, bool mayStretch = true);
 
 float ScrollBounceOwnedOffset(ScrollOverscroll* over, Window* win, bool enabled,
                               float maxExtent);
@@ -17821,6 +19589,8 @@ struct PositiveScroll {
     float* content = nullptr;
 
     bool measureContent = false;
+
+    const float* offsetX = nullptr;
 };
 
 ScrollbarHandle PositiveScrollHandle(PositiveScroll* slot);
@@ -17829,6 +19599,7 @@ struct ScrollBounceMetrics {
     float offset = 0;
     float viewport = 0;
     float content = 0;
+    float offsetX = 0;
     PositiveScroll slot = {};
 
     static void OnScroll(ScrollBounceMetrics* self, Ctx* cx,
@@ -17849,6 +19620,7 @@ inline Entity<ScrollBounceMetrics> ScrollBounceMetricsEntity(
         m->slot.viewport = &m->viewport;
         m->slot.content = &m->content;
         m->slot.measureContent = measureContent;
+        m->slot.offsetX = &m->offsetX;
     }
     return e;
 }
@@ -18166,19 +19938,97 @@ auto WithTextSelectionScope(Window* win, TextSelectionScopeId scope, F&& fn)
     return fn();
 }
 
+struct TouchSelectionSource {
+    EntityId entity;
+
+    bool (*snapshot)(void*, const Window*, TouchSelectionSnapshot*);
+    SelectionEdge (*extend)(void*, Window*, SelectionEdge, Point);
+    void (*clear)(void*, Window*);
+    Str (*copy)(void*, Window*, Arena*);
+    void (*endDrag)(void*, Window*);
+};
+
+struct TextSelectionSourcePoint {
+    int source = -1;
+    int entityEnd = -1;
+    int entityByte = 0;
+    int block = -1;
+    int blockByte = 0;
+};
+
+enum class TextSelectionDeferredGesture : uint8_t {
+    None,
+    ExtendCell,
+    Drag,
+};
+
+struct TextSelectionReflow {
+    EntityId owner = {};
+    uint64_t replacement = 0;
+
+    EntityId cursorOwner = {};
+    uint64_t cursorReplacement = 0;
+    int scope = 0;
+    int containment = 0;
+    int offsets[2] = {-1, -1};
+    TextSelectionSourcePoint endpoints[2];
+    Bounds bounds[2];
+    TextSelectionSourcePoint unit[2];
+    bool virtualDrag = false;
+
+    Point deferredPoint = {};
+    TextSelectionDeferredGesture deferredGesture =
+        TextSelectionDeferredGesture::None;
+};
+
+struct TextSelectionCopyProjection {
+    EntityId owner = {};
+    TextSelectionSourcePoint endpoints[2];
+    uint64_t revision = 0;
+    uint64_t selectionRevision = 0;
+    Str plain;
+    Str source;
+    bool virtualRange = false;
+    bool mixedStyles = false;
+    int sourceStart = -1;
+    int sourceEnd = -1;
+};
+
+struct TextSelectionAnchorCopy {
+    EntityId owner = {};
+    uint64_t revision = 0;
+    uint64_t selectionRevision = 0;
+    TextSelectionSourcePoint point;
+    Str plain[2];
+    Str source[2];
+    int sourceStart[2] = {-1, -1};
+    int sourceEnd[2] = {-1, -1};
+};
+
 struct WindowSelection {
     TextSelectionGesture gesture;
+    uint64_t settledRevision = 0;
+    Point settledPosition = {};
+    bool settledMultiClick = false;
 
     int anchor = -1;
     int cursor = -1;
 
+    TextSelectionReflow pendingReflow;
+    TextSelectionCopyProjection copyProjection;
+    TextSelectionAnchorCopy anchorCopies[4];
+
+    EntityId selectAllOwner = {};
+
     int scope = 0;
+    int containment = 0;
     TextSelectionScopeId activeScope = {};
     Point anchorPoint = {};
     Point cursorPoint = {};
     bool hasWindowPoints = false;
 
     bool anchorInsideText = false;
+    bool anchorFollowsText = false;
     EntityId anchorParticipant = {};
     AutoScroll autoScroll;
     Point autoScrollPointer = {};
@@ -18199,9 +20049,17 @@ struct WindowSelection {
 
     SelectionFormat format = SelectionFormat::Plain;
 
+    bool touchActive = false;
+
+    TouchSelectionSnapshot touchGeometry;
+    int touchGeometryStart = -1;
+    int touchGeometryEnd = -1;
     bool touchMenuOpen = false;
     TouchEdgeDrag touchEdgeDrag = {};
     bool hasTouchEdgeDrag = false;
+    TouchSelectionSource touchSource = {};
+    uint64_t touchSourceFrame = 0;
+    SelectionEdge touchSourceEdge = SelectionEdge::End;
     Bounds touchUi = {};
     bool hasTouchUi = false;
     bool touchUiThisFrame = false;
@@ -18213,6 +20071,12 @@ struct WindowSelection {
 };
 
 bool WindowSelectionTouchSnapshot(Window* win, TouchSelectionSnapshot* out);
+void WindowSelectionPaintTouchHandles(PaintCtx* paint, EntityId owner,
+                                      Rgba color);
+void WindowSelectionBeginTouchEdgeDrag(Window* win, SelectionEdge edge,
+                                       Bounds caret, Point finger);
+void WindowSelectionAttachTouchSource(Window* win, TouchSelectionSource source);
+void WindowSelectionTouchSourcePainted(Window* win, EntityId source);
 void WindowSelectionCloseEditMenu(Window* win);
 void WindowSelectionRegisterTouchUi(Window* win, Bounds bounds);
 bool WindowSelectionTouchUiContains(const Window* win, Point at);
@@ -18242,20 +20106,31 @@ int WindowSelectionText(Window* win, char* out, int cap);
 int WindowSelectionTextAs(Window* win, char* out, int cap, SelectionFormat fmt);
 
 int WindowSelectionTextForEntity(Window* win, EntityId owner, char* out,
-                                 int cap, SelectionFormat fmt);
+                                 int cap, SelectionFormat fmt,
+                                 StrBuilder* builder = nullptr);
 bool WindowSelectionHasEntity(const Window* win, EntityId owner);
-void WindowSelectionSelectAll(Window* win, EntityId owner);
+struct Span;
+bool WindowSelectionRetainedSourceRange(const Window* win, EntityId owner,
+                                        Span* out);
+void WindowSelectionSelectAll(Window* win, EntityId owner,
+                              bool refreshGeometry = false);
 
 void WindowSelectionSelectAllTouched(Window* win);
 
 void WindowSelectionSetFormat(Window* win, SelectionFormat fmt);
 SelectionFormat WindowSelectionFormat(Window* win);
 
-bool WindowSelectionCopy(Window* win);
+bool WindowSelectionCopy(Window* win, bool trim = false);
+
+TextSelectionReflow WindowSelectionCaptureReflow(Window* win);
+void WindowSelectionRestoreReflow(Window* win, const TextSelectionReflow& old);
+bool WindowSelectionBlockRange(const PaintCtx* paint, EntityId owner, int block,
+                               int scope, int* start, int* end);
 
 void WindowSelectionApply(Window* win);
 
 void WindowSelectionFinishFrame(Window* win);
+void TextViewSelectionReportsFinishFrame(Window* win);
 
 bool WindowSelectionLayerLive(const Window* win);
 }
@@ -18272,6 +20147,8 @@ struct SelectableText {
     TextSelectionHandle handle = {};
     bool hasHandle = false;
     uint64_t documentOrder = 0;
+
+    bool orderExplicit = false;
 
     float font = 0;
     Rgba color = {};
@@ -18290,6 +20167,8 @@ struct SelectableText {
                                       TextSelectionHandle handle, Str text);
 
     SelectableText* DocumentOrder(uint64_t order);
+
+    SelectableText* InPaintOrder();
     SelectableText* TextStyle(float fontSize, Rgba textColor);
     SelectableText* Font(float fontSize);
     SelectableText* Semibold();
@@ -18399,341 +20278,6 @@ struct SliderThumb {
 };
 }
 
-#line 1 "src/base/theme_tokens.h"
-
-namespace gpui {
-
-struct ColorTokens {
-    Rgba background = {};
-    Rgba foreground = {};
-    Rgba surface = {};
-    Rgba surfaceForeground = {};
-    Rgba primary = {};
-    Rgba primaryForeground = {};
-    Rgba secondary = {};
-    Rgba secondaryForeground = {};
-    Rgba muted = {};
-    Rgba mutedForeground = {};
-    Rgba accent = {};
-    Rgba accentForeground = {};
-    Rgba destructive = {};
-    Rgba destructiveForeground = {};
-    Rgba border = {};
-    Rgba input = {};
-    Rgba ring = {};
-
-    Rgba selection = {};
-
-    ColorTokens();
-
-    static ColorTokens Light();
-    static ColorTokens Dark();
-
-  private:
-
-    struct Empty {};
-    explicit ColorTokens(Empty) {}
-};
-
-bool operator==(const ColorTokens& a, const ColorTokens& b);
-inline bool operator!=(const ColorTokens& a, const ColorTokens& b) {
-    return !(a == b);
-}
-
-struct RadiusTokens {
-    float none = 0;
-    float sm = 3;
-    float md = 6;
-    float lg = 8;
-    float xl = 12;
-    float full = 9999;
-};
-
-struct SpacingTokens {
-    float xxs = 2;
-    float xs = 4;
-    float sm = 8;
-    float md = 12;
-    float lg = 16;
-    float xl = 24;
-    float xxl = 32;
-};
-
-struct TextStyleToken {
-    float size = 16;
-    float lineHeight = 24;
-    FontWeight weight = FontWeight::Normal;
-};
-
-struct TypographyTokens {
-    Str sans = Str(".SystemUIFont");
-    Str mono = Str(PlatMonoFontName());
-    TextStyleToken xs = {12, 16, FontWeight::Normal};
-    TextStyleToken sm = {14, 20, FontWeight::Normal};
-    TextStyleToken md = {16, 24, FontWeight::Normal};
-    TextStyleToken lg = {18, 28, FontWeight::Normal};
-    TextStyleToken xl = {20, 28, FontWeight::Normal};
-    TextStyleToken monoMd = {13, 20, FontWeight::Normal};
-};
-
-using SemanticShadow = BoxShadow;
-
-struct ShadowTokens {
-    Vec<BoxShadow> sm;
-    Vec<BoxShadow> md;
-    Vec<BoxShadow> lg;
-
-    ShadowTokens() = default;
-    static ShadowTokens Elevations(Rgba color);
-};
-
-const float kMonoFontSize = 13.f;
-
-struct SemanticThemeTokens {
-    ColorTokens colors = {};
-    RadiusTokens radius = {};
-    SpacingTokens spacing = {};
-    TypographyTokens typography = {};
-    ShadowTokens shadow;
-
-    SemanticThemeTokens() = default;
-};
-
-using SemanticColorTokens = ColorTokens;
-using SemanticRadiusTokens = RadiusTokens;
-using SemanticSpacingTokens = SpacingTokens;
-using SemanticTextStyle = TextStyleToken;
-using SemanticTypographyTokens = TypographyTokens;
-using SemanticShadowTokens = ShadowTokens;
-
-SemanticShadowTokens SemanticShadowElevations(Rgba color);
-const BoxShadow* ShadowFirst(const Vec<BoxShadow>& level);
-BoxShadow* ShadowFirst(Vec<BoxShadow>& level);
-
-}
-
-#line 1 "src/base/styled.h"
-
-namespace gpui {
-
-inline El* HFlex(Arena* a) {
-    return Div(a)->FlexRow()->ItemsCenter();
-}
-
-inline El* VFlex(Arena* a) {
-    return Div(a)->FlexCol();
-}
-
-inline El* CenteredOverlay(Arena* a) {
-    return Div(a)->Absolute()->Inset0()->Flex()->ItemsCenter()->JustifyCenter();
-}
-
-inline BoxShadow box_shadow(float x, float y, float blur, float spread,
-                            Hsla color) {
-    BoxShadow out;
-    out.x = x;
-    out.y = y;
-    out.blur = blur;
-    out.spread = spread;
-    out.color = HslaToRgba(color);
-    out.inset = false;
-    return out;
-}
-
-enum class RoleOverrideKind : uint8_t {
-    Implicit,
-    Presentational,
-    Role
-};
-
-struct RoleOverride {
-    RoleOverrideKind kind = RoleOverrideKind::Implicit;
-    AccessibilityRole role = AccessibilityRole::None;
-
-    static RoleOverride Implicit();
-    static RoleOverride Presentational();
-    static RoleOverride Explicit(AccessibilityRole role);
-    bool Resolve(AccessibilityRole defaultRole, AccessibilityRole* out) const;
-};
-
-struct StyledExt {
-    static El* RefineStyle(El* element, const Style& style, uint32_t fields);
-
-    static El* HFlex(El* element);
-
-    static El* VFlex(El* element);
-    static El* Paddings(El* element, Edges paddings);
-    static El* Margins(El* element, Edges margins);
-    static El* DebugRed(El* element);
-    static El* DebugBlue(El* element);
-    static El* DebugYellow(El* element);
-    static El* DebugGreen(El* element);
-    static El* DebugPink(El* element);
-    static El* DebugFocused(El* element, FocusHandle focus,
-                            const Window* window);
-    static El* FontThin(El* element);
-    static El* FontExtraLight(El* element);
-    static El* FontLight(El* element);
-    static El* FontNormal(El* element);
-    static El* FontMedium(El* element);
-    static El* FontSemibold(El* element);
-    static El* FontBold(El* element);
-    static El* FontExtraBold(El* element);
-    static El* FontBlack(El* element);
-    static El* CornerRadii(El* element, Corners radius);
-};
-
-const char* const* StyledExtReflectionMethods(int* count);
-
-inline RoleOverride RoleOverride::Implicit() {
-    return {};
-}
-
-inline RoleOverride RoleOverride::Presentational() {
-    RoleOverride out;
-    out.kind = RoleOverrideKind::Presentational;
-    return out;
-}
-
-inline RoleOverride RoleOverride::Explicit(AccessibilityRole value) {
-    RoleOverride out;
-    out.kind = RoleOverrideKind::Role;
-    out.role = value;
-    return out;
-}
-
-inline bool RoleOverride::Resolve(AccessibilityRole defaultRole,
-                                  AccessibilityRole* out) const {
-    if (kind == RoleOverrideKind::Presentational) {
-        return false;
-    }
-    if (out) {
-        *out = kind == RoleOverrideKind::Role ? role : defaultRole;
-    }
-    return true;
-}
-
-inline El* StyledExt::RefineStyle(El* element, const Style& style,
-                                  uint32_t fields) {
-    return element ? element->Refine(style, fields) : nullptr;
-}
-
-inline El* StyledExt::HFlex(El* element) {
-    return element ? element->FlexRow()->ItemsCenter() : nullptr;
-}
-
-inline El* StyledExt::VFlex(El* element) {
-    return element ? element->FlexCol() : nullptr;
-}
-
-inline El* StyledExt::Paddings(El* element, Edges value) {
-    return element ? element->PadL(value.left)
-                         ->PadR(value.right)
-                         ->PadT(value.top)
-                         ->PadB(value.bottom)
-                   : nullptr;
-}
-
-inline El* StyledExt::Margins(El* element, Edges value) {
-    return element ? element->MarginL(value.left)
-                         ->MarginR(value.right)
-                         ->MarginT(value.top)
-                         ->MarginB(value.bottom)
-                   : nullptr;
-}
-
-inline El* StyledDebug(El* element, float h, float s, float l) {
-#if defined(DEBUG) || !defined(NDEBUG)
-    return element ? element->Border(1, HslaToRgba(HslaNew(h / 360.f, s / 100.f,
-                                                           l / 100.f, 1.f)))
-                   : nullptr;
-#else
-    (void)h;
-    (void)s;
-    (void)l;
-    return element;
-#endif
-}
-
-inline El* StyledExt::DebugRed(El* element) {
-    return StyledDebug(element, 0.f, 72.2f, 50.6f);
-}
-inline El* StyledExt::DebugBlue(El* element) {
-    return StyledDebug(element, 217.2f, 91.2f, 59.8f);
-}
-inline El* StyledExt::DebugYellow(El* element) {
-    return StyledDebug(element, 47.9f, 95.8f, 53.1f);
-}
-inline El* StyledExt::DebugGreen(El* element) {
-    return StyledDebug(element, 142.1f, 70.6f, 45.3f);
-}
-inline El* StyledExt::DebugPink(El* element) {
-    return StyledDebug(element, 330.4f, 81.2f, 60.4f);
-}
-
-inline El* StyledExt::DebugFocused(El* element, FocusHandle focus,
-                                   const Window* window) {
-#if defined(DEBUG) || !defined(NDEBUG)
-    return FocusHandleContainsFocused(window, focus) ? DebugBlue(element)
-                                                     : element;
-#else
-    (void)focus;
-    (void)window;
-    return element;
-#endif
-}
-
-inline El* StyledExt::FontThin(El* element) {
-    return element ? element->Weight(FontWeight::Thin) : nullptr;
-}
-inline El* StyledExt::FontExtraLight(El* element) {
-    return element ? element->Weight(FontWeight::ExtraLight) : nullptr;
-}
-inline El* StyledExt::FontLight(El* element) {
-    return element ? element->Weight(FontWeight::Light) : nullptr;
-}
-inline El* StyledExt::FontNormal(El* element) {
-    return element ? element->Weight(FontWeight::Normal) : nullptr;
-}
-inline El* StyledExt::FontMedium(El* element) {
-    return element ? element->Weight(FontWeight::Medium) : nullptr;
-}
-inline El* StyledExt::FontSemibold(El* element) {
-    return element ? element->Weight(FontWeight::Semibold) : nullptr;
-}
-inline El* StyledExt::FontBold(El* element) {
-    return element ? element->Weight(FontWeight::Bold) : nullptr;
-}
-inline El* StyledExt::FontExtraBold(El* element) {
-    return element ? element->Weight(FontWeight::ExtraBold) : nullptr;
-}
-inline El* StyledExt::FontBlack(El* element) {
-    return element ? element->Weight(FontWeight::Black) : nullptr;
-}
-
-inline El* StyledExt::CornerRadii(El* element, Corners radius) {
-    return element
-               ? element->Corners(radius.tl, radius.tr, radius.br, radius.bl)
-               : nullptr;
-}
-
-inline const char* const* StyledExtReflectionMethods(int* count) {
-    static const char* methods[] = {
-        "refine_style",    "h_flex",     "v_flex",         "paddings",
-        "margins",         "debug_red",  "debug_blue",     "debug_yellow",
-        "debug_green",     "debug_pink", "debug_focused",  "font_thin",
-        "font_extralight", "font_light", "font_normal",    "font_medium",
-        "font_semibold",   "font_bold",  "font_extrabold", "font_black",
-        "corner_radii",
-    };
-    if (count) {
-        *count = (int)(sizeof(methods) / sizeof(methods[0]));
-    }
-    return methods;
-}
-
-}
-
 #line 1 "src/base/switch.h"
 
 namespace gpui {
@@ -18824,7 +20368,9 @@ struct TabStyles {
 };
 
 struct Tabs {
-    static El* New(Ctx* cx, Str id, Axis axis = Axis::Horizontal);
+
+    static El* New(Ctx* cx, Str id, Axis axis = Axis::Horizontal,
+                   bool tabStop = true);
 };
 
 void TabsPrepareFocus(Window* win, El* root);
@@ -18964,7 +20510,7 @@ struct PathCaches {
 };
 
 struct ShapeKey {
-    uint64_t value = 1469598103934665603ull;
+    uint64_t value = 14695981039346656037ull;
 
     static ShapeKey New(uint64_t extra = 0) {
         ShapeKey key;
@@ -19049,8 +20595,18 @@ inline float AxisGutter(float fontSize) {
     return fontSize + kPlotTextGap * 4.f;
 }
 
-using Curve = ChartStroke;
-using ::gpui::AxisLabelPlacement;
+enum class Curve : uint8_t {
+    Natural,
+    Linear,
+    StepAfter
+};
+
+void StepAfterVertices(const Point* points, int n, Vec<Point>* out);
+
+enum class AxisLabelPlacement : uint8_t {
+    Outside,
+    Inside
+};
 
 inline Point OriginPoint(float x, float y, Point origin) {
     return Point{x + origin.x, y + origin.y};
@@ -19236,6 +20792,8 @@ struct Area {
     Area* Curve(::gpui::plot::Curve value);
     void Paint(PaintCtx* ctx, Bounds bounds) const;
 };
+
+bool AreaDrawnSpan(const Area& area, float* firstX, float* lastX);
 
 enum class BarAlignment : uint8_t {
     Bottom,
@@ -19940,10 +21498,38 @@ struct Span {
     int end = 0;
 };
 
+namespace editor_host {
+enum class CaretAffinity : uint8_t;
+}
+using editor_host::CaretAffinity;
+
+struct SourceHit {
+    int Offset() const { return offset; }
+    CaretAffinity Affinity() const { return affinity; }
+    bool Atom(Span* out) const {
+        if (!hasAtom) return false;
+        if (out) *out = atom;
+        return true;
+    }
+
+  private:
+    friend struct TextViewState;
+    int offset = 0;
+    CaretAffinity affinity = {};
+    Span atom = {};
+    bool hasAtom = false;
+};
+
 struct LinkMark {
     Str url = {};
     Str identifier = {};
     Str title = {};
+};
+
+enum class TextScript : uint8_t {
+    None,
+    Super,
+    Sub
 };
 
 struct TextMark {
@@ -19956,6 +21542,7 @@ struct TextMark {
     LinkMark link = {};
     bool hasHighlight = false;
     bool hasLink = false;
+    TextScript script = TextScript::None;
 
     TextMark& Bold();
     TextMark& Italic();
@@ -19964,8 +21551,20 @@ struct TextMark {
     TextMark& Code();
     TextMark& Highlight(Rgba color);
     TextMark& Link(LinkMark value);
+    TextMark& Superscript();
+    TextMark& Subscript();
     void Merge(const TextMark& other);
 };
+
+enum class VerticalAlign : uint8_t {
+    Baseline,
+    Middle,
+    TextTop,
+    Top,
+    Bottom,
+};
+
+bool VerticalAlignFromHtml(Str value, VerticalAlign* out);
 
 struct ImageNode {
     Str url = {};
@@ -19974,6 +21573,7 @@ struct ImageNode {
     Str alt = {};
     float width = 0;
     float height = 0;
+    VerticalAlign verticalAlign = VerticalAlign::Baseline;
     bool hasLink = false;
 
     Str Title(Arena* a) const;
@@ -19996,6 +21596,8 @@ struct MarkdownNode {
     Str name = {};
     Str text = {};
     Str markdown = {};
+
+    bool textSet = false;
     void* data = nullptr;
     Span span = {};
     bool hasSpan = false;
@@ -20138,6 +21740,13 @@ struct MdRun {
 
     const SourceSegment* segments = nullptr;
     int segmentCount = 0;
+    Span* softBreakRanges = nullptr;
+    int softBreakRangeCount = 0;
+
+    const Span* SoftBreakRanges(int* count) const {
+        if (count) *count = softBreakRangeCount;
+        return softBreakRanges;
+    }
 
     Span imgSpan = {};
     bool hasImgSpan = false;
@@ -20155,6 +21764,8 @@ struct MdRun {
     bool hasCustom = false;
     MdRun* next = nullptr;
     uint8_t marks = 0;
+    TextScript script = TextScript::None;
+    VerticalAlign imgAlign = VerticalAlign::Baseline;
 
     Rgba highlight = {};
     bool hasHighlight = false;
@@ -20191,6 +21802,16 @@ enum MdAlign : uint8_t {
     MdAlignRight = 3,
 };
 
+struct MdFootnoteTarget {
+    Str href = {};
+    Span source = {};
+};
+
+struct MdFootnotes {
+    const MdFootnoteTarget* targets = nullptr;
+    int count = 0;
+};
+
 struct MdNode {
     MdKind kind = MdKind::Doc;
     MdNode* parent = nullptr;
@@ -20214,6 +21835,8 @@ struct MdNode {
     uint8_t level = 0;
 
     uint8_t align = 0;
+
+    bool indent = false;
     bool ordered = false;
 
     bool head = false;
@@ -20234,6 +21857,11 @@ struct MdNode {
     uint64_t editorKey = 0;
 
     int blockStart = -1;
+    int blockEnd = -1;
+
+    bool needsBlockAlignContext = false;
+
+    MdFootnotes* footnotes = nullptr;
     MarkdownNode custom = {};
 };
 
@@ -20283,6 +21911,9 @@ struct TextViewStyle {
     Rgba mutedForeground = {};
 
     Rgba link = {};
+    Rgba linkHover = {};
+    bool hasLinkHover = false;
+
     Rgba selection = {};
 
     Rgba codeBackground = {};
@@ -20313,6 +21944,14 @@ struct TextViewStyle {
     gpui::Style blockquoteStyle = {};
     uint32_t blockquoteStyleFields = 0;
 
+    struct NamedBlockStyle {
+        Str name = {};
+        gpui::Style style = {};
+        uint32_t fields = 0;
+    };
+    NamedBlockStyle blockStyles[8] = {};
+    int blockStyleCount = 0;
+
     Rgba tableBackground = {};
     bool hasTableBackground = false;
 
@@ -20331,6 +21970,8 @@ struct TextViewStyle {
     TextViewStyle& WithForeground(Rgba color);
     TextViewStyle& WithMutedForeground(Rgba color);
     TextViewStyle& WithLink(Rgba color);
+    TextViewStyle& WithLinkHover(Rgba color);
+    Rgba LinkHover() const { return hasLinkHover ? linkHover : link; }
     TextViewStyle& WithSelection(Rgba color);
     TextViewStyle& WithCodeBackground(Rgba color);
     TextViewStyle& WithBorder(Rgba color);
@@ -20354,6 +21995,10 @@ struct TextViewStyle {
                                        uint32_t fields);
     const gpui::Style& BlockquoteStyle() const { return blockquoteStyle; }
     uint32_t BlockquoteStyleFields() const { return blockquoteStyleFields; }
+
+    TextViewStyle& WithBlockStyle(Str name, const gpui::Style& style,
+                                  uint32_t fields);
+    bool BlockStyle(Str name, gpui::Style* out, uint32_t* fields) const;
     TextViewStyle& WithDark(bool value);
 
     TextViewStyle& WithTableRowHover(Rgba color);
@@ -20430,14 +22075,12 @@ struct TextViewMotion {
         return out;
     }
 
-    float StaggerStepMs(int words) const {
+    double StaggerStepMs(int words) const {
         if (words < 2) {
             return 0;
         }
-        if (streamFadeStaggerMs * (float)(words - 1) > streamFadeMs) {
-            return 0;
-        }
-        return streamFadeStaggerMs;
+        return std::min<double>(streamFadeStaggerMs,
+                                (double)streamFadeMs / (words - 1));
     }
 };
 
@@ -20602,10 +22245,17 @@ struct TextViewReveal {
     bool hasMask = false;
 
     Bounds view = {};
+
+    float at = -1;
+    bool always = false;
 };
 
 struct TextViewRevealEvent {
     Bounds line = {};
+};
+
+struct TextViewLinkHoverEvent {
+    Str url;
 };
 
 bool RenderedIndexLocate(const RenderedIndex* index, Span range,
@@ -20613,6 +22263,7 @@ bool RenderedIndexLocate(const RenderedIndex* index, Span range,
 
 struct TextViewParse;
 struct TextViewParseJob;
+struct TextViewVirtualFrame;
 struct TextViewBaselineAck;
 
 struct TaskToggleEvent {
@@ -20627,6 +22278,14 @@ struct TaskToggleEvent {
     Span MarkerRange() const { return Span{markerStart, markerEnd}; }
 };
 
+struct TextViewSelection {
+    Str text;
+    Span sourceRange = {};
+    Point position = {};
+    bool hasSourceRange = false;
+    bool hasPosition = false;
+};
+
 struct TextViewState {
     EntityId self = {};
     Str text = {};
@@ -20639,6 +22298,7 @@ struct TextViewState {
     uint64_t selectionRevision = 0;
     float scrollY = 0;
     bool selectable = false;
+    bool hitTestable = false;
     bool scrollable = false;
 
     int maxLines = -1;
@@ -20648,10 +22308,6 @@ struct TextViewState {
     TextViewMotion motion = {};
 
     Vec<StreamFadeSegment> fadeSegments;
-
-    int selectAllAnchor = -1;
-    int selectAllCursor = -1;
-    int selectAllScope = 0;
 
     Vec<Str> accessibilityLines;
     uint64_t accessibilityLineRevision = UINT64_MAX;
@@ -20665,6 +22321,12 @@ struct TextViewState {
     RangeHighlightFrame* rangeHighlights = nullptr;
 
     TextViewReveal reveal = {};
+
+    struct CustomBlockEmpty {
+        int key = 0;
+        bool empty = false;
+    };
+    Vec<CustomBlockEmpty> customBlockEmpty;
 
     TextViewParse* parsed = nullptr;
     TextViewParseJob* parseFlight = nullptr;
@@ -20700,6 +22362,18 @@ struct TextViewState {
     void SetText(Str value, App* app, Window* window = nullptr);
     void PushStr(Str value, App* app, Window* window = nullptr);
     void SetSelectable(bool value, App* app, Window* window = nullptr);
+
+    TextViewState& HitTestable(bool value = true) {
+        hitTestable = value;
+        return *this;
+    }
+
+    void SetHitTestable(bool value, App* app, Window* window = nullptr);
+
+    bool SourceOffsetForPoint(const Window* window, Point point,
+                              SourceHit* out) const;
+    bool BoundsForSourceOffset(const Window* window, int offset,
+                               CaretAffinity affinity, Bounds* out) const;
     void SetScrollable(bool value, App* app, Window* window = nullptr);
     TextViewState& Motion(TextViewMotion value) {
         motion = value;
@@ -20711,9 +22385,14 @@ struct TextViewState {
                             Window* window = nullptr);
     int SelectedText(Window* window, char* out, int cap) const;
 
+    Str SelectAllText(gpui::SelectionFormat format) const;
+    Str SelectionBlockText(int index, gpui::SelectionFormat format) const;
+
     bool CopyDocumentReady() const {
         return committedRevision >= fullUpdateRevision;
     }
+
+    bool IsParsing() const { return !CopyDocumentReady(); }
 
     bool SelectedSourceRange(const Window* window, Span* out) const;
     bool HasSelection(const Window* window) const;
@@ -20731,6 +22410,9 @@ struct TextViewState {
 
     RangeHighlightError RevealRange(Span range, App* app,
                                     Window* window = nullptr);
+
+    RangeHighlightError RevealRangeAt(Span range, float at, bool always,
+                                      App* app, Window* window = nullptr);
 
     void ReconcileRangeHighlights(const MdNode* doc, Str source, double now,
                                   bool tailOnly = false, int tailStart = -1);
@@ -20758,6 +22440,15 @@ struct TextViewState {
                            const TickEvent* event);
 
     Listener onTaskToggle;
+
+    Listener onLinkHover;
+    Str linkHoverReported;
+    bool linkHoverHave = false;
+    Listener onSelectionChange;
+    Window* selectionReportWindow = nullptr;
+    uint64_t selectionReportRevision = 0;
+    bool selectionReportAttached = false;
+    bool reportedSelection = false;
     Vec<TaskToggleEvent> taskToggles;
     static void OnTaskClick(TextViewState* self, Ctx* cx, const ClickEvent*,
                             int64_t arg);
@@ -20853,11 +22544,21 @@ struct Caret {
 struct LeafPiece {
     Bounds bounds;
     int start;
+
     int end;
     float font;
     float lineH;
     uint16_t weight;
     bool atom;
+    bool wrap = false;
+    float maxW = 0;
+    TextLayout* layout = nullptr;
+};
+
+struct LeafDecoration {
+    uint64_t key;
+    Span range;
+    Rgba color;
 };
 
 }
@@ -20893,13 +22594,16 @@ struct LeafGeometry {
 MdNode* ParseMarkdown(Arena* a, Str source);
 void MdSetLeafKey(MdNode* n, uint64_t key);
 
-void EditorHostBegin();
+void EditorHostBegin(const editor_host::LeafDecoration* decorations = nullptr,
+                     int count = 0);
 void EditorHostEnd();
 bool EditorHostActive();
 const LeafGeometry* EditorHostLeaf(uint64_t key);
 int EditorHostLeafCount();
 
 struct TextView {
+
+    El* (*renderIntoEl)(TextView*) = nullptr;
     Arena* a = nullptr;
     Ctx* cx = nullptr;
     Str source = {};
@@ -20914,16 +22618,19 @@ struct TextView {
     float paragraphGap = 12;
 
     bool selectable = true;
+    bool hitTestable = false;
     CursorKind hoverCursor = CursorKind::Arrow;
     bool hasHoverCursor = false;
 
     bool html = false;
 
     Listener onLink;
+    Listener onLinkHover;
     int64_t onLinkContext = 0;
     bool onLinkHasContext = false;
 
     Listener onTaskToggle;
+    Listener onSelectionChange;
     CodeBlockActionsFn codeActions = nullptr;
 
     CodeBlockHighlighterFn codeHighlighter = nullptr;
@@ -20949,6 +22656,13 @@ struct TextView {
     bool codeBlockScroll = false;
 
     bool scrollable = false;
+
+    gpui::Edges contentPad = {};
+    float contentMaxW = 0;
+
+    float bodyLine = 0;
+
+    bool decimalLists = false;
 
     int surfaceDepth = 0;
 
@@ -21002,6 +22716,7 @@ struct TextView {
 
     const TextViewReveal* revealTarget = nullptr;
     Bounds* revealOut = nullptr;
+    float* revealBounceOffset = nullptr;
 
     Listener onReveal;
 
@@ -21030,6 +22745,13 @@ struct TextView {
     TextView* CodeBlockScroll(bool on = true);
     TextView* Scrollable(bool on = true);
 
+    TextView* ContentInset(gpui::Edges pad, float maxW = 0);
+
+    TextView* BodyLineHeight(float mult);
+
+    TextView* DecimalLists(bool on = true);
+    float LineMult() const;
+
     TextView* MaxLines(int count);
     TextView* ParagraphGap(float px);
     TextView* Motion(TextViewMotion value);
@@ -21038,11 +22760,15 @@ struct TextView {
 
     TextView* OnLink(Listener fn);
 
+    TextView* OnLinkHover(Listener fn);
+
     TextView* Link(TextViewLinkFn hook, void* data = nullptr);
 
     TextView* LinkTooltip(LinkTooltipFn build, void* data = nullptr);
 
     TextView* OnTaskToggle(Listener fn);
+
+    TextView* OnSelectionChange(Listener fn);
 
     TextView* OnReveal(Listener fn);
 
@@ -21094,29 +22820,38 @@ struct TextView {
 
     bool inTodo = false;
 
+    uint8_t listBidi = 0;
+
     const SelBlock* srcBlock = nullptr;
     bool srcLineStart = true;
 
     const SelSource* srcRunLast = nullptr;
     uint8_t srcRunMarks = 0;
+    TextScript srcRunScript = TextScript::None;
     Str srcRunHref = {};
 
     const SelBlock* SrcOpen(Str marker, Str post, bool join = false);
 
     void SrcCell(MdNode* row, MdNode* c, int nCols, const uint8_t* colAlign);
 
-    El* SrcMark(El* t, uint8_t marks, Str href = {});
+    El* SrcMark(El* t, uint8_t marks, Str href = {},
+                TextScript script = TextScript::None);
+    const SelSource* SrcMarkGroup(uint8_t marks, Str href,
+                                  TextScript script = TextScript::None);
 
     void SrcBreak();
 
     El* SrcImage(El* e, MdRun* r);
 
     El* SrcMap(El* t, const SourceSegment* segments, int count, int offset,
-               bool atomic = false);
+               bool atomic = false, const SelSourceSpan* spans = nullptr,
+               int spanCount = 0);
+    El* SrcAtom(El* t, Span span, int renderedLength);
     Listener LinkListener(Str href);
-    void BindViewLink(El* element, Str href);
+    void BindViewLink(El* element, Str href, bool textLink = false);
     void BindLinkedImage(El* image, Str href);
     int nextLinkedImage = 0;
+    int nextShapedLink = 0;
 
     Str BlockText(MdNode* n);
     El* PluginBlock(MdNode* n);
@@ -21127,7 +22862,14 @@ struct TextView {
     El* ScrollTable(MdNode* n);
 
     El* Block(MdNode* n, int depth, bool inList, bool isLast);
-    El* Blocks(El* into, MdNode* n, int depth, bool inList);
+    El* Blocks(El* into, MdNode* n, int depth, bool inList,
+               El* continuation = nullptr);
+    static El* RenderVirtualBlock(void* user, Ctx* cx, int index);
+    static void VirtualBlocksArranged(PaintCtx* ctx, El* list, void* user);
+    static void VirtualBlocksPainted(PaintCtx* ctx, El* list, void* user);
+    El* VirtualBlocks(TextViewState* state, MdNode* doc, uint32_t key,
+                      Listener scroll, TextViewVirtualFrame** out,
+                      const TextSelectionReflow* drag);
     El* Item(MdNode* n, Str marker, int depth);
     El* Table(MdNode* n);
 
@@ -21165,11 +22907,14 @@ struct TextView {
     static void PrepareInheritedColor(PaintCtx* ctx, El* element,
                                       Rgba inherited, void* data);
     static void RevealPainted(PaintCtx* ctx, El* element, void* data);
+    static void RevealArranged(PaintCtx* ctx, El* element, void* data);
 
     bool RevealIn(const MdNode* leaf, int* offset) const;
 
     void RevealMark(El* t, int lo, int offset);
 };
+
+void TextViewReportLinkHover(Window* win);
 
 MdNode* MdParse(Arena* a, Str source);
 
@@ -21209,7 +22954,8 @@ void AlignedSourceSegments(Arena* a, Str raw, Str rendered, int sourceOffset,
 SourceRangeSelection MdSelectedSourceRange(const MdNode* n, int start, int end);
 
 SourceRangeSelection TextHitsSourceRange(const PaintCtx* ctx, int selA,
-                                         int selB, int scope, EntityId owner);
+                                         int selB, int scope, EntityId owner,
+                                         int containment = -1);
 
 TextViewParseJob* TextViewParseNowForTest(TextViewState* s, App* app);
 MdNode* MdParseCachedForTest(Ctx* cx, Arena* frame, Str source,
@@ -21240,25 +22986,6 @@ TextView* HtmlView(Ctx* cx, Str source);
 
 void TableRowCornerRadii(const Style& table, uint32_t fields, bool first,
                          bool last, float* tl, float* tr, float* br, float* bl);
-
-}
-
-#line 1 "src/base/text_boundary.h"
-
-namespace gpui {
-
-CharKind CharKindOf(uint32_t c);
-
-uint32_t CharLowerSimple(uint32_t c);
-
-int Utf8ClipLeft(Str s, int off);
-
-int TextPreviousGraphemeBoundary(Str text, int offset);
-int TextNextGraphemeBoundary(Str text, int offset);
-
-bool TextWordRangeAt(Str s, int off, int* outA, int* outB);
-
-void TextLineRangeAt(Str s, int off, int* outA, int* outB);
 
 }
 
@@ -21300,11 +23027,21 @@ struct HtmlInlineTag {
     float width = 0;
     float height = 0;
     bool isImage = false;
+    VerticalAlign imgAlign = VerticalAlign::Baseline;
 };
 
 HtmlInlineTag HtmlParseInlineTag(Arena* a, Str tag);
 
+struct HtmlQuoteMarks {
+    Str open;
+    Str close;
+};
+
+HtmlQuoteMarks HtmlQuotesForDepth(int depth);
+
 Str HtmlAttrValue(Arena* a, Str attrs, const char* name);
+uint8_t HtmlBlockAlignValue(Str value);
+TextScript HtmlScriptTag(Str name);
 
 inline Rgba DefaultMarkColor() {
     return Rgba{0xfe, 0xf0, 0x8a, 0xff};
@@ -21914,12 +23651,16 @@ constexpr int kTooltipShowDelayMs = 500;
 struct TooltipDefaults {
     int showDelayMs = kTooltipShowDelayMs;
     int gracePeriodMs = kTooltipGracePeriodMs;
+    bool moveTransition = true;
 
     static TooltipDefaults New() { return {}; }
     TooltipDefaults& WithShowDelay(int ms);
     TooltipDefaults& WithGracePeriod(int ms);
+
+    TooltipDefaults& WithMoveTransition(bool enabled);
     int ShowDelay() const { return showDelayMs; }
     int GracePeriod() const { return gracePeriodMs; }
+    bool MoveTransition() const { return moveTransition; }
     void Install(App* app) const;
     static TooltipDefaults Global(const App* app);
 };
@@ -21961,6 +23702,8 @@ struct TooltipRequest {
     Bounds linkRendering = {};
     void* buildData = nullptr;
     Bounds triggerBounds = {};
+
+    uint32_t triggerPath = 0;
     gpui::Placement preferredPlacement = gpui::Placement::Top;
     bool hasPreferredPlacement = false;
     float offset = 0;
@@ -21968,6 +23711,7 @@ struct TooltipRequest {
     bool hasShowDelay = false;
     int showDelayMs = 0;
     Str text = {};
+    Str shortcut = {};
 
     static TooltipRequest New(Bounds triggerBounds, TooltipBuilder build,
                               void* data = nullptr);
@@ -22021,13 +23765,190 @@ struct TooltipPositioner {
 
 void TooltipRequestShow(Window* win, Str text, Bounds triggerBounds,
                         int placement = -1, bool rootLayer = false,
-                        int showDelayMs = -1);
+                        int showDelayMs = -1, Str shortcut = {},
+                        uint32_t triggerPath = 0);
 void TooltipRequestHide(Window* win);
+
+void TooltipDismissForTrigger(Window* win, const Listener& opener);
 void TooltipHide(Window* win);
 
 void TooltipDismissRemoved(Window* win);
 void TooltipUpdateLinkAtPointer(Window* win);
 const TooltipOverlay* TooltipShowing(Window* win);
+
+}
+
+#line 1 "src/base/selection.h"
+
+namespace gpui {
+
+enum class SelectionKeyKind : uint8_t {
+    Index,
+    Id,
+    Name
+};
+
+struct SelectionKey {
+    SelectionKeyKind kind = SelectionKeyKind::Index;
+    uint64_t num = 0;
+    Str name = {};
+
+    static SelectionKey Index(int row);
+    static SelectionKey Id(uint64_t id);
+    static SelectionKey Name(Str name);
+};
+
+void SelectionKeyFree(SelectionKey* key);
+SelectionKey SelectionKeyDup(const SelectionKey& key);
+bool SelectionKeyEq(const SelectionKey& a, const SelectionKey& b);
+
+struct SelectionRows {
+    int (*count)(void* data) = nullptr;
+    bool (*key)(void* data, int row, SelectionKey* out) = nullptr;
+    void* data = nullptr;
+
+    int Count() const { return count ? count(data) : 0; }
+};
+
+struct SelectionModel {
+    SelectionModel() = default;
+    ~SelectionModel();
+    SelectionModel(const SelectionModel&) = delete;
+    SelectionModel& operator=(const SelectionModel&) = delete;
+
+    void Free();
+    SelectionModel& Multiple(bool multiple);
+    SelectionModel& Keyed(bool keyed);
+
+    bool IsMultiple() const;
+    bool IsKeyed() const;
+    int SelectedCount(const SelectionRows& rows) const;
+    bool IsEmpty(const SelectionRows& rows) const;
+    bool HasAnchor() const;
+    bool HasLead() const;
+    bool Anchor(SelectionKey* out) const;
+    bool Lead(SelectionKey* out) const;
+    int AnchorRow(const SelectionRows& rows);
+    int LeadRow(const SelectionRows& rows);
+    bool Contains(const SelectionKey& key) const;
+    bool IsRowSelected(int row, const SelectionRows& rows) const;
+    void SelectedRows(const SelectionRows& rows, Vec<int>* out) const;
+
+    bool SelectOnly(int row, const SelectionRows& rows);
+    bool Toggle(int row, const SelectionRows& rows);
+    bool ExtendTo(int row, bool additive, const SelectionRows& rows);
+    bool SelectAll(const SelectionRows& rows);
+    bool Clear(const SelectionRows& rows);
+    bool Reset(const SelectionRows& rows);
+
+    bool SelectRows(const int* list, int n, const SelectionRows& rows);
+    bool SetMultiple(bool multiple);
+    bool SetKeyed(bool keyed, const SelectionRows& rows);
+    bool InvalidateRows(int rowCount);
+    bool ResolveRows(const SelectionRows& rows);
+
+    struct Range {
+        int start = 0;
+        int end = 0;
+    };
+    struct RangeSet {
+        Vec<Range> ranges;
+        int count = 0;
+        void Clear();
+        bool Contains(int row) const;
+        int CountIn(int start, int end) const;
+        int Insert(int start, int end);
+        int Remove(int start, int end);
+        int Truncate(int end);
+    };
+    struct RowSet {
+        bool all = false;
+        RangeSet rows;
+        bool Contains(int row) const;
+        int Len(int total) const;
+        int CountIn(int start, int end) const;
+        void Insert(int start, int end);
+        void Remove(int start, int end);
+        bool IsCleared() const;
+        void Clear();
+        void Fill();
+    };
+    struct KeySet {
+        bool all = false;
+        Vec<SelectionKey> keys;
+        Vec<uint8_t> state;
+        int used = 0;
+        void Clear();
+        void Free();
+        bool Contains(const SelectionKey& key) const;
+        bool Insert(SelectionKey key);
+        bool Remove(const SelectionKey& key);
+        int Listed() const { return used; }
+        bool IsCleared() const { return !all && used == 0; }
+        void Fill();
+        void Union(KeySet* other);
+    };
+    struct IndexSelection {
+        RowSet base;
+        bool hasRange = false;
+        Range range;
+        int overlap = 0;
+        int Count(int total) const;
+        bool Contains(int row) const;
+        bool Extend(int anchorRow, int start, int end, bool additive,
+                    int total);
+    };
+    struct KeyRange {
+        Range rows;
+        KeySet keys;
+        int overlap = 0;
+        int Outside() const;
+    };
+    friend struct KeySelection;
+    struct KeySelection {
+        KeySet base;
+        bool hasRange = false;
+        KeyRange range;
+
+        mutable int present = 0;
+        int Count(int total) const;
+        int CountWith(bool hasRange, const KeyRange* range, int total) const;
+        int BaseLen(int total) const;
+        void ClearBase();
+        void SetSelected(SelectionKey key, bool selected);
+        bool Contains(const SelectionKey& key) const;
+        bool Extend(SelectionModel* model, int anchorRow, int start, int end,
+                    bool additive, int total, const SelectionRows& rows);
+    };
+
+    enum class Store : uint8_t {
+        Single,
+        Indexes,
+        Keys
+    };
+
+    bool keyed = false;
+    Store store = Store::Single;
+    bool singleSelected = false;
+    IndexSelection indexes;
+    KeySelection keys;
+    bool hasAnchor = false;
+    bool hasLead = false;
+    SelectionKey anchorKey;
+    SelectionKey leadKey;
+    int anchorRow = 0;
+    int leadRow = 0;
+    bool rowsStale = false;
+    int total = 0;
+
+    SelectionKey KeyOf(int row, const SelectionRows& rows) const;
+    void SetEndpoints(int row, SelectionKey key);
+    void CommitRange();
+    int Count() const;
+    void CountPresent(const SelectionRows& rows) const;
+    bool SameLead(int row, const SelectionKey& key,
+                  const SelectionRows& rows) const;
+};
 
 }
 
@@ -22072,12 +23993,17 @@ float VirtualListScrollTo(float origin, float size, float offset,
 
 float VirtualListScrollToItem(const float* sizes, int count, int ix,
                               float offset, float viewport,
-                              ScrollStrategy strategy);
+                              ScrollStrategy strategy, float gap = 0);
 
 float VirtualListScrollToRow(int count, float rowSize, int ix, float offset,
                              float viewport, ScrollStrategy strategy);
 
 float VirtualListContentSize(const float* sizes, int count);
+
+enum class ListAlignment : uint8_t {
+    Top,
+    Bottom
+};
 
 struct VirtualListScrollHandle {
     Axis axis = Axis::Vertical;
@@ -22087,13 +24013,17 @@ struct VirtualListScrollHandle {
     float viewport = 0;
     float contentSize = 0;
 
+    float crossViewport = 0;
+
     bool pending = false;
+    bool pendingBottom = false;
     int pendingIx = 0;
 
     int pendingOffset = 0;
     ScrollStrategy pendingStrategy = ScrollStrategy::Top;
 
     float pendingInItem = 0;
+    ListAlignment alignment = ListAlignment::Top;
 };
 
 void VirtualListScrollToItemDeferred(VirtualListScrollHandle* h, int ix,
@@ -22107,7 +24037,8 @@ void VirtualListScrollToBottomDeferred(VirtualListScrollHandle* h);
 ScrollbarHandle VirtualListScrollbar(VirtualListScrollHandle* handle);
 
 bool VirtualListHandleLayout(VirtualListScrollHandle* h, const float* sizes,
-                             int count, float itemSize, float viewport);
+                             int count, float itemSize, float viewport,
+                             float gap = 0);
 
 VirtualRange VirtualListHandleRange(const VirtualListScrollHandle* h,
                                     const float* sizes, int count,
@@ -22116,6 +24047,8 @@ VirtualRange VirtualListHandleRange(const VirtualListScrollHandle* h,
 struct ItemSizeLayout {
     Vec<float> sizes;
     Vec<float> origins;
+
+    float gap = 0;
     Size contentSize = {};
     Bounds lastLayoutBounds = {};
 
@@ -22127,7 +24060,8 @@ struct ItemSizeLayout {
 
 void ItemSizeLayoutBuild(ItemSizeLayout* layout, Axis axis,
                          const float* itemSizes, int count,
-                         float uniformItemSize, float gap, float crossSize);
+                         float uniformItemSize, float gap, float crossSize,
+                         float scale = 0);
 
 struct VirtualListFrameState {
     VirtualRange visible = {};
@@ -22156,6 +24090,8 @@ struct VirtualListOpts {
     const float* sizes = nullptr;
 
     uint8_t* needsMeasure = nullptr;
+
+    float* measureAllWidth = nullptr;
 
     float scrollY = 0;
     float scrollX = 0;
@@ -22214,7 +24150,10 @@ enum class TreeAction : uint8_t {
     SelectNext,
     Collapse,
     Expand,
-    Confirm
+    Confirm,
+    ExtendUp,
+    ExtendDown,
+    SelectAll
 };
 
 void TreeInitKeys();
@@ -22240,9 +24179,15 @@ struct TreeItem {
     int depth = 0;
 
     bool folder = false;
+
+    bool declaredFolder = false;
     bool expanded = false;
     bool disabled = false;
 };
+
+inline bool TreeItemIsFolder(const TreeItem* item) {
+    return item && (item->folder || item->declaredFolder);
+}
 
 struct TreeEntry {
     const TreeItem* item = nullptr;
@@ -22250,7 +24195,7 @@ struct TreeEntry {
     int depth = 0;
 
     bool IsRoot() const { return depth == 0; }
-    bool IsFolder() const { return item && item->folder; }
+    bool IsFolder() const { return TreeItemIsFolder(item); }
     bool IsExpanded() const { return item && item->expanded; }
     bool IsDisabled() const { return item && item->disabled; }
 };
@@ -22258,9 +24203,13 @@ struct TreeEntry {
 struct TreeEntryState {
     bool selected = false;
     bool rightClicked = false;
+    bool previousSelected = false;
+    bool nextSelected = false;
 
     bool IsSelected() const { return selected; }
     bool IsRightClicked() const { return rightClicked; }
+    bool IsPreviousSelected() const { return previousSelected; }
+    bool IsNextSelected() const { return nextSelected; }
 };
 
 enum class TreeEventKind : uint8_t {
@@ -22282,6 +24231,9 @@ struct TreeState {
     Vec<int> entries;
     int selected = -1;
     int rightClicked = -1;
+    bool multiple = false;
+    Listener onSelectionChange = {};
+    SelectionModel selection;
 
     float rowH = 34;
     float scrollY = 0;
@@ -22290,14 +24242,18 @@ struct TreeState {
 
     float contentH = 0;
     PositiveScroll bounce = {};
+    FocusHandle focus = {};
     Listener onEvent;
 
     Entity<TreeState> self = {};
+
+    FocusHandle FocusHandleOf(App* app);
 
     static void OnRowClick(TreeState* self, Ctx* cx, const ClickEvent* ev,
                            int64_t entryIx);
     static void OnRowMouseDown(TreeState* self, Ctx* cx,
                                const MouseDownEvent* ev, int64_t entryIx);
+    static void OnMouseDownOut(TreeState* self, Ctx* cx, const MouseDownEvent*);
     static void OnScroll(TreeState* self, Ctx* cx, const ScrollEvent* ev);
 
     ~TreeState() {
@@ -22328,7 +24284,12 @@ int TreeRevealItem(TreeState* s, Str id);
 int TreeRevealItem(TreeState* s, Ctx* cx, Str id, ScrollStrategy strategy);
 
 void TreeScrollToItem(TreeState* s, int entryIx, ScrollStrategy strategy);
+void TreeSetMultiple(TreeState* s, bool multiple);
 void TreeSetSelected(TreeState* s, Ctx* cx, int entryIx);
+bool TreeIsEntrySelected(const TreeState* s, int entryIx);
+void TreeSelectedIndices(const TreeState* s, Vec<int>* out);
+void TreeSetSelectedIndices(TreeState* s, Ctx* cx, const int* indices, int n);
+void TreeClick(TreeState* s, Ctx* cx, int entryIx, bool secondary, bool shift);
 void TreeSetSelectedItem(TreeState* s, Ctx* cx, Str id);
 
 void TreeClickEntry(TreeState* s, Ctx* cx, int entryIx);
@@ -22772,6 +24733,8 @@ void ThemeInstall(App* app, ThemeMode mode, const Theme& t);
 
 void ThemeSetRadius(App* app, float radius);
 
+void ThemeSetWindowRadius(App* app, float radius);
+
 float ThemeFontSize(const App* app);
 
 float WheelNotchPixels(const App* app);
@@ -22805,6 +24768,10 @@ void ThemeSetColors(Theme* t, const Theme& colors);
 bool ThemeApplyConfig(App* app, Theme* t, const ThemeConfig* cfg);
 bool ThemeTokensEq(const ThemeTokens& a, const ThemeTokens& b);
 
+Str ThemeSubstituteSystemFont(Str requested, Str resolved);
+
+Str ThemeFontWithBoldFace(Str family, const Str* alternates, int n,
+                          bool (*hasBold)(void* data, Str family), void* data);
 Str ThemeSubstituteSystemFont(Str requested, Str resolved, const Str* installed,
                               int n);
 ThemeMode ThemeGet(const App* app);
@@ -22999,6 +24966,7 @@ struct ThemeConfig {
     Str name = {};
     Str author = {};
     Str url = {};
+    Str sourcePath = {};
     ThemeMode mode = ThemeMode::Light;
     bool isDefault = false;
 
@@ -23019,16 +24987,25 @@ struct ThemeConfig {
 
 bool ThemeConfigNames(const ThemeConfig* cfg, const char* key);
 
+bool ThemeHighlightColor(const ThemeConfig* cfg, const char* key, Rgba* out);
+
 void ThemeConfigResolve(Theme* out, const ThemeConfig* cfg, const Theme& base);
+
+struct ThemeLoadError {
+    Str path = {};
+    Str message = {};
+};
 
 struct ThemeRegistry {
 
     Arena* arena = nullptr;
 
     Arena* names = nullptr;
+    Arena* failures = nullptr;
     Vec<Str> interned;
     Vec<ThemeConfig> themes;
     Vec<Str> loadedDirs;
+    Vec<ThemeLoadError> failedFiles;
     Str active[2] = {};
 
     int watch = 0;
@@ -23038,6 +25015,10 @@ struct ThemeRegistry {
     static ThemeRegistry* Global(App* app);
     static const ThemeRegistry* Global(const App* app);
     int Count() const { return len(themes); }
+
+    Str ThemePath(Str name) const;
+
+    const Vec<ThemeLoadError>& FailedFiles() const { return failedFiles; }
 };
 
 void ThemeRegistryInit(App* app);
@@ -23998,7 +25979,7 @@ struct Avatar {
     bool hasBg = false;
     float size = 48;
 
-    float textPx = -1;
+    float textPx = 14;
 
     bool textSemibold = false;
     float radius = -1;
@@ -24008,11 +25989,14 @@ struct Avatar {
     IconName placeholder = IconName::User;
 
     Str src = {};
+    ImageSource source = {};
 
     static Avatar* New(Ctx* cx);
 
     Avatar* Name(Str s);
+
     Avatar* Src(Str url);
+    Avatar* Src(ImageSource value);
     Avatar* Initials(Str s);
     Avatar* Bg(Background c);
     Avatar* Size(float v);
@@ -24078,6 +26062,8 @@ struct Badge {
     Badge* Child(El* c);
     El* IntoEl();
 };
+
+Rgba ReadableColorOn(Rgba background);
 
 }
 }
@@ -24294,7 +26280,11 @@ struct Breadcrumb {
     Ctx* cx = nullptr;
     ArenaVec<BreadcrumbItem*> items;
 
-    static Breadcrumb* New(Ctx* cx);
+    Str id = {};
+
+    static Breadcrumb* New(Ctx* cx, const char* file = __builtin_FILE(),
+                           int line = __builtin_LINE());
+    Breadcrumb* Id(Str value);
     Breadcrumb* Child(BreadcrumbItem* item);
 
     Breadcrumb* Child(Str label);
@@ -24326,11 +26316,15 @@ struct ButtonCustomVariant {
     bool shadow = false;
     Rgba hover = {};
     Rgba active = {};
+    Rgba hoverForeground = {};
+    bool hasHoverForeground = false;
 
     static ButtonCustomVariant New(const App* app);
 
     ButtonCustomVariant Color(Rgba value) const;
     ButtonCustomVariant Foreground(Rgba value) const;
+
+    ButtonCustomVariant HoverForeground(Rgba value) const;
     ButtonCustomVariant Hover(Rgba value) const;
     ButtonCustomVariant Active(Rgba value) const;
     ButtonCustomVariant Shadow(bool value = true) const;
@@ -24453,6 +26447,8 @@ struct Button {
     bool hasCustom = false;
     Rgba custom = {};
     Str tooltip = {};
+    uint32_t tooltipAction = 0;
+    const char* tooltipActionContext = nullptr;
 
     int8_t tooltipPlacement = -1;
 
@@ -24465,6 +26461,9 @@ struct Button {
     bool hasAccessibilityToggled = false;
     bool accessibilityExpanded = false;
     bool hasAccessibilityExpanded = false;
+
+    bool accessibilitySelected = false;
+    bool hasAccessibilitySelected = false;
     El* extra = nullptr;
     ArenaVec<El*> children;
 
@@ -24486,6 +26485,9 @@ struct Button {
 
     StateStyle selectedStyle = {};
     StateStyle disabledStyle = {};
+
+    StateStyle activeStyle = {};
+    bool hasActiveStyle = false;
 
     static Button* New(Ctx* cx, Str id);
     Button* Label(Str s);
@@ -24515,6 +26517,8 @@ struct Button {
     bool ShowsSelectedStyle() const;
     Button* SelectedStyle(const StateStyle& s);
     Button* DisabledStyle(const StateStyle& s);
+
+    Button* ActiveStyle(const StateStyle& s);
     Button* DropdownCaret(bool v = true);
 
     Button* HoverGroup(bool v = true);
@@ -24537,6 +26541,8 @@ struct Button {
     Button* FocusRing(bool v);
     Button* TrackFocus(FocusHandle handle);
     Button* Tooltip(Str s);
+    Button* TooltipWithAction(Str text, uint32_t action,
+                              const char* context = nullptr);
 
     Button* TooltipPlacement(gpui::Placement placement);
 
@@ -24548,6 +26554,8 @@ struct Button {
     Button* Toggled(bool v = true);
 
     Button* AriaExpanded(bool expanded);
+
+    Button* AriaSelected(bool value);
     Button* OnClick(Listener l);
     Button* OnHover(Listener l);
     Button* OnClickAction(uint32_t action, int64_t arg = 0);
@@ -24582,6 +26590,7 @@ struct Toggle {
     int tooltipShowDelayMs = -1;
     IconName icon = IconName::None;
     ArenaVec<El*> children;
+    ArenaVec<El*> labelChildren;
     bool checked = false;
 
     float width = kAuto;
@@ -24627,6 +26636,8 @@ struct ToggleGroup {
     bool segmented = false;
 
     bool single = false;
+
+    Str accessibilityLabel = {};
     Listener onClick = {};
 
     static ToggleGroup* New(Ctx* cx, Str id);
@@ -24640,6 +26651,7 @@ struct ToggleGroup {
     ToggleGroup* Ghost();
     ToggleGroup* Outline();
     ToggleGroup* Disabled(bool value);
+    ToggleGroup* AccessibilityLabel(Str value);
     El* IntoEl();
 };
 
@@ -25048,6 +27060,195 @@ namespace plot {
 struct Tooltip;
 }
 
+enum class ChartKind : uint8_t {
+    Area,
+    Line,
+    Bar,
+    Candlestick,
+    Radar
+};
+
+using ChartStroke = ::gpui::plot::Curve;
+
+enum class BarAlign : uint8_t {
+    Bottom,
+    Top,
+    Left,
+    Right
+};
+
+struct ChartSeriesExtra {
+    const float* ys = nullptr;
+    Rgba stroke = {};
+    Rgba fillTop = {};
+    Rgba fillBot = {};
+
+    Str name = {};
+};
+
+using ::gpui::plot::AxisLabelPlacement;
+
+using ChartTickFormatFn = Str (*)(Arena* a, double value, void* user);
+
+using ChartTooltipTitleFn = Str (*)(Arena* a, const void* d, void* user);
+using ChartTooltipValueFn = Str (*)(Arena* a, const void* d, int row,
+                                    double value, void* user);
+using ChartTooltipValueColorFn = Rgba (*)(const void* d, int row, double value,
+                                          void* user);
+
+using ChartTooltipContentFn = El* (*)(Ctx * cx, const void* d, void* user);
+
+struct ChartTooltipContent {
+    ChartTooltipTitleFn title = nullptr;
+    void* titleUser = nullptr;
+    ChartTooltipValueFn value = nullptr;
+    void* valueUser = nullptr;
+    ChartTooltipValueColorFn valueColor = nullptr;
+    void* valueColorUser = nullptr;
+    ChartTooltipContentFn content = nullptr;
+    void* contentUser = nullptr;
+
+    const void* data = nullptr;
+    int dataStride = 0;
+
+    const void* Datum(int index, const float* own) const;
+
+    bool TitleText(Arena* a, const void* d, Str fallback, bool hasFallback,
+                   Str* out) const;
+
+    Str ValueText(Arena* a, const void* d, int row, double value,
+                  bool f64 = false) const;
+
+    bool ValueColor(const void* d, int row, double value, Rgba* out) const;
+};
+
+Str ChartFormatValue(Arena* a, double value, bool f64 = false);
+
+struct ChartSeries;
+
+Rgba ChartBarTooltipColor(const ChartSeries& c, int index);
+
+struct ChartAxisOptions {
+
+    bool yAxis = false;
+
+    AxisLabelPlacement axisLabelPlacement = AxisLabelPlacement::Outside;
+
+    int yTickCount = 5;
+
+    ChartTickFormatFn tickFormat = nullptr;
+    void* tickFormatUser = nullptr;
+
+    int xTickCount = -1;
+
+    int gridColumns = 0;
+
+    bool gridDashed = true;
+
+    float yPaddingTop = 10;
+    float yPaddingBottom = 0;
+};
+
+struct ChartSeries : ChartAxisOptions {
+    ChartKind kind = ChartKind::Area;
+    const float* ys = nullptr;
+
+    const double* exact = nullptr;
+    int n = 0;
+
+    const ChartSeriesExtra* more = nullptr;
+    int nMore = 0;
+    int tickMargin = 15;
+
+    const char* const* labels = nullptr;
+
+    bool overlay = false;
+    Rgba stroke = {};
+    Rgba fillTop = {};
+    Rgba fillBot = {};
+
+    float domainMin = 0;
+    float domainMax = 0;
+
+    bool pinnedDomain = false;
+
+    int pointCount = 0;
+
+    const double* referenceLines = nullptr;
+    int nReferenceLines = 0;
+
+    int bandCount = 0;
+
+    const float* opens = nullptr;
+    const float* highs = nullptr;
+    const float* lows = nullptr;
+    Rgba up = {};
+    Rgba down = {};
+
+    float bandPadding = 0.2f;
+    float bandPaddingOuter = 0.1f;
+
+    float maxBandWidth = 30.f;
+    float barRadius = 4;
+    BarAlign barAlign = BarAlign::Bottom;
+
+    const float* bases = nullptr;
+
+    bool barLabels = false;
+
+    const Rgba* barLabelColors = nullptr;
+
+    float barMinLength = 0;
+
+    bool valueAxis = false;
+
+    int valueTickCount = 5;
+
+    const Rgba* barFills = nullptr;
+
+    bool barGradient = false;
+    bool barGradientPerBar = false;
+
+    bool barGradientDiagonal = false;
+    Rgba barFillFrom = {};
+    Rgba barFillTo = {};
+
+    ChartStroke strokeStyle = ChartStroke::Natural;
+    bool dot = false;
+
+    float bodyWidthRatio = 0.8f;
+
+    float radarRadius = 0;
+    int gridLevels = 4;
+
+    bool grid = true;
+
+    bool xAxis = true;
+
+    bool tooltip = false;
+
+    uint32_t id = 0;
+
+    bool appear = false;
+    uint64_t appearGeneration = 0;
+
+    Str name = {};
+
+    ChartTooltipContent tooltipContent = {};
+};
+
+void ChartValueDomain(const ChartSeries& c, float* outMin, float* outMax);
+
+void ChartRadarDomain(const ChartSeries& c, float* outMin, float* outMax);
+
+float ChartRadarFraction(float lo, float hi, float v);
+
+El* ChartEl(Arena* a, const float* ys, int n, Rgba stroke, Rgba fillTop,
+            Rgba fillBot, int tickMargin);
+
+ChartSeries* ChartOf(El* e);
+const ChartSeries* ChartOf(const El* e);
+
 struct ChartTooltipSeriesRow {
     Rgba swatch = {};
     Str name = {};
@@ -25091,6 +27292,7 @@ struct ChartBuilder {
     Arena* a = nullptr;
     Ctx* cx = nullptr;
     Str tooltipName = {};
+    Str accessibilityLabel = {};
 
     uint32_t id = 0;
 
@@ -25103,6 +27305,18 @@ struct ChartBuilder {
     Self* Tooltip(Str name) {
         tooltipName = name;
         return This();
+    }
+
+    Self* AccessibilityLabel(Str label) {
+        accessibilityLabel = label;
+        return This();
+    }
+    El* ApplyPlotAccessibility(El* element) const {
+        if (accessibilityLabel.s) {
+            element->Role(AccessibilityRole::Image)
+                ->AriaLabel(accessibilityLabel);
+        }
+        return element;
     }
 
     Self* Id(Str name) {
@@ -25212,6 +27426,16 @@ struct PieSlice {
     Str tooltipName = {};
     Str tooltipValue = {};
 };
+
+struct PieLabelLayout {
+    float arcX = 0;
+    float arcY = 0;
+    float labelX = 0;
+    float y = 0;
+    Str text = {};
+};
+
+void PieSpreadLabels(ArenaVec<PieLabelLayout>& items, float top, float bottom);
 
 struct PieChart : ChartBuilder<PieChart> {
     ArenaVec<PieSlice> slices;
@@ -25781,8 +28005,8 @@ struct Checkbox : ChoiceBuilder<Checkbox> {
 
 El* ChoiceMark(Ctx* cx, Str id, IconName mark, bool disabled, float size);
 
-El* ChoiceLabelColumn(Ctx* cx, El* indicator, float box, Str label, Str hint,
-                      UiSize size, bool disabled, bool wrapLabel);
+El* ChoiceLabelColumn(Ctx* cx, Str label, Str hint, UiSize size, bool disabled,
+                      bool wrapLabel, float labelFont = 0);
 
 }
 }
@@ -25890,6 +28114,7 @@ struct ColorPicker {
 
     IconName icon = IconName::None;
     UiSize size = UiSize::Medium;
+    PopupAnchor anchor = PopupAnchor::TopLeft;
 
     const uint32_t* featured = nullptr;
     int nFeatured = 0;
@@ -25910,6 +28135,7 @@ struct ColorPicker {
     ColorPicker* AccessibilityLabel(Str s);
     ColorPicker* Icon(IconName v);
     ColorPicker* WithSize(UiSize s);
+    ColorPicker* Anchor(PopupAnchor value);
     ColorPicker* FeaturedColors(const uint32_t* colors, int n);
     ColorPicker* OnChange(Listener fn);
     ColorPicker* Refine(const Style& s, uint32_t fields);
@@ -25977,7 +28203,10 @@ enum class ListAction : uint8_t {
     SelectPrev,
     SelectNext,
     Confirm,
-    Cancel
+    Cancel,
+    ExtendUp,
+    ExtendDown,
+    SelectAll
 };
 
 struct ListKeyAction {
@@ -26006,6 +28235,19 @@ struct ListRow {
     IndexPath Path() const { return IndexPath{section, row, 0}; }
 };
 
+struct ListState;
+
+struct ListCountSource {
+    Ctx context;
+    uint64_t frame = 0;
+    void* data = nullptr;
+    int (*sections)(Ctx*, void*) = nullptr;
+    int (*items)(Ctx*, void*, int) = nullptr;
+
+    void Refresh(ListState* list) const;
+    bool IsCurrent(Ctx* cx) const;
+};
+
 struct ListState {
 
     int count = 0;
@@ -26014,6 +28256,8 @@ struct ListState {
 
     int rightClicked = -1;
     bool selectable = true;
+
+    bool multiple = false;
 
     bool resetOnCancel = true;
 
@@ -26039,6 +28283,13 @@ struct ListState {
     bool hasMore = false;
     int loadMoreThreshold = 20;
     Listener onEvent = {};
+    Listener onSelectionChange = {};
+    SelectionModel selection;
+    int selectionRowCount = -1;
+    bool (*itemKey)(void* data, IndexPath ix, SelectionKey* out) = nullptr;
+    void* itemKeyData = nullptr;
+    bool (*itemDisabled)(void* data, IndexPath ix) = nullptr;
+    void* itemDisabledData = nullptr;
 
     Listener onPerformSearch = {};
     Listener onCancelSearch = {};
@@ -26047,6 +28298,8 @@ struct ListState {
     Listener onConfirm = {};
     Listener onCancel = {};
     Listener onLoadMore = {};
+    ListCountSource countSource;
+    bool highlightSearchResults = false;
 
     InputState* queryInput = nullptr;
     Str lastQuery = {};
@@ -26094,8 +28347,12 @@ void ListScrollToItem(ListState* s, int entry, ScrollStrategy strategy);
 
 bool ListShouldLoadMore(const ListState* s, int lastVisibleRow);
 
+void ListSetMultiple(ListState* s, bool multiple);
 void ListSetSelectedIndex(ListState* s, Ctx* cx, int entry, bool scroll = false,
                           ScrollStrategy strategy = ScrollStrategy::Top);
+bool ListIsEntrySelected(const ListState* s, int entry);
+void ListSelectedEntries(const ListState* s, Vec<int>* out);
+void ListSetSelectedEntries(ListState* s, Ctx* cx, const int* entries, int n);
 void ListSetRightClickedIndex(ListState* s, Ctx* cx, int entry);
 bool ListSelectedIndex(const ListState* s, IndexPath* out);
 bool ListRightClickedIndex(const ListState* s, IndexPath* out);
@@ -26115,7 +28372,8 @@ void ListOnAction(ListState* self, Ctx* cx, const ActionEvent* ev);
 
 void ListBindKeys(Ctx* cx, El* root, Entity<ListState> state);
 
-void ListClickRow(ListState* s, Ctx* cx, int ix, bool secondary);
+void ListClickRow(ListState* s, Ctx* cx, int ix, bool secondary,
+                  bool shift = false, int clickCount = 1);
 
 void ListRightClickRow(ListState* s, Ctx* cx, int ix);
 
@@ -26138,6 +28396,8 @@ struct ListItem {
     El* child = nullptr;
     bool selected = false;
     bool secondarySelected = false;
+    bool previousSelected = false;
+    bool nextSelected = false;
     bool confirmed = false;
     bool disabled = false;
 
@@ -26150,6 +28410,7 @@ struct ListItem {
     static ListItem* New(Ctx* cx, El* child);
     ListItem* Selected(bool v);
     ListItem* SecondarySelected(bool v);
+    ListItem* SelectedNeighbors(bool previous, bool next);
     ListItem* Confirmed(bool v);
     ListItem* CheckIcon(IconName icon);
     ListItem* Disabled(bool v);
@@ -26175,6 +28436,9 @@ struct ListDelegate {
     bool (*hasMore)(Ctx* cx, void* data) = nullptr;
     int (*loadMoreThreshold)(void* data) = nullptr;
 
+    bool (*itemKey)(void* data, IndexPath ix, SelectionKey* out) = nullptr;
+    bool (*itemDisabled)(void* data, IndexPath ix) = nullptr;
+
     Listener performSearch = {};
     Listener cancelSearch = {};
     Listener setSelectedIndex = {};
@@ -26182,6 +28446,8 @@ struct ListDelegate {
     Listener confirm = {};
     Listener cancel = {};
     Listener loadMore = {};
+
+    Str (*itemAccessibilityLabel)(Ctx* cx, void* data, IndexPath ix) = nullptr;
 };
 
 void ListSyncDelegate(Ctx* cx, ListState* s, const ListDelegate& delegate,
@@ -26424,12 +28690,15 @@ struct SearchableListState {
 
     Vec<int> selected;
     bool open = false;
+    bool revealSelectedOnOpen = false;
 
     int8_t menuPlacement = -1;
     float heldItemsHeight = 0;
+    float menuItemsMaxH = -1;
     void ResetMenuGeometry() {
         menuPlacement = -1;
         heldItemsHeight = 0;
+        menuItemsMaxH = -1;
     }
 
     Bounds triggerBounds = {};
@@ -26463,6 +28732,7 @@ struct SearchableListState {
     void SelectedValues(Vec<Str>* out) const;
     bool IsOpen() const { return open; }
     const FocusHandle* Focus() const { return &triggerFocus; }
+
     bool AddSelectedIndex(IndexPath index);
     bool RemoveSelectedIndex(IndexPath index);
     void SetSelectedIndices(const IndexPath* indices, int n);
@@ -26566,7 +28836,8 @@ struct SearchableContentBuilder : Base {
     }
 };
 
-El* SearchableListPlaceMenu(Ctx* cx, El* menu, SearchableListState* state);
+El* SearchableListPlaceMenu(Ctx* cx, El* menu, SearchableListState* state,
+                            El* items = nullptr);
 
 struct SearchableList
     : SearchableContentBuilder<SearchableList, SearchableListContent> {
@@ -26577,6 +28848,8 @@ struct SearchableList
     El* empty = nullptr;
     float w = 240;
     float maxH = 320;
+    El** itemsPaneOut = nullptr;
+    bool revealSelected = false;
 
     bool inSelect = false;
 
@@ -26849,6 +29122,9 @@ struct ComboboxState {
     Bounds bounds = {};
     Entity<ComboboxState> self = {};
 
+    Vec<Str> itemValues;
+    bool haveItemValues = false;
+
     static Entity<ComboboxState> New(App* app);
     SearchableListState* List() { return &state; }
     const SearchableListState* List() const { return &state; }
@@ -26861,6 +29137,7 @@ struct ComboboxState {
     const Vec<int>& Selection() const { return state.selected; }
     void SetSelectedValues(const Str* values, int nValues, Ctx* cx);
     void SetSelectedIndices(const IndexPath* indices, int n, Ctx* cx);
+
     bool AddSelectedIndex(IndexPath index, Ctx* cx);
     bool RemoveSelectedIndex(IndexPath index, Ctx* cx);
     void ClearSelection(Ctx* cx);
@@ -26879,7 +29156,7 @@ struct ComboboxState {
     static void OnMouseDownOut(ComboboxState* self, Ctx* cx,
                                const MouseDownEvent* event);
 
-    ~ComboboxState() { VecReset(selectionSnapshot); }
+    ~ComboboxState();
 };
 
 Entity<SearchableListState> ComboboxListEntity(Entity<ComboboxState> state);
@@ -26936,10 +29213,14 @@ struct Keystroke {
     bool shift = false;
 
     bool platform = false;
+
+    bool function = false;
     Str key = {};
 };
 
 int KbdFormat(Keystroke stroke, char* out, int cap);
+
+int KbdFormatFor(Keystroke stroke, bool apple, char* out, int cap);
 
 Str KbdFormatStr(Ctx* cx, Keystroke stroke);
 
@@ -26961,6 +29242,8 @@ struct Kbd {
     static Kbd* New(Ctx* cx, Str stroke);
 
     static Kbd* New(Ctx* cx, Keystroke stroke);
+
+    static Kbd* Label(Ctx* cx, Str label);
 
     static Kbd* ForAction(Ctx* cx, uint32_t action,
                           const char* context = nullptr);
@@ -27064,6 +29347,12 @@ struct CommandEvent {
 Str CommandContext();
 void CommandInitKeys();
 
+struct CommandRowMeasure {
+    bool set = false;
+    bool hasStroke = false;
+    Keystroke stroke = {};
+};
+
 struct CommandState {
 
     InputState query;
@@ -27080,6 +29369,13 @@ struct CommandState {
     Vec<CommandMatch> matched;
 
     Vec<float> rowSizes;
+
+    float listMaxH = -1;
+
+    int scrolledRow = -1;
+    bool hasNonTemplateSizes = false;
+
+    Vec<CommandRowMeasure> measuredRows;
     bool needsMeasure = true;
 
     uint64_t layoutKey = 0;
@@ -27091,7 +29387,10 @@ struct CommandState {
 
     float measuredRem = 0;
 
-    uint32_t measuredKeymap = 0;
+    float templateHeading = 0;
+    float templateItem = 0;
+    float templateFont = -1;
+    float templateRem = -1;
 
     int measureCount = 0;
 
@@ -27118,6 +29417,7 @@ struct CommandState {
         VecReset(rows);
         VecReset(matched);
         VecReset(rowSizes);
+        VecReset(measuredRows);
         VecReset(applied);
     }
 };
@@ -27148,6 +29448,7 @@ struct Command {
     bool filterable = true;
     bool highlightMatches = false;
     Str placeholder = {};
+    Str ariaLabel = {};
 
     El* empty = nullptr;
     El* header = nullptr;
@@ -27156,6 +29457,7 @@ struct Command {
     El* (*headerFn)(Ctx* cx, const CommandState* s) = nullptr;
 
     float maxH = -1;
+    UiSize size = UiSize::Medium;
     bool bordered = true;
 
     int scrollBounce = -1;
@@ -27177,11 +29479,15 @@ struct Command {
     Command* Filterable(bool v);
     Command* HighlightMatches(bool v = true);
     Command* Placeholder(Str s);
+
+    Command* AriaLabel(Str label);
     Command* Empty(El* e);
     Command* Header(El* e);
     Command* Header(El* (*build)(Ctx* cx, const CommandState* s));
     Command* Footer(El* e);
     Command* MaxH(float v);
+
+    Command* WithSize(UiSize value);
     Command* Bordered(bool v);
     Command* ScrollBounce(bool v);
     Command* W(float v);
@@ -27392,6 +29698,9 @@ struct DatePickerState {
     Matcher disabledMatcher = {};
     Subscription calendarSubscription = {};
     int firstDayOfWeek = 0;
+
+    bool timeZoneSet = false;
+    int timeZoneOffsetMinutes = 0;
     Bounds bounds = {};
 
     ~DatePickerState();
@@ -27404,7 +29713,7 @@ struct DatePickerState {
     static void OnOpenChange(DatePickerState* self, Ctx* cx,
                              const ClickEvent* ev, int64_t open);
     static void OnDismiss(DatePickerState* self, Ctx* cx,
-                          const MouseUpEvent* ev);
+                          const MouseDownEvent* ev);
     static void OnClear(DatePickerState* self, Ctx* cx, const ClickEvent* ev);
 };
 
@@ -27424,6 +29733,9 @@ void DatePickerStateSetDisabledMatcher(DatePickerState* state, Matcher matcher,
                                        Ctx* cx = nullptr);
 void DatePickerStateSetYearRange(DatePickerState* state, int minYear,
                                  int maxYear, Ctx* cx = nullptr);
+
+void DatePickerStateSetTimeZone(DatePickerState* state, bool set,
+                                int offsetMinutes, Ctx* cx = nullptr);
 void DatePickerStateSelectPreset(DatePickerState* state,
                                  const DateRangePreset& preset, Ctx* cx,
                                  bool emit = true);
@@ -27460,6 +29772,8 @@ struct DatePicker : CalendarListenerSetters<DatePicker> {
     int month2 = 0;
     int day2 = 0;
     Str placeholder = {};
+
+    Str accessibilityLabel = {};
     DateFormat format = DateFormat::Slash;
     UiSize size = UiSize::Medium;
     float width = kFill;
@@ -27494,6 +29808,8 @@ struct DatePicker : CalendarListenerSetters<DatePicker> {
     DatePicker* View(int y, int m);
     DatePicker* RangeEnd(int y, int m, int d);
     DatePicker* Placeholder(Str s);
+
+    DatePicker* AccessibilityLabel(Str s);
     DatePicker* Format(DateFormat f);
     DatePicker* WithSize(UiSize s);
     DatePicker* W(float v);
@@ -27598,7 +29914,19 @@ struct DescriptionList {
 
 namespace gpui {
 
+struct DialogId {
+    bool IsValid() const { return value != UINT32_MAX; }
+    bool operator==(const DialogId&) const = default;
+
+  private:
+    uint32_t value = UINT32_MAX;
+    friend DialogId WindowOpenDialog(Ctx* cx, EntityId view, bool overlay);
+    friend void WindowCloseDialogById(Ctx* cx, DialogId id);
+};
+
 namespace component {
+
+using gpui::DialogId;
 
 constexpr float ANIMATION_DURATION = 250.f;
 
@@ -27612,6 +29940,7 @@ enum class DialogEntrance : uint8_t {
 struct DialogMount {
     bool bound = false;
     uint32_t id = 0;
+
     int layerIx = 0;
 
     int stackDepth = 0;
@@ -27735,6 +30064,9 @@ struct Dialog {
     DialogButtonProps buttonProps = {};
 
     float width = 448;
+
+    bool hasMaxWidth = false;
+    float maxWidth = 0;
     float height = 0;
 
     bool hasMarginTop = false;
@@ -27775,13 +30107,19 @@ struct Dialog {
     bool footerMuted = false;
     bool footerDivider = false;
 
+    bool hasShadows = false;
+    const BoxShadow* shadows = nullptr;
+    int shadowCount = 0;
+
     static Dialog* New(Ctx* cx);
+
     Dialog* Title(Str s);
     Dialog* Description(Str s);
     Dialog* Open(bool v);
     Dialog* Body(El* e);
     Dialog* Surface(El* e);
     Dialog* W(float px);
+    Dialog* MaxW(float px);
     Dialog* H(float px);
     Dialog* MarginTop(float px);
 
@@ -27811,6 +30149,8 @@ struct Dialog {
     Dialog* FooterStretch(bool v = true);
     Dialog* FooterMuted(bool v = true);
     Dialog* FooterDivider(bool v = true);
+
+    Dialog* Shadow(const BoxShadow* values, int count);
     Dialog* OnClose(Listener fn);
     Dialog* OnCancel(Listener fn);
     Dialog* OnOk(Listener fn);
@@ -27936,6 +30276,8 @@ enum class DiffEventKind : uint8_t {
     FileExpanded,
     FileCollapsed,
     ConflictResolved,
+
+    Scrolled,
 };
 
 struct DiffEvent {
@@ -27945,8 +30287,8 @@ struct DiffEvent {
     Str path = {};
     DiffSide side = DiffSide::Original;
     DiffSide endSide = DiffSide::Original;
-    int start = 1;
-    int end = 1;
+    size_t start = 1;
+    size_t end = 1;
     int conflict = 0;
 };
 
@@ -27971,11 +30313,11 @@ struct DiffParseOptions {
 struct DiffLinePosition {
     Str path = {};
     DiffSide side = DiffSide::Original;
-    int line = 1;
-    static DiffLinePosition New(Str path, DiffSide side, int line);
+    size_t line = 1;
+    static DiffLinePosition New(Str path, DiffSide side, size_t line);
     Str Path() const { return path; }
     DiffSide Side() const { return side; }
-    int Line() const { return line; }
+    size_t Line() const { return line; }
 };
 
 struct DiffTextPosition {
@@ -27993,16 +30335,16 @@ struct DiffTextPosition {
 struct DiffLineRange {
     Str path = {};
     DiffSide side = DiffSide::Original;
-    int start = 1;
+    size_t start = 1;
     DiffSide endSide = DiffSide::Original;
-    int end = 1;
-    static DiffLineRange New(Str path, DiffSide side, int start, int end);
+    size_t end = 1;
+    static DiffLineRange New(Str path, DiffSide side, size_t start, size_t end);
     DiffLineRange WithEndSide(DiffSide side) const;
     Str Path() const { return path; }
     DiffSide Side() const { return side; }
-    int Start() const { return start; }
+    size_t Start() const { return start; }
     DiffSide EndSide() const { return endSide; }
-    int End() const { return end; }
+    size_t End() const { return end; }
     bool IsSingleSide() const { return side == endSide; }
 };
 
@@ -28111,7 +30453,7 @@ struct DiffConflict {
 };
 
 struct DiffSourceLine {
-    int lineNumber = 0;
+    size_t lineNumber = 0;
     Str text = {};
     Str display = {};
     int sourceStart = 0;
@@ -28153,10 +30495,10 @@ struct DiffHunk {
     int modifiedEnd = 0;
     Str label = {};
 
-    int originalLinesStart = 0;
-    int originalLinesEnd = 0;
+    size_t originalLinesStart = 0;
+    size_t originalLinesEnd = 0;
     bool truncated = false;
-    int HiddenLinesBefore(const DiffHunk* previous) const;
+    size_t HiddenLinesBefore(const DiffHunk* previous) const;
     Str Label() const { return label; }
 };
 
@@ -28183,7 +30525,7 @@ struct DiffRun {
 };
 
 struct DiffExcerpt {
-    int first = 1;
+    size_t first = 1;
     Str text = {};
 };
 
@@ -28235,15 +30577,30 @@ struct DiffFile {
     int Deletions() const { return deletions; }
     bool HasChanges() const;
     bool IsSingleColumn() const;
+
+    TempStr ChangeStatistics() const;
     int ConflictCount() const { return len(conflicts); }
     const DiffConflict* Conflicts() const { return conflicts.els; }
     int LinesCount(DiffSide side) const;
     Str Source(DiffSide side) const;
     const DiffSourceLine* Lines(DiffSide side) const;
 
-    Str TextForLines(Arena* a, DiffSide side, int start, int end) const;
-    int LineNumber(DiffSide side, int index) const;
-    int LineIndex(DiffSide side, int line) const;
+    template <typename Visit>
+    void SourceLines(Visit visit) const {
+        for (const DiffPatchLine& line : patchLines) {
+            DiffSide side =
+                line.modified >= 0 ? DiffSide::Modified : DiffSide::Original;
+            int ix = line.Line(side);
+            if (ix < 0) continue;
+            const DiffSourceLine& source = Lines(side)[ix];
+            visit(DiffLinePosition::New(Path(), side, source.lineNumber),
+                  source.text);
+        }
+    }
+
+    Str TextForLines(Arena* a, DiffSide side, size_t start, size_t end) const;
+    size_t LineNumber(DiffSide side, int index) const;
+    int LineIndex(DiffSide side, size_t line) const;
     const DiffLinePair* Pairs() const { return pairs.els; }
     int PairCount() const { return len(pairs); }
     const DiffHunk* Hunks() const { return hunks.els; }
@@ -28277,6 +30634,7 @@ struct DiffRow {
     int original = -1;
     int modified = -1;
     bool changed = false;
+    bool operator==(const DiffRow&) const = default;
     int File() const { return file; }
 };
 
@@ -28307,11 +30665,44 @@ struct DiffSyntaxStyle {
 using DiffSyntaxHighlighter = void (*)(void* data, Str language, Str text,
                                        Vec<DiffSyntaxStyle>* out);
 
+enum class SyntaxTok : uint8_t;
+
 struct DiffSyntaxSpan : DiffSyntaxStyle {
     int file = 0;
     uint8_t side = 0;
     int line = 0;
+    SyntaxTok token = {};
 };
+
+struct DiffCodeRunGeometry {
+    int file = 0;
+    DiffSide side = DiffSide::Original;
+    int line = 0;
+    int displayStart = 0;
+    Str text = {};
+    Bounds bounds = {};
+    Bounds visible = {};
+    TextLayout* layout = nullptr;
+};
+
+struct DiffTextSelection {
+    int file = -1;
+    int cursorFile = -1;
+    DiffSide side = DiffSide::Original;
+    int anchor = 0;
+    int cursor = 0;
+    Selection unit = {};
+    int clicks = 1;
+    bool dragging = false;
+    bool hitText = false;
+
+    bool HasSourceRange() const {
+        return file >= 0 && cursorFile == file && hitText && anchor != cursor;
+    }
+};
+
+struct DiffPresentationJob;
+struct DiffOwnedSyntaxHighlighter;
 
 struct DiffState {
     App* app = nullptr;
@@ -28332,9 +30723,24 @@ struct DiffState {
     Vec<int> rowFileBase;
     int scrollItem = 0;
     VirtualListScrollHandle listScroll = {};
+    bool stickyHeader = true;
+    float pinnedBarHeight = 0.f;
+    Vec<float> rowHeights;
+    Vec<uint8_t> rowNeedsMeasure;
+    Vec<int> measuredAnnotations;
+    float rowMeasureWidth = -1.f;
+    float rowMeasureFont = 0.f;
+    float rowMeasureSplit = 0.f;
+
+    float codeRowHeight = 24.f;
+    float codeFontSize = 0;
+    int codeFontWord = 0;
+    uint64_t rowMeasureStyle = 0;
     float horizontalScrollX = 0;
+    float horizontalScrollMax = 0;
     float horizontalCodeWidth = 0;
     float horizontalCodeFont = 0;
+    int horizontalCodeWord = 0;
     int horizontalNumberDigits = 0;
     FocusHandle focus = {};
     bool hasSelection = false;
@@ -28344,14 +30750,22 @@ struct DiffState {
     bool hasCursor = false;
     DiffLinePosition cursor = {};
     bool selecting = false;
+    DiffTextSelection textSelection = {};
+    Vec<DiffCodeRunGeometry> codeRuns;
+    Bounds selectionViewport = {};
+    Point selectionPointer = {};
+    int selectionTimer = 0;
     bool inlineOn = true;
     DiffInlineUnit inlineUnit = DiffInlineUnit::Word;
     int inlineMaxLineLength = 1000;
+    int presentationPreparedFiles = 0;
+    DiffPresentationJob* presentationJob = nullptr;
     int syntaxMaxLineLength = 1000;
     Vec<DiffEvent> emitted;
     Entity<DiffState> self = {};
     DiffSyntaxHighlighter syntaxFn = nullptr;
     void* syntaxData = nullptr;
+    DiffOwnedSyntaxHighlighter* ownedSyntax = nullptr;
     bool syntaxPrepared = false;
     Vec<DiffSyntaxSpan> syntaxSpans;
 
@@ -28368,6 +30782,8 @@ struct DiffState {
     static El* Render(DiffState* self, Ctx* cx);
     void Bind(App* app, Entity<DiffState> self);
     void SetFiles(DiffFile** files, int count, Ctx* cx);
+
+    Vec<DiffFile*> TakeFiles();
     DiffState* WithMode(DiffMode mode);
     DiffState* WithContextLines(bool has, int lines);
     DiffState* WithExpansionLines(int lines);
@@ -28400,6 +30816,12 @@ struct DiffState {
 
     DiffState* WithSyntaxHighlighter(DiffSyntaxHighlighter fn, void* data);
     void SetSyntaxHighlighter(DiffSyntaxHighlighter fn, void* data, Ctx* cx);
+
+    DiffState* WithBackgroundSyntaxHighlighter(DiffSyntaxHighlighter fn,
+                                               void* data,
+                                               void (*dispose)(void*));
+    void SetBackgroundSyntaxHighlighter(DiffSyntaxHighlighter fn, void* data,
+                                        void (*dispose)(void*), Ctx* cx);
     void ClearSyntaxHighlighter(Ctx* cx);
     int SyntaxStyleCount(int file, DiffSide side, int line) const;
     DiffSyntaxStyle SyntaxStyleAt(int file, DiffSide side, int line,
@@ -28421,6 +30843,8 @@ struct DiffState {
     Str SelectedText(Arena* a) const;
 
     bool HasLine(DiffLinePosition position) const;
+
+    bool TopVisibleLine(DiffSide side, DiffLinePosition* out) const;
     void ScrollToLine(DiffLinePosition position, Ctx* cx);
     void ScrollToFile(Str path, Ctx* cx);
     void NextChange(Ctx* cx);
@@ -28433,8 +30857,10 @@ struct DiffState {
     void BeginLineSelection(DiffLinePosition position, bool extend, Ctx* cx);
     void DragLineSelection(DiffLinePosition position, Ctx* cx);
     void EndLineSelection(Ctx* cx);
+
     void EnsurePresentation();
     void EnsureSyntax();
+    void EnsureFilePresentation(bool background);
     int RowCount() const { return len(rows); }
     const DiffRow* Rows() const { return rows.els; }
     int ScrollItem() const { return scrollItem; }
@@ -28452,11 +30878,18 @@ struct Diff {
     bool lineNumber = true;
     bool syntaxHighlight = true;
     bool headerVisible = true;
+    bool stickyHeader = true;
     DiffHoverHighlight hoverHighlight = DiffHoverHighlight::None;
     DiffHunkSeparator hunkSeparator = DiffHunkSeparator::Metadata;
     DiffChangeIndicator changeIndicator = DiffChangeIndicator::Signs;
     bool changeBackground = true;
     bool softWrap = false;
+
+    float textSize = 0;
+
+    Str fontFamily = {};
+    bool hasHorizontalScrollbarMode = false;
+    ScrollbarMode horizontalScrollbarMode = ScrollbarMode::Hover;
     float splitRatio = 0.5f;
 
     const DiffAnnotation* annotations = nullptr;
@@ -28477,6 +30910,9 @@ struct Diff {
     El* (*headerTitleSuffix)(Ctx*, const DiffFile*, void*) = nullptr;
     El* (*headerSuffix)(Ctx*, const DiffFile*, void*) = nullptr;
     void* headerUser = nullptr;
+
+    El* (*notice)(Ctx*, const DiffFile*, void*) = nullptr;
+    void* noticeUser = nullptr;
     void (*onAddAnnotation)(Ctx*, const DiffLineRange*, void*) = nullptr;
     void* addUser = nullptr;
     void (*onLineClick)(Ctx*, const DiffLinePosition*, const ClickEvent*,
@@ -28496,11 +30932,17 @@ struct Diff {
     Diff* LineNumber(bool v);
     Diff* SyntaxHighlight(bool v);
     Diff* HeaderVisible(bool v);
+
+    Diff* StickyHeader(bool v);
     Diff* HoverHighlight(DiffHoverHighlight v);
     Diff* HunkSeparator(DiffHunkSeparator v);
     Diff* ChangeIndicator(DiffChangeIndicator v);
     Diff* ChangeBackground(bool v);
     Diff* SoftWrap(bool v);
+    Diff* TextSize(float px);
+    Diff* FontFamily(Str family);
+
+    Diff* HorizontalScrollbarMode(ScrollbarMode mode);
 
     Diff* SplitRatio(float ratio);
     Diff* Annotations(const DiffAnnotation* items, int count);
@@ -28526,6 +30968,8 @@ struct Diff {
     Diff* HeaderTitleSuffix(El* (*fn)(Ctx*, const DiffFile*, void*),
                             void* user);
     Diff* HeaderSuffix(El* (*fn)(Ctx*, const DiffFile*, void*), void* user);
+
+    Diff* Notice(El* (*fn)(Ctx*, const DiffFile*, void*), void* user);
     Diff* OnAddAnnotation(void (*fn)(Ctx*, const DiffLineRange*, void*),
                           void* user);
 
@@ -28551,6 +30995,10 @@ void DiffInitKeys();
 
 bool DiffRunBounds(Window* win, DiffSide side, int lineIx, Bounds* out);
 
+int DiffPinnedFile(const DiffState* state, int top, float into);
+
+int DiffDisplayCells(Str text);
+
 bool DiffHasLineEndingChange(const DiffFile* file, DiffSide side, int ix,
                              int counterpart);
 
@@ -28559,6 +31007,193 @@ bool DiffHasLineEndingChange(const DiffFile* file, DiffSide side, int ix,
 template <>
 struct EventEmitter<component::DiffState, component::DiffEvent> {};
 
+}
+
+#line 1 "src/ui/tab.h"
+
+namespace gpui {
+
+namespace component {
+
+struct PopupMenu;
+using TabContextMenuFn = PopupMenu* (*)(void* user, Ctx* cx, int ix,
+                                        PopupMenu* menu);
+
+struct TabReorderEvent {
+    int from = 0;
+    int to = 0;
+};
+
+inline int TabBarReorderTo(int from, int ix, bool after) {
+    int target = ix + (after ? 1 : 0);
+    return target > from ? target - 1 : target;
+}
+
+inline bool TabBarDropsAfter(float x, Bounds bounds, bool rtl) {
+    float center = bounds.x + bounds.w * 0.5f;
+    return (x - center > 0.f) != rtl;
+}
+
+enum class TabVariant : uint8_t {
+    Tab,
+    Outline,
+    Pill,
+    Segmented,
+    Underline,
+    Folder
+};
+
+float TabHeight(TabVariant v, UiSize size);
+float TabInnerHeight(TabVariant v, UiSize size);
+
+float TabPadX(TabVariant v, UiSize size);
+
+Rgba TabForeground(TabVariant v, bool selected, const Theme& th);
+
+float TabMarginTop(TabVariant v, UiSize size);
+float TabMarginBottom(TabVariant v, UiSize size);
+
+float TabBarGap(TabVariant v, UiSize size);
+
+float TabBarPadX(TabVariant v, UiSize size);
+
+float TabBarRadius(TabVariant v, UiSize size, float radius, float radiusLg);
+float TabRadius(TabVariant v, UiSize size, float radius, float radiusLg);
+float TabInnerRadius(TabVariant v, UiSize size, float radius, float radiusLg);
+
+struct FolderTabMetrics {
+    float topPadding = 0;
+    float radius = 0;
+    float paddingX = 0;
+    float separatorHeight = 0;
+};
+FolderTabMetrics FolderTabMetricsFor(UiSize size, float radius, float radiusLg);
+
+float TabOverhang(TabVariant v, UiSize size, float radius, float radiusLg);
+
+struct Tab {
+    Arena* a = nullptr;
+    Ctx* cx = nullptr;
+    Str label = {};
+    Str ariaLabel = {};
+    IconName icon = IconName::None;
+    El* prefix = nullptr;
+    El* suffix = nullptr;
+    ArenaVec<El*> children;
+    TabVariant variant = TabVariant::Tab;
+    UiSize size = UiSize::Medium;
+    bool disabled = false;
+    bool selected = false;
+    bool tabBarPrefix = true;
+
+    bool flex1 = false;
+    float maxWidth = 0;
+    Listener onClick;
+    Style style = {};
+    uint32_t styleSet = 0;
+
+    ElRefiner refiner = {};
+
+    static Tab* New(Ctx* cx);
+    static Tab* New(Ctx* cx, Str label);
+    Tab* Label(Str value);
+    Tab* AriaLabel(Str value);
+    Tab* Icon(IconName value);
+    Tab* Prefix(El* value);
+    Tab* Suffix(El* value);
+    Tab* Child(El* value);
+    Tab* Disabled(bool value = true);
+    Tab* Selected(bool value = true);
+    Tab* OnClick(Listener value);
+    Tab* WithVariant(TabVariant value);
+    Tab* Outline();
+    Tab* Pill();
+    Tab* Segmented();
+    Tab* Underline();
+    Tab* Folder();
+    Tab* WithSize(UiSize value);
+    Tab* Flex1();
+    Tab* MaxWidth(float value);
+    Tab* TabBarPrefix(bool value);
+    Tab* Refine(const Style& value, uint32_t fields);
+    El* IntoEl();
+};
+
+struct TabBar {
+    Arena* a = nullptr;
+    Ctx* cx = nullptr;
+    Str id = {};
+
+    ArenaVec<component::Tab> items;
+
+    int selected = -1;
+    TabVariant variant = TabVariant::Tab;
+    UiSize size = UiSize::Medium;
+
+    float maxWidth = 0;
+
+    float width = kAuto;
+    El* prefix = nullptr;
+    El* suffix = nullptr;
+    El* lastEmptySpace = nullptr;
+
+    bool menu = false;
+    Listener onChange;
+
+    Listener onReorder;
+    TabContextMenuFn contextMenu = nullptr;
+    void* contextMenuUser = nullptr;
+    bool trackScroll = false;
+    int scrollId = 0;
+    float scrollX = 0;
+    Listener onScroll;
+    Style style = {};
+    uint32_t styleSet = 0;
+
+    static TabBar* New(Ctx* cx);
+    static TabBar* New(Ctx* cx, Str id);
+    TabBar* Child(component::Tab* child);
+    TabBar* Child(Str label);
+    TabBar* Tab(Str label);
+    TabBar* Tab(Str label, IconName icon, bool disabled = false);
+
+    TabBar* Flex1();
+
+    TabBar* AriaLabel(Str label);
+    TabBar* Disabled(int ix, bool v = true);
+    TabBar* Selected(int i);
+    TabBar* OnChange(Listener fn);
+    TabBar* OnClick(Listener fn);
+
+    TabBar* OnReorder(Listener fn);
+
+    TabBar* ContextMenu(TabContextMenuFn fn, void* user = nullptr);
+    TabBar* Variant(TabVariant v);
+    TabBar* WithVariant(TabVariant v);
+    TabBar* Outline();
+    TabBar* Pill();
+    TabBar* Segmented();
+    TabBar* Underline();
+    TabBar* Folder();
+    TabBar* Size(UiSize v);
+    TabBar* WithSize(UiSize v);
+    TabBar* MaxWidth(float v);
+
+    TabBar* W(float v);
+    TabBar* WFill();
+    TabBar* Prefix(El* e);
+    TabBar* Suffix(El* e);
+    TabBar* LastEmptySpace(El* e);
+    TabBar* Menu(bool v = true);
+
+    TabBar* TrackScroll(int scrollKey, float offset, Listener fn);
+    TabBar* Refine(const Style& value, uint32_t fields);
+    El* IntoEl();
+};
+
+using Tabs = TabBar;
+
+}
 }
 
 #line 1 "src/ui/dock.h"
@@ -28614,6 +31249,11 @@ struct DockSkin {
     void SetCloseButtonVisible(App* app, Window* win, bool visible);
     bool IsCollapsedTabBarVisible(App* app) const;
     void SetCollapsedTabBarVisible(App* app, Window* win, bool visible);
+    bool IsSplitDividerLineVisible(App* app) const;
+    void SetSplitDividerLineVisible(App* app, Window* win, bool visible);
+
+    TabVariant GetTabVariant(App* app) const;
+    void SetTabVariant(App* app, Window* win, TabVariant variant);
     const DockRenderer* Renderer() const;
 };
 
@@ -28786,6 +31426,8 @@ struct Field {
     El* control = nullptr;
 
     FieldBuilder description = {};
+
+    Str error = {};
     bool required = false;
     int colSpan = 1;
     int colStart = -1;
@@ -28806,6 +31448,7 @@ struct Field {
     Field& Label(El* value);
     Field& Description(Str value);
     Field& Description(El* value);
+    Field& Error(Str value);
     Field& Required(bool value = true);
     Field& Visible(bool value);
     Field& LabelIndent(bool value);
@@ -29005,6 +31648,7 @@ constexpr SyntaxLang SyntaxLangNone = -1;
 SyntaxLang SyntaxLangFor(Str info);
 
 Str SyntaxLangName(SyntaxLang lang);
+int SyntaxMarkdownHeadingLevel(Str line);
 
 struct SyntaxLexer {
     const void* def = nullptr;
@@ -29019,6 +31663,12 @@ struct SyntaxLexer {
 
     bool inFence = false;
     bool linkDest = false;
+
+    bool rustFunctionName = false;
+    bool declaredTypeName = false;
+
+    SyntaxLang fenceLang = SyntaxLangNone;
+    int fenceBodyEnd = 0;
 };
 
 void SyntaxLexStart(SyntaxLexer* lx, SyntaxLang lang, Str src);
@@ -29174,6 +31824,8 @@ int LocaleIndex(Str name);
 int LocaleRowCount();
 const LocaleRow* LocaleRowAt(int i);
 
+void LocaleCatalogueSet(const LocaleRow* rows, int count);
+
 }
 }
 
@@ -29247,6 +31899,8 @@ bool WarnMissingIcon(Str path, App* app);
 
 namespace gpui {
 
+struct ListState;
+
 namespace component {
 
 namespace input_syntax {
@@ -29254,6 +31908,25 @@ struct Tree {};
 }
 
 using CursorBlink = ::gpui::CursorBlink;
+using gpui::CorrectSpelling;
+using gpui::GutterColumn;
+using gpui::InlayHintProvider;
+using gpui::InputHit;
+using gpui::InputHitArea;
+using gpui::LineDecoration;
+using gpui::LineDecorationCollection;
+using gpui::LineDecorationProvider;
+using gpui::Misspelling;
+using gpui::Spacer;
+using gpui::SpacerProvider;
+using gpui::SpellChecker;
+
+struct NativeMenu;
+NativeMenu* DefaultContextMenu(
+    NativeMenu* menu, const InputContextMenuCapabilities& capabilities);
+
+NativeMenu* SpellingContextMenu(NativeMenu* menu,
+                                const Misspelling* misspelling);
 
 void InputLanguageInit(App* app);
 
@@ -29467,14 +32140,24 @@ struct Input : InputFieldHooks<Input> {
 };
 
 struct InputToken {
-    Arena* a = nullptr;
     Ctx* cx = nullptr;
-    InlineTokenContext context = {};
+    Str label = {};
     IconName icon = IconName::None;
-    bool hasIcon = false;
+    float height = kAuto;
+    float maxWidth = kAuto;
+    bool hasHeight = false;
+    bool selected = false;
+    bool disabled = false;
 
     static InputToken* New(Ctx* cx, const InlineTokenContext& context);
+
+    static InputToken* Label(Ctx* cx, Str label);
     InputToken* Icon(IconName name);
+    InputToken* Selected(bool selected);
+    bool IsSelected() const { return selected; }
+    InputToken* Disabled(bool disabled);
+    InputToken* H(float height);
+    InputToken* MaxW(float width);
     El* IntoEl();
 };
 
@@ -29485,7 +32168,7 @@ struct SearchPanel {
     InputState* target = nullptr;
 
     static SearchPanel* New(Ctx* cx, Str id, InputState* target);
-    El* IntoEl();
+    El* IntoEl(El* actionRoot = nullptr);
 };
 
 struct GutterStyle {
@@ -29901,6 +32584,8 @@ struct Label {
     Str secondary = {};
     bool hasSecondary = false;
     bool masked = false;
+
+    bool selectable = false;
     bool semibold = false;
     float font = 0;
     HighlightsMatch highlight = {};
@@ -29916,6 +32601,8 @@ struct Label {
     Label* Id(Str value);
     Label* Secondary(Str s);
     Label* Masked(bool v);
+
+    Label* Selectable(bool v = true);
     Label* Semibold();
     Label* Font(float px);
     Label* Highlights(HighlightsMatch matched);
@@ -29932,6 +32619,22 @@ struct Label {
 }
 }
 
+#line 1 "src/ui/live_region.h"
+
+namespace gpui::component {
+
+struct LiveRegion : StyledBuilder<LiveRegion> {
+    Str id = {};
+    Str text = {};
+    AccessibilityLive live = AccessibilityLive::Polite;
+
+    static LiveRegion* New(Ctx* cx, Str id, Str text);
+    LiveRegion* Assertive();
+    El* IntoEl();
+};
+
+}
+
 #line 1 "src/ui/link.h"
 
 namespace gpui {
@@ -29944,7 +32647,6 @@ struct Link {
     Str id = {};
     Str href = {};
     Str text = {};
-
     bool disabled = false;
     Listener onOpen;
 
@@ -30076,6 +32778,8 @@ void PopupMenuInitKeys();
 Str PopupMenuContext();
 
 PopupMenuAction PopupMenuActionOf(uint32_t id, Side side);
+Edges PopupMenuSubmenuOutsets(float rem);
+Side PopupMenuSideOf(Bounds submenu, Bounds parent);
 
 int PopupMenuNextIndex(const bool* clickable, int n, int selected);
 int PopupMenuPrevIndex(const bool* clickable, int n, int selected);
@@ -30085,6 +32789,8 @@ struct PopupMenuState;
 struct PopupMenuRow {
     bool clickable = false;
     bool submenu = false;
+
+    bool checkable = false;
     bool link = false;
     Str href = {};
 
@@ -30108,12 +32814,19 @@ struct PopupMenuState {
 
     Side side = Side::Right;
 
+    Side submenuSide = Side::Right;
+
     float x = 0;
     float y = 0;
 
     float scrollY = 0;
 
     uint8_t scrollToCheckedFrames = 4;
+
+    int scrollToIx = -1;
+
+    uint64_t scrollItemsKey = 0;
+    bool scrollItemsNoted = false;
 
     Vec<Bounds> itemBounds;
     Bounds scrollBounds = {};
@@ -30133,17 +32846,25 @@ struct PopupMenuState {
 
     Vec<PopupMenuRow> rows;
 
+    char filter[64] = {};
+    int filterLen = 0;
+
     static void OnAction(PopupMenuState* self, Ctx* cx, const ActionEvent* ev);
 
     static void OnItemClick(PopupMenuState* self, Ctx* cx, const ClickEvent* ev,
                             int64_t ix);
     static void OnItemHover(PopupMenuState* self, Ctx* cx, const HoverEvent* ev,
                             int64_t ix);
+
+    static void OnUnselectableHover(PopupMenuState* self, Ctx* cx,
+                                    const HoverEvent* ev, int64_t ix);
     static void OnSubmenuClick(PopupMenuState* self, Ctx* cx,
                                const ClickEvent* ev, int64_t ix);
     static void OnSubmenuHover(PopupMenuState* self, Ctx* cx,
                                const HoverEvent* ev, int64_t ix);
     static void OnScroll(PopupMenuState* self, Ctx* cx, const ScrollEvent* ev);
+
+    static void OnFilterKey(PopupMenuState* self, Ctx* cx, const KeyEvent* ev);
 
     static void OnTriggerClick(PopupMenuState* self, Ctx* cx,
                                const ClickEvent* ev, int64_t wasOpen);
@@ -30174,6 +32895,10 @@ void PopupMenuEnterSubmenu(PopupMenuState* s, Ctx* cx, int ix);
 
 void PopupMenuBeginRows(PopupMenuState* s);
 void PopupMenuAddRow(PopupMenuState* s, const PopupMenuRow& row);
+
+Str PopupMenuFilter(const PopupMenuState* s);
+
+void PopupMenuSetFilter(PopupMenuState* s, Ctx* cx, Str filter);
 
 void PopupMenuConfirm(PopupMenuState* s, Ctx* cx, int ix,
                       const ClickEvent* ev = nullptr);
@@ -30207,6 +32932,10 @@ struct MenuItem {
 
     Str iconPath = {};
     Str iconSvg = {};
+    float iconSize = 0;
+    Rgba iconColor = {};
+    bool hasIconSize = false;
+    bool hasIconColor = false;
 
     Str kbd = {};
 
@@ -30218,12 +32947,17 @@ struct MenuItem {
 
     bool checkable = false;
     bool disabled = false;
+    bool danger = false;
     bool isLink = false;
     Str href = {};
 
     PopupMenu* submenu = nullptr;
 
     El* element = nullptr;
+    Str accessibilityLabel = {};
+
+    Str A11yLabel() const;
+    bool IsMenuItem() const;
 };
 
 template <typename Item>
@@ -30244,6 +32978,7 @@ struct PopupMenu {
     Ctx* cx = nullptr;
     Str id = {};
     Entity<PopupMenuState> state = {};
+    Str accessibilityLabel = {};
 
     ArenaVec<MenuItem> items;
     UiSize size = UiSize::Medium;
@@ -30259,6 +32994,9 @@ struct PopupMenu {
     Side checkSide = Side::Left;
 
     const char* actionContext = nullptr;
+
+    bool filterable = false;
+    Str filter = {};
 
     static PopupMenu* New(Ctx* cx, Str id);
     static PopupMenu* New(Ctx* cx, Str id, Entity<PopupMenuState> state);
@@ -30277,9 +33015,15 @@ struct PopupMenu {
     PopupMenu* Separator();
     PopupMenu* Label(Str label);
     PopupMenu* Element(El* el);
+
+    PopupMenu* ItemAccessibilityLabel(Str label);
     PopupMenu* Submenu(Str label, PopupMenu* menu);
 
+    PopupMenu* AccessibilityLabel(Str label);
+
     PopupMenu* Disabled(bool v);
+
+    PopupMenu* Danger();
     PopupMenu* Checked(bool v);
     PopupMenu* Icon(IconName v);
     PopupMenu* Kbd(Str v);
@@ -30291,6 +33035,8 @@ struct PopupMenu {
     PopupMenu* CheckSide(Side s);
     PopupMenu* ActionContext(const char* ctx);
     PopupMenu* ExternalLinkIcon(bool v);
+    PopupMenu* Filterable(bool v = true);
+    bool HasEnabledItems() const;
     El* IntoEl();
 };
 
@@ -30324,6 +33070,10 @@ struct DropdownMenuPopover : DropdownMenu {
 struct ContextMenuState {
     Entity<PopupMenuState> menu = {};
 
+    bool empty = false;
+    bool (*canOpen)(Ctx* cx, void* data, Entity<PopupMenuState> menu) = nullptr;
+    void* openData = nullptr;
+
     bool open = false;
     Point position = {};
     Point windowPosition = {};
@@ -30335,7 +33085,16 @@ struct ContextMenuState {
                             const LongPressEvent* ev);
     static void OnMouseUpOut(ContextMenuState* self, Ctx* cx,
                              const MouseUpEvent* ev);
+    static void OnShowContextMenu(ContextMenuState* self, Ctx* cx,
+                                  const ActionEvent* ev);
 };
+
+namespace menu {
+uint32_t ShowContextMenu();
+}
+
+void ContextMenuInitKeys();
+bool ContextMenuOpenFromKeyboard(Ctx* cx, Entity<ContextMenuState> state);
 
 struct ContextMenu {
     Arena* a = nullptr;
@@ -30344,10 +33103,13 @@ struct ContextMenu {
     Entity<ContextMenuState> state = {};
     El* child = nullptr;
     PopupMenu* menu = nullptr;
+    bool occlude = false;
 
     static ContextMenu* New(Ctx* cx, Str id);
     ContextMenu* Child(El* e);
     ContextMenu* Menu(PopupMenu* m);
+
+    ContextMenu* Occlude(bool value);
     El* IntoEl();
 };
 
@@ -30358,6 +33120,8 @@ struct ContextMenuExt {
 struct AppMenuBarState {
     int selected = -1;
     int count = 0;
+
+    Entity<PopupMenuState> openedMenu = {};
     float scrollX = 0;
     FocusHandle focus = {};
     FocusHandle previousFocus = {};
@@ -30412,6 +33176,7 @@ namespace component {
 
 using ScrollbarAxis = gpui::ScrollAxis;
 using ScrollAxis = ScrollbarAxis;
+using ScrollbarPlacement = gpui::ScrollbarPlacement;
 
 struct Scrollable {
     Arena* a = nullptr;
@@ -30424,6 +33189,7 @@ struct Scrollable {
     float h = 0;
     bool hSet = false;
     ScrollAxis axis = ScrollAxis::Vertical;
+    ScrollbarPlacement placement = ScrollbarPlacement::BottomRight;
 
     ScrollbarMode mode = ScrollbarMode::Scrolling;
     bool modeSet = false;
@@ -30441,6 +33207,7 @@ struct Scrollable {
     Scrollable* ScrollY(float v);
     Scrollable* ScrollX(float v);
     Scrollable* Axis(ScrollAxis v);
+    Scrollable* Placement(ScrollbarPlacement v);
     Scrollable* Mode(ScrollbarMode v);
     Scrollable* H(float v);
     Scrollable* OnScroll(Listener fn);
@@ -30494,9 +33261,23 @@ struct MessageScrollerState {
 
     bool followTail = true;
 
+    bool reportedScroll = false;
+    bool reportedScrolledUp = false;
+    bool reportedFollowingTail = false;
+
+    uint64_t generation = 0;
+
+    bool unsettled = false;
+
+    float bottomFadeOpacity = 0;
+
     ~MessageScrollerState();
 
     static void Init(MessageScrollerState* self, int itemCount);
+
+    MessageScrollerState* WithUniformItemHeight(float height);
+
+    MessageScrollerState* WithAlignment(ListAlignment alignment);
 
     int ItemCount() const;
 
@@ -30530,6 +33311,8 @@ struct MessageScrollerState {
                                const ClickEvent* ev);
 
     bool ValidRange(int start, int end) const;
+
+    float uniformItemHeight = 0;
 };
 
 using MessageScrollerRowFn = El* (*)(void* user, Ctx* cx, int index);
@@ -30612,6 +33395,7 @@ struct NativeMenuItem {
     Str iconSvg = {};
 
     int64_t id = 0;
+    Listener onSelect = {};
     NativeMenu* submenu = nullptr;
 };
 
@@ -30625,7 +33409,8 @@ struct NativeMenu {
 
     static NativeMenu* New(Ctx* cx);
     NativeMenu* Menu(Str label, int64_t id);
-    NativeMenu* MenuWithDisabled(Str label, bool disabled, int64_t id);
+    NativeMenu* MenuWithDisabled(Str label, bool disabled, int64_t id,
+                                 Listener onItemSelect = {});
     NativeMenu* MenuWithCheck(Str label, bool checked, int64_t id);
     NativeMenu* MenuWithIcon(Str label, IconName icon, int64_t id);
 
@@ -30715,6 +33500,8 @@ struct Notification {
     bool hasDelivery = false;
     NotificationDelivery delivery = NotificationDelivery::InApp;
     bool autohide = true;
+
+    bool closable = true;
     Style style = {};
     uint32_t styleSet = 0;
 
@@ -30735,6 +33522,7 @@ struct Notification {
     Notification& System();
     Notification& InAppAndSystem();
     Notification& Autohide(bool value = true);
+    Notification& Closable(bool value = true);
     Notification& Action(EntityId value);
     Notification& Content(EntityId value);
     Notification& OnClick(Listener value);
@@ -31083,6 +33871,9 @@ ScaleLinear ChartPointValueScale(const ChartSeries& chart, float height,
 
 const float kChartValueAxisGap = 32;
 
+const float kBarRowBandGap = 52.f;
+const float kBarRowValueGap = 36.f;
+
 Str ChartFormatTick(Arena* a, double value);
 
 Str ChartTickLabel(Arena* a, const ChartSeries& chart, double value);
@@ -31095,6 +33886,12 @@ int ChartBarValueTickLabels(Arena* a, const ChartSeries& chart, Str* out,
                             int cap);
 
 float ChartBarValueAxisGap(const ChartSeries& chart, float measured);
+
+void ChartBarRowValueGaps(float valueLabelHalf, float* bandGap,
+                          float* valueEndGap);
+
+int ChartBarRowValueTicks(BarAlign align, float width, float valueLabelHalf,
+                          int count, float* out, int cap);
 
 plot::PlotTextAlign ChartPointLabelAlign(int index, int pointCount);
 
@@ -31121,7 +33918,11 @@ const float kDropdownEnterOffset = -8.f;
 
 El* DropdownOpen(Ctx* cx, El* surface, uint32_t key);
 
-El* DropdownPlaceContent(El* content, float gap = 4);
+constexpr float kDropdownOffset = 6.f;
+El* DropdownPlaceContent(El* content, float gap = kDropdownOffset);
+
+El* DropdownPlaceList(Ctx* cx, El* menu, El* items, int8_t* placement,
+                      float* maxItemsHeight, float* heldItemsHeight = nullptr);
 
 const float kPopoverOffsetRems = 0.25f;
 const float kPopoverArrowRems = 0.375f;
@@ -31163,6 +33964,8 @@ struct Popover : SlotBuilder<Popover> {
 
     float offset = 0;
     bool hasOffset = false;
+    Bounds boundary = {};
+    bool hasBoundary = false;
 
     bool arrow = false;
 
@@ -31189,6 +33992,8 @@ struct Popover : SlotBuilder<Popover> {
     Popover* Anchor(PopupAnchor v);
 
     Popover* Offset(float v);
+
+    Popover* Boundary(Bounds value);
 
     Popover* Arrow(bool v);
     Popover* OverlayClosable(bool v);
@@ -31519,6 +34324,8 @@ struct ResizeIndicator {
 ResizeIndicator ResizeHandleIndicator(ResizeHandleState state);
 
 El* RenderResizeHandle(void* user, const ResizeHandleContext* handle, Ctx* cx);
+El* RenderResizeHandleWith(Ctx* cx, const ResizeHandleContext* handle,
+                           bool showLine);
 
 inline ResizeHandleRenderer ResizeHandleAppearance() {
     return &RenderResizeHandle;
@@ -31611,33 +34418,19 @@ Corners WindowCornerRadii(float radius, bool clientDecorated,
                           WindowTiling tiling);
 Corners WindowCornerRadii(Window* window, const App* app);
 
-Edges WindowBorderInsets(float shadowSize, WindowTiling tiling);
-
 Edges WindowPaddings(Window* window);
 
 Edges WindowContentInsets(Window* window);
 
 Edges WindowSafeInsets(Window* window);
 
-enum class WindowEdge : int8_t {
-    None = -1,
-    TopLeft = 0,
-    Top = 1,
-    TopRight = 2,
-    Right = 3,
-    BottomRight = 4,
-    Bottom = 5,
-    BottomLeft = 6,
-    Left = 7
-};
+using ::gpui::WindowBorderInsets;
+using ::gpui::WindowBorderOffersResize;
+using ::gpui::WindowEdge;
+using ::gpui::WindowResizeEdge;
 
-WindowEdge WindowResizeEdge(float x, float y, float w, float h, Edges insets,
-                            WindowTiling tiling, float hitSize);
-
-inline bool WindowBorderOffersResize(bool clientDecorated, bool resizable,
-                                     WindowTiling tiling) {
-    return clientDecorated && resizable && !tiling.AllTiled();
-}
+int WindowShadowRegions(Size window, Edges insets, Corners radii,
+                        Bounds (&regions)[8]);
 
 struct WindowBorder {
     Arena* a = nullptr;
@@ -31673,6 +34466,10 @@ struct WindowLayer {
     bool exitEnabled = false;
 
     bool closing = false;
+    bool deferFocusRestore = false;
+    bool initialFocusPending = true;
+
+    FocusHandle focusOnOpen = {};
 
     FocusHandle previousFocus = {};
 
@@ -31691,6 +34488,10 @@ struct WindowLayers {
     Vec<WindowLayer> dialogs;
 
     uint32_t nextDialogId = 0;
+    FocusHandle pendingDialogFocus = {};
+    int pendingDialogCount = 0;
+    int dialogFocusTimer = 0;
+    int64_t confirmingDialog = -1;
     WindowLayer sheet = {};
     bool hasSheet = false;
 
@@ -31701,18 +34502,22 @@ struct WindowLayers {
 
 WindowLayers* WindowLayersOf(Window* win);
 
-void WindowOpenDialog(Ctx* cx, EntityId view, bool overlay = true);
+FocusHandle WindowModalFocusContainer(const WindowLayers* layers);
+
+DialogId WindowOpenDialog(Ctx* cx, EntityId view, bool overlay = true);
 template <typename T>
-inline void WindowOpenDialog(Ctx* cx, Entity<T> e, bool overlay = true) {
-    WindowOpenDialog(cx, e.id, overlay);
+inline DialogId WindowOpenDialog(Ctx* cx, Entity<T> e, bool overlay = true) {
+    return WindowOpenDialog(cx, e.id, overlay);
 }
 
-inline void WindowOpenAlertDialog(Ctx* cx, EntityId view, bool overlay = true) {
-    WindowOpenDialog(cx, view, overlay);
+inline DialogId WindowOpenAlertDialog(Ctx* cx, EntityId view,
+                                      bool overlay = true) {
+    return WindowOpenDialog(cx, view, overlay);
 }
 template <typename T>
-inline void WindowOpenAlertDialog(Ctx* cx, Entity<T> e, bool overlay = true) {
-    WindowOpenDialog(cx, e.id, overlay);
+inline DialogId WindowOpenAlertDialog(Ctx* cx, Entity<T> e,
+                                      bool overlay = true) {
+    return WindowOpenDialog(cx, e.id, overlay);
 }
 
 bool WindowHasActiveDialog(Ctx* cx);
@@ -31720,6 +34525,10 @@ bool WindowHasActiveDialog(Ctx* cx);
 int WindowDialogCount(Ctx* cx);
 
 void WindowCloseDialog(Ctx* cx);
+
+void WindowCloseDialogById(Ctx* cx, DialogId id);
+
+void WindowDeferCloseDialog(Ctx* cx);
 void WindowCloseAllDialogs(Ctx* cx);
 
 void WindowOpenSheetAt(Ctx* cx, EntityId view,
@@ -31994,6 +34803,8 @@ inline AnySettingField EraseSettingField(SettingField<T>* field) {
 struct SelectIndex {
     int pageIx = 0;
     int groupIx = -1;
+
+    bool operator==(const SelectIndex&) const = default;
 };
 
 struct SettingItem {
@@ -32030,6 +34841,14 @@ struct SettingItem {
     float fieldW = 0;
 
     Axis layout = Axis::Horizontal;
+
+    Str itemId = {};
+
+    SettingItem Id(Str id) const {
+        SettingItem item = *this;
+        item.itemId = id;
+        return item;
+    }
 };
 
 struct SettingGroup {
@@ -32060,6 +34879,28 @@ struct SettingPage {
     bool defaultOpen = false;
 
     bool resettable = true;
+};
+
+struct SettingSection {
+    Arena* a = nullptr;
+    Str heading = {};
+    ArenaVec<SettingPage> pages;
+
+    static SettingSection* New(Ctx* cx, Str heading);
+    SettingSection* Page(const SettingPage& page);
+    SettingSection* Pages(const SettingPage* values, int count);
+};
+
+struct SettingSectionRange {
+    int start;
+    int end;
+    Str heading;
+};
+
+struct SettingsSidebarPage {
+    int pageIx;
+    int sectionIx;
+    int visibleGroups;
 };
 
 bool SettingItemMatches(const SettingItem* it, Str query);
@@ -32093,12 +34934,30 @@ struct SettingFieldInput {
     bool seeded = false;
 };
 
+struct SettingsRevealState {
+
+    Str requestedId = {};
+    Str pendingAnnouncement = {};
+    Str itemId = {};
+    Str announcement = {};
+    SelectIndex pendingSelection = {};
+    uint32_t requestGeneration = 0;
+    uint32_t generation = 0;
+    bool pendingClearQuery = false;
+    bool holdStarted = false;
+    bool fading = false;
+    MotionState<float> tint;
+};
+
 struct SettingsState {
+    Entity<SettingsState> self = {};
     int page = 0;
     int group = -1;
     bool selectionInitialized = false;
 
     int deferredScrollGroup = -1;
+
+    int sidebarPage = -1;
 
     int listPage = -1;
     uint32_t listQuery = 0;
@@ -32112,9 +34971,28 @@ struct SettingsState {
     float containerWidth = -1;
 
     InputState search;
-    Vec<SettingBinding> fields;
 
-    ~SettingsState() { VecReset(fields); }
+    bool searchable = true;
+
+    Vec<FocusHandle> menuFocus;
+
+    int selectedMenu = 0;
+    Vec<SettingBinding> fields;
+    SettingsRevealState reveal;
+
+    ~SettingsState();
+
+    static Entity<SettingsState> New(App* app);
+    SelectIndex SelectedIndex() const;
+
+    void SetSelectedIndex(SelectIndex value, Ctx* cx);
+
+    Str Query() const;
+    void SetQuery(Str query, Ctx* cx);
+
+    void RevealItem(Str id, Ctx* cx);
+
+    FocusHandle FocusHandleOf(App* app);
 
     static void OnPageClick(SettingsState* self, Ctx* cx, const ClickEvent* ev,
                             int64_t page);
@@ -32149,18 +35027,28 @@ struct Settings {
     Entity<SettingsState> state = {};
 
     ArenaVec<SettingPage> pages;
+    ArenaVec<SettingSectionRange> sections;
+    SettingSectionRange* openSection = nullptr;
 
     float sidebarWidth = 250;
     float sidebarMinWidth = 160;
     float sidebarMaxWidth = 360;
 
     float h = kFill;
+
+    bool searchable = true;
     UiSize size = UiSize::Medium;
     SelectIndex defaultSelectedIndex = {};
+    float revealOpacity = 0;
 
     GroupBoxVariant groupVariant = GroupBoxVariant::Normal;
 
     static Settings* New(Ctx* cx, Str id, Entity<SettingsState> state = {});
+    Settings* State(Entity<SettingsState> value);
+    Settings* Section(const SettingSection& section);
+
+    Settings* Section(Str heading);
+    Settings* EndSection();
     Settings* Page(Str title, IconName icon = IconName::None,
                    Str description = {});
     Settings* Group(Str title, Str description = {});
@@ -32171,6 +35059,7 @@ struct Settings {
     Settings* Item(Str title, Str description, El* control = nullptr);
 
     Settings* ElementItem(El* content);
+    Settings* ItemId(Str id);
 
     Settings* DescriptionEl(El* e);
     Settings* FieldElement(SettingFieldElement element);
@@ -32199,14 +35088,17 @@ struct Settings {
     Settings* Disabled(bool v = true);
     Settings* Resettable(bool dirty, Listener onReset);
     Settings* Layout(Axis axis);
+    Settings* Searchable(bool v);
     Settings* SidebarWidth(float v);
     Settings* SidebarSizeRange(float minWidth, float maxWidth);
     Settings* WithSize(UiSize value);
+
     Settings* DefaultSelectedIndex(SelectIndex value);
     Settings* H(float v);
     Settings* WithGroupVariant(GroupBoxVariant v);
 
     Settings* Bordered(bool v);
+    ArenaVec<SettingsSidebarPage> SidebarPages(Str query) const;
     El* IntoEl();
 };
 
@@ -32246,6 +35138,7 @@ struct SidebarLayout {
 SidebarLayout SidebarLayoutFor(SidebarCollapsible collapsible, bool collapsed,
                                float expandedWidth, Side side);
 
+struct SidebarNavigationBuild;
 struct SidebarMenuItem;
 struct SidebarMenu;
 struct SidebarGroup;
@@ -32306,6 +35199,9 @@ struct SidebarMenuItem {
     bool collapsed = false;
 
     static SidebarMenuItem* New(Ctx* cx, Str label);
+
+    SidebarMenuItem* Id(Str value);
+    SidebarMenuItem* Id(uint64_t value);
     SidebarMenuItem* Icon(IconName v);
     SidebarMenuItem* Refine(const Style& v, uint32_t fields);
     SidebarMenuItem* LabelStyle(const Style& v, uint32_t fields);
@@ -32317,11 +35213,20 @@ struct SidebarMenuItem {
     SidebarMenuItem* ClickToToggle(bool v);
     SidebarMenuItem* Suffix(El* e);
     SidebarMenuItem* Child(SidebarMenuItem* item);
+    SidebarMenuItem* Children(SidebarMenuItem* const* additions, int count);
     SidebarMenuItem* OnClick(Listener fn);
 
     SidebarMenuItem* ContextMenu(PopupMenu* menu);
 
     El* IntoEl(Str id);
+
+  private:
+    Str stableId = {};
+
+    bool openRequest = false;
+    friend struct Settings;
+    friend struct SidebarMenu;
+    El* IntoEl(Str id, SidebarNavigationBuild* navigation, int parent);
 };
 
 struct SidebarMenu : StyledBuilder<SidebarMenu> {
@@ -32331,7 +35236,14 @@ struct SidebarMenu : StyledBuilder<SidebarMenu> {
     ElRefiner refiner = {};
 
     SidebarMenu* Child(SidebarMenuItem* item);
+    SidebarMenu* Children(SidebarMenuItem* const* additions, int count);
+
+    SidebarMenu* TrackFocus(FocusHandle handle);
     El* IntoEl(Str id);
+
+  private:
+    FocusHandle trackedFocus = {};
+    bool hasTrackedFocus = false;
 };
 
 struct SidebarGroup {
@@ -32445,9 +35357,7 @@ namespace gpui {
 
 namespace component {
 
-struct Skeleton {
-    Arena* a = nullptr;
-    Ctx* cx = nullptr;
+struct Skeleton : StyledBuilder<Skeleton> {
     bool secondary = false;
     float w = kFill;
     float h = 16;
@@ -32467,6 +35377,8 @@ struct Skeleton {
 namespace gpui {
 
 namespace component {
+
+using gpui::ValueMapping;
 
 struct Slider {
     Arena* a = nullptr;
@@ -32547,7 +35459,26 @@ struct SysSpeechEvents {
 struct SysSpeechRecognizer;
 struct SysSpeechSession;
 
+struct SysSpeechLocale {
+    Str tag = {};
+    Str name = {};
+};
+
+#if GPUI_OS_WINDOWS || GPUI_OS_MAC
+SysSpeechRecognizer* SysSpeechRecognizerNew(
+    Str locale, const Str* expectedPhrases = nullptr, int phraseCount = 0);
+ArenaVec<SysSpeechLocale> SysSpeechRecognizerSupportedLocales(Arena* a);
+#else
 SysSpeechRecognizer* SysSpeechRecognizerNew(Str locale);
+inline SysSpeechRecognizer* SysSpeechRecognizerNew(Str locale, const Str*,
+                                                   int) {
+    return SysSpeechRecognizerNew(locale);
+}
+
+inline ArenaVec<SysSpeechLocale> SysSpeechRecognizerSupportedLocales(Arena*) {
+    return {};
+}
+#endif
 void SysSpeechRecognizerFree(SysSpeechRecognizer* recognizer);
 
 bool SysSpeechRecognizerAvailable(const SysSpeechRecognizer* recognizer);
@@ -32764,9 +35695,12 @@ float SpeechLevelOfRms(double rms);
 
 float SpeechLevelSmooth(float previous, float raw);
 
+using SpeechLocale = SysSpeechLocale;
+
 struct SystemRecognizer {
 
     Str locale = {};
+    Vec<Str> expectedPhrases;
 
     SysSpeechRecognizer* platform = nullptr;
     bool platformMade = false;
@@ -32777,6 +35711,10 @@ struct SystemRecognizer {
     ~SystemRecognizer();
 
     SystemRecognizer* Locale(Str locale);
+
+    static ArenaVec<SpeechLocale> SupportedLocales(Arena* a);
+
+    SystemRecognizer* ExpectedPhrases(const Str* phrases, int count);
 
     bool IsSupported();
 
@@ -33084,6 +36022,16 @@ struct StatusBar {
 
 namespace gpui::component {
 
+inline El* KeyboardFocusRing(El* element, bool enabled = true) {
+    element->focusRingKeyboardOnly = true;
+    return element->FocusRing(enabled);
+}
+
+inline float ConcentricRadius(float outer, float inset) {
+    float r = outer - inset;
+    return r > 0.f ? r : 0.f;
+}
+
 inline El* RaisedShadow(El* element) {
     if (!element) {
         return nullptr;
@@ -33116,6 +36064,7 @@ struct StepperItem {
 
     int step = 0;
     int checkedStep = 0;
+    int totalItems = 0;
     Axis layout = Axis::Horizontal;
     bool isLast = false;
     bool textCenter = false;
@@ -33173,6 +36122,7 @@ struct Switch {
     Ctx* cx = nullptr;
     Str id = {};
     Str label = {};
+    Side labelSide = Side::Right;
 
     Str accessibilityLabel = {};
     bool checked = false;
@@ -33190,6 +36140,8 @@ struct Switch {
 
     static Switch* New(Ctx* cx, Str id);
     Switch* Label(Str s);
+
+    Switch* LabelSide(Side side);
 
     Switch* AccessibilityLabel(Str s);
     Switch* Checked(bool v);
@@ -33211,164 +36163,6 @@ struct Switch {
 }
 }
 
-#line 1 "src/ui/tab.h"
-
-namespace gpui {
-
-namespace component {
-
-enum class TabVariant : uint8_t {
-    Tab,
-    Outline,
-    Pill,
-    Segmented,
-    Underline,
-    Folder
-};
-
-float TabHeight(TabVariant v, UiSize size);
-float TabInnerHeight(TabVariant v, UiSize size);
-
-float TabPadX(TabVariant v, UiSize size);
-
-float TabMarginTop(TabVariant v, UiSize size);
-float TabMarginBottom(TabVariant v, UiSize size);
-
-float TabBarGap(TabVariant v, UiSize size);
-
-float TabBarPadX(TabVariant v, UiSize size);
-
-float TabBarRadius(TabVariant v, UiSize size, float radius, float radiusLg);
-float TabRadius(TabVariant v, UiSize size, float radius, float radiusLg);
-float TabInnerRadius(TabVariant v, UiSize size, float radius, float radiusLg);
-
-struct FolderTabMetrics {
-    float topPadding = 0;
-    float radius = 0;
-    float paddingX = 0;
-    float separatorHeight = 0;
-};
-FolderTabMetrics FolderTabMetricsFor(UiSize size, float radius, float radiusLg);
-
-float TabOverhang(TabVariant v, UiSize size, float radius, float radiusLg);
-
-struct Tab {
-    Arena* a = nullptr;
-    Ctx* cx = nullptr;
-    Str label = {};
-    Str ariaLabel = {};
-    IconName icon = IconName::None;
-    El* prefix = nullptr;
-    El* suffix = nullptr;
-    ArenaVec<El*> children;
-    TabVariant variant = TabVariant::Tab;
-    UiSize size = UiSize::Medium;
-    bool disabled = false;
-    bool selected = false;
-    bool tabBarPrefix = true;
-
-    bool flex1 = false;
-    float maxWidth = 0;
-    Listener onClick;
-    Style style = {};
-    uint32_t styleSet = 0;
-
-    ElRefiner refiner = {};
-
-    static Tab* New(Ctx* cx);
-    static Tab* New(Ctx* cx, Str label);
-    Tab* Label(Str value);
-    Tab* AriaLabel(Str value);
-    Tab* Icon(IconName value);
-    Tab* Prefix(El* value);
-    Tab* Suffix(El* value);
-    Tab* Child(El* value);
-    Tab* Disabled(bool value = true);
-    Tab* Selected(bool value = true);
-    Tab* OnClick(Listener value);
-    Tab* WithVariant(TabVariant value);
-    Tab* Outline();
-    Tab* Pill();
-    Tab* Segmented();
-    Tab* Underline();
-    Tab* Folder();
-    Tab* WithSize(UiSize value);
-    Tab* Flex1();
-    Tab* MaxWidth(float value);
-    Tab* TabBarPrefix(bool value);
-    Tab* Refine(const Style& value, uint32_t fields);
-    El* IntoEl();
-};
-
-struct TabBar {
-    Arena* a = nullptr;
-    Ctx* cx = nullptr;
-    Str id = {};
-
-    ArenaVec<component::Tab> items;
-
-    int selected = -1;
-    TabVariant variant = TabVariant::Tab;
-    UiSize size = UiSize::Medium;
-
-    float maxWidth = 0;
-
-    float width = kAuto;
-    El* prefix = nullptr;
-    El* suffix = nullptr;
-    El* lastEmptySpace = nullptr;
-
-    bool menu = false;
-    Listener onChange;
-    bool trackScroll = false;
-    int scrollId = 0;
-    float scrollX = 0;
-    Listener onScroll;
-    Style style = {};
-    uint32_t styleSet = 0;
-
-    static TabBar* New(Ctx* cx);
-    static TabBar* New(Ctx* cx, Str id);
-    TabBar* Child(component::Tab* child);
-    TabBar* Child(Str label);
-    TabBar* Tab(Str label);
-    TabBar* Tab(Str label, IconName icon, bool disabled = false);
-
-    TabBar* Flex1();
-
-    TabBar* AriaLabel(Str label);
-    TabBar* Disabled(int ix, bool v = true);
-    TabBar* Selected(int i);
-    TabBar* OnChange(Listener fn);
-    TabBar* OnClick(Listener fn);
-    TabBar* Variant(TabVariant v);
-    TabBar* WithVariant(TabVariant v);
-    TabBar* Outline();
-    TabBar* Pill();
-    TabBar* Segmented();
-    TabBar* Underline();
-    TabBar* Folder();
-    TabBar* Size(UiSize v);
-    TabBar* WithSize(UiSize v);
-    TabBar* MaxWidth(float v);
-
-    TabBar* W(float v);
-    TabBar* WFill();
-    TabBar* Prefix(El* e);
-    TabBar* Suffix(El* e);
-    TabBar* LastEmptySpace(El* e);
-    TabBar* Menu(bool v = true);
-
-    TabBar* TrackScroll(int scrollKey, float offset, Listener fn);
-    TabBar* Refine(const Style& value, uint32_t fields);
-    El* IntoEl();
-};
-
-using Tabs = TabBar;
-
-}
-}
-
 #line 1 "src/base/data_table.h"
 
 namespace gpui {
@@ -33386,6 +36180,11 @@ enum class ColumnSort : uint8_t {
     Descending
 };
 
+struct TableSortKey {
+    Str key = {};
+    ColumnSort sort = ColumnSort::Default;
+};
+
 enum class TableAction : uint8_t {
     None,
     SelectPrev,
@@ -33396,7 +36195,14 @@ enum class TableAction : uint8_t {
     SelectLast,
     SelectPageUp,
     SelectPageDown,
-    Cancel
+    Cancel,
+    ExtendUp,
+    ExtendDown,
+    ExtendFirst,
+    ExtendLast,
+    ExtendPageUp,
+    ExtendPageDown,
+    SelectAll
 };
 
 void TableInitKeys();
@@ -33446,6 +36252,7 @@ struct TableVisibleRange {
 struct TableColEdge {
     uint8_t resizable = 1;
     uint8_t hasPaddings = 0;
+    uint8_t selectable = 1;
     float padL = 0;
     float padR = 0;
 };
@@ -33467,6 +36274,8 @@ struct TableState {
     bool colSelectable = true;
 
     bool selectOnModifierClick = true;
+
+    bool multiple = false;
     bool cellSelectable = false;
 
     bool rowHeader = true;
@@ -33477,11 +36286,22 @@ struct TableState {
     int sortCol = -1;
     ColumnSort sort = ColumnSort::Default;
 
+    bool multiSort = false;
+    bool multiSortSeeded = false;
+    Vec<Str> sortableKeys;
+    Vec<TableSortKey> sortColumns;
+
+    TableState* MultiSort(bool enabled);
+    TableState* Multiple(bool enabled);
+
     int pageRows = 10;
 
     bool colResizable = true;
 
     Vec<float> colWidth;
+
+    mutable Vec<float> colOrigins;
+    mutable bool colOriginsDirty = true;
 
     Vec<float> colMinWidths;
     Vec<float> colMaxWidths;
@@ -33509,6 +36329,17 @@ struct TableState {
 
     Vec<Bounds> colBounds;
 
+    Vec<Bounds> groupClipBounds;
+
+    int frozenRows = 0;
+    float frozenBodyHeight = -1;
+    int pendingScrollRow = -1;
+    ScrollStrategy pendingRowScrollStrategy = ScrollStrategy::Top;
+    TableState* FrozenRows(int count);
+    void SetFrozenRows(Ctx* cx, int count);
+    int FrozenRowCount() const;
+    int FrozenRowCountFor(float bodyHeight) const;
+
     float rowH = 32;
     float scrollY = 0;
     float viewportH = 0;
@@ -33529,6 +36360,9 @@ struct TableState {
     bool colFixed = true;
 
     Bounds bodyBounds = {};
+    float scrollTrailingWidth = 0;
+    int pendingScrollCol = -1;
+    ScrollStrategy pendingScrollStrategy = ScrollStrategy::Top;
 
     TableVisibleRange visibleRange = {};
 
@@ -33537,16 +36371,28 @@ struct TableState {
     int loadMoreThreshold = 20;
     Listener onEvent = {};
 
+    Listener onSelectionChange = {};
+    SelectionModel selection;
+    int selectionRowCount = -1;
+
+    bool (*rowKey)(void* data, int row, SelectionKey* out) = nullptr;
+    void* rowKeyData = nullptr;
+
     Entity<TableState> self = {};
 
     FocusHandle focus = {};
 
     ~TableState() {
+        StrVecFree(&sortableKeys);
+        for (auto& entry : sortColumns) StrFree(entry.key);
+        VecReset(sortColumns);
         VecReset(colWidth);
+        VecReset(colOrigins);
         VecReset(colMinWidths);
         VecReset(colMaxWidths);
         VecReset(colOrder);
         VecReset(colBounds);
+        VecReset(groupClipBounds);
         VecReset(colFit);
         delete overscroll;
     }
@@ -33555,6 +36401,8 @@ struct TableState {
     void* delegateData = nullptr;
     void (*delegateSort)(Ctx* cx, void* data, int col,
                          ColumnSort sort) = nullptr;
+    void (*delegateMultiSort)(Ctx* cx, void* data, const TableSortKey* columns,
+                              int count) = nullptr;
     void (*delegateMoveColumn)(Ctx* cx, void* data, int from, int to) = nullptr;
     void (*delegateLoadMore)(Ctx* cx, void* data) = nullptr;
 
@@ -33578,6 +36426,8 @@ struct TableState {
                             int64_t col);
     static void OnSortClick(TableState* self, Ctx* cx, const ClickEvent* ev,
                             int64_t col);
+    static void OnSortKeyDown(TableState* self, Ctx* cx, const KeyEvent* ev,
+                              int64_t col);
 
     static void OnResizeDrag(TableState* self, Ctx* cx,
                              const DragMoveEvent* ev);
@@ -33593,6 +36443,7 @@ struct TableState {
                               const ScrollWheelEvent* ev);
 
     static void OnScrollXY(TableState* self, Ctx* cx, const ScrollEvent* ev);
+    static void OnScrollX(TableState* self, Ctx* cx, const ScrollEvent* ev);
 };
 
 void TableSeedColOrder(TableState* s, int colCount);
@@ -33608,20 +36459,25 @@ int TableDragGapAt(const Bounds* colBounds, int n, float x, int dragCol,
 
 void TableEnsureCols(TableState* s, int n);
 
-inline int64_t TableCellPack(int row, int col) {
-    return ((int64_t)row << 12) | (int64_t)(col & 0xfff);
+inline uint64_t TableCellPack(uint32_t row, uint32_t col) {
+    return ((uint64_t)row << 32) | col;
 }
-inline int TableCellRow(int64_t packed) {
-    return (int)(packed >> 12);
+inline int TableCellRow(uint64_t packed) {
+    return (int)(packed >> 32);
 }
-inline int TableCellCol(int64_t packed) {
-    return (int)(packed & 0xfff);
+inline int TableCellCol(uint64_t packed) {
+    return (int)(uint32_t)packed;
 }
 
 bool TableVisibleRowsChanged(TableState* s, int first, int end, int items);
+bool TableVisibleRowsChanged(TableState* s, int first, int end, int firstItem,
+                             int itemsEnd);
 bool TableVisibleColsChanged(TableState* s, int first, int end, int items);
 
-void TableVisibleCols(const TableState* s, int* first, int* end);
+void TableVisibleCols(const TableState* s, int* first, int* end,
+                      float fallbackWidth = 0);
+
+float TableColOrigin(const TableState* s, int display);
 
 int TableExtraRowsNeeded(float totalH, float actualH, float rowH);
 
@@ -33655,7 +36511,9 @@ ColumnSort TableNextSort(ColumnSort s);
 
 ColumnSort TableSortOf(const TableState* s, int col);
 
+int TableSortPriority(const TableState* s, int col);
 void TablePerformSort(TableState* s, Ctx* cx, int col);
+void TablePerformSort(TableState* s, Ctx* cx, int col, bool extend);
 
 enum class TableSelectionKind : uint8_t {
     None,
@@ -33682,6 +36540,14 @@ TableSelection TableSelectionOf(const TableState* s);
 void TableSetSelection(TableState* s, Ctx* cx, TableSelection selection);
 
 int TableSelectedRow(const TableState* s);
+bool TableIsRowSelected(const TableState* s, int row);
+int TableSelectedRowCount(const TableState* s);
+void TableSelectedRows(const TableState* s, Vec<int>* out);
+void TableSetSelectedRows(TableState* s, Ctx* cx, const int* rows, int n);
+
+void TableClickRow(TableState* s, Ctx* cx, int row, bool secondary, bool shift);
+
+void TableRowsChanged(TableState* s, Ctx* cx);
 int TableSelectedCol(const TableState* s);
 bool TableSelectedCell(const TableState* s, int* row, int* col);
 
@@ -33796,6 +36662,7 @@ struct TableDelegate {
     El* (*renderHeader)(Ctx* cx, void* data) = nullptr;
     El* (*renderGroupTh)(Ctx* cx, void* data, Str label, int span,
                          float width) = nullptr;
+
     El* (*renderTh)(Ctx* cx, void* data, int col) = nullptr;
     El* (*renderTr)(Ctx* cx, void* data, int row) = nullptr;
     El* (*renderTd)(Ctx* cx, void* data, int row, int col) = nullptr;
@@ -33822,6 +36689,13 @@ struct TableDelegate {
     void (*visibleColumnsChanged)(Ctx* cx, void* data, int first,
                                   int end) = nullptr;
     Str (*cellText)(Ctx* cx, void* data, int row, int col) = nullptr;
+
+    bool (*rowKey)(void* data, int row, SelectionKey* out) = nullptr;
+
+    bool (*thBg)(Ctx* cx, void* data, int col, Background* out) = nullptr;
+
+    void (*performMultiSort)(Ctx* cx, void* data, const TableSortKey* columns,
+                             int count) = nullptr;
 };
 
 struct DataTable {
@@ -34074,7 +36948,8 @@ enum class TagVariant : uint8_t {
     Danger,
     Success,
     Warning,
-    Info
+    Info,
+    Color
 };
 
 struct Tag {
@@ -34090,6 +36965,8 @@ struct Tag {
     Rgba customBorder = {};
     bool hasCustom = false;
 
+    ColorName colorName = ColorName::Neutral;
+
     ArenaVec<El*> children;
 
     static Tag* New(Ctx* cx, Str text);
@@ -34099,6 +36976,7 @@ struct Tag {
     Tag* Success();
     Tag* Warning();
     Tag* Info();
+    Tag* Color(ColorName name);
     Tag* Outline();
     Tag* WithSize(UiSize s);
     Tag* Radius(float v);
@@ -34118,6 +36996,8 @@ namespace gpui {
 namespace component {
 
 using Span = gpui::Span;
+using CaretAffinity = gpui::CaretAffinity;
+using SourceHit = gpui::SourceHit;
 using LinkMark = gpui::LinkMark;
 using TextMark = gpui::TextMark;
 using ImageNode = gpui::ImageNode;
@@ -34167,6 +37047,7 @@ using TextViewMotion = gpui::TextViewMotion;
 using TextViewState = gpui::TextViewState;
 using TextViewLayoutState = gpui::TextViewLayoutState;
 using TextView = gpui::TextView;
+using TextViewSelection = gpui::TextViewSelection;
 using TextViewLink = gpui::TextViewLink;
 using TaskToggleEvent = gpui::TaskToggleEvent;
 
@@ -34223,11 +37104,15 @@ struct TitleBar {
     Ctx* cx = nullptr;
     El* bar = nullptr;
     El* content = nullptr;
+    Corners windowCorners = {};
 
     Listener onCloseWindow = {};
+    bool windowControls = true;
 
     static TitleBar* New(Ctx* cx);
     TitleBar* Child(El* e);
+
+    TitleBar* WindowControls(bool visible);
     TitleBar* OnCloseWindow(Listener listener);
     El* IntoEl();
 };
@@ -34334,6 +37219,9 @@ struct Toolbar {
 
 namespace gpui {
 
+struct Text;
+struct TextView;
+
 namespace component {
 
 using TooltipDefaults = ::gpui::TooltipDefaults;
@@ -34342,9 +37230,11 @@ struct Tooltip {
     Arena* a = nullptr;
     Ctx* cx = nullptr;
     Str text = {};
+    TextView* textView = nullptr;
     float maxWidth = kAuto;
 
     static Tooltip* New(Ctx* cx, Str text);
+    static Tooltip* New(Ctx* cx, Text text);
     Tooltip* MaxW(float value);
     El* IntoEl();
 };
@@ -34401,6 +37291,7 @@ namespace gpui {
 namespace component {
 
 struct PopupMenu;
+struct ContextMenuState;
 
 using TreeContextMenuFn = PopupMenu* (*)(void* user, Ctx* cx, int ix,
                                          const TreeEntry& entry,
@@ -34419,6 +37310,8 @@ struct Tree {
     int scrollBounce = -1;
     TreeContextMenuFn contextMenu = nullptr;
     void* contextMenuUser = nullptr;
+    Entity<ContextMenuState> selectedMenu = {};
+    Str selectedMenuItem = {};
 
     static Tree* New(Ctx* cx, Str id, Entity<TreeState> state);
     Tree* H(float v);
@@ -34604,6 +37497,26 @@ TempStr FormatPctTemp(float v, int decimals);
 bool SysSelfPrivateMemory(uint64_t* bytes);
 
 bool SysSelfThreadCpu(double* seconds);
+}
+
+#line 1 "src/base/compression.h"
+
+namespace base {
+
+inline uint32_t ReadBigEndian32(const uint8_t* value) {
+    return ((uint32_t)value[0] << 24) | ((uint32_t)value[1] << 16) |
+           ((uint32_t)value[2] << 8) | value[3];
+}
+
+inline bool IsGzipEncoded(Str bytes) {
+    return bytes.s && len(bytes) >= 2 && (uint8_t)bytes.s[0] == 0x1f &&
+           (uint8_t)bytes.s[1] == 0x8b;
+}
+
+bool ZlibDeflate(Str input, bool gzip, Str* output, Str* error = nullptr);
+bool ZlibInflate(Str input, bool gzip, Str* output, Str* error = nullptr);
+bool ZlibInflateRaw(Str input, Str* output, Str* error = nullptr);
+
 }
 
 #line 1 "src/base/grapheme_data.h"
@@ -35867,628 +38780,1493 @@ static constexpr GraphemeRange<IndicBreakCategory> kIndicBreakRanges[] = {
 
 }
 
-#line 1 "src/base/unicode_bidi_data.h"
+#line 1 "src/base/identifier_word_data.h"
 
 namespace gpui {
 
-enum class ParagraphBidi : uint8_t {
-    Left,
-    Right,
-    Break,
-    Isolate,
-    EndIsolate,
-    Neutral
-};
-struct ParagraphBidiRange {
+struct IdentifierWordRange {
     uint32_t first;
     uint32_t last;
-    ParagraphBidi kind;
 };
 
-static constexpr ParagraphBidiRange kParagraphBidiRanges[] = {
-    {0x0000, 0x0009, ParagraphBidi::Neutral},
-    {0x000a, 0x000a, ParagraphBidi::Break},
-    {0x000b, 0x000c, ParagraphBidi::Neutral},
-    {0x000d, 0x000d, ParagraphBidi::Break},
-    {0x000e, 0x001b, ParagraphBidi::Neutral},
-    {0x001c, 0x001e, ParagraphBidi::Break},
-    {0x001f, 0x0040, ParagraphBidi::Neutral},
-    {0x005b, 0x0060, ParagraphBidi::Neutral},
-    {0x007b, 0x0084, ParagraphBidi::Neutral},
-    {0x0085, 0x0085, ParagraphBidi::Break},
-    {0x0086, 0x00a9, ParagraphBidi::Neutral},
-    {0x00ab, 0x00b4, ParagraphBidi::Neutral},
-    {0x00b6, 0x00b9, ParagraphBidi::Neutral},
-    {0x00bb, 0x00bf, ParagraphBidi::Neutral},
-    {0x00d7, 0x00d7, ParagraphBidi::Neutral},
-    {0x00f7, 0x00f7, ParagraphBidi::Neutral},
-    {0x02b9, 0x02ba, ParagraphBidi::Neutral},
-    {0x02c2, 0x02cf, ParagraphBidi::Neutral},
-    {0x02d2, 0x02df, ParagraphBidi::Neutral},
-    {0x02e5, 0x02ed, ParagraphBidi::Neutral},
-    {0x02ef, 0x036f, ParagraphBidi::Neutral},
-    {0x0374, 0x0375, ParagraphBidi::Neutral},
-    {0x037e, 0x037e, ParagraphBidi::Neutral},
-    {0x0384, 0x0385, ParagraphBidi::Neutral},
-    {0x0387, 0x0387, ParagraphBidi::Neutral},
-    {0x03f6, 0x03f6, ParagraphBidi::Neutral},
-    {0x0483, 0x0489, ParagraphBidi::Neutral},
-    {0x058a, 0x058a, ParagraphBidi::Neutral},
-    {0x058d, 0x058f, ParagraphBidi::Neutral},
-    {0x0590, 0x0590, ParagraphBidi::Right},
-    {0x0591, 0x05bd, ParagraphBidi::Neutral},
-    {0x05be, 0x05be, ParagraphBidi::Right},
-    {0x05bf, 0x05bf, ParagraphBidi::Neutral},
-    {0x05c0, 0x05c0, ParagraphBidi::Right},
-    {0x05c1, 0x05c2, ParagraphBidi::Neutral},
-    {0x05c3, 0x05c3, ParagraphBidi::Right},
-    {0x05c4, 0x05c5, ParagraphBidi::Neutral},
-    {0x05c6, 0x05c6, ParagraphBidi::Right},
-    {0x05c7, 0x05c7, ParagraphBidi::Neutral},
-    {0x05c8, 0x05ff, ParagraphBidi::Right},
-    {0x0600, 0x0607, ParagraphBidi::Neutral},
-    {0x0608, 0x0608, ParagraphBidi::Right},
-    {0x0609, 0x060a, ParagraphBidi::Neutral},
-    {0x060b, 0x060b, ParagraphBidi::Right},
-    {0x060c, 0x060c, ParagraphBidi::Neutral},
-    {0x060d, 0x060d, ParagraphBidi::Right},
-    {0x060e, 0x061a, ParagraphBidi::Neutral},
-    {0x061b, 0x064a, ParagraphBidi::Right},
-    {0x064b, 0x066c, ParagraphBidi::Neutral},
-    {0x066d, 0x066f, ParagraphBidi::Right},
-    {0x0670, 0x0670, ParagraphBidi::Neutral},
-    {0x0671, 0x06d5, ParagraphBidi::Right},
-    {0x06d6, 0x06e4, ParagraphBidi::Neutral},
-    {0x06e5, 0x06e6, ParagraphBidi::Right},
-    {0x06e7, 0x06ed, ParagraphBidi::Neutral},
-    {0x06ee, 0x06ef, ParagraphBidi::Right},
-    {0x06f0, 0x06f9, ParagraphBidi::Neutral},
-    {0x06fa, 0x0710, ParagraphBidi::Right},
-    {0x0711, 0x0711, ParagraphBidi::Neutral},
-    {0x0712, 0x072f, ParagraphBidi::Right},
-    {0x0730, 0x074a, ParagraphBidi::Neutral},
-    {0x074b, 0x07a5, ParagraphBidi::Right},
-    {0x07a6, 0x07b0, ParagraphBidi::Neutral},
-    {0x07b1, 0x07ea, ParagraphBidi::Right},
-    {0x07eb, 0x07f3, ParagraphBidi::Neutral},
-    {0x07f4, 0x07f5, ParagraphBidi::Right},
-    {0x07f6, 0x07f9, ParagraphBidi::Neutral},
-    {0x07fa, 0x07fc, ParagraphBidi::Right},
-    {0x07fd, 0x07fd, ParagraphBidi::Neutral},
-    {0x07fe, 0x0815, ParagraphBidi::Right},
-    {0x0816, 0x0819, ParagraphBidi::Neutral},
-    {0x081a, 0x081a, ParagraphBidi::Right},
-    {0x081b, 0x0823, ParagraphBidi::Neutral},
-    {0x0824, 0x0824, ParagraphBidi::Right},
-    {0x0825, 0x0827, ParagraphBidi::Neutral},
-    {0x0828, 0x0828, ParagraphBidi::Right},
-    {0x0829, 0x082d, ParagraphBidi::Neutral},
-    {0x082e, 0x0858, ParagraphBidi::Right},
-    {0x0859, 0x085b, ParagraphBidi::Neutral},
-    {0x085c, 0x088f, ParagraphBidi::Right},
-    {0x0890, 0x0891, ParagraphBidi::Neutral},
-    {0x0892, 0x0896, ParagraphBidi::Right},
-    {0x0897, 0x089f, ParagraphBidi::Neutral},
-    {0x08a0, 0x08c9, ParagraphBidi::Right},
-    {0x08ca, 0x0902, ParagraphBidi::Neutral},
-    {0x093a, 0x093a, ParagraphBidi::Neutral},
-    {0x093c, 0x093c, ParagraphBidi::Neutral},
-    {0x0941, 0x0948, ParagraphBidi::Neutral},
-    {0x094d, 0x094d, ParagraphBidi::Neutral},
-    {0x0951, 0x0957, ParagraphBidi::Neutral},
-    {0x0962, 0x0963, ParagraphBidi::Neutral},
-    {0x0981, 0x0981, ParagraphBidi::Neutral},
-    {0x09bc, 0x09bc, ParagraphBidi::Neutral},
-    {0x09c1, 0x09c4, ParagraphBidi::Neutral},
-    {0x09cd, 0x09cd, ParagraphBidi::Neutral},
-    {0x09e2, 0x09e3, ParagraphBidi::Neutral},
-    {0x09f2, 0x09f3, ParagraphBidi::Neutral},
-    {0x09fb, 0x09fb, ParagraphBidi::Neutral},
-    {0x09fe, 0x09fe, ParagraphBidi::Neutral},
-    {0x0a01, 0x0a02, ParagraphBidi::Neutral},
-    {0x0a3c, 0x0a3c, ParagraphBidi::Neutral},
-    {0x0a41, 0x0a42, ParagraphBidi::Neutral},
-    {0x0a47, 0x0a48, ParagraphBidi::Neutral},
-    {0x0a4b, 0x0a4d, ParagraphBidi::Neutral},
-    {0x0a51, 0x0a51, ParagraphBidi::Neutral},
-    {0x0a70, 0x0a71, ParagraphBidi::Neutral},
-    {0x0a75, 0x0a75, ParagraphBidi::Neutral},
-    {0x0a81, 0x0a82, ParagraphBidi::Neutral},
-    {0x0abc, 0x0abc, ParagraphBidi::Neutral},
-    {0x0ac1, 0x0ac5, ParagraphBidi::Neutral},
-    {0x0ac7, 0x0ac8, ParagraphBidi::Neutral},
-    {0x0acd, 0x0acd, ParagraphBidi::Neutral},
-    {0x0ae2, 0x0ae3, ParagraphBidi::Neutral},
-    {0x0af1, 0x0af1, ParagraphBidi::Neutral},
-    {0x0afa, 0x0aff, ParagraphBidi::Neutral},
-    {0x0b01, 0x0b01, ParagraphBidi::Neutral},
-    {0x0b3c, 0x0b3c, ParagraphBidi::Neutral},
-    {0x0b3f, 0x0b3f, ParagraphBidi::Neutral},
-    {0x0b41, 0x0b44, ParagraphBidi::Neutral},
-    {0x0b4d, 0x0b4d, ParagraphBidi::Neutral},
-    {0x0b55, 0x0b56, ParagraphBidi::Neutral},
-    {0x0b62, 0x0b63, ParagraphBidi::Neutral},
-    {0x0b82, 0x0b82, ParagraphBidi::Neutral},
-    {0x0bc0, 0x0bc0, ParagraphBidi::Neutral},
-    {0x0bcd, 0x0bcd, ParagraphBidi::Neutral},
-    {0x0bf3, 0x0bfa, ParagraphBidi::Neutral},
-    {0x0c00, 0x0c00, ParagraphBidi::Neutral},
-    {0x0c04, 0x0c04, ParagraphBidi::Neutral},
-    {0x0c3c, 0x0c3c, ParagraphBidi::Neutral},
-    {0x0c3e, 0x0c40, ParagraphBidi::Neutral},
-    {0x0c46, 0x0c48, ParagraphBidi::Neutral},
-    {0x0c4a, 0x0c4d, ParagraphBidi::Neutral},
-    {0x0c55, 0x0c56, ParagraphBidi::Neutral},
-    {0x0c62, 0x0c63, ParagraphBidi::Neutral},
-    {0x0c78, 0x0c7e, ParagraphBidi::Neutral},
-    {0x0c81, 0x0c81, ParagraphBidi::Neutral},
-    {0x0cbc, 0x0cbc, ParagraphBidi::Neutral},
-    {0x0ccc, 0x0ccd, ParagraphBidi::Neutral},
-    {0x0ce2, 0x0ce3, ParagraphBidi::Neutral},
-    {0x0d00, 0x0d01, ParagraphBidi::Neutral},
-    {0x0d3b, 0x0d3c, ParagraphBidi::Neutral},
-    {0x0d41, 0x0d44, ParagraphBidi::Neutral},
-    {0x0d4d, 0x0d4d, ParagraphBidi::Neutral},
-    {0x0d62, 0x0d63, ParagraphBidi::Neutral},
-    {0x0d81, 0x0d81, ParagraphBidi::Neutral},
-    {0x0dca, 0x0dca, ParagraphBidi::Neutral},
-    {0x0dd2, 0x0dd4, ParagraphBidi::Neutral},
-    {0x0dd6, 0x0dd6, ParagraphBidi::Neutral},
-    {0x0e31, 0x0e31, ParagraphBidi::Neutral},
-    {0x0e34, 0x0e3a, ParagraphBidi::Neutral},
-    {0x0e3f, 0x0e3f, ParagraphBidi::Neutral},
-    {0x0e47, 0x0e4e, ParagraphBidi::Neutral},
-    {0x0eb1, 0x0eb1, ParagraphBidi::Neutral},
-    {0x0eb4, 0x0ebc, ParagraphBidi::Neutral},
-    {0x0ec8, 0x0ece, ParagraphBidi::Neutral},
-    {0x0f18, 0x0f19, ParagraphBidi::Neutral},
-    {0x0f35, 0x0f35, ParagraphBidi::Neutral},
-    {0x0f37, 0x0f37, ParagraphBidi::Neutral},
-    {0x0f39, 0x0f3d, ParagraphBidi::Neutral},
-    {0x0f71, 0x0f7e, ParagraphBidi::Neutral},
-    {0x0f80, 0x0f84, ParagraphBidi::Neutral},
-    {0x0f86, 0x0f87, ParagraphBidi::Neutral},
-    {0x0f8d, 0x0f97, ParagraphBidi::Neutral},
-    {0x0f99, 0x0fbc, ParagraphBidi::Neutral},
-    {0x0fc6, 0x0fc6, ParagraphBidi::Neutral},
-    {0x102d, 0x1030, ParagraphBidi::Neutral},
-    {0x1032, 0x1037, ParagraphBidi::Neutral},
-    {0x1039, 0x103a, ParagraphBidi::Neutral},
-    {0x103d, 0x103e, ParagraphBidi::Neutral},
-    {0x1058, 0x1059, ParagraphBidi::Neutral},
-    {0x105e, 0x1060, ParagraphBidi::Neutral},
-    {0x1071, 0x1074, ParagraphBidi::Neutral},
-    {0x1082, 0x1082, ParagraphBidi::Neutral},
-    {0x1085, 0x1086, ParagraphBidi::Neutral},
-    {0x108d, 0x108d, ParagraphBidi::Neutral},
-    {0x109d, 0x109d, ParagraphBidi::Neutral},
-    {0x135d, 0x135f, ParagraphBidi::Neutral},
-    {0x1390, 0x1399, ParagraphBidi::Neutral},
-    {0x1400, 0x1400, ParagraphBidi::Neutral},
-    {0x1680, 0x1680, ParagraphBidi::Neutral},
-    {0x169b, 0x169c, ParagraphBidi::Neutral},
-    {0x1712, 0x1714, ParagraphBidi::Neutral},
-    {0x1732, 0x1733, ParagraphBidi::Neutral},
-    {0x1752, 0x1753, ParagraphBidi::Neutral},
-    {0x1772, 0x1773, ParagraphBidi::Neutral},
-    {0x17b4, 0x17b5, ParagraphBidi::Neutral},
-    {0x17b7, 0x17bd, ParagraphBidi::Neutral},
-    {0x17c6, 0x17c6, ParagraphBidi::Neutral},
-    {0x17c9, 0x17d3, ParagraphBidi::Neutral},
-    {0x17db, 0x17db, ParagraphBidi::Neutral},
-    {0x17dd, 0x17dd, ParagraphBidi::Neutral},
-    {0x17f0, 0x17f9, ParagraphBidi::Neutral},
-    {0x1800, 0x180f, ParagraphBidi::Neutral},
-    {0x1885, 0x1886, ParagraphBidi::Neutral},
-    {0x18a9, 0x18a9, ParagraphBidi::Neutral},
-    {0x1920, 0x1922, ParagraphBidi::Neutral},
-    {0x1927, 0x1928, ParagraphBidi::Neutral},
-    {0x1932, 0x1932, ParagraphBidi::Neutral},
-    {0x1939, 0x193b, ParagraphBidi::Neutral},
-    {0x1940, 0x1940, ParagraphBidi::Neutral},
-    {0x1944, 0x1945, ParagraphBidi::Neutral},
-    {0x19de, 0x19ff, ParagraphBidi::Neutral},
-    {0x1a17, 0x1a18, ParagraphBidi::Neutral},
-    {0x1a1b, 0x1a1b, ParagraphBidi::Neutral},
-    {0x1a56, 0x1a56, ParagraphBidi::Neutral},
-    {0x1a58, 0x1a5e, ParagraphBidi::Neutral},
-    {0x1a60, 0x1a60, ParagraphBidi::Neutral},
-    {0x1a62, 0x1a62, ParagraphBidi::Neutral},
-    {0x1a65, 0x1a6c, ParagraphBidi::Neutral},
-    {0x1a73, 0x1a7c, ParagraphBidi::Neutral},
-    {0x1a7f, 0x1a7f, ParagraphBidi::Neutral},
-    {0x1ab0, 0x1ace, ParagraphBidi::Neutral},
-    {0x1b00, 0x1b03, ParagraphBidi::Neutral},
-    {0x1b34, 0x1b34, ParagraphBidi::Neutral},
-    {0x1b36, 0x1b3a, ParagraphBidi::Neutral},
-    {0x1b3c, 0x1b3c, ParagraphBidi::Neutral},
-    {0x1b42, 0x1b42, ParagraphBidi::Neutral},
-    {0x1b6b, 0x1b73, ParagraphBidi::Neutral},
-    {0x1b80, 0x1b81, ParagraphBidi::Neutral},
-    {0x1ba2, 0x1ba5, ParagraphBidi::Neutral},
-    {0x1ba8, 0x1ba9, ParagraphBidi::Neutral},
-    {0x1bab, 0x1bad, ParagraphBidi::Neutral},
-    {0x1be6, 0x1be6, ParagraphBidi::Neutral},
-    {0x1be8, 0x1be9, ParagraphBidi::Neutral},
-    {0x1bed, 0x1bed, ParagraphBidi::Neutral},
-    {0x1bef, 0x1bf1, ParagraphBidi::Neutral},
-    {0x1c2c, 0x1c33, ParagraphBidi::Neutral},
-    {0x1c36, 0x1c37, ParagraphBidi::Neutral},
-    {0x1cd0, 0x1cd2, ParagraphBidi::Neutral},
-    {0x1cd4, 0x1ce0, ParagraphBidi::Neutral},
-    {0x1ce2, 0x1ce8, ParagraphBidi::Neutral},
-    {0x1ced, 0x1ced, ParagraphBidi::Neutral},
-    {0x1cf4, 0x1cf4, ParagraphBidi::Neutral},
-    {0x1cf8, 0x1cf9, ParagraphBidi::Neutral},
-    {0x1dc0, 0x1dff, ParagraphBidi::Neutral},
-    {0x1fbd, 0x1fbd, ParagraphBidi::Neutral},
-    {0x1fbf, 0x1fc1, ParagraphBidi::Neutral},
-    {0x1fcd, 0x1fcf, ParagraphBidi::Neutral},
-    {0x1fdd, 0x1fdf, ParagraphBidi::Neutral},
-    {0x1fed, 0x1fef, ParagraphBidi::Neutral},
-    {0x1ffd, 0x1ffe, ParagraphBidi::Neutral},
-    {0x2000, 0x200d, ParagraphBidi::Neutral},
-    {0x200f, 0x200f, ParagraphBidi::Right},
-    {0x2010, 0x2028, ParagraphBidi::Neutral},
-    {0x2029, 0x2029, ParagraphBidi::Break},
-    {0x202a, 0x2064, ParagraphBidi::Neutral},
-    {0x2066, 0x2068, ParagraphBidi::Isolate},
-    {0x2069, 0x2069, ParagraphBidi::EndIsolate},
-    {0x206a, 0x2070, ParagraphBidi::Neutral},
-    {0x2074, 0x207e, ParagraphBidi::Neutral},
-    {0x2080, 0x208e, ParagraphBidi::Neutral},
-    {0x20a0, 0x20f0, ParagraphBidi::Neutral},
-    {0x2100, 0x2101, ParagraphBidi::Neutral},
-    {0x2103, 0x2106, ParagraphBidi::Neutral},
-    {0x2108, 0x2109, ParagraphBidi::Neutral},
-    {0x2114, 0x2114, ParagraphBidi::Neutral},
-    {0x2116, 0x2118, ParagraphBidi::Neutral},
-    {0x211e, 0x2123, ParagraphBidi::Neutral},
-    {0x2125, 0x2125, ParagraphBidi::Neutral},
-    {0x2127, 0x2127, ParagraphBidi::Neutral},
-    {0x2129, 0x2129, ParagraphBidi::Neutral},
-    {0x212e, 0x212e, ParagraphBidi::Neutral},
-    {0x213a, 0x213b, ParagraphBidi::Neutral},
-    {0x2140, 0x2144, ParagraphBidi::Neutral},
-    {0x214a, 0x214d, ParagraphBidi::Neutral},
-    {0x2150, 0x215f, ParagraphBidi::Neutral},
-    {0x2189, 0x218b, ParagraphBidi::Neutral},
-    {0x2190, 0x2335, ParagraphBidi::Neutral},
-    {0x237b, 0x2394, ParagraphBidi::Neutral},
-    {0x2396, 0x2429, ParagraphBidi::Neutral},
-    {0x2440, 0x244a, ParagraphBidi::Neutral},
-    {0x2460, 0x249b, ParagraphBidi::Neutral},
-    {0x24ea, 0x26ab, ParagraphBidi::Neutral},
-    {0x26ad, 0x27ff, ParagraphBidi::Neutral},
-    {0x2900, 0x2b73, ParagraphBidi::Neutral},
-    {0x2b76, 0x2b95, ParagraphBidi::Neutral},
-    {0x2b97, 0x2bff, ParagraphBidi::Neutral},
-    {0x2ce5, 0x2cea, ParagraphBidi::Neutral},
-    {0x2cef, 0x2cf1, ParagraphBidi::Neutral},
-    {0x2cf9, 0x2cff, ParagraphBidi::Neutral},
-    {0x2d7f, 0x2d7f, ParagraphBidi::Neutral},
-    {0x2de0, 0x2e5d, ParagraphBidi::Neutral},
-    {0x2e80, 0x2e99, ParagraphBidi::Neutral},
-    {0x2e9b, 0x2ef3, ParagraphBidi::Neutral},
-    {0x2f00, 0x2fd5, ParagraphBidi::Neutral},
-    {0x2ff0, 0x3004, ParagraphBidi::Neutral},
-    {0x3008, 0x3020, ParagraphBidi::Neutral},
-    {0x302a, 0x302d, ParagraphBidi::Neutral},
-    {0x3030, 0x3030, ParagraphBidi::Neutral},
-    {0x3036, 0x3037, ParagraphBidi::Neutral},
-    {0x303d, 0x303f, ParagraphBidi::Neutral},
-    {0x3099, 0x309c, ParagraphBidi::Neutral},
-    {0x30a0, 0x30a0, ParagraphBidi::Neutral},
-    {0x30fb, 0x30fb, ParagraphBidi::Neutral},
-    {0x31c0, 0x31e5, ParagraphBidi::Neutral},
-    {0x31ef, 0x31ef, ParagraphBidi::Neutral},
-    {0x321d, 0x321e, ParagraphBidi::Neutral},
-    {0x3250, 0x325f, ParagraphBidi::Neutral},
-    {0x327c, 0x327e, ParagraphBidi::Neutral},
-    {0x32b1, 0x32bf, ParagraphBidi::Neutral},
-    {0x32cc, 0x32cf, ParagraphBidi::Neutral},
-    {0x3377, 0x337a, ParagraphBidi::Neutral},
-    {0x33de, 0x33df, ParagraphBidi::Neutral},
-    {0x33ff, 0x33ff, ParagraphBidi::Neutral},
-    {0x4dc0, 0x4dff, ParagraphBidi::Neutral},
-    {0xa490, 0xa4c6, ParagraphBidi::Neutral},
-    {0xa60d, 0xa60f, ParagraphBidi::Neutral},
-    {0xa66f, 0xa67f, ParagraphBidi::Neutral},
-    {0xa69e, 0xa69f, ParagraphBidi::Neutral},
-    {0xa6f0, 0xa6f1, ParagraphBidi::Neutral},
-    {0xa700, 0xa721, ParagraphBidi::Neutral},
-    {0xa788, 0xa788, ParagraphBidi::Neutral},
-    {0xa802, 0xa802, ParagraphBidi::Neutral},
-    {0xa806, 0xa806, ParagraphBidi::Neutral},
-    {0xa80b, 0xa80b, ParagraphBidi::Neutral},
-    {0xa825, 0xa826, ParagraphBidi::Neutral},
-    {0xa828, 0xa82c, ParagraphBidi::Neutral},
-    {0xa838, 0xa839, ParagraphBidi::Neutral},
-    {0xa874, 0xa877, ParagraphBidi::Neutral},
-    {0xa8c4, 0xa8c5, ParagraphBidi::Neutral},
-    {0xa8e0, 0xa8f1, ParagraphBidi::Neutral},
-    {0xa8ff, 0xa8ff, ParagraphBidi::Neutral},
-    {0xa926, 0xa92d, ParagraphBidi::Neutral},
-    {0xa947, 0xa951, ParagraphBidi::Neutral},
-    {0xa980, 0xa982, ParagraphBidi::Neutral},
-    {0xa9b3, 0xa9b3, ParagraphBidi::Neutral},
-    {0xa9b6, 0xa9b9, ParagraphBidi::Neutral},
-    {0xa9bc, 0xa9bd, ParagraphBidi::Neutral},
-    {0xa9e5, 0xa9e5, ParagraphBidi::Neutral},
-    {0xaa29, 0xaa2e, ParagraphBidi::Neutral},
-    {0xaa31, 0xaa32, ParagraphBidi::Neutral},
-    {0xaa35, 0xaa36, ParagraphBidi::Neutral},
-    {0xaa43, 0xaa43, ParagraphBidi::Neutral},
-    {0xaa4c, 0xaa4c, ParagraphBidi::Neutral},
-    {0xaa7c, 0xaa7c, ParagraphBidi::Neutral},
-    {0xaab0, 0xaab0, ParagraphBidi::Neutral},
-    {0xaab2, 0xaab4, ParagraphBidi::Neutral},
-    {0xaab7, 0xaab8, ParagraphBidi::Neutral},
-    {0xaabe, 0xaabf, ParagraphBidi::Neutral},
-    {0xaac1, 0xaac1, ParagraphBidi::Neutral},
-    {0xaaec, 0xaaed, ParagraphBidi::Neutral},
-    {0xaaf6, 0xaaf6, ParagraphBidi::Neutral},
-    {0xab6a, 0xab6b, ParagraphBidi::Neutral},
-    {0xabe5, 0xabe5, ParagraphBidi::Neutral},
-    {0xabe8, 0xabe8, ParagraphBidi::Neutral},
-    {0xabed, 0xabed, ParagraphBidi::Neutral},
-    {0xfb1d, 0xfb1d, ParagraphBidi::Right},
-    {0xfb1e, 0xfb1e, ParagraphBidi::Neutral},
-    {0xfb1f, 0xfb28, ParagraphBidi::Right},
-    {0xfb29, 0xfb29, ParagraphBidi::Neutral},
-    {0xfb2a, 0xfd3d, ParagraphBidi::Right},
-    {0xfd3e, 0xfd4f, ParagraphBidi::Neutral},
-    {0xfd50, 0xfdce, ParagraphBidi::Right},
-    {0xfdcf, 0xfdcf, ParagraphBidi::Neutral},
-    {0xfdf0, 0xfdfc, ParagraphBidi::Right},
-    {0xfdfd, 0xfe19, ParagraphBidi::Neutral},
-    {0xfe20, 0xfe52, ParagraphBidi::Neutral},
-    {0xfe54, 0xfe66, ParagraphBidi::Neutral},
-    {0xfe68, 0xfe6b, ParagraphBidi::Neutral},
-    {0xfe70, 0xfefe, ParagraphBidi::Right},
-    {0xfeff, 0xfeff, ParagraphBidi::Neutral},
-    {0xff01, 0xff20, ParagraphBidi::Neutral},
-    {0xff3b, 0xff40, ParagraphBidi::Neutral},
-    {0xff5b, 0xff65, ParagraphBidi::Neutral},
-    {0xffe0, 0xffe6, ParagraphBidi::Neutral},
-    {0xffe8, 0xffee, ParagraphBidi::Neutral},
-    {0xfff9, 0xfffd, ParagraphBidi::Neutral},
-    {0x10101, 0x10101, ParagraphBidi::Neutral},
-    {0x10140, 0x1018c, ParagraphBidi::Neutral},
-    {0x10190, 0x1019c, ParagraphBidi::Neutral},
-    {0x101a0, 0x101a0, ParagraphBidi::Neutral},
-    {0x101fd, 0x101fd, ParagraphBidi::Neutral},
-    {0x102e0, 0x102fb, ParagraphBidi::Neutral},
-    {0x10376, 0x1037a, ParagraphBidi::Neutral},
-    {0x10800, 0x1091e, ParagraphBidi::Right},
-    {0x1091f, 0x1091f, ParagraphBidi::Neutral},
-    {0x10920, 0x10a00, ParagraphBidi::Right},
-    {0x10a01, 0x10a03, ParagraphBidi::Neutral},
-    {0x10a04, 0x10a04, ParagraphBidi::Right},
-    {0x10a05, 0x10a06, ParagraphBidi::Neutral},
-    {0x10a07, 0x10a0b, ParagraphBidi::Right},
-    {0x10a0c, 0x10a0f, ParagraphBidi::Neutral},
-    {0x10a10, 0x10a37, ParagraphBidi::Right},
-    {0x10a38, 0x10a3a, ParagraphBidi::Neutral},
-    {0x10a3b, 0x10a3e, ParagraphBidi::Right},
-    {0x10a3f, 0x10a3f, ParagraphBidi::Neutral},
-    {0x10a40, 0x10ae4, ParagraphBidi::Right},
-    {0x10ae5, 0x10ae6, ParagraphBidi::Neutral},
-    {0x10ae7, 0x10b38, ParagraphBidi::Right},
-    {0x10b39, 0x10b3f, ParagraphBidi::Neutral},
-    {0x10b40, 0x10d23, ParagraphBidi::Right},
-    {0x10d24, 0x10d27, ParagraphBidi::Neutral},
-    {0x10d28, 0x10d2f, ParagraphBidi::Right},
-    {0x10d30, 0x10d39, ParagraphBidi::Neutral},
-    {0x10d3a, 0x10d3f, ParagraphBidi::Right},
-    {0x10d40, 0x10d49, ParagraphBidi::Neutral},
-    {0x10d4a, 0x10d68, ParagraphBidi::Right},
-    {0x10d69, 0x10d6e, ParagraphBidi::Neutral},
-    {0x10d6f, 0x10e5f, ParagraphBidi::Right},
-    {0x10e60, 0x10e7e, ParagraphBidi::Neutral},
-    {0x10e7f, 0x10eaa, ParagraphBidi::Right},
-    {0x10eab, 0x10eac, ParagraphBidi::Neutral},
-    {0x10ead, 0x10efb, ParagraphBidi::Right},
-    {0x10efc, 0x10eff, ParagraphBidi::Neutral},
-    {0x10f00, 0x10f45, ParagraphBidi::Right},
-    {0x10f46, 0x10f50, ParagraphBidi::Neutral},
-    {0x10f51, 0x10f81, ParagraphBidi::Right},
-    {0x10f82, 0x10f85, ParagraphBidi::Neutral},
-    {0x10f86, 0x10fff, ParagraphBidi::Right},
-    {0x11001, 0x11001, ParagraphBidi::Neutral},
-    {0x11038, 0x11046, ParagraphBidi::Neutral},
-    {0x11052, 0x11065, ParagraphBidi::Neutral},
-    {0x11070, 0x11070, ParagraphBidi::Neutral},
-    {0x11073, 0x11074, ParagraphBidi::Neutral},
-    {0x1107f, 0x11081, ParagraphBidi::Neutral},
-    {0x110b3, 0x110b6, ParagraphBidi::Neutral},
-    {0x110b9, 0x110ba, ParagraphBidi::Neutral},
-    {0x110c2, 0x110c2, ParagraphBidi::Neutral},
-    {0x11100, 0x11102, ParagraphBidi::Neutral},
-    {0x11127, 0x1112b, ParagraphBidi::Neutral},
-    {0x1112d, 0x11134, ParagraphBidi::Neutral},
-    {0x11173, 0x11173, ParagraphBidi::Neutral},
-    {0x11180, 0x11181, ParagraphBidi::Neutral},
-    {0x111b6, 0x111be, ParagraphBidi::Neutral},
-    {0x111c9, 0x111cc, ParagraphBidi::Neutral},
-    {0x111cf, 0x111cf, ParagraphBidi::Neutral},
-    {0x1122f, 0x11231, ParagraphBidi::Neutral},
-    {0x11234, 0x11234, ParagraphBidi::Neutral},
-    {0x11236, 0x11237, ParagraphBidi::Neutral},
-    {0x1123e, 0x1123e, ParagraphBidi::Neutral},
-    {0x11241, 0x11241, ParagraphBidi::Neutral},
-    {0x112df, 0x112df, ParagraphBidi::Neutral},
-    {0x112e3, 0x112ea, ParagraphBidi::Neutral},
-    {0x11300, 0x11301, ParagraphBidi::Neutral},
-    {0x1133b, 0x1133c, ParagraphBidi::Neutral},
-    {0x11340, 0x11340, ParagraphBidi::Neutral},
-    {0x11366, 0x1136c, ParagraphBidi::Neutral},
-    {0x11370, 0x11374, ParagraphBidi::Neutral},
-    {0x113bb, 0x113c0, ParagraphBidi::Neutral},
-    {0x113ce, 0x113ce, ParagraphBidi::Neutral},
-    {0x113d0, 0x113d0, ParagraphBidi::Neutral},
-    {0x113d2, 0x113d2, ParagraphBidi::Neutral},
-    {0x113e1, 0x113e2, ParagraphBidi::Neutral},
-    {0x11438, 0x1143f, ParagraphBidi::Neutral},
-    {0x11442, 0x11444, ParagraphBidi::Neutral},
-    {0x11446, 0x11446, ParagraphBidi::Neutral},
-    {0x1145e, 0x1145e, ParagraphBidi::Neutral},
-    {0x114b3, 0x114b8, ParagraphBidi::Neutral},
-    {0x114ba, 0x114ba, ParagraphBidi::Neutral},
-    {0x114bf, 0x114c0, ParagraphBidi::Neutral},
-    {0x114c2, 0x114c3, ParagraphBidi::Neutral},
-    {0x115b2, 0x115b5, ParagraphBidi::Neutral},
-    {0x115bc, 0x115bd, ParagraphBidi::Neutral},
-    {0x115bf, 0x115c0, ParagraphBidi::Neutral},
-    {0x115dc, 0x115dd, ParagraphBidi::Neutral},
-    {0x11633, 0x1163a, ParagraphBidi::Neutral},
-    {0x1163d, 0x1163d, ParagraphBidi::Neutral},
-    {0x1163f, 0x11640, ParagraphBidi::Neutral},
-    {0x11660, 0x1166c, ParagraphBidi::Neutral},
-    {0x116ab, 0x116ab, ParagraphBidi::Neutral},
-    {0x116ad, 0x116ad, ParagraphBidi::Neutral},
-    {0x116b0, 0x116b5, ParagraphBidi::Neutral},
-    {0x116b7, 0x116b7, ParagraphBidi::Neutral},
-    {0x1171d, 0x1171d, ParagraphBidi::Neutral},
-    {0x1171f, 0x1171f, ParagraphBidi::Neutral},
-    {0x11722, 0x11725, ParagraphBidi::Neutral},
-    {0x11727, 0x1172b, ParagraphBidi::Neutral},
-    {0x1182f, 0x11837, ParagraphBidi::Neutral},
-    {0x11839, 0x1183a, ParagraphBidi::Neutral},
-    {0x1193b, 0x1193c, ParagraphBidi::Neutral},
-    {0x1193e, 0x1193e, ParagraphBidi::Neutral},
-    {0x11943, 0x11943, ParagraphBidi::Neutral},
-    {0x119d4, 0x119d7, ParagraphBidi::Neutral},
-    {0x119da, 0x119db, ParagraphBidi::Neutral},
-    {0x119e0, 0x119e0, ParagraphBidi::Neutral},
-    {0x11a01, 0x11a06, ParagraphBidi::Neutral},
-    {0x11a09, 0x11a0a, ParagraphBidi::Neutral},
-    {0x11a33, 0x11a38, ParagraphBidi::Neutral},
-    {0x11a3b, 0x11a3e, ParagraphBidi::Neutral},
-    {0x11a47, 0x11a47, ParagraphBidi::Neutral},
-    {0x11a51, 0x11a56, ParagraphBidi::Neutral},
-    {0x11a59, 0x11a5b, ParagraphBidi::Neutral},
-    {0x11a8a, 0x11a96, ParagraphBidi::Neutral},
-    {0x11a98, 0x11a99, ParagraphBidi::Neutral},
-    {0x11c30, 0x11c36, ParagraphBidi::Neutral},
-    {0x11c38, 0x11c3d, ParagraphBidi::Neutral},
-    {0x11c92, 0x11ca7, ParagraphBidi::Neutral},
-    {0x11caa, 0x11cb0, ParagraphBidi::Neutral},
-    {0x11cb2, 0x11cb3, ParagraphBidi::Neutral},
-    {0x11cb5, 0x11cb6, ParagraphBidi::Neutral},
-    {0x11d31, 0x11d36, ParagraphBidi::Neutral},
-    {0x11d3a, 0x11d3a, ParagraphBidi::Neutral},
-    {0x11d3c, 0x11d3d, ParagraphBidi::Neutral},
-    {0x11d3f, 0x11d45, ParagraphBidi::Neutral},
-    {0x11d47, 0x11d47, ParagraphBidi::Neutral},
-    {0x11d90, 0x11d91, ParagraphBidi::Neutral},
-    {0x11d95, 0x11d95, ParagraphBidi::Neutral},
-    {0x11d97, 0x11d97, ParagraphBidi::Neutral},
-    {0x11ef3, 0x11ef4, ParagraphBidi::Neutral},
-    {0x11f00, 0x11f01, ParagraphBidi::Neutral},
-    {0x11f36, 0x11f3a, ParagraphBidi::Neutral},
-    {0x11f40, 0x11f40, ParagraphBidi::Neutral},
-    {0x11f42, 0x11f42, ParagraphBidi::Neutral},
-    {0x11f5a, 0x11f5a, ParagraphBidi::Neutral},
-    {0x11fd5, 0x11ff1, ParagraphBidi::Neutral},
-    {0x13440, 0x13440, ParagraphBidi::Neutral},
-    {0x13447, 0x13455, ParagraphBidi::Neutral},
-    {0x1611e, 0x16129, ParagraphBidi::Neutral},
-    {0x1612d, 0x1612f, ParagraphBidi::Neutral},
-    {0x16af0, 0x16af4, ParagraphBidi::Neutral},
-    {0x16b30, 0x16b36, ParagraphBidi::Neutral},
-    {0x16f4f, 0x16f4f, ParagraphBidi::Neutral},
-    {0x16f8f, 0x16f92, ParagraphBidi::Neutral},
-    {0x16fe2, 0x16fe2, ParagraphBidi::Neutral},
-    {0x16fe4, 0x16fe4, ParagraphBidi::Neutral},
-    {0x1bc9d, 0x1bc9e, ParagraphBidi::Neutral},
-    {0x1bca0, 0x1bca3, ParagraphBidi::Neutral},
-    {0x1cc00, 0x1ccd5, ParagraphBidi::Neutral},
-    {0x1ccf0, 0x1ccf9, ParagraphBidi::Neutral},
-    {0x1cd00, 0x1ceb3, ParagraphBidi::Neutral},
-    {0x1cf00, 0x1cf2d, ParagraphBidi::Neutral},
-    {0x1cf30, 0x1cf46, ParagraphBidi::Neutral},
-    {0x1d167, 0x1d169, ParagraphBidi::Neutral},
-    {0x1d173, 0x1d182, ParagraphBidi::Neutral},
-    {0x1d185, 0x1d18b, ParagraphBidi::Neutral},
-    {0x1d1aa, 0x1d1ad, ParagraphBidi::Neutral},
-    {0x1d1e9, 0x1d1ea, ParagraphBidi::Neutral},
-    {0x1d200, 0x1d245, ParagraphBidi::Neutral},
-    {0x1d300, 0x1d356, ParagraphBidi::Neutral},
-    {0x1d6c1, 0x1d6c1, ParagraphBidi::Neutral},
-    {0x1d6db, 0x1d6db, ParagraphBidi::Neutral},
-    {0x1d6fb, 0x1d6fb, ParagraphBidi::Neutral},
-    {0x1d715, 0x1d715, ParagraphBidi::Neutral},
-    {0x1d735, 0x1d735, ParagraphBidi::Neutral},
-    {0x1d74f, 0x1d74f, ParagraphBidi::Neutral},
-    {0x1d76f, 0x1d76f, ParagraphBidi::Neutral},
-    {0x1d789, 0x1d789, ParagraphBidi::Neutral},
-    {0x1d7a9, 0x1d7a9, ParagraphBidi::Neutral},
-    {0x1d7c3, 0x1d7c3, ParagraphBidi::Neutral},
-    {0x1d7ce, 0x1d7ff, ParagraphBidi::Neutral},
-    {0x1da00, 0x1da36, ParagraphBidi::Neutral},
-    {0x1da3b, 0x1da6c, ParagraphBidi::Neutral},
-    {0x1da75, 0x1da75, ParagraphBidi::Neutral},
-    {0x1da84, 0x1da84, ParagraphBidi::Neutral},
-    {0x1da9b, 0x1da9f, ParagraphBidi::Neutral},
-    {0x1daa1, 0x1daaf, ParagraphBidi::Neutral},
-    {0x1e000, 0x1e006, ParagraphBidi::Neutral},
-    {0x1e008, 0x1e018, ParagraphBidi::Neutral},
-    {0x1e01b, 0x1e021, ParagraphBidi::Neutral},
-    {0x1e023, 0x1e024, ParagraphBidi::Neutral},
-    {0x1e026, 0x1e02a, ParagraphBidi::Neutral},
-    {0x1e08f, 0x1e08f, ParagraphBidi::Neutral},
-    {0x1e130, 0x1e136, ParagraphBidi::Neutral},
-    {0x1e2ae, 0x1e2ae, ParagraphBidi::Neutral},
-    {0x1e2ec, 0x1e2ef, ParagraphBidi::Neutral},
-    {0x1e2ff, 0x1e2ff, ParagraphBidi::Neutral},
-    {0x1e4ec, 0x1e4ef, ParagraphBidi::Neutral},
-    {0x1e5ee, 0x1e5ef, ParagraphBidi::Neutral},
-    {0x1e800, 0x1e8cf, ParagraphBidi::Right},
-    {0x1e8d0, 0x1e8d6, ParagraphBidi::Neutral},
-    {0x1e8d7, 0x1e943, ParagraphBidi::Right},
-    {0x1e944, 0x1e94a, ParagraphBidi::Neutral},
-    {0x1e94b, 0x1eeef, ParagraphBidi::Right},
-    {0x1eef0, 0x1eef1, ParagraphBidi::Neutral},
-    {0x1eef2, 0x1efff, ParagraphBidi::Right},
-    {0x1f000, 0x1f02b, ParagraphBidi::Neutral},
-    {0x1f030, 0x1f093, ParagraphBidi::Neutral},
-    {0x1f0a0, 0x1f0ae, ParagraphBidi::Neutral},
-    {0x1f0b1, 0x1f0bf, ParagraphBidi::Neutral},
-    {0x1f0c1, 0x1f0cf, ParagraphBidi::Neutral},
-    {0x1f0d1, 0x1f0f5, ParagraphBidi::Neutral},
-    {0x1f100, 0x1f10f, ParagraphBidi::Neutral},
-    {0x1f12f, 0x1f12f, ParagraphBidi::Neutral},
-    {0x1f16a, 0x1f16f, ParagraphBidi::Neutral},
-    {0x1f1ad, 0x1f1ad, ParagraphBidi::Neutral},
-    {0x1f260, 0x1f265, ParagraphBidi::Neutral},
-    {0x1f300, 0x1f6d7, ParagraphBidi::Neutral},
-    {0x1f6dc, 0x1f6ec, ParagraphBidi::Neutral},
-    {0x1f6f0, 0x1f6fc, ParagraphBidi::Neutral},
-    {0x1f700, 0x1f776, ParagraphBidi::Neutral},
-    {0x1f77b, 0x1f7d9, ParagraphBidi::Neutral},
-    {0x1f7e0, 0x1f7eb, ParagraphBidi::Neutral},
-    {0x1f7f0, 0x1f7f0, ParagraphBidi::Neutral},
-    {0x1f800, 0x1f80b, ParagraphBidi::Neutral},
-    {0x1f810, 0x1f847, ParagraphBidi::Neutral},
-    {0x1f850, 0x1f859, ParagraphBidi::Neutral},
-    {0x1f860, 0x1f887, ParagraphBidi::Neutral},
-    {0x1f890, 0x1f8ad, ParagraphBidi::Neutral},
-    {0x1f8b0, 0x1f8bb, ParagraphBidi::Neutral},
-    {0x1f8c0, 0x1f8c1, ParagraphBidi::Neutral},
-    {0x1f900, 0x1fa53, ParagraphBidi::Neutral},
-    {0x1fa60, 0x1fa6d, ParagraphBidi::Neutral},
-    {0x1fa70, 0x1fa7c, ParagraphBidi::Neutral},
-    {0x1fa80, 0x1fa89, ParagraphBidi::Neutral},
-    {0x1fa8f, 0x1fac6, ParagraphBidi::Neutral},
-    {0x1face, 0x1fadc, ParagraphBidi::Neutral},
-    {0x1fadf, 0x1fae9, ParagraphBidi::Neutral},
-    {0x1faf0, 0x1faf8, ParagraphBidi::Neutral},
-    {0x1fb00, 0x1fb92, ParagraphBidi::Neutral},
-    {0x1fb94, 0x1fbf9, ParagraphBidi::Neutral},
-    {0xe0001, 0xe0001, ParagraphBidi::Neutral},
-    {0xe0020, 0xe007f, ParagraphBidi::Neutral},
-    {0xe0100, 0xe01ef, ParagraphBidi::Neutral},
+static constexpr IdentifierWordRange kIdentifierWordRanges[] = {
+    {0x0030, 0x0039},   {0x0041, 0x005a},   {0x005f, 0x005f},
+    {0x0061, 0x007a},   {0x00aa, 0x00aa},   {0x00b2, 0x00b3},
+    {0x00b5, 0x00b5},   {0x00b9, 0x00ba},   {0x00bc, 0x00be},
+    {0x00c0, 0x00d6},   {0x00d8, 0x00f6},   {0x00f8, 0x02c1},
+    {0x02c6, 0x02d1},   {0x02e0, 0x02e4},   {0x02ec, 0x02ec},
+    {0x02ee, 0x02ee},   {0x0300, 0x0374},   {0x0376, 0x0377},
+    {0x037a, 0x037d},   {0x037f, 0x037f},   {0x0386, 0x0386},
+    {0x0388, 0x038a},   {0x038c, 0x038c},   {0x038e, 0x03a1},
+    {0x03a3, 0x03f5},   {0x03f7, 0x0481},   {0x0483, 0x052f},
+    {0x0531, 0x0556},   {0x0559, 0x0559},   {0x0560, 0x0588},
+    {0x0591, 0x05bd},   {0x05bf, 0x05bf},   {0x05c1, 0x05c2},
+    {0x05c4, 0x05c5},   {0x05c7, 0x05c7},   {0x05d0, 0x05ea},
+    {0x05ef, 0x05f2},   {0x0610, 0x061a},   {0x0620, 0x0669},
+    {0x066e, 0x06d3},   {0x06d5, 0x06dc},   {0x06df, 0x06e8},
+    {0x06ea, 0x06fc},   {0x06ff, 0x06ff},   {0x0710, 0x074a},
+    {0x074d, 0x07b1},   {0x07c0, 0x07f5},   {0x07fa, 0x07fa},
+    {0x07fd, 0x07fd},   {0x0800, 0x082d},   {0x0840, 0x085b},
+    {0x0860, 0x086a},   {0x0870, 0x0887},   {0x0889, 0x088f},
+    {0x0897, 0x08e1},   {0x08e3, 0x0963},   {0x0966, 0x096f},
+    {0x0971, 0x0983},   {0x0985, 0x098c},   {0x098f, 0x0990},
+    {0x0993, 0x09a8},   {0x09aa, 0x09b0},   {0x09b2, 0x09b2},
+    {0x09b6, 0x09b9},   {0x09bc, 0x09c4},   {0x09c7, 0x09c8},
+    {0x09cb, 0x09ce},   {0x09d7, 0x09d7},   {0x09dc, 0x09dd},
+    {0x09df, 0x09e3},   {0x09e6, 0x09f1},   {0x09f4, 0x09f9},
+    {0x09fc, 0x09fc},   {0x09fe, 0x09fe},   {0x0a01, 0x0a03},
+    {0x0a05, 0x0a0a},   {0x0a0f, 0x0a10},   {0x0a13, 0x0a28},
+    {0x0a2a, 0x0a30},   {0x0a32, 0x0a33},   {0x0a35, 0x0a36},
+    {0x0a38, 0x0a39},   {0x0a3c, 0x0a3c},   {0x0a3e, 0x0a42},
+    {0x0a47, 0x0a48},   {0x0a4b, 0x0a4d},   {0x0a51, 0x0a51},
+    {0x0a59, 0x0a5c},   {0x0a5e, 0x0a5e},   {0x0a66, 0x0a75},
+    {0x0a81, 0x0a83},   {0x0a85, 0x0a8d},   {0x0a8f, 0x0a91},
+    {0x0a93, 0x0aa8},   {0x0aaa, 0x0ab0},   {0x0ab2, 0x0ab3},
+    {0x0ab5, 0x0ab9},   {0x0abc, 0x0ac5},   {0x0ac7, 0x0ac9},
+    {0x0acb, 0x0acd},   {0x0ad0, 0x0ad0},   {0x0ae0, 0x0ae3},
+    {0x0ae6, 0x0aef},   {0x0af9, 0x0aff},   {0x0b01, 0x0b03},
+    {0x0b05, 0x0b0c},   {0x0b0f, 0x0b10},   {0x0b13, 0x0b28},
+    {0x0b2a, 0x0b30},   {0x0b32, 0x0b33},   {0x0b35, 0x0b39},
+    {0x0b3c, 0x0b44},   {0x0b47, 0x0b48},   {0x0b4b, 0x0b4d},
+    {0x0b55, 0x0b57},   {0x0b5c, 0x0b5d},   {0x0b5f, 0x0b63},
+    {0x0b66, 0x0b6f},   {0x0b71, 0x0b77},   {0x0b82, 0x0b83},
+    {0x0b85, 0x0b8a},   {0x0b8e, 0x0b90},   {0x0b92, 0x0b95},
+    {0x0b99, 0x0b9a},   {0x0b9c, 0x0b9c},   {0x0b9e, 0x0b9f},
+    {0x0ba3, 0x0ba4},   {0x0ba8, 0x0baa},   {0x0bae, 0x0bb9},
+    {0x0bbe, 0x0bc2},   {0x0bc6, 0x0bc8},   {0x0bca, 0x0bcd},
+    {0x0bd0, 0x0bd0},   {0x0bd7, 0x0bd7},   {0x0be6, 0x0bf2},
+    {0x0c00, 0x0c0c},   {0x0c0e, 0x0c10},   {0x0c12, 0x0c28},
+    {0x0c2a, 0x0c39},   {0x0c3c, 0x0c44},   {0x0c46, 0x0c48},
+    {0x0c4a, 0x0c4d},   {0x0c55, 0x0c56},   {0x0c58, 0x0c5a},
+    {0x0c5c, 0x0c5d},   {0x0c60, 0x0c63},   {0x0c66, 0x0c6f},
+    {0x0c78, 0x0c7e},   {0x0c80, 0x0c83},   {0x0c85, 0x0c8c},
+    {0x0c8e, 0x0c90},   {0x0c92, 0x0ca8},   {0x0caa, 0x0cb3},
+    {0x0cb5, 0x0cb9},   {0x0cbc, 0x0cc4},   {0x0cc6, 0x0cc8},
+    {0x0cca, 0x0ccd},   {0x0cd5, 0x0cd6},   {0x0cdc, 0x0cde},
+    {0x0ce0, 0x0ce3},   {0x0ce6, 0x0cef},   {0x0cf1, 0x0cf3},
+    {0x0d00, 0x0d0c},   {0x0d0e, 0x0d10},   {0x0d12, 0x0d44},
+    {0x0d46, 0x0d48},   {0x0d4a, 0x0d4e},   {0x0d54, 0x0d63},
+    {0x0d66, 0x0d78},   {0x0d7a, 0x0d7f},   {0x0d81, 0x0d83},
+    {0x0d85, 0x0d96},   {0x0d9a, 0x0db1},   {0x0db3, 0x0dbb},
+    {0x0dbd, 0x0dbd},   {0x0dc0, 0x0dc6},   {0x0dca, 0x0dca},
+    {0x0dcf, 0x0dd4},   {0x0dd6, 0x0dd6},   {0x0dd8, 0x0ddf},
+    {0x0de6, 0x0def},   {0x0df2, 0x0df3},   {0x0e01, 0x0e3a},
+    {0x0e40, 0x0e4e},   {0x0e50, 0x0e59},   {0x0e81, 0x0e82},
+    {0x0e84, 0x0e84},   {0x0e86, 0x0e8a},   {0x0e8c, 0x0ea3},
+    {0x0ea5, 0x0ea5},   {0x0ea7, 0x0ebd},   {0x0ec0, 0x0ec4},
+    {0x0ec6, 0x0ec6},   {0x0ec8, 0x0ece},   {0x0ed0, 0x0ed9},
+    {0x0edc, 0x0edf},   {0x0f00, 0x0f00},   {0x0f18, 0x0f19},
+    {0x0f20, 0x0f33},   {0x0f35, 0x0f35},   {0x0f37, 0x0f37},
+    {0x0f39, 0x0f39},   {0x0f40, 0x0f47},   {0x0f49, 0x0f6c},
+    {0x0f71, 0x0f84},   {0x0f86, 0x0f97},   {0x0f99, 0x0fbc},
+    {0x0fc6, 0x0fc6},   {0x1000, 0x1049},   {0x1050, 0x109d},
+    {0x10a0, 0x10c5},   {0x10c7, 0x10c7},   {0x10cd, 0x10cd},
+    {0x10d0, 0x10fa},   {0x10fc, 0x1248},   {0x124a, 0x124d},
+    {0x1250, 0x1256},   {0x1258, 0x1258},   {0x125a, 0x125d},
+    {0x1260, 0x1288},   {0x128a, 0x128d},   {0x1290, 0x12b0},
+    {0x12b2, 0x12b5},   {0x12b8, 0x12be},   {0x12c0, 0x12c0},
+    {0x12c2, 0x12c5},   {0x12c8, 0x12d6},   {0x12d8, 0x1310},
+    {0x1312, 0x1315},   {0x1318, 0x135a},   {0x135d, 0x135f},
+    {0x1369, 0x137c},   {0x1380, 0x138f},   {0x13a0, 0x13f5},
+    {0x13f8, 0x13fd},   {0x1401, 0x166c},   {0x166f, 0x167f},
+    {0x1681, 0x169a},   {0x16a0, 0x16ea},   {0x16ee, 0x16f8},
+    {0x1700, 0x1714},   {0x171f, 0x1733},   {0x1740, 0x1753},
+    {0x1760, 0x176c},   {0x176e, 0x1770},   {0x1772, 0x1773},
+    {0x1780, 0x17d3},   {0x17d7, 0x17d7},   {0x17dc, 0x17dd},
+    {0x17e0, 0x17e9},   {0x17f0, 0x17f9},   {0x180b, 0x180d},
+    {0x180f, 0x1819},   {0x1820, 0x1878},   {0x1880, 0x18aa},
+    {0x18b0, 0x18f5},   {0x1900, 0x191e},   {0x1920, 0x192b},
+    {0x1930, 0x193b},   {0x1946, 0x196d},   {0x1970, 0x1974},
+    {0x1980, 0x19ab},   {0x19b0, 0x19c9},   {0x19d0, 0x19da},
+    {0x1a00, 0x1a1b},   {0x1a20, 0x1a5e},   {0x1a60, 0x1a7c},
+    {0x1a7f, 0x1a89},   {0x1a90, 0x1a99},   {0x1aa7, 0x1aa7},
+    {0x1ab0, 0x1ace},   {0x1b00, 0x1b43},   {0x1b45, 0x1b4c},
+    {0x1b50, 0x1b59},   {0x1b6b, 0x1b73},   {0x1b80, 0x1ba9},
+    {0x1bab, 0x1bf1},   {0x1c00, 0x1c37},   {0x1c40, 0x1c49},
+    {0x1c4d, 0x1c7d},   {0x1c80, 0x1c8a},   {0x1c90, 0x1cba},
+    {0x1cbd, 0x1cbf},   {0x1cd0, 0x1cd2},   {0x1cd4, 0x1ce0},
+    {0x1ce2, 0x1cf6},   {0x1cf8, 0x1cfa},   {0x1d00, 0x1f15},
+    {0x1f18, 0x1f1d},   {0x1f20, 0x1f45},   {0x1f48, 0x1f4d},
+    {0x1f50, 0x1f57},   {0x1f59, 0x1f59},   {0x1f5b, 0x1f5b},
+    {0x1f5d, 0x1f5d},   {0x1f5f, 0x1f7d},   {0x1f80, 0x1fb4},
+    {0x1fb6, 0x1fbc},   {0x1fbe, 0x1fbe},   {0x1fc2, 0x1fc4},
+    {0x1fc6, 0x1fcc},   {0x1fd0, 0x1fd3},   {0x1fd6, 0x1fdb},
+    {0x1fe0, 0x1fec},   {0x1ff2, 0x1ff4},   {0x1ff6, 0x1ffc},
+    {0x2070, 0x2071},   {0x2074, 0x2079},   {0x207f, 0x2089},
+    {0x2090, 0x209c},   {0x20d0, 0x20f0},   {0x2102, 0x2102},
+    {0x2107, 0x2107},   {0x210a, 0x2113},   {0x2115, 0x2115},
+    {0x2119, 0x211d},   {0x2124, 0x2124},   {0x2126, 0x2126},
+    {0x2128, 0x2128},   {0x212a, 0x212d},   {0x212f, 0x2139},
+    {0x213c, 0x213f},   {0x2145, 0x2149},   {0x214e, 0x214e},
+    {0x2150, 0x2189},   {0x2460, 0x249b},   {0x24b6, 0x24ff},
+    {0x2776, 0x2793},   {0x2c00, 0x2ce4},   {0x2ceb, 0x2cf3},
+    {0x2cfd, 0x2cfd},   {0x2d00, 0x2d25},   {0x2d27, 0x2d27},
+    {0x2d2d, 0x2d2d},   {0x2d30, 0x2d67},   {0x2d6f, 0x2d6f},
+    {0x2d7f, 0x2d96},   {0x2da0, 0x2da6},   {0x2da8, 0x2dae},
+    {0x2db0, 0x2db6},   {0x2db8, 0x2dbe},   {0x2dc0, 0x2dc6},
+    {0x2dc8, 0x2dce},   {0x2dd0, 0x2dd6},   {0x2dd8, 0x2dde},
+    {0x2de0, 0x2dff},   {0x2e2f, 0x2e2f},   {0x3005, 0x3007},
+    {0x3021, 0x302d},   {0x3031, 0x3035},   {0x3038, 0x303c},
+    {0x3041, 0x3096},   {0x3099, 0x309a},   {0x309d, 0x309f},
+    {0x30a1, 0x30fa},   {0x30fc, 0x30ff},   {0x3105, 0x312f},
+    {0x3131, 0x318e},   {0x3192, 0x3195},   {0x31a0, 0x31bf},
+    {0x31f0, 0x31ff},   {0x3220, 0x3229},   {0x3248, 0x324f},
+    {0x3251, 0x325f},   {0x3280, 0x3289},   {0x32b1, 0x32bf},
+    {0x3400, 0x4dbf},   {0x4e00, 0xa48c},   {0xa4d0, 0xa4fd},
+    {0xa500, 0xa60c},   {0xa610, 0xa62b},   {0xa640, 0xa672},
+    {0xa674, 0xa67d},   {0xa67f, 0xa6f1},   {0xa717, 0xa71f},
+    {0xa722, 0xa788},   {0xa78b, 0xa7dc},   {0xa7f1, 0xa827},
+    {0xa82c, 0xa82c},   {0xa830, 0xa835},   {0xa840, 0xa873},
+    {0xa880, 0xa8c5},   {0xa8d0, 0xa8d9},   {0xa8e0, 0xa8f7},
+    {0xa8fb, 0xa8fb},   {0xa8fd, 0xa92d},   {0xa930, 0xa952},
+    {0xa960, 0xa97c},   {0xa980, 0xa9bf},   {0xa9cf, 0xa9d9},
+    {0xa9e0, 0xa9fe},   {0xaa00, 0xaa36},   {0xaa40, 0xaa4d},
+    {0xaa50, 0xaa59},   {0xaa60, 0xaa76},   {0xaa7a, 0xaac2},
+    {0xaadb, 0xaadd},   {0xaae0, 0xaaef},   {0xaaf2, 0xaaf6},
+    {0xab01, 0xab06},   {0xab09, 0xab0e},   {0xab11, 0xab16},
+    {0xab20, 0xab26},   {0xab28, 0xab2e},   {0xab30, 0xab5a},
+    {0xab5c, 0xab69},   {0xab70, 0xabea},   {0xabed, 0xabed},
+    {0xabf0, 0xabf9},   {0xac00, 0xd7a3},   {0xd7b0, 0xd7c6},
+    {0xd7cb, 0xd7fb},   {0xf900, 0xfa6d},   {0xfa70, 0xfad9},
+    {0xfb00, 0xfb06},   {0xfb13, 0xfb17},   {0xfb1d, 0xfb28},
+    {0xfb2a, 0xfb36},   {0xfb38, 0xfb3c},   {0xfb3e, 0xfb3e},
+    {0xfb40, 0xfb41},   {0xfb43, 0xfb44},   {0xfb46, 0xfbb1},
+    {0xfbd3, 0xfd3d},   {0xfd50, 0xfd8f},   {0xfd92, 0xfdc7},
+    {0xfdf0, 0xfdfb},   {0xfe00, 0xfe0f},   {0xfe20, 0xfe2f},
+    {0xfe70, 0xfe74},   {0xfe76, 0xfefc},   {0xff10, 0xff19},
+    {0xff21, 0xff3a},   {0xff41, 0xff5a},   {0xff66, 0xffbe},
+    {0xffc2, 0xffc7},   {0xffca, 0xffcf},   {0xffd2, 0xffd7},
+    {0xffda, 0xffdc},   {0x10000, 0x1000b}, {0x1000d, 0x10026},
+    {0x10028, 0x1003a}, {0x1003c, 0x1003d}, {0x1003f, 0x1004d},
+    {0x10050, 0x1005d}, {0x10080, 0x100fa}, {0x10107, 0x10133},
+    {0x10140, 0x10178}, {0x1018a, 0x1018b}, {0x101fd, 0x101fd},
+    {0x10280, 0x1029c}, {0x102a0, 0x102d0}, {0x102e0, 0x102fb},
+    {0x10300, 0x10323}, {0x1032d, 0x1034a}, {0x10350, 0x1037a},
+    {0x10380, 0x1039d}, {0x103a0, 0x103c3}, {0x103c8, 0x103cf},
+    {0x103d1, 0x103d5}, {0x10400, 0x1049d}, {0x104a0, 0x104a9},
+    {0x104b0, 0x104d3}, {0x104d8, 0x104fb}, {0x10500, 0x10527},
+    {0x10530, 0x10563}, {0x10570, 0x1057a}, {0x1057c, 0x1058a},
+    {0x1058c, 0x10592}, {0x10594, 0x10595}, {0x10597, 0x105a1},
+    {0x105a3, 0x105b1}, {0x105b3, 0x105b9}, {0x105bb, 0x105bc},
+    {0x105c0, 0x105f3}, {0x10600, 0x10736}, {0x10740, 0x10755},
+    {0x10760, 0x10767}, {0x10780, 0x10785}, {0x10787, 0x107b0},
+    {0x107b2, 0x107ba}, {0x10800, 0x10805}, {0x10808, 0x10808},
+    {0x1080a, 0x10835}, {0x10837, 0x10838}, {0x1083c, 0x1083c},
+    {0x1083f, 0x10855}, {0x10858, 0x10876}, {0x10879, 0x1089e},
+    {0x108a7, 0x108af}, {0x108e0, 0x108f2}, {0x108f4, 0x108f5},
+    {0x108fb, 0x1091b}, {0x10920, 0x10939}, {0x10940, 0x10959},
+    {0x10980, 0x109b7}, {0x109bc, 0x109cf}, {0x109d2, 0x10a03},
+    {0x10a05, 0x10a06}, {0x10a0c, 0x10a13}, {0x10a15, 0x10a17},
+    {0x10a19, 0x10a35}, {0x10a38, 0x10a3a}, {0x10a3f, 0x10a48},
+    {0x10a60, 0x10a7e}, {0x10a80, 0x10a9f}, {0x10ac0, 0x10ac7},
+    {0x10ac9, 0x10ae6}, {0x10aeb, 0x10aef}, {0x10b00, 0x10b35},
+    {0x10b40, 0x10b55}, {0x10b58, 0x10b72}, {0x10b78, 0x10b91},
+    {0x10ba9, 0x10baf}, {0x10c00, 0x10c48}, {0x10c80, 0x10cb2},
+    {0x10cc0, 0x10cf2}, {0x10cfa, 0x10d27}, {0x10d30, 0x10d39},
+    {0x10d40, 0x10d65}, {0x10d69, 0x10d6d}, {0x10d6f, 0x10d85},
+    {0x10e60, 0x10e7e}, {0x10e80, 0x10ea9}, {0x10eab, 0x10eac},
+    {0x10eb0, 0x10eb1}, {0x10ec2, 0x10ec7}, {0x10efa, 0x10f27},
+    {0x10f30, 0x10f54}, {0x10f70, 0x10f85}, {0x10fb0, 0x10fcb},
+    {0x10fe0, 0x10ff6}, {0x11000, 0x11046}, {0x11052, 0x11075},
+    {0x1107f, 0x110ba}, {0x110c2, 0x110c2}, {0x110d0, 0x110e8},
+    {0x110f0, 0x110f9}, {0x11100, 0x11134}, {0x11136, 0x1113f},
+    {0x11144, 0x11147}, {0x11150, 0x11173}, {0x11176, 0x11176},
+    {0x11180, 0x111bf}, {0x111c1, 0x111c4}, {0x111c9, 0x111cc},
+    {0x111ce, 0x111da}, {0x111dc, 0x111dc}, {0x111e1, 0x111f4},
+    {0x11200, 0x11211}, {0x11213, 0x11234}, {0x11236, 0x11237},
+    {0x1123e, 0x11241}, {0x11280, 0x11286}, {0x11288, 0x11288},
+    {0x1128a, 0x1128d}, {0x1128f, 0x1129d}, {0x1129f, 0x112a8},
+    {0x112b0, 0x112ea}, {0x112f0, 0x112f9}, {0x11300, 0x11303},
+    {0x11305, 0x1130c}, {0x1130f, 0x11310}, {0x11313, 0x11328},
+    {0x1132a, 0x11330}, {0x11332, 0x11333}, {0x11335, 0x11339},
+    {0x1133b, 0x11344}, {0x11347, 0x11348}, {0x1134b, 0x1134c},
+    {0x11350, 0x11350}, {0x11357, 0x11357}, {0x1135d, 0x11363},
+    {0x11366, 0x1136c}, {0x11370, 0x11374}, {0x11380, 0x11389},
+    {0x1138b, 0x1138b}, {0x1138e, 0x1138e}, {0x11390, 0x113b5},
+    {0x113b7, 0x113c0}, {0x113c2, 0x113c2}, {0x113c5, 0x113c5},
+    {0x113c7, 0x113ca}, {0x113cc, 0x113ce}, {0x113d0, 0x113d3},
+    {0x113e1, 0x113e2}, {0x11400, 0x1144a}, {0x11450, 0x11459},
+    {0x1145e, 0x11461}, {0x11480, 0x114c5}, {0x114c7, 0x114c7},
+    {0x114d0, 0x114d9}, {0x11580, 0x115b5}, {0x115b8, 0x115c0},
+    {0x115d8, 0x115dd}, {0x11600, 0x11640}, {0x11644, 0x11644},
+    {0x11650, 0x11659}, {0x11680, 0x116b5}, {0x116b7, 0x116b8},
+    {0x116c0, 0x116c9}, {0x116d0, 0x116e3}, {0x11700, 0x1171a},
+    {0x1171d, 0x1172b}, {0x11730, 0x1173b}, {0x11740, 0x11746},
+    {0x11800, 0x1183a}, {0x118a0, 0x118f2}, {0x118ff, 0x11906},
+    {0x11909, 0x11909}, {0x1190c, 0x11913}, {0x11915, 0x11916},
+    {0x11918, 0x11935}, {0x11937, 0x11938}, {0x1193b, 0x1193c},
+    {0x1193e, 0x11943}, {0x11950, 0x11959}, {0x119a0, 0x119a7},
+    {0x119aa, 0x119d7}, {0x119da, 0x119e1}, {0x119e3, 0x119e4},
+    {0x11a00, 0x11a3e}, {0x11a47, 0x11a47}, {0x11a50, 0x11a99},
+    {0x11a9d, 0x11a9d}, {0x11ab0, 0x11af8}, {0x11b60, 0x11b67},
+    {0x11bc0, 0x11be0}, {0x11bf0, 0x11bf9}, {0x11c00, 0x11c08},
+    {0x11c0a, 0x11c36}, {0x11c38, 0x11c3e}, {0x11c40, 0x11c40},
+    {0x11c50, 0x11c6c}, {0x11c72, 0x11c8f}, {0x11c92, 0x11ca7},
+    {0x11ca9, 0x11cb6}, {0x11d00, 0x11d06}, {0x11d08, 0x11d09},
+    {0x11d0b, 0x11d36}, {0x11d3a, 0x11d3a}, {0x11d3c, 0x11d3d},
+    {0x11d3f, 0x11d47}, {0x11d50, 0x11d59}, {0x11d60, 0x11d65},
+    {0x11d67, 0x11d68}, {0x11d6a, 0x11d8e}, {0x11d90, 0x11d91},
+    {0x11d93, 0x11d98}, {0x11da0, 0x11da9}, {0x11db0, 0x11ddb},
+    {0x11de0, 0x11de9}, {0x11ee0, 0x11ef6}, {0x11f00, 0x11f10},
+    {0x11f12, 0x11f3a}, {0x11f3e, 0x11f40}, {0x11f42, 0x11f42},
+    {0x11f50, 0x11f5a}, {0x11fb0, 0x11fb0}, {0x11fc0, 0x11fd4},
+    {0x12000, 0x12399}, {0x12400, 0x1246e}, {0x12480, 0x12543},
+    {0x12f90, 0x12ff0}, {0x13000, 0x1342f}, {0x13440, 0x13455},
+    {0x13460, 0x143fa}, {0x14400, 0x14646}, {0x16100, 0x16139},
+    {0x16800, 0x16a38}, {0x16a40, 0x16a5e}, {0x16a60, 0x16a69},
+    {0x16a70, 0x16abe}, {0x16ac0, 0x16ac9}, {0x16ad0, 0x16aed},
+    {0x16af0, 0x16af4}, {0x16b00, 0x16b36}, {0x16b40, 0x16b43},
+    {0x16b50, 0x16b59}, {0x16b5b, 0x16b61}, {0x16b63, 0x16b77},
+    {0x16b7d, 0x16b8f}, {0x16d40, 0x16d6c}, {0x16d70, 0x16d79},
+    {0x16e40, 0x16e96}, {0x16ea0, 0x16eb8}, {0x16ebb, 0x16ed3},
+    {0x16f00, 0x16f4a}, {0x16f4f, 0x16f87}, {0x16f8f, 0x16f9f},
+    {0x16fe0, 0x16fe1}, {0x16fe3, 0x16fe4}, {0x16ff0, 0x16ff6},
+    {0x17000, 0x18cd5}, {0x18cff, 0x18d1e}, {0x18d80, 0x18df2},
+    {0x1aff0, 0x1aff3}, {0x1aff5, 0x1affb}, {0x1affd, 0x1affe},
+    {0x1b000, 0x1b122}, {0x1b132, 0x1b132}, {0x1b150, 0x1b152},
+    {0x1b155, 0x1b155}, {0x1b164, 0x1b167}, {0x1b170, 0x1b2fb},
+    {0x1bc00, 0x1bc6a}, {0x1bc70, 0x1bc7c}, {0x1bc80, 0x1bc88},
+    {0x1bc90, 0x1bc99}, {0x1bc9d, 0x1bc9e}, {0x1ccf0, 0x1ccf9},
+    {0x1cf00, 0x1cf2d}, {0x1cf30, 0x1cf46}, {0x1d167, 0x1d169},
+    {0x1d17b, 0x1d182}, {0x1d185, 0x1d18b}, {0x1d1aa, 0x1d1ad},
+    {0x1d242, 0x1d244}, {0x1d2c0, 0x1d2d3}, {0x1d2e0, 0x1d2f3},
+    {0x1d360, 0x1d378}, {0x1d400, 0x1d454}, {0x1d456, 0x1d49c},
+    {0x1d49e, 0x1d49f}, {0x1d4a2, 0x1d4a2}, {0x1d4a5, 0x1d4a6},
+    {0x1d4a9, 0x1d4ac}, {0x1d4ae, 0x1d4b9}, {0x1d4bb, 0x1d4bb},
+    {0x1d4bd, 0x1d4c3}, {0x1d4c5, 0x1d505}, {0x1d507, 0x1d50a},
+    {0x1d50d, 0x1d514}, {0x1d516, 0x1d51c}, {0x1d51e, 0x1d539},
+    {0x1d53b, 0x1d53e}, {0x1d540, 0x1d544}, {0x1d546, 0x1d546},
+    {0x1d54a, 0x1d550}, {0x1d552, 0x1d6a5}, {0x1d6a8, 0x1d6c0},
+    {0x1d6c2, 0x1d6da}, {0x1d6dc, 0x1d6fa}, {0x1d6fc, 0x1d714},
+    {0x1d716, 0x1d734}, {0x1d736, 0x1d74e}, {0x1d750, 0x1d76e},
+    {0x1d770, 0x1d788}, {0x1d78a, 0x1d7a8}, {0x1d7aa, 0x1d7c2},
+    {0x1d7c4, 0x1d7cb}, {0x1d7ce, 0x1d7ff}, {0x1da00, 0x1da36},
+    {0x1da3b, 0x1da6c}, {0x1da75, 0x1da75}, {0x1da84, 0x1da84},
+    {0x1da9b, 0x1da9f}, {0x1daa1, 0x1daaf}, {0x1df00, 0x1df1e},
+    {0x1df25, 0x1df2a}, {0x1e000, 0x1e006}, {0x1e008, 0x1e018},
+    {0x1e01b, 0x1e021}, {0x1e023, 0x1e024}, {0x1e026, 0x1e02a},
+    {0x1e030, 0x1e06d}, {0x1e08f, 0x1e08f}, {0x1e100, 0x1e12c},
+    {0x1e130, 0x1e13d}, {0x1e140, 0x1e149}, {0x1e14e, 0x1e14e},
+    {0x1e290, 0x1e2ae}, {0x1e2c0, 0x1e2f9}, {0x1e4d0, 0x1e4f9},
+    {0x1e5d0, 0x1e5fa}, {0x1e6c0, 0x1e6de}, {0x1e6e0, 0x1e6f5},
+    {0x1e6fe, 0x1e6ff}, {0x1e7e0, 0x1e7e6}, {0x1e7e8, 0x1e7eb},
+    {0x1e7ed, 0x1e7ee}, {0x1e7f0, 0x1e7fe}, {0x1e800, 0x1e8c4},
+    {0x1e8c7, 0x1e8d6}, {0x1e900, 0x1e94b}, {0x1e950, 0x1e959},
+    {0x1ec71, 0x1ecab}, {0x1ecad, 0x1ecaf}, {0x1ecb1, 0x1ecb4},
+    {0x1ed01, 0x1ed2d}, {0x1ed2f, 0x1ed3d}, {0x1ee00, 0x1ee03},
+    {0x1ee05, 0x1ee1f}, {0x1ee21, 0x1ee22}, {0x1ee24, 0x1ee24},
+    {0x1ee27, 0x1ee27}, {0x1ee29, 0x1ee32}, {0x1ee34, 0x1ee37},
+    {0x1ee39, 0x1ee39}, {0x1ee3b, 0x1ee3b}, {0x1ee42, 0x1ee42},
+    {0x1ee47, 0x1ee47}, {0x1ee49, 0x1ee49}, {0x1ee4b, 0x1ee4b},
+    {0x1ee4d, 0x1ee4f}, {0x1ee51, 0x1ee52}, {0x1ee54, 0x1ee54},
+    {0x1ee57, 0x1ee57}, {0x1ee59, 0x1ee59}, {0x1ee5b, 0x1ee5b},
+    {0x1ee5d, 0x1ee5d}, {0x1ee5f, 0x1ee5f}, {0x1ee61, 0x1ee62},
+    {0x1ee64, 0x1ee64}, {0x1ee67, 0x1ee6a}, {0x1ee6c, 0x1ee72},
+    {0x1ee74, 0x1ee77}, {0x1ee79, 0x1ee7c}, {0x1ee7e, 0x1ee7e},
+    {0x1ee80, 0x1ee89}, {0x1ee8b, 0x1ee9b}, {0x1eea1, 0x1eea3},
+    {0x1eea5, 0x1eea9}, {0x1eeab, 0x1eebb}, {0x1f100, 0x1f10c},
+    {0x1f130, 0x1f149}, {0x1f150, 0x1f169}, {0x1f170, 0x1f189},
+    {0x1fbf0, 0x1fbf9}, {0x20000, 0x2a6df}, {0x2a700, 0x2b81d},
+    {0x2b820, 0x2cead}, {0x2ceb0, 0x2ebe0}, {0x2ebf0, 0x2ee5d},
+    {0x2f800, 0x2fa1d}, {0x30000, 0x3134a}, {0x31350, 0x33479},
+    {0xe0100, 0xe01ef},
+};
+
+}
+
+#line 1 "src/base/word_break_data.h"
+
+namespace gpui {
+
+enum class WordCategory : uint8_t {
+    Other,
+    Cr,
+    DoubleQuote,
+    Extend,
+    ExtendNumLet,
+    Format,
+    Hebrew,
+    Katakana,
+    Letter,
+    Lf,
+    MidLetter,
+    MidNum,
+    MidNumLet,
+    Newline,
+    Numeric,
+    Regional,
+    SingleQuote,
+    Space,
+    Zwj,
+};
+
+struct WordBreakRange {
+    uint32_t first;
+    uint32_t last;
+    WordCategory kind;
+};
+
+static constexpr WordBreakRange kWordBreakRanges[] = {
+    {0xa, 0xa, WordCategory::Lf},
+    {0xb, 0xc, WordCategory::Newline},
+    {0xd, 0xd, WordCategory::Cr},
+    {0x20, 0x20, WordCategory::Space},
+    {0x22, 0x22, WordCategory::DoubleQuote},
+    {0x27, 0x27, WordCategory::SingleQuote},
+    {0x2c, 0x2c, WordCategory::MidNum},
+    {0x2e, 0x2e, WordCategory::MidNumLet},
+    {0x30, 0x39, WordCategory::Numeric},
+    {0x3a, 0x3a, WordCategory::MidLetter},
+    {0x3b, 0x3b, WordCategory::MidNum},
+    {0x41, 0x5a, WordCategory::Letter},
+    {0x5f, 0x5f, WordCategory::ExtendNumLet},
+    {0x61, 0x7a, WordCategory::Letter},
+    {0x85, 0x85, WordCategory::Newline},
+    {0xaa, 0xaa, WordCategory::Letter},
+    {0xad, 0xad, WordCategory::Format},
+    {0xb5, 0xb5, WordCategory::Letter},
+    {0xb7, 0xb7, WordCategory::MidLetter},
+    {0xb8, 0xb8, WordCategory::Letter},
+    {0xba, 0xba, WordCategory::Letter},
+    {0xc0, 0xd6, WordCategory::Letter},
+    {0xd8, 0xf6, WordCategory::Letter},
+    {0xf8, 0x2d7, WordCategory::Letter},
+    {0x2de, 0x2ff, WordCategory::Letter},
+    {0x300, 0x36f, WordCategory::Extend},
+    {0x370, 0x374, WordCategory::Letter},
+    {0x376, 0x377, WordCategory::Letter},
+    {0x37a, 0x37d, WordCategory::Letter},
+    {0x37e, 0x37e, WordCategory::MidNum},
+    {0x37f, 0x37f, WordCategory::Letter},
+    {0x386, 0x386, WordCategory::Letter},
+    {0x387, 0x387, WordCategory::MidLetter},
+    {0x388, 0x38a, WordCategory::Letter},
+    {0x38c, 0x38c, WordCategory::Letter},
+    {0x38e, 0x3a1, WordCategory::Letter},
+    {0x3a3, 0x3f5, WordCategory::Letter},
+    {0x3f7, 0x481, WordCategory::Letter},
+    {0x483, 0x489, WordCategory::Extend},
+    {0x48a, 0x52f, WordCategory::Letter},
+    {0x531, 0x556, WordCategory::Letter},
+    {0x559, 0x55c, WordCategory::Letter},
+    {0x55e, 0x55e, WordCategory::Letter},
+    {0x55f, 0x55f, WordCategory::MidLetter},
+    {0x560, 0x588, WordCategory::Letter},
+    {0x589, 0x589, WordCategory::MidNum},
+    {0x58a, 0x58a, WordCategory::Letter},
+    {0x591, 0x5bd, WordCategory::Extend},
+    {0x5bf, 0x5bf, WordCategory::Extend},
+    {0x5c1, 0x5c2, WordCategory::Extend},
+    {0x5c4, 0x5c5, WordCategory::Extend},
+    {0x5c7, 0x5c7, WordCategory::Extend},
+    {0x5d0, 0x5ea, WordCategory::Hebrew},
+    {0x5ef, 0x5f2, WordCategory::Hebrew},
+    {0x5f3, 0x5f3, WordCategory::Letter},
+    {0x5f4, 0x5f4, WordCategory::MidLetter},
+    {0x600, 0x605, WordCategory::Numeric},
+    {0x60c, 0x60d, WordCategory::MidNum},
+    {0x610, 0x61a, WordCategory::Extend},
+    {0x61c, 0x61c, WordCategory::Format},
+    {0x620, 0x64a, WordCategory::Letter},
+    {0x64b, 0x65f, WordCategory::Extend},
+    {0x660, 0x669, WordCategory::Numeric},
+    {0x66b, 0x66b, WordCategory::Numeric},
+    {0x66c, 0x66c, WordCategory::MidNum},
+    {0x66e, 0x66f, WordCategory::Letter},
+    {0x670, 0x670, WordCategory::Extend},
+    {0x671, 0x6d3, WordCategory::Letter},
+    {0x6d5, 0x6d5, WordCategory::Letter},
+    {0x6d6, 0x6dc, WordCategory::Extend},
+    {0x6dd, 0x6dd, WordCategory::Numeric},
+    {0x6df, 0x6e4, WordCategory::Extend},
+    {0x6e5, 0x6e6, WordCategory::Letter},
+    {0x6e7, 0x6e8, WordCategory::Extend},
+    {0x6ea, 0x6ed, WordCategory::Extend},
+    {0x6ee, 0x6ef, WordCategory::Letter},
+    {0x6f0, 0x6f9, WordCategory::Numeric},
+    {0x6fa, 0x6fc, WordCategory::Letter},
+    {0x6ff, 0x6ff, WordCategory::Letter},
+    {0x70f, 0x710, WordCategory::Letter},
+    {0x711, 0x711, WordCategory::Extend},
+    {0x712, 0x72f, WordCategory::Letter},
+    {0x730, 0x74a, WordCategory::Extend},
+    {0x74d, 0x7a5, WordCategory::Letter},
+    {0x7a6, 0x7b0, WordCategory::Extend},
+    {0x7b1, 0x7b1, WordCategory::Letter},
+    {0x7c0, 0x7c9, WordCategory::Numeric},
+    {0x7ca, 0x7ea, WordCategory::Letter},
+    {0x7eb, 0x7f3, WordCategory::Extend},
+    {0x7f4, 0x7f5, WordCategory::Letter},
+    {0x7f8, 0x7f8, WordCategory::MidNum},
+    {0x7fa, 0x7fa, WordCategory::Letter},
+    {0x7fd, 0x7fd, WordCategory::Extend},
+    {0x800, 0x815, WordCategory::Letter},
+    {0x816, 0x819, WordCategory::Extend},
+    {0x81a, 0x81a, WordCategory::Letter},
+    {0x81b, 0x823, WordCategory::Extend},
+    {0x824, 0x824, WordCategory::Letter},
+    {0x825, 0x827, WordCategory::Extend},
+    {0x828, 0x828, WordCategory::Letter},
+    {0x829, 0x82d, WordCategory::Extend},
+    {0x840, 0x858, WordCategory::Letter},
+    {0x859, 0x85b, WordCategory::Extend},
+    {0x860, 0x86a, WordCategory::Letter},
+    {0x870, 0x887, WordCategory::Letter},
+    {0x889, 0x88f, WordCategory::Letter},
+    {0x890, 0x891, WordCategory::Numeric},
+    {0x897, 0x89f, WordCategory::Extend},
+    {0x8a0, 0x8c9, WordCategory::Letter},
+    {0x8ca, 0x8e1, WordCategory::Extend},
+    {0x8e2, 0x8e2, WordCategory::Numeric},
+    {0x8e3, 0x903, WordCategory::Extend},
+    {0x904, 0x939, WordCategory::Letter},
+    {0x93a, 0x93c, WordCategory::Extend},
+    {0x93d, 0x93d, WordCategory::Letter},
+    {0x93e, 0x94f, WordCategory::Extend},
+    {0x950, 0x950, WordCategory::Letter},
+    {0x951, 0x957, WordCategory::Extend},
+    {0x958, 0x961, WordCategory::Letter},
+    {0x962, 0x963, WordCategory::Extend},
+    {0x966, 0x96f, WordCategory::Numeric},
+    {0x971, 0x980, WordCategory::Letter},
+    {0x981, 0x983, WordCategory::Extend},
+    {0x985, 0x98c, WordCategory::Letter},
+    {0x98f, 0x990, WordCategory::Letter},
+    {0x993, 0x9a8, WordCategory::Letter},
+    {0x9aa, 0x9b0, WordCategory::Letter},
+    {0x9b2, 0x9b2, WordCategory::Letter},
+    {0x9b6, 0x9b9, WordCategory::Letter},
+    {0x9bc, 0x9bc, WordCategory::Extend},
+    {0x9bd, 0x9bd, WordCategory::Letter},
+    {0x9be, 0x9c4, WordCategory::Extend},
+    {0x9c7, 0x9c8, WordCategory::Extend},
+    {0x9cb, 0x9cd, WordCategory::Extend},
+    {0x9ce, 0x9ce, WordCategory::Letter},
+    {0x9d7, 0x9d7, WordCategory::Extend},
+    {0x9dc, 0x9dd, WordCategory::Letter},
+    {0x9df, 0x9e1, WordCategory::Letter},
+    {0x9e2, 0x9e3, WordCategory::Extend},
+    {0x9e6, 0x9ef, WordCategory::Numeric},
+    {0x9f0, 0x9f1, WordCategory::Letter},
+    {0x9fc, 0x9fc, WordCategory::Letter},
+    {0x9fe, 0x9fe, WordCategory::Extend},
+    {0xa01, 0xa03, WordCategory::Extend},
+    {0xa05, 0xa0a, WordCategory::Letter},
+    {0xa0f, 0xa10, WordCategory::Letter},
+    {0xa13, 0xa28, WordCategory::Letter},
+    {0xa2a, 0xa30, WordCategory::Letter},
+    {0xa32, 0xa33, WordCategory::Letter},
+    {0xa35, 0xa36, WordCategory::Letter},
+    {0xa38, 0xa39, WordCategory::Letter},
+    {0xa3c, 0xa3c, WordCategory::Extend},
+    {0xa3e, 0xa42, WordCategory::Extend},
+    {0xa47, 0xa48, WordCategory::Extend},
+    {0xa4b, 0xa4d, WordCategory::Extend},
+    {0xa51, 0xa51, WordCategory::Extend},
+    {0xa59, 0xa5c, WordCategory::Letter},
+    {0xa5e, 0xa5e, WordCategory::Letter},
+    {0xa66, 0xa6f, WordCategory::Numeric},
+    {0xa70, 0xa71, WordCategory::Extend},
+    {0xa72, 0xa74, WordCategory::Letter},
+    {0xa75, 0xa75, WordCategory::Extend},
+    {0xa81, 0xa83, WordCategory::Extend},
+    {0xa85, 0xa8d, WordCategory::Letter},
+    {0xa8f, 0xa91, WordCategory::Letter},
+    {0xa93, 0xaa8, WordCategory::Letter},
+    {0xaaa, 0xab0, WordCategory::Letter},
+    {0xab2, 0xab3, WordCategory::Letter},
+    {0xab5, 0xab9, WordCategory::Letter},
+    {0xabc, 0xabc, WordCategory::Extend},
+    {0xabd, 0xabd, WordCategory::Letter},
+    {0xabe, 0xac5, WordCategory::Extend},
+    {0xac7, 0xac9, WordCategory::Extend},
+    {0xacb, 0xacd, WordCategory::Extend},
+    {0xad0, 0xad0, WordCategory::Letter},
+    {0xae0, 0xae1, WordCategory::Letter},
+    {0xae2, 0xae3, WordCategory::Extend},
+    {0xae6, 0xaef, WordCategory::Numeric},
+    {0xaf9, 0xaf9, WordCategory::Letter},
+    {0xafa, 0xaff, WordCategory::Extend},
+    {0xb01, 0xb03, WordCategory::Extend},
+    {0xb05, 0xb0c, WordCategory::Letter},
+    {0xb0f, 0xb10, WordCategory::Letter},
+    {0xb13, 0xb28, WordCategory::Letter},
+    {0xb2a, 0xb30, WordCategory::Letter},
+    {0xb32, 0xb33, WordCategory::Letter},
+    {0xb35, 0xb39, WordCategory::Letter},
+    {0xb3c, 0xb3c, WordCategory::Extend},
+    {0xb3d, 0xb3d, WordCategory::Letter},
+    {0xb3e, 0xb44, WordCategory::Extend},
+    {0xb47, 0xb48, WordCategory::Extend},
+    {0xb4b, 0xb4d, WordCategory::Extend},
+    {0xb55, 0xb57, WordCategory::Extend},
+    {0xb5c, 0xb5d, WordCategory::Letter},
+    {0xb5f, 0xb61, WordCategory::Letter},
+    {0xb62, 0xb63, WordCategory::Extend},
+    {0xb66, 0xb6f, WordCategory::Numeric},
+    {0xb71, 0xb71, WordCategory::Letter},
+    {0xb82, 0xb82, WordCategory::Extend},
+    {0xb83, 0xb83, WordCategory::Letter},
+    {0xb85, 0xb8a, WordCategory::Letter},
+    {0xb8e, 0xb90, WordCategory::Letter},
+    {0xb92, 0xb95, WordCategory::Letter},
+    {0xb99, 0xb9a, WordCategory::Letter},
+    {0xb9c, 0xb9c, WordCategory::Letter},
+    {0xb9e, 0xb9f, WordCategory::Letter},
+    {0xba3, 0xba4, WordCategory::Letter},
+    {0xba8, 0xbaa, WordCategory::Letter},
+    {0xbae, 0xbb9, WordCategory::Letter},
+    {0xbbe, 0xbc2, WordCategory::Extend},
+    {0xbc6, 0xbc8, WordCategory::Extend},
+    {0xbca, 0xbcd, WordCategory::Extend},
+    {0xbd0, 0xbd0, WordCategory::Letter},
+    {0xbd7, 0xbd7, WordCategory::Extend},
+    {0xbe6, 0xbef, WordCategory::Numeric},
+    {0xc00, 0xc04, WordCategory::Extend},
+    {0xc05, 0xc0c, WordCategory::Letter},
+    {0xc0e, 0xc10, WordCategory::Letter},
+    {0xc12, 0xc28, WordCategory::Letter},
+    {0xc2a, 0xc39, WordCategory::Letter},
+    {0xc3c, 0xc3c, WordCategory::Extend},
+    {0xc3d, 0xc3d, WordCategory::Letter},
+    {0xc3e, 0xc44, WordCategory::Extend},
+    {0xc46, 0xc48, WordCategory::Extend},
+    {0xc4a, 0xc4d, WordCategory::Extend},
+    {0xc55, 0xc56, WordCategory::Extend},
+    {0xc58, 0xc5a, WordCategory::Letter},
+    {0xc5c, 0xc5d, WordCategory::Letter},
+    {0xc60, 0xc61, WordCategory::Letter},
+    {0xc62, 0xc63, WordCategory::Extend},
+    {0xc66, 0xc6f, WordCategory::Numeric},
+    {0xc80, 0xc80, WordCategory::Letter},
+    {0xc81, 0xc83, WordCategory::Extend},
+    {0xc85, 0xc8c, WordCategory::Letter},
+    {0xc8e, 0xc90, WordCategory::Letter},
+    {0xc92, 0xca8, WordCategory::Letter},
+    {0xcaa, 0xcb3, WordCategory::Letter},
+    {0xcb5, 0xcb9, WordCategory::Letter},
+    {0xcbc, 0xcbc, WordCategory::Extend},
+    {0xcbd, 0xcbd, WordCategory::Letter},
+    {0xcbe, 0xcc4, WordCategory::Extend},
+    {0xcc6, 0xcc8, WordCategory::Extend},
+    {0xcca, 0xccd, WordCategory::Extend},
+    {0xcd5, 0xcd6, WordCategory::Extend},
+    {0xcdc, 0xcde, WordCategory::Letter},
+    {0xce0, 0xce1, WordCategory::Letter},
+    {0xce2, 0xce3, WordCategory::Extend},
+    {0xce6, 0xcef, WordCategory::Numeric},
+    {0xcf1, 0xcf2, WordCategory::Letter},
+    {0xcf3, 0xcf3, WordCategory::Extend},
+    {0xd00, 0xd03, WordCategory::Extend},
+    {0xd04, 0xd0c, WordCategory::Letter},
+    {0xd0e, 0xd10, WordCategory::Letter},
+    {0xd12, 0xd3a, WordCategory::Letter},
+    {0xd3b, 0xd3c, WordCategory::Extend},
+    {0xd3d, 0xd3d, WordCategory::Letter},
+    {0xd3e, 0xd44, WordCategory::Extend},
+    {0xd46, 0xd48, WordCategory::Extend},
+    {0xd4a, 0xd4d, WordCategory::Extend},
+    {0xd4e, 0xd4e, WordCategory::Letter},
+    {0xd54, 0xd56, WordCategory::Letter},
+    {0xd57, 0xd57, WordCategory::Extend},
+    {0xd5f, 0xd61, WordCategory::Letter},
+    {0xd62, 0xd63, WordCategory::Extend},
+    {0xd66, 0xd6f, WordCategory::Numeric},
+    {0xd7a, 0xd7f, WordCategory::Letter},
+    {0xd81, 0xd83, WordCategory::Extend},
+    {0xd85, 0xd96, WordCategory::Letter},
+    {0xd9a, 0xdb1, WordCategory::Letter},
+    {0xdb3, 0xdbb, WordCategory::Letter},
+    {0xdbd, 0xdbd, WordCategory::Letter},
+    {0xdc0, 0xdc6, WordCategory::Letter},
+    {0xdca, 0xdca, WordCategory::Extend},
+    {0xdcf, 0xdd4, WordCategory::Extend},
+    {0xdd6, 0xdd6, WordCategory::Extend},
+    {0xdd8, 0xddf, WordCategory::Extend},
+    {0xde6, 0xdef, WordCategory::Numeric},
+    {0xdf2, 0xdf3, WordCategory::Extend},
+    {0xe31, 0xe31, WordCategory::Extend},
+    {0xe34, 0xe3a, WordCategory::Extend},
+    {0xe47, 0xe4e, WordCategory::Extend},
+    {0xe50, 0xe59, WordCategory::Numeric},
+    {0xeb1, 0xeb1, WordCategory::Extend},
+    {0xeb4, 0xebc, WordCategory::Extend},
+    {0xec8, 0xece, WordCategory::Extend},
+    {0xed0, 0xed9, WordCategory::Numeric},
+    {0xf00, 0xf00, WordCategory::Letter},
+    {0xf18, 0xf19, WordCategory::Extend},
+    {0xf20, 0xf29, WordCategory::Numeric},
+    {0xf35, 0xf35, WordCategory::Extend},
+    {0xf37, 0xf37, WordCategory::Extend},
+    {0xf39, 0xf39, WordCategory::Extend},
+    {0xf3e, 0xf3f, WordCategory::Extend},
+    {0xf40, 0xf47, WordCategory::Letter},
+    {0xf49, 0xf6c, WordCategory::Letter},
+    {0xf71, 0xf84, WordCategory::Extend},
+    {0xf86, 0xf87, WordCategory::Extend},
+    {0xf88, 0xf8c, WordCategory::Letter},
+    {0xf8d, 0xf97, WordCategory::Extend},
+    {0xf99, 0xfbc, WordCategory::Extend},
+    {0xfc6, 0xfc6, WordCategory::Extend},
+    {0x102b, 0x103e, WordCategory::Extend},
+    {0x1040, 0x1049, WordCategory::Numeric},
+    {0x1056, 0x1059, WordCategory::Extend},
+    {0x105e, 0x1060, WordCategory::Extend},
+    {0x1062, 0x1064, WordCategory::Extend},
+    {0x1067, 0x106d, WordCategory::Extend},
+    {0x1071, 0x1074, WordCategory::Extend},
+    {0x1082, 0x108d, WordCategory::Extend},
+    {0x108f, 0x108f, WordCategory::Extend},
+    {0x1090, 0x1099, WordCategory::Numeric},
+    {0x109a, 0x109d, WordCategory::Extend},
+    {0x10a0, 0x10c5, WordCategory::Letter},
+    {0x10c7, 0x10c7, WordCategory::Letter},
+    {0x10cd, 0x10cd, WordCategory::Letter},
+    {0x10d0, 0x10fa, WordCategory::Letter},
+    {0x10fc, 0x1248, WordCategory::Letter},
+    {0x124a, 0x124d, WordCategory::Letter},
+    {0x1250, 0x1256, WordCategory::Letter},
+    {0x1258, 0x1258, WordCategory::Letter},
+    {0x125a, 0x125d, WordCategory::Letter},
+    {0x1260, 0x1288, WordCategory::Letter},
+    {0x128a, 0x128d, WordCategory::Letter},
+    {0x1290, 0x12b0, WordCategory::Letter},
+    {0x12b2, 0x12b5, WordCategory::Letter},
+    {0x12b8, 0x12be, WordCategory::Letter},
+    {0x12c0, 0x12c0, WordCategory::Letter},
+    {0x12c2, 0x12c5, WordCategory::Letter},
+    {0x12c8, 0x12d6, WordCategory::Letter},
+    {0x12d8, 0x1310, WordCategory::Letter},
+    {0x1312, 0x1315, WordCategory::Letter},
+    {0x1318, 0x135a, WordCategory::Letter},
+    {0x135d, 0x135f, WordCategory::Extend},
+    {0x1380, 0x138f, WordCategory::Letter},
+    {0x13a0, 0x13f5, WordCategory::Letter},
+    {0x13f8, 0x13fd, WordCategory::Letter},
+    {0x1401, 0x166c, WordCategory::Letter},
+    {0x166f, 0x167f, WordCategory::Letter},
+    {0x1680, 0x1680, WordCategory::Space},
+    {0x1681, 0x169a, WordCategory::Letter},
+    {0x16a0, 0x16ea, WordCategory::Letter},
+    {0x16ee, 0x16f8, WordCategory::Letter},
+    {0x1700, 0x1711, WordCategory::Letter},
+    {0x1712, 0x1715, WordCategory::Extend},
+    {0x171f, 0x1731, WordCategory::Letter},
+    {0x1732, 0x1734, WordCategory::Extend},
+    {0x1740, 0x1751, WordCategory::Letter},
+    {0x1752, 0x1753, WordCategory::Extend},
+    {0x1760, 0x176c, WordCategory::Letter},
+    {0x176e, 0x1770, WordCategory::Letter},
+    {0x1772, 0x1773, WordCategory::Extend},
+    {0x17b4, 0x17d3, WordCategory::Extend},
+    {0x17dd, 0x17dd, WordCategory::Extend},
+    {0x17e0, 0x17e9, WordCategory::Numeric},
+    {0x180b, 0x180d, WordCategory::Extend},
+    {0x180e, 0x180e, WordCategory::Format},
+    {0x180f, 0x180f, WordCategory::Extend},
+    {0x1810, 0x1819, WordCategory::Numeric},
+    {0x1820, 0x1878, WordCategory::Letter},
+    {0x1880, 0x1884, WordCategory::Letter},
+    {0x1885, 0x1886, WordCategory::Extend},
+    {0x1887, 0x18a8, WordCategory::Letter},
+    {0x18a9, 0x18a9, WordCategory::Extend},
+    {0x18aa, 0x18aa, WordCategory::Letter},
+    {0x18b0, 0x18f5, WordCategory::Letter},
+    {0x1900, 0x191e, WordCategory::Letter},
+    {0x1920, 0x192b, WordCategory::Extend},
+    {0x1930, 0x193b, WordCategory::Extend},
+    {0x1946, 0x194f, WordCategory::Numeric},
+    {0x19d0, 0x19da, WordCategory::Numeric},
+    {0x1a00, 0x1a16, WordCategory::Letter},
+    {0x1a17, 0x1a1b, WordCategory::Extend},
+    {0x1a55, 0x1a5e, WordCategory::Extend},
+    {0x1a60, 0x1a7c, WordCategory::Extend},
+    {0x1a7f, 0x1a7f, WordCategory::Extend},
+    {0x1a80, 0x1a89, WordCategory::Numeric},
+    {0x1a90, 0x1a99, WordCategory::Numeric},
+    {0x1ab0, 0x1add, WordCategory::Extend},
+    {0x1ae0, 0x1aeb, WordCategory::Extend},
+    {0x1b00, 0x1b04, WordCategory::Extend},
+    {0x1b05, 0x1b33, WordCategory::Letter},
+    {0x1b34, 0x1b44, WordCategory::Extend},
+    {0x1b45, 0x1b4c, WordCategory::Letter},
+    {0x1b50, 0x1b59, WordCategory::Numeric},
+    {0x1b6b, 0x1b73, WordCategory::Extend},
+    {0x1b80, 0x1b82, WordCategory::Extend},
+    {0x1b83, 0x1ba0, WordCategory::Letter},
+    {0x1ba1, 0x1bad, WordCategory::Extend},
+    {0x1bae, 0x1baf, WordCategory::Letter},
+    {0x1bb0, 0x1bb9, WordCategory::Numeric},
+    {0x1bba, 0x1be5, WordCategory::Letter},
+    {0x1be6, 0x1bf3, WordCategory::Extend},
+    {0x1c00, 0x1c23, WordCategory::Letter},
+    {0x1c24, 0x1c37, WordCategory::Extend},
+    {0x1c40, 0x1c49, WordCategory::Numeric},
+    {0x1c4d, 0x1c4f, WordCategory::Letter},
+    {0x1c50, 0x1c59, WordCategory::Numeric},
+    {0x1c5a, 0x1c7d, WordCategory::Letter},
+    {0x1c80, 0x1c8a, WordCategory::Letter},
+    {0x1c90, 0x1cba, WordCategory::Letter},
+    {0x1cbd, 0x1cbf, WordCategory::Letter},
+    {0x1cd0, 0x1cd2, WordCategory::Extend},
+    {0x1cd4, 0x1ce8, WordCategory::Extend},
+    {0x1ce9, 0x1cec, WordCategory::Letter},
+    {0x1ced, 0x1ced, WordCategory::Extend},
+    {0x1cee, 0x1cf3, WordCategory::Letter},
+    {0x1cf4, 0x1cf4, WordCategory::Extend},
+    {0x1cf5, 0x1cf6, WordCategory::Letter},
+    {0x1cf7, 0x1cf9, WordCategory::Extend},
+    {0x1cfa, 0x1cfa, WordCategory::Letter},
+    {0x1d00, 0x1dbf, WordCategory::Letter},
+    {0x1dc0, 0x1dff, WordCategory::Extend},
+    {0x1e00, 0x1f15, WordCategory::Letter},
+    {0x1f18, 0x1f1d, WordCategory::Letter},
+    {0x1f20, 0x1f45, WordCategory::Letter},
+    {0x1f48, 0x1f4d, WordCategory::Letter},
+    {0x1f50, 0x1f57, WordCategory::Letter},
+    {0x1f59, 0x1f59, WordCategory::Letter},
+    {0x1f5b, 0x1f5b, WordCategory::Letter},
+    {0x1f5d, 0x1f5d, WordCategory::Letter},
+    {0x1f5f, 0x1f7d, WordCategory::Letter},
+    {0x1f80, 0x1fb4, WordCategory::Letter},
+    {0x1fb6, 0x1fbc, WordCategory::Letter},
+    {0x1fbe, 0x1fbe, WordCategory::Letter},
+    {0x1fc2, 0x1fc4, WordCategory::Letter},
+    {0x1fc6, 0x1fcc, WordCategory::Letter},
+    {0x1fd0, 0x1fd3, WordCategory::Letter},
+    {0x1fd6, 0x1fdb, WordCategory::Letter},
+    {0x1fe0, 0x1fec, WordCategory::Letter},
+    {0x1ff2, 0x1ff4, WordCategory::Letter},
+    {0x1ff6, 0x1ffc, WordCategory::Letter},
+    {0x2000, 0x2006, WordCategory::Space},
+    {0x2008, 0x200a, WordCategory::Space},
+    {0x200c, 0x200c, WordCategory::Extend},
+    {0x200d, 0x200d, WordCategory::Zwj},
+    {0x200e, 0x200f, WordCategory::Format},
+    {0x2018, 0x2019, WordCategory::MidNumLet},
+    {0x2024, 0x2024, WordCategory::MidNumLet},
+    {0x2027, 0x2027, WordCategory::MidLetter},
+    {0x2028, 0x2029, WordCategory::Newline},
+    {0x202a, 0x202e, WordCategory::Format},
+    {0x202f, 0x202f, WordCategory::ExtendNumLet},
+    {0x203f, 0x2040, WordCategory::ExtendNumLet},
+    {0x2044, 0x2044, WordCategory::MidNum},
+    {0x2054, 0x2054, WordCategory::ExtendNumLet},
+    {0x205f, 0x205f, WordCategory::Space},
+    {0x2060, 0x2064, WordCategory::Format},
+    {0x2066, 0x206f, WordCategory::Format},
+    {0x2071, 0x2071, WordCategory::Letter},
+    {0x207f, 0x207f, WordCategory::Letter},
+    {0x2090, 0x209c, WordCategory::Letter},
+    {0x20d0, 0x20f0, WordCategory::Extend},
+    {0x2102, 0x2102, WordCategory::Letter},
+    {0x2107, 0x2107, WordCategory::Letter},
+    {0x210a, 0x2113, WordCategory::Letter},
+    {0x2115, 0x2115, WordCategory::Letter},
+    {0x2119, 0x211d, WordCategory::Letter},
+    {0x2124, 0x2124, WordCategory::Letter},
+    {0x2126, 0x2126, WordCategory::Letter},
+    {0x2128, 0x2128, WordCategory::Letter},
+    {0x212a, 0x212d, WordCategory::Letter},
+    {0x212f, 0x2139, WordCategory::Letter},
+    {0x213c, 0x213f, WordCategory::Letter},
+    {0x2145, 0x2149, WordCategory::Letter},
+    {0x214e, 0x214e, WordCategory::Letter},
+    {0x2160, 0x2188, WordCategory::Letter},
+    {0x24b6, 0x24e9, WordCategory::Letter},
+    {0x2c00, 0x2ce4, WordCategory::Letter},
+    {0x2ceb, 0x2cee, WordCategory::Letter},
+    {0x2cef, 0x2cf1, WordCategory::Extend},
+    {0x2cf2, 0x2cf3, WordCategory::Letter},
+    {0x2d00, 0x2d25, WordCategory::Letter},
+    {0x2d27, 0x2d27, WordCategory::Letter},
+    {0x2d2d, 0x2d2d, WordCategory::Letter},
+    {0x2d30, 0x2d67, WordCategory::Letter},
+    {0x2d6f, 0x2d6f, WordCategory::Letter},
+    {0x2d7f, 0x2d7f, WordCategory::Extend},
+    {0x2d80, 0x2d96, WordCategory::Letter},
+    {0x2da0, 0x2da6, WordCategory::Letter},
+    {0x2da8, 0x2dae, WordCategory::Letter},
+    {0x2db0, 0x2db6, WordCategory::Letter},
+    {0x2db8, 0x2dbe, WordCategory::Letter},
+    {0x2dc0, 0x2dc6, WordCategory::Letter},
+    {0x2dc8, 0x2dce, WordCategory::Letter},
+    {0x2dd0, 0x2dd6, WordCategory::Letter},
+    {0x2dd8, 0x2dde, WordCategory::Letter},
+    {0x2de0, 0x2dff, WordCategory::Extend},
+    {0x2e2f, 0x2e2f, WordCategory::Letter},
+    {0x3000, 0x3000, WordCategory::Space},
+    {0x3005, 0x3005, WordCategory::Letter},
+    {0x302a, 0x302f, WordCategory::Extend},
+    {0x3031, 0x3035, WordCategory::Katakana},
+    {0x303b, 0x303c, WordCategory::Letter},
+    {0x3099, 0x309a, WordCategory::Extend},
+    {0x309b, 0x309c, WordCategory::Katakana},
+    {0x30a0, 0x30fa, WordCategory::Katakana},
+    {0x30fc, 0x30ff, WordCategory::Katakana},
+    {0x3105, 0x312f, WordCategory::Letter},
+    {0x3131, 0x318e, WordCategory::Letter},
+    {0x31a0, 0x31bf, WordCategory::Letter},
+    {0x31f0, 0x31ff, WordCategory::Katakana},
+    {0x32d0, 0x32fe, WordCategory::Katakana},
+    {0x3300, 0x3357, WordCategory::Katakana},
+    {0xa000, 0xa48c, WordCategory::Letter},
+    {0xa4d0, 0xa4fd, WordCategory::Letter},
+    {0xa500, 0xa60c, WordCategory::Letter},
+    {0xa610, 0xa61f, WordCategory::Letter},
+    {0xa620, 0xa629, WordCategory::Numeric},
+    {0xa62a, 0xa62b, WordCategory::Letter},
+    {0xa640, 0xa66e, WordCategory::Letter},
+    {0xa66f, 0xa672, WordCategory::Extend},
+    {0xa674, 0xa67d, WordCategory::Extend},
+    {0xa67f, 0xa69d, WordCategory::Letter},
+    {0xa69e, 0xa69f, WordCategory::Extend},
+    {0xa6a0, 0xa6ef, WordCategory::Letter},
+    {0xa6f0, 0xa6f1, WordCategory::Extend},
+    {0xa708, 0xa7dc, WordCategory::Letter},
+    {0xa7f1, 0xa801, WordCategory::Letter},
+    {0xa802, 0xa802, WordCategory::Extend},
+    {0xa803, 0xa805, WordCategory::Letter},
+    {0xa806, 0xa806, WordCategory::Extend},
+    {0xa807, 0xa80a, WordCategory::Letter},
+    {0xa80b, 0xa80b, WordCategory::Extend},
+    {0xa80c, 0xa822, WordCategory::Letter},
+    {0xa823, 0xa827, WordCategory::Extend},
+    {0xa82c, 0xa82c, WordCategory::Extend},
+    {0xa840, 0xa873, WordCategory::Letter},
+    {0xa880, 0xa881, WordCategory::Extend},
+    {0xa882, 0xa8b3, WordCategory::Letter},
+    {0xa8b4, 0xa8c5, WordCategory::Extend},
+    {0xa8d0, 0xa8d9, WordCategory::Numeric},
+    {0xa8e0, 0xa8f1, WordCategory::Extend},
+    {0xa8f2, 0xa8f7, WordCategory::Letter},
+    {0xa8fb, 0xa8fb, WordCategory::Letter},
+    {0xa8fd, 0xa8fe, WordCategory::Letter},
+    {0xa8ff, 0xa8ff, WordCategory::Extend},
+    {0xa900, 0xa909, WordCategory::Numeric},
+    {0xa90a, 0xa925, WordCategory::Letter},
+    {0xa926, 0xa92d, WordCategory::Extend},
+    {0xa930, 0xa946, WordCategory::Letter},
+    {0xa947, 0xa953, WordCategory::Extend},
+    {0xa960, 0xa97c, WordCategory::Letter},
+    {0xa980, 0xa983, WordCategory::Extend},
+    {0xa984, 0xa9b2, WordCategory::Letter},
+    {0xa9b3, 0xa9c0, WordCategory::Extend},
+    {0xa9cf, 0xa9cf, WordCategory::Letter},
+    {0xa9d0, 0xa9d9, WordCategory::Numeric},
+    {0xa9e5, 0xa9e5, WordCategory::Extend},
+    {0xa9f0, 0xa9f9, WordCategory::Numeric},
+    {0xaa00, 0xaa28, WordCategory::Letter},
+    {0xaa29, 0xaa36, WordCategory::Extend},
+    {0xaa40, 0xaa42, WordCategory::Letter},
+    {0xaa43, 0xaa43, WordCategory::Extend},
+    {0xaa44, 0xaa4b, WordCategory::Letter},
+    {0xaa4c, 0xaa4d, WordCategory::Extend},
+    {0xaa50, 0xaa59, WordCategory::Numeric},
+    {0xaa7b, 0xaa7d, WordCategory::Extend},
+    {0xaab0, 0xaab0, WordCategory::Extend},
+    {0xaab2, 0xaab4, WordCategory::Extend},
+    {0xaab7, 0xaab8, WordCategory::Extend},
+    {0xaabe, 0xaabf, WordCategory::Extend},
+    {0xaac1, 0xaac1, WordCategory::Extend},
+    {0xaae0, 0xaaea, WordCategory::Letter},
+    {0xaaeb, 0xaaef, WordCategory::Extend},
+    {0xaaf2, 0xaaf4, WordCategory::Letter},
+    {0xaaf5, 0xaaf6, WordCategory::Extend},
+    {0xab01, 0xab06, WordCategory::Letter},
+    {0xab09, 0xab0e, WordCategory::Letter},
+    {0xab11, 0xab16, WordCategory::Letter},
+    {0xab20, 0xab26, WordCategory::Letter},
+    {0xab28, 0xab2e, WordCategory::Letter},
+    {0xab30, 0xab69, WordCategory::Letter},
+    {0xab70, 0xabe2, WordCategory::Letter},
+    {0xabe3, 0xabea, WordCategory::Extend},
+    {0xabec, 0xabed, WordCategory::Extend},
+    {0xabf0, 0xabf9, WordCategory::Numeric},
+    {0xac00, 0xd7a3, WordCategory::Letter},
+    {0xd7b0, 0xd7c6, WordCategory::Letter},
+    {0xd7cb, 0xd7fb, WordCategory::Letter},
+    {0xfb00, 0xfb06, WordCategory::Letter},
+    {0xfb13, 0xfb17, WordCategory::Letter},
+    {0xfb1d, 0xfb1d, WordCategory::Hebrew},
+    {0xfb1e, 0xfb1e, WordCategory::Extend},
+    {0xfb1f, 0xfb28, WordCategory::Hebrew},
+    {0xfb2a, 0xfb36, WordCategory::Hebrew},
+    {0xfb38, 0xfb3c, WordCategory::Hebrew},
+    {0xfb3e, 0xfb3e, WordCategory::Hebrew},
+    {0xfb40, 0xfb41, WordCategory::Hebrew},
+    {0xfb43, 0xfb44, WordCategory::Hebrew},
+    {0xfb46, 0xfb4f, WordCategory::Hebrew},
+    {0xfb50, 0xfbb1, WordCategory::Letter},
+    {0xfbd3, 0xfd3d, WordCategory::Letter},
+    {0xfd50, 0xfd8f, WordCategory::Letter},
+    {0xfd92, 0xfdc7, WordCategory::Letter},
+    {0xfdf0, 0xfdfb, WordCategory::Letter},
+    {0xfe00, 0xfe0f, WordCategory::Extend},
+    {0xfe13, 0xfe13, WordCategory::MidLetter},
+    {0xfe20, 0xfe2f, WordCategory::Extend},
+    {0xfe33, 0xfe34, WordCategory::ExtendNumLet},
+    {0xfe4d, 0xfe4f, WordCategory::ExtendNumLet},
+    {0xfe50, 0xfe50, WordCategory::MidNum},
+    {0xfe52, 0xfe52, WordCategory::MidNumLet},
+    {0xfe54, 0xfe54, WordCategory::MidNum},
+    {0xfe55, 0xfe55, WordCategory::MidLetter},
+    {0xfe70, 0xfe74, WordCategory::Letter},
+    {0xfe76, 0xfefc, WordCategory::Letter},
+    {0xfeff, 0xfeff, WordCategory::Format},
+    {0xff07, 0xff07, WordCategory::MidNumLet},
+    {0xff0c, 0xff0c, WordCategory::MidNum},
+    {0xff0e, 0xff0e, WordCategory::MidNumLet},
+    {0xff10, 0xff19, WordCategory::Numeric},
+    {0xff1a, 0xff1a, WordCategory::MidLetter},
+    {0xff1b, 0xff1b, WordCategory::MidNum},
+    {0xff21, 0xff3a, WordCategory::Letter},
+    {0xff3f, 0xff3f, WordCategory::ExtendNumLet},
+    {0xff41, 0xff5a, WordCategory::Letter},
+    {0xff66, 0xff9d, WordCategory::Katakana},
+    {0xff9e, 0xff9f, WordCategory::Extend},
+    {0xffa0, 0xffbe, WordCategory::Letter},
+    {0xffc2, 0xffc7, WordCategory::Letter},
+    {0xffca, 0xffcf, WordCategory::Letter},
+    {0xffd2, 0xffd7, WordCategory::Letter},
+    {0xffda, 0xffdc, WordCategory::Letter},
+    {0xfff9, 0xfffb, WordCategory::Format},
+    {0x10000, 0x1000b, WordCategory::Letter},
+    {0x1000d, 0x10026, WordCategory::Letter},
+    {0x10028, 0x1003a, WordCategory::Letter},
+    {0x1003c, 0x1003d, WordCategory::Letter},
+    {0x1003f, 0x1004d, WordCategory::Letter},
+    {0x10050, 0x1005d, WordCategory::Letter},
+    {0x10080, 0x100fa, WordCategory::Letter},
+    {0x10140, 0x10174, WordCategory::Letter},
+    {0x101fd, 0x101fd, WordCategory::Extend},
+    {0x10280, 0x1029c, WordCategory::Letter},
+    {0x102a0, 0x102d0, WordCategory::Letter},
+    {0x102e0, 0x102e0, WordCategory::Extend},
+    {0x10300, 0x1031f, WordCategory::Letter},
+    {0x1032d, 0x1034a, WordCategory::Letter},
+    {0x10350, 0x10375, WordCategory::Letter},
+    {0x10376, 0x1037a, WordCategory::Extend},
+    {0x10380, 0x1039d, WordCategory::Letter},
+    {0x103a0, 0x103c3, WordCategory::Letter},
+    {0x103c8, 0x103cf, WordCategory::Letter},
+    {0x103d1, 0x103d5, WordCategory::Letter},
+    {0x10400, 0x1049d, WordCategory::Letter},
+    {0x104a0, 0x104a9, WordCategory::Numeric},
+    {0x104b0, 0x104d3, WordCategory::Letter},
+    {0x104d8, 0x104fb, WordCategory::Letter},
+    {0x10500, 0x10527, WordCategory::Letter},
+    {0x10530, 0x10563, WordCategory::Letter},
+    {0x10570, 0x1057a, WordCategory::Letter},
+    {0x1057c, 0x1058a, WordCategory::Letter},
+    {0x1058c, 0x10592, WordCategory::Letter},
+    {0x10594, 0x10595, WordCategory::Letter},
+    {0x10597, 0x105a1, WordCategory::Letter},
+    {0x105a3, 0x105b1, WordCategory::Letter},
+    {0x105b3, 0x105b9, WordCategory::Letter},
+    {0x105bb, 0x105bc, WordCategory::Letter},
+    {0x105c0, 0x105f3, WordCategory::Letter},
+    {0x10600, 0x10736, WordCategory::Letter},
+    {0x10740, 0x10755, WordCategory::Letter},
+    {0x10760, 0x10767, WordCategory::Letter},
+    {0x10780, 0x10785, WordCategory::Letter},
+    {0x10787, 0x107b0, WordCategory::Letter},
+    {0x107b2, 0x107ba, WordCategory::Letter},
+    {0x10800, 0x10805, WordCategory::Letter},
+    {0x10808, 0x10808, WordCategory::Letter},
+    {0x1080a, 0x10835, WordCategory::Letter},
+    {0x10837, 0x10838, WordCategory::Letter},
+    {0x1083c, 0x1083c, WordCategory::Letter},
+    {0x1083f, 0x10855, WordCategory::Letter},
+    {0x10860, 0x10876, WordCategory::Letter},
+    {0x10880, 0x1089e, WordCategory::Letter},
+    {0x108e0, 0x108f2, WordCategory::Letter},
+    {0x108f4, 0x108f5, WordCategory::Letter},
+    {0x10900, 0x10915, WordCategory::Letter},
+    {0x10920, 0x10939, WordCategory::Letter},
+    {0x10940, 0x10959, WordCategory::Letter},
+    {0x10980, 0x109b7, WordCategory::Letter},
+    {0x109be, 0x109bf, WordCategory::Letter},
+    {0x10a00, 0x10a00, WordCategory::Letter},
+    {0x10a01, 0x10a03, WordCategory::Extend},
+    {0x10a05, 0x10a06, WordCategory::Extend},
+    {0x10a0c, 0x10a0f, WordCategory::Extend},
+    {0x10a10, 0x10a13, WordCategory::Letter},
+    {0x10a15, 0x10a17, WordCategory::Letter},
+    {0x10a19, 0x10a35, WordCategory::Letter},
+    {0x10a38, 0x10a3a, WordCategory::Extend},
+    {0x10a3f, 0x10a3f, WordCategory::Extend},
+    {0x10a60, 0x10a7c, WordCategory::Letter},
+    {0x10a80, 0x10a9c, WordCategory::Letter},
+    {0x10ac0, 0x10ac7, WordCategory::Letter},
+    {0x10ac9, 0x10ae4, WordCategory::Letter},
+    {0x10ae5, 0x10ae6, WordCategory::Extend},
+    {0x10b00, 0x10b35, WordCategory::Letter},
+    {0x10b40, 0x10b55, WordCategory::Letter},
+    {0x10b60, 0x10b72, WordCategory::Letter},
+    {0x10b80, 0x10b91, WordCategory::Letter},
+    {0x10c00, 0x10c48, WordCategory::Letter},
+    {0x10c80, 0x10cb2, WordCategory::Letter},
+    {0x10cc0, 0x10cf2, WordCategory::Letter},
+    {0x10d00, 0x10d23, WordCategory::Letter},
+    {0x10d24, 0x10d27, WordCategory::Extend},
+    {0x10d30, 0x10d39, WordCategory::Numeric},
+    {0x10d40, 0x10d49, WordCategory::Numeric},
+    {0x10d4a, 0x10d65, WordCategory::Letter},
+    {0x10d69, 0x10d6d, WordCategory::Extend},
+    {0x10d6f, 0x10d85, WordCategory::Letter},
+    {0x10e80, 0x10ea9, WordCategory::Letter},
+    {0x10eab, 0x10eac, WordCategory::Extend},
+    {0x10eb0, 0x10eb1, WordCategory::Letter},
+    {0x10ec2, 0x10ec7, WordCategory::Letter},
+    {0x10efa, 0x10eff, WordCategory::Extend},
+    {0x10f00, 0x10f1c, WordCategory::Letter},
+    {0x10f27, 0x10f27, WordCategory::Letter},
+    {0x10f30, 0x10f45, WordCategory::Letter},
+    {0x10f46, 0x10f50, WordCategory::Extend},
+    {0x10f70, 0x10f81, WordCategory::Letter},
+    {0x10f82, 0x10f85, WordCategory::Extend},
+    {0x10fb0, 0x10fc4, WordCategory::Letter},
+    {0x10fe0, 0x10ff6, WordCategory::Letter},
+    {0x11000, 0x11002, WordCategory::Extend},
+    {0x11003, 0x11037, WordCategory::Letter},
+    {0x11038, 0x11046, WordCategory::Extend},
+    {0x11066, 0x1106f, WordCategory::Numeric},
+    {0x11070, 0x11070, WordCategory::Extend},
+    {0x11071, 0x11072, WordCategory::Letter},
+    {0x11073, 0x11074, WordCategory::Extend},
+    {0x11075, 0x11075, WordCategory::Letter},
+    {0x1107f, 0x11082, WordCategory::Extend},
+    {0x11083, 0x110af, WordCategory::Letter},
+    {0x110b0, 0x110ba, WordCategory::Extend},
+    {0x110bd, 0x110bd, WordCategory::Numeric},
+    {0x110c2, 0x110c2, WordCategory::Extend},
+    {0x110cd, 0x110cd, WordCategory::Numeric},
+    {0x110d0, 0x110e8, WordCategory::Letter},
+    {0x110f0, 0x110f9, WordCategory::Numeric},
+    {0x11100, 0x11102, WordCategory::Extend},
+    {0x11103, 0x11126, WordCategory::Letter},
+    {0x11127, 0x11134, WordCategory::Extend},
+    {0x11136, 0x1113f, WordCategory::Numeric},
+    {0x11144, 0x11144, WordCategory::Letter},
+    {0x11145, 0x11146, WordCategory::Extend},
+    {0x11147, 0x11147, WordCategory::Letter},
+    {0x11150, 0x11172, WordCategory::Letter},
+    {0x11173, 0x11173, WordCategory::Extend},
+    {0x11176, 0x11176, WordCategory::Letter},
+    {0x11180, 0x11182, WordCategory::Extend},
+    {0x11183, 0x111b2, WordCategory::Letter},
+    {0x111b3, 0x111c0, WordCategory::Extend},
+    {0x111c1, 0x111c4, WordCategory::Letter},
+    {0x111c9, 0x111cc, WordCategory::Extend},
+    {0x111ce, 0x111cf, WordCategory::Extend},
+    {0x111d0, 0x111d9, WordCategory::Numeric},
+    {0x111da, 0x111da, WordCategory::Letter},
+    {0x111dc, 0x111dc, WordCategory::Letter},
+    {0x11200, 0x11211, WordCategory::Letter},
+    {0x11213, 0x1122b, WordCategory::Letter},
+    {0x1122c, 0x11237, WordCategory::Extend},
+    {0x1123e, 0x1123e, WordCategory::Extend},
+    {0x1123f, 0x11240, WordCategory::Letter},
+    {0x11241, 0x11241, WordCategory::Extend},
+    {0x11280, 0x11286, WordCategory::Letter},
+    {0x11288, 0x11288, WordCategory::Letter},
+    {0x1128a, 0x1128d, WordCategory::Letter},
+    {0x1128f, 0x1129d, WordCategory::Letter},
+    {0x1129f, 0x112a8, WordCategory::Letter},
+    {0x112b0, 0x112de, WordCategory::Letter},
+    {0x112df, 0x112ea, WordCategory::Extend},
+    {0x112f0, 0x112f9, WordCategory::Numeric},
+    {0x11300, 0x11303, WordCategory::Extend},
+    {0x11305, 0x1130c, WordCategory::Letter},
+    {0x1130f, 0x11310, WordCategory::Letter},
+    {0x11313, 0x11328, WordCategory::Letter},
+    {0x1132a, 0x11330, WordCategory::Letter},
+    {0x11332, 0x11333, WordCategory::Letter},
+    {0x11335, 0x11339, WordCategory::Letter},
+    {0x1133b, 0x1133c, WordCategory::Extend},
+    {0x1133d, 0x1133d, WordCategory::Letter},
+    {0x1133e, 0x11344, WordCategory::Extend},
+    {0x11347, 0x11348, WordCategory::Extend},
+    {0x1134b, 0x1134d, WordCategory::Extend},
+    {0x11350, 0x11350, WordCategory::Letter},
+    {0x11357, 0x11357, WordCategory::Extend},
+    {0x1135d, 0x11361, WordCategory::Letter},
+    {0x11362, 0x11363, WordCategory::Extend},
+    {0x11366, 0x1136c, WordCategory::Extend},
+    {0x11370, 0x11374, WordCategory::Extend},
+    {0x11380, 0x11389, WordCategory::Letter},
+    {0x1138b, 0x1138b, WordCategory::Letter},
+    {0x1138e, 0x1138e, WordCategory::Letter},
+    {0x11390, 0x113b5, WordCategory::Letter},
+    {0x113b7, 0x113b7, WordCategory::Letter},
+    {0x113b8, 0x113c0, WordCategory::Extend},
+    {0x113c2, 0x113c2, WordCategory::Extend},
+    {0x113c5, 0x113c5, WordCategory::Extend},
+    {0x113c7, 0x113ca, WordCategory::Extend},
+    {0x113cc, 0x113d0, WordCategory::Extend},
+    {0x113d1, 0x113d1, WordCategory::Letter},
+    {0x113d2, 0x113d2, WordCategory::Extend},
+    {0x113d3, 0x113d3, WordCategory::Letter},
+    {0x113e1, 0x113e2, WordCategory::Extend},
+    {0x11400, 0x11434, WordCategory::Letter},
+    {0x11435, 0x11446, WordCategory::Extend},
+    {0x11447, 0x1144a, WordCategory::Letter},
+    {0x11450, 0x11459, WordCategory::Numeric},
+    {0x1145e, 0x1145e, WordCategory::Extend},
+    {0x1145f, 0x11461, WordCategory::Letter},
+    {0x11480, 0x114af, WordCategory::Letter},
+    {0x114b0, 0x114c3, WordCategory::Extend},
+    {0x114c4, 0x114c5, WordCategory::Letter},
+    {0x114c7, 0x114c7, WordCategory::Letter},
+    {0x114d0, 0x114d9, WordCategory::Numeric},
+    {0x11580, 0x115ae, WordCategory::Letter},
+    {0x115af, 0x115b5, WordCategory::Extend},
+    {0x115b8, 0x115c0, WordCategory::Extend},
+    {0x115d8, 0x115db, WordCategory::Letter},
+    {0x115dc, 0x115dd, WordCategory::Extend},
+    {0x11600, 0x1162f, WordCategory::Letter},
+    {0x11630, 0x11640, WordCategory::Extend},
+    {0x11644, 0x11644, WordCategory::Letter},
+    {0x11650, 0x11659, WordCategory::Numeric},
+    {0x11680, 0x116aa, WordCategory::Letter},
+    {0x116ab, 0x116b7, WordCategory::Extend},
+    {0x116b8, 0x116b8, WordCategory::Letter},
+    {0x116c0, 0x116c9, WordCategory::Numeric},
+    {0x116d0, 0x116e3, WordCategory::Numeric},
+    {0x1171d, 0x1172b, WordCategory::Extend},
+    {0x11730, 0x11739, WordCategory::Numeric},
+    {0x11800, 0x1182b, WordCategory::Letter},
+    {0x1182c, 0x1183a, WordCategory::Extend},
+    {0x118a0, 0x118df, WordCategory::Letter},
+    {0x118e0, 0x118e9, WordCategory::Numeric},
+    {0x118ff, 0x11906, WordCategory::Letter},
+    {0x11909, 0x11909, WordCategory::Letter},
+    {0x1190c, 0x11913, WordCategory::Letter},
+    {0x11915, 0x11916, WordCategory::Letter},
+    {0x11918, 0x1192f, WordCategory::Letter},
+    {0x11930, 0x11935, WordCategory::Extend},
+    {0x11937, 0x11938, WordCategory::Extend},
+    {0x1193b, 0x1193e, WordCategory::Extend},
+    {0x1193f, 0x1193f, WordCategory::Letter},
+    {0x11940, 0x11940, WordCategory::Extend},
+    {0x11941, 0x11941, WordCategory::Letter},
+    {0x11942, 0x11943, WordCategory::Extend},
+    {0x11950, 0x11959, WordCategory::Numeric},
+    {0x119a0, 0x119a7, WordCategory::Letter},
+    {0x119aa, 0x119d0, WordCategory::Letter},
+    {0x119d1, 0x119d7, WordCategory::Extend},
+    {0x119da, 0x119e0, WordCategory::Extend},
+    {0x119e1, 0x119e1, WordCategory::Letter},
+    {0x119e3, 0x119e3, WordCategory::Letter},
+    {0x119e4, 0x119e4, WordCategory::Extend},
+    {0x11a00, 0x11a00, WordCategory::Letter},
+    {0x11a01, 0x11a0a, WordCategory::Extend},
+    {0x11a0b, 0x11a32, WordCategory::Letter},
+    {0x11a33, 0x11a39, WordCategory::Extend},
+    {0x11a3a, 0x11a3a, WordCategory::Letter},
+    {0x11a3b, 0x11a3e, WordCategory::Extend},
+    {0x11a47, 0x11a47, WordCategory::Extend},
+    {0x11a50, 0x11a50, WordCategory::Letter},
+    {0x11a51, 0x11a5b, WordCategory::Extend},
+    {0x11a5c, 0x11a89, WordCategory::Letter},
+    {0x11a8a, 0x11a99, WordCategory::Extend},
+    {0x11a9d, 0x11a9d, WordCategory::Letter},
+    {0x11ab0, 0x11af8, WordCategory::Letter},
+    {0x11b60, 0x11b67, WordCategory::Extend},
+    {0x11bc0, 0x11be0, WordCategory::Letter},
+    {0x11bf0, 0x11bf9, WordCategory::Numeric},
+    {0x11c00, 0x11c08, WordCategory::Letter},
+    {0x11c0a, 0x11c2e, WordCategory::Letter},
+    {0x11c2f, 0x11c36, WordCategory::Extend},
+    {0x11c38, 0x11c3f, WordCategory::Extend},
+    {0x11c40, 0x11c40, WordCategory::Letter},
+    {0x11c50, 0x11c59, WordCategory::Numeric},
+    {0x11c72, 0x11c8f, WordCategory::Letter},
+    {0x11c92, 0x11ca7, WordCategory::Extend},
+    {0x11ca9, 0x11cb6, WordCategory::Extend},
+    {0x11d00, 0x11d06, WordCategory::Letter},
+    {0x11d08, 0x11d09, WordCategory::Letter},
+    {0x11d0b, 0x11d30, WordCategory::Letter},
+    {0x11d31, 0x11d36, WordCategory::Extend},
+    {0x11d3a, 0x11d3a, WordCategory::Extend},
+    {0x11d3c, 0x11d3d, WordCategory::Extend},
+    {0x11d3f, 0x11d45, WordCategory::Extend},
+    {0x11d46, 0x11d46, WordCategory::Letter},
+    {0x11d47, 0x11d47, WordCategory::Extend},
+    {0x11d50, 0x11d59, WordCategory::Numeric},
+    {0x11d60, 0x11d65, WordCategory::Letter},
+    {0x11d67, 0x11d68, WordCategory::Letter},
+    {0x11d6a, 0x11d89, WordCategory::Letter},
+    {0x11d8a, 0x11d8e, WordCategory::Extend},
+    {0x11d90, 0x11d91, WordCategory::Extend},
+    {0x11d93, 0x11d97, WordCategory::Extend},
+    {0x11d98, 0x11d98, WordCategory::Letter},
+    {0x11da0, 0x11da9, WordCategory::Numeric},
+    {0x11db0, 0x11ddb, WordCategory::Letter},
+    {0x11de0, 0x11de9, WordCategory::Numeric},
+    {0x11ee0, 0x11ef2, WordCategory::Letter},
+    {0x11ef3, 0x11ef6, WordCategory::Extend},
+    {0x11f00, 0x11f01, WordCategory::Extend},
+    {0x11f02, 0x11f02, WordCategory::Letter},
+    {0x11f03, 0x11f03, WordCategory::Extend},
+    {0x11f04, 0x11f10, WordCategory::Letter},
+    {0x11f12, 0x11f33, WordCategory::Letter},
+    {0x11f34, 0x11f3a, WordCategory::Extend},
+    {0x11f3e, 0x11f42, WordCategory::Extend},
+    {0x11f50, 0x11f59, WordCategory::Numeric},
+    {0x11f5a, 0x11f5a, WordCategory::Extend},
+    {0x11fb0, 0x11fb0, WordCategory::Letter},
+    {0x12000, 0x12399, WordCategory::Letter},
+    {0x12400, 0x1246e, WordCategory::Letter},
+    {0x12480, 0x12543, WordCategory::Letter},
+    {0x12f90, 0x12ff0, WordCategory::Letter},
+    {0x13000, 0x1342f, WordCategory::Letter},
+    {0x13430, 0x1343f, WordCategory::Format},
+    {0x13440, 0x13440, WordCategory::Extend},
+    {0x13441, 0x13446, WordCategory::Letter},
+    {0x13447, 0x13455, WordCategory::Extend},
+    {0x13460, 0x143fa, WordCategory::Letter},
+    {0x14400, 0x14646, WordCategory::Letter},
+    {0x16100, 0x1611d, WordCategory::Letter},
+    {0x1611e, 0x1612f, WordCategory::Extend},
+    {0x16130, 0x16139, WordCategory::Numeric},
+    {0x16800, 0x16a38, WordCategory::Letter},
+    {0x16a40, 0x16a5e, WordCategory::Letter},
+    {0x16a60, 0x16a69, WordCategory::Numeric},
+    {0x16a70, 0x16abe, WordCategory::Letter},
+    {0x16ac0, 0x16ac9, WordCategory::Numeric},
+    {0x16ad0, 0x16aed, WordCategory::Letter},
+    {0x16af0, 0x16af4, WordCategory::Extend},
+    {0x16b00, 0x16b2f, WordCategory::Letter},
+    {0x16b30, 0x16b36, WordCategory::Extend},
+    {0x16b40, 0x16b43, WordCategory::Letter},
+    {0x16b50, 0x16b59, WordCategory::Numeric},
+    {0x16b63, 0x16b77, WordCategory::Letter},
+    {0x16b7d, 0x16b8f, WordCategory::Letter},
+    {0x16d40, 0x16d6c, WordCategory::Letter},
+    {0x16d70, 0x16d79, WordCategory::Numeric},
+    {0x16e40, 0x16e7f, WordCategory::Letter},
+    {0x16ea0, 0x16eb8, WordCategory::Letter},
+    {0x16ebb, 0x16ed3, WordCategory::Letter},
+    {0x16f00, 0x16f4a, WordCategory::Letter},
+    {0x16f4f, 0x16f4f, WordCategory::Extend},
+    {0x16f50, 0x16f50, WordCategory::Letter},
+    {0x16f51, 0x16f87, WordCategory::Extend},
+    {0x16f8f, 0x16f92, WordCategory::Extend},
+    {0x16f93, 0x16f9f, WordCategory::Letter},
+    {0x16fe0, 0x16fe1, WordCategory::Letter},
+    {0x16fe3, 0x16fe3, WordCategory::Letter},
+    {0x16fe4, 0x16fe4, WordCategory::Extend},
+    {0x16ff0, 0x16ff1, WordCategory::Extend},
+    {0x1aff0, 0x1aff3, WordCategory::Katakana},
+    {0x1aff5, 0x1affb, WordCategory::Katakana},
+    {0x1affd, 0x1affe, WordCategory::Katakana},
+    {0x1b000, 0x1b000, WordCategory::Katakana},
+    {0x1b120, 0x1b122, WordCategory::Katakana},
+    {0x1b155, 0x1b155, WordCategory::Katakana},
+    {0x1b164, 0x1b167, WordCategory::Katakana},
+    {0x1bc00, 0x1bc6a, WordCategory::Letter},
+    {0x1bc70, 0x1bc7c, WordCategory::Letter},
+    {0x1bc80, 0x1bc88, WordCategory::Letter},
+    {0x1bc90, 0x1bc99, WordCategory::Letter},
+    {0x1bc9d, 0x1bc9e, WordCategory::Extend},
+    {0x1bca0, 0x1bca3, WordCategory::Format},
+    {0x1ccf0, 0x1ccf9, WordCategory::Numeric},
+    {0x1cf00, 0x1cf2d, WordCategory::Extend},
+    {0x1cf30, 0x1cf46, WordCategory::Extend},
+    {0x1d165, 0x1d169, WordCategory::Extend},
+    {0x1d16d, 0x1d172, WordCategory::Extend},
+    {0x1d173, 0x1d17a, WordCategory::Format},
+    {0x1d17b, 0x1d182, WordCategory::Extend},
+    {0x1d185, 0x1d18b, WordCategory::Extend},
+    {0x1d1aa, 0x1d1ad, WordCategory::Extend},
+    {0x1d242, 0x1d244, WordCategory::Extend},
+    {0x1d400, 0x1d454, WordCategory::Letter},
+    {0x1d456, 0x1d49c, WordCategory::Letter},
+    {0x1d49e, 0x1d49f, WordCategory::Letter},
+    {0x1d4a2, 0x1d4a2, WordCategory::Letter},
+    {0x1d4a5, 0x1d4a6, WordCategory::Letter},
+    {0x1d4a9, 0x1d4ac, WordCategory::Letter},
+    {0x1d4ae, 0x1d4b9, WordCategory::Letter},
+    {0x1d4bb, 0x1d4bb, WordCategory::Letter},
+    {0x1d4bd, 0x1d4c3, WordCategory::Letter},
+    {0x1d4c5, 0x1d505, WordCategory::Letter},
+    {0x1d507, 0x1d50a, WordCategory::Letter},
+    {0x1d50d, 0x1d514, WordCategory::Letter},
+    {0x1d516, 0x1d51c, WordCategory::Letter},
+    {0x1d51e, 0x1d539, WordCategory::Letter},
+    {0x1d53b, 0x1d53e, WordCategory::Letter},
+    {0x1d540, 0x1d544, WordCategory::Letter},
+    {0x1d546, 0x1d546, WordCategory::Letter},
+    {0x1d54a, 0x1d550, WordCategory::Letter},
+    {0x1d552, 0x1d6a5, WordCategory::Letter},
+    {0x1d6a8, 0x1d6c0, WordCategory::Letter},
+    {0x1d6c2, 0x1d6da, WordCategory::Letter},
+    {0x1d6dc, 0x1d6fa, WordCategory::Letter},
+    {0x1d6fc, 0x1d714, WordCategory::Letter},
+    {0x1d716, 0x1d734, WordCategory::Letter},
+    {0x1d736, 0x1d74e, WordCategory::Letter},
+    {0x1d750, 0x1d76e, WordCategory::Letter},
+    {0x1d770, 0x1d788, WordCategory::Letter},
+    {0x1d78a, 0x1d7a8, WordCategory::Letter},
+    {0x1d7aa, 0x1d7c2, WordCategory::Letter},
+    {0x1d7c4, 0x1d7cb, WordCategory::Letter},
+    {0x1d7ce, 0x1d7ff, WordCategory::Numeric},
+    {0x1da00, 0x1da36, WordCategory::Extend},
+    {0x1da3b, 0x1da6c, WordCategory::Extend},
+    {0x1da75, 0x1da75, WordCategory::Extend},
+    {0x1da84, 0x1da84, WordCategory::Extend},
+    {0x1da9b, 0x1da9f, WordCategory::Extend},
+    {0x1daa1, 0x1daaf, WordCategory::Extend},
+    {0x1df00, 0x1df1e, WordCategory::Letter},
+    {0x1df25, 0x1df2a, WordCategory::Letter},
+    {0x1e000, 0x1e006, WordCategory::Extend},
+    {0x1e008, 0x1e018, WordCategory::Extend},
+    {0x1e01b, 0x1e021, WordCategory::Extend},
+    {0x1e023, 0x1e024, WordCategory::Extend},
+    {0x1e026, 0x1e02a, WordCategory::Extend},
+    {0x1e030, 0x1e06d, WordCategory::Letter},
+    {0x1e08f, 0x1e08f, WordCategory::Extend},
+    {0x1e100, 0x1e12c, WordCategory::Letter},
+    {0x1e130, 0x1e136, WordCategory::Extend},
+    {0x1e137, 0x1e13d, WordCategory::Letter},
+    {0x1e140, 0x1e149, WordCategory::Numeric},
+    {0x1e14e, 0x1e14e, WordCategory::Letter},
+    {0x1e290, 0x1e2ad, WordCategory::Letter},
+    {0x1e2ae, 0x1e2ae, WordCategory::Extend},
+    {0x1e2c0, 0x1e2eb, WordCategory::Letter},
+    {0x1e2ec, 0x1e2ef, WordCategory::Extend},
+    {0x1e2f0, 0x1e2f9, WordCategory::Numeric},
+    {0x1e4d0, 0x1e4eb, WordCategory::Letter},
+    {0x1e4ec, 0x1e4ef, WordCategory::Extend},
+    {0x1e4f0, 0x1e4f9, WordCategory::Numeric},
+    {0x1e5d0, 0x1e5ed, WordCategory::Letter},
+    {0x1e5ee, 0x1e5ef, WordCategory::Extend},
+    {0x1e5f0, 0x1e5f0, WordCategory::Letter},
+    {0x1e5f1, 0x1e5fa, WordCategory::Numeric},
+    {0x1e6c0, 0x1e6de, WordCategory::Letter},
+    {0x1e6e0, 0x1e6e2, WordCategory::Letter},
+    {0x1e6e3, 0x1e6e3, WordCategory::Extend},
+    {0x1e6e4, 0x1e6e5, WordCategory::Letter},
+    {0x1e6e6, 0x1e6e6, WordCategory::Extend},
+    {0x1e6e7, 0x1e6ed, WordCategory::Letter},
+    {0x1e6ee, 0x1e6ef, WordCategory::Extend},
+    {0x1e6f0, 0x1e6f4, WordCategory::Letter},
+    {0x1e6f5, 0x1e6f5, WordCategory::Extend},
+    {0x1e6fe, 0x1e6ff, WordCategory::Letter},
+    {0x1e7e0, 0x1e7e6, WordCategory::Letter},
+    {0x1e7e8, 0x1e7eb, WordCategory::Letter},
+    {0x1e7ed, 0x1e7ee, WordCategory::Letter},
+    {0x1e7f0, 0x1e7fe, WordCategory::Letter},
+    {0x1e800, 0x1e8c4, WordCategory::Letter},
+    {0x1e8d0, 0x1e8d6, WordCategory::Extend},
+    {0x1e900, 0x1e943, WordCategory::Letter},
+    {0x1e944, 0x1e94a, WordCategory::Extend},
+    {0x1e94b, 0x1e94b, WordCategory::Letter},
+    {0x1e950, 0x1e959, WordCategory::Numeric},
+    {0x1ee00, 0x1ee03, WordCategory::Letter},
+    {0x1ee05, 0x1ee1f, WordCategory::Letter},
+    {0x1ee21, 0x1ee22, WordCategory::Letter},
+    {0x1ee24, 0x1ee24, WordCategory::Letter},
+    {0x1ee27, 0x1ee27, WordCategory::Letter},
+    {0x1ee29, 0x1ee32, WordCategory::Letter},
+    {0x1ee34, 0x1ee37, WordCategory::Letter},
+    {0x1ee39, 0x1ee39, WordCategory::Letter},
+    {0x1ee3b, 0x1ee3b, WordCategory::Letter},
+    {0x1ee42, 0x1ee42, WordCategory::Letter},
+    {0x1ee47, 0x1ee47, WordCategory::Letter},
+    {0x1ee49, 0x1ee49, WordCategory::Letter},
+    {0x1ee4b, 0x1ee4b, WordCategory::Letter},
+    {0x1ee4d, 0x1ee4f, WordCategory::Letter},
+    {0x1ee51, 0x1ee52, WordCategory::Letter},
+    {0x1ee54, 0x1ee54, WordCategory::Letter},
+    {0x1ee57, 0x1ee57, WordCategory::Letter},
+    {0x1ee59, 0x1ee59, WordCategory::Letter},
+    {0x1ee5b, 0x1ee5b, WordCategory::Letter},
+    {0x1ee5d, 0x1ee5d, WordCategory::Letter},
+    {0x1ee5f, 0x1ee5f, WordCategory::Letter},
+    {0x1ee61, 0x1ee62, WordCategory::Letter},
+    {0x1ee64, 0x1ee64, WordCategory::Letter},
+    {0x1ee67, 0x1ee6a, WordCategory::Letter},
+    {0x1ee6c, 0x1ee72, WordCategory::Letter},
+    {0x1ee74, 0x1ee77, WordCategory::Letter},
+    {0x1ee79, 0x1ee7c, WordCategory::Letter},
+    {0x1ee7e, 0x1ee7e, WordCategory::Letter},
+    {0x1ee80, 0x1ee89, WordCategory::Letter},
+    {0x1ee8b, 0x1ee9b, WordCategory::Letter},
+    {0x1eea1, 0x1eea3, WordCategory::Letter},
+    {0x1eea5, 0x1eea9, WordCategory::Letter},
+    {0x1eeab, 0x1eebb, WordCategory::Letter},
+    {0x1f130, 0x1f149, WordCategory::Letter},
+    {0x1f150, 0x1f169, WordCategory::Letter},
+    {0x1f170, 0x1f189, WordCategory::Letter},
+    {0x1f1e6, 0x1f1ff, WordCategory::Regional},
+    {0x1f3fb, 0x1f3ff, WordCategory::Extend},
+    {0x1fbf0, 0x1fbf9, WordCategory::Numeric},
+    {0xe0001, 0xe0001, WordCategory::Format},
+    {0xe0020, 0xe007f, WordCategory::Extend},
+    {0xe0100, 0xe01ef, WordCategory::Extend},
+};
+
+struct WordPictographRange {
+    uint32_t first;
+    uint32_t last;
+};
+
+static constexpr WordPictographRange kWordPictographRanges[] = {
+    {0xa9, 0xa9},       {0xae, 0xae},       {0x203c, 0x203c},
+    {0x2049, 0x2049},   {0x2122, 0x2122},   {0x2139, 0x2139},
+    {0x2194, 0x2199},   {0x21a9, 0x21aa},   {0x231a, 0x231b},
+    {0x2328, 0x2328},   {0x23cf, 0x23cf},   {0x23e9, 0x23f3},
+    {0x23f8, 0x23fa},   {0x24c2, 0x24c2},   {0x25aa, 0x25ab},
+    {0x25b6, 0x25b6},   {0x25c0, 0x25c0},   {0x25fb, 0x25fe},
+    {0x2600, 0x2604},   {0x260e, 0x260e},   {0x2611, 0x2611},
+    {0x2614, 0x2615},   {0x2618, 0x2618},   {0x261d, 0x261d},
+    {0x2620, 0x2620},   {0x2622, 0x2623},   {0x2626, 0x2626},
+    {0x262a, 0x262a},   {0x262e, 0x262f},   {0x2638, 0x263a},
+    {0x2640, 0x2640},   {0x2642, 0x2642},   {0x2648, 0x2653},
+    {0x265f, 0x2660},   {0x2663, 0x2663},   {0x2665, 0x2666},
+    {0x2668, 0x2668},   {0x267b, 0x267b},   {0x267e, 0x267f},
+    {0x2692, 0x2697},   {0x2699, 0x2699},   {0x269b, 0x269c},
+    {0x26a0, 0x26a1},   {0x26a7, 0x26a7},   {0x26aa, 0x26ab},
+    {0x26b0, 0x26b1},   {0x26bd, 0x26be},   {0x26c4, 0x26c5},
+    {0x26c8, 0x26c8},   {0x26ce, 0x26cf},   {0x26d1, 0x26d1},
+    {0x26d3, 0x26d4},   {0x26e9, 0x26ea},   {0x26f0, 0x26f5},
+    {0x26f7, 0x26fa},   {0x26fd, 0x26fd},   {0x2702, 0x2702},
+    {0x2705, 0x2705},   {0x2708, 0x270d},   {0x270f, 0x270f},
+    {0x2712, 0x2712},   {0x2714, 0x2714},   {0x2716, 0x2716},
+    {0x271d, 0x271d},   {0x2721, 0x2721},   {0x2728, 0x2728},
+    {0x2733, 0x2734},   {0x2744, 0x2744},   {0x2747, 0x2747},
+    {0x274c, 0x274c},   {0x274e, 0x274e},   {0x2753, 0x2755},
+    {0x2757, 0x2757},   {0x2763, 0x2764},   {0x2795, 0x2797},
+    {0x27a1, 0x27a1},   {0x27b0, 0x27b0},   {0x27bf, 0x27bf},
+    {0x2934, 0x2935},   {0x2b05, 0x2b07},   {0x2b1b, 0x2b1c},
+    {0x2b50, 0x2b50},   {0x2b55, 0x2b55},   {0x3030, 0x3030},
+    {0x303d, 0x303d},   {0x3297, 0x3297},   {0x3299, 0x3299},
+    {0x1f004, 0x1f004}, {0x1f02c, 0x1f02f}, {0x1f094, 0x1f09f},
+    {0x1f0af, 0x1f0b0}, {0x1f0c0, 0x1f0c0}, {0x1f0cf, 0x1f0d0},
+    {0x1f0f6, 0x1f0ff}, {0x1f170, 0x1f171}, {0x1f17e, 0x1f17f},
+    {0x1f18e, 0x1f18e}, {0x1f191, 0x1f19a}, {0x1f1ae, 0x1f1e5},
+    {0x1f201, 0x1f20f}, {0x1f21a, 0x1f21a}, {0x1f22f, 0x1f22f},
+    {0x1f232, 0x1f23a}, {0x1f23c, 0x1f23f}, {0x1f249, 0x1f25f},
+    {0x1f266, 0x1f321}, {0x1f324, 0x1f393}, {0x1f396, 0x1f397},
+    {0x1f399, 0x1f39b}, {0x1f39e, 0x1f3f0}, {0x1f3f3, 0x1f3f5},
+    {0x1f3f7, 0x1f3fa}, {0x1f400, 0x1f4fd}, {0x1f4ff, 0x1f53d},
+    {0x1f549, 0x1f54e}, {0x1f550, 0x1f567}, {0x1f56f, 0x1f570},
+    {0x1f573, 0x1f57a}, {0x1f587, 0x1f587}, {0x1f58a, 0x1f58d},
+    {0x1f590, 0x1f590}, {0x1f595, 0x1f596}, {0x1f5a4, 0x1f5a5},
+    {0x1f5a8, 0x1f5a8}, {0x1f5b1, 0x1f5b2}, {0x1f5bc, 0x1f5bc},
+    {0x1f5c2, 0x1f5c4}, {0x1f5d1, 0x1f5d3}, {0x1f5dc, 0x1f5de},
+    {0x1f5e1, 0x1f5e1}, {0x1f5e3, 0x1f5e3}, {0x1f5e8, 0x1f5e8},
+    {0x1f5ef, 0x1f5ef}, {0x1f5f3, 0x1f5f3}, {0x1f5fa, 0x1f64f},
+    {0x1f680, 0x1f6c5}, {0x1f6cb, 0x1f6d2}, {0x1f6d5, 0x1f6e5},
+    {0x1f6e9, 0x1f6e9}, {0x1f6eb, 0x1f6f0}, {0x1f6f3, 0x1f6ff},
+    {0x1f7da, 0x1f7ff}, {0x1f80c, 0x1f80f}, {0x1f848, 0x1f84f},
+    {0x1f85a, 0x1f85f}, {0x1f888, 0x1f88f}, {0x1f8ae, 0x1f8af},
+    {0x1f8bc, 0x1f8bf}, {0x1f8c2, 0x1f8cf}, {0x1f8d9, 0x1f8ff},
+    {0x1f90c, 0x1f93a}, {0x1f93c, 0x1f945}, {0x1f947, 0x1f9ff},
+    {0x1fa58, 0x1fa5f}, {0x1fa6e, 0x1faff}, {0x1fc00, 0x1fffd},
 };
 
 }
@@ -37355,6 +41133,8 @@ struct CheckedVocabulary {
     Slice<const char*> accepted;
 };
 Slice<CheckedVocabulary> PreludeCheckedVocabularies();
+const char* ScriptMouseButtonName(MouseButton button);
+bool ScriptMouseButtonFromName(Str name, MouseButton* out);
 
 constexpr int kMaxRetainedComponentStates = 4096;
 
@@ -37832,6 +41612,7 @@ struct CommonOp {
         Size,
         Label,
         Tooltip,
+        AccessibilityLabel,
         Checked,
         Outline,
         Change,
@@ -37845,6 +41626,8 @@ struct CommonOp {
 
 bool RecordLabel(PayloadBuild* build, const ComponentArgument* args, int);
 bool RecordTooltip(PayloadBuild* build, const ComponentArgument* args, int);
+bool RecordAccessibilityLabel(PayloadBuild* build,
+                              const ComponentArgument* args, int);
 bool RecordChecked(PayloadBuild* build, const ComponentArgument* args, int);
 bool RecordSize(PayloadBuild* build, const ComponentArgument* args, int);
 bool RecordOutline(PayloadBuild* build, const ComponentArgument*, int);
@@ -38184,6 +41967,11 @@ struct TextStateEntity {
 
 void TextStateNotify(InputState* state, const InputEvent* event, Ctx* cx);
 
+struct EditorStateValue {
+    TextStateEntity text;
+    const char* language = nullptr;
+};
+
 void TextStateInit(TextStateEntity* state, App* app, bool textarea,
                    Str placeholder, Str value);
 
@@ -38198,8 +41986,9 @@ ComponentDataValue InlineTokenHoverData(Arena* a,
                                         const InlineTokenHoverEvent& event,
                                         Str text);
 
-extern const StateMethodDescriptor kInputTokenStateMethods[8];
-extern const StateMethodDescriptor kTextareaTokenStateMethods[8];
+extern const StateMethodDescriptor kInputTokenStateMethods[9];
+extern const StateMethodDescriptor kTextareaTokenStateMethods[9];
+extern const StateMethodDescriptor kEditorStateMethods[6];
 
 struct InlineTokenCallbacks {
     ShellRuntime* runtime = nullptr;
@@ -38329,11 +42118,7 @@ bool AssetPath(Str path, Str* out, Str* error);
 
 namespace gpui::component_shell::media::editor {
 
-struct EditorStateValue {
-    shell::TextStateEntity text;
-
-    const char* language = nullptr;
-};
+using EditorStateValue = shell::EditorStateValue;
 
 bool RequireLeaf(int children, Str* error);
 
@@ -38884,11 +42669,23 @@ void AccessibilityLinuxInit(App* app, Str busAddress);
 void AccessibilityLinuxShutdown();
 int AccessibilityLinuxFd();
 void AccessibilityLinuxPump();
+bool AccessibilityLinuxReady();
 void AccessibilityLinuxTreeChanged(Window* win);
-void AccessibilityLinuxFocusChanged(Window* win, int focusId);
+void AccessibilityLinuxForgetWindow(Window* win);
+void AccessibilityLinuxFocusChanged(Window* win);
+bool AccessibilityLinuxWindowFocused(const Window* win);
 
 Point AccessibilityLinuxWindowOrigin(Window* win);
 #endif
+
+}
+
+#line 1 "src/gpui/accessibility_roles.h"
+
+namespace gpui {
+
+const char* AccessibilityRoleVariants();
+Str AccessibilityRoleVariantName(AccessibilityRole role);
 
 }
 
@@ -38904,7 +42701,9 @@ void AccessibilityWinClose(WinAccessibility* accessibility);
 intptr_t AccessibilityWinGetObject(WinAccessibility* accessibility,
                                    uintptr_t wParam, intptr_t lParam);
 void AccessibilityWinTreeChanged(WinAccessibility* accessibility);
-void AccessibilityWinFocusChanged(WinAccessibility* accessibility, int focusId);
+void AccessibilityWinFocusChanged(WinAccessibility* accessibility);
+void AccessibilityWinHostFocusChanged(WinAccessibility* accessibility,
+                                      bool focused);
 #endif
 
 }
@@ -38931,525 +42730,44 @@ const uint8_t* AssetIconForPath(Str assetPath, int* lenOut);
 
 }
 
-#line 1 "src/gpui/image.h"
+#line 1 "src/gpui/bidi.h"
+
+namespace gpui {
+using namespace base;
+
+enum class ParagraphBidi : uint8_t {
+    Left,
+    Right,
+    Break,
+    Isolate,
+    EndIsolate,
+    Neutral
+};
+
+ParagraphBidi FirstStrongBidi(Str text);
+
+ParagraphBidi MajorityBidi(Str text);
+
+bool HasStrongRight(Str text);
+
+}
+
+#line 1 "src/gpui/driver_encoder.h"
+
+#define GPUI_DRIVER_ENCODER_SUPPORTED (GPUI_OS_MAC || GPUI_OS_LINUX)
 
 namespace gpui {
 
-struct RenderImage;
-struct ImageStore;
-
-struct ImageLookup {
-    App* app = nullptr;
-    Window* win = nullptr;
-    PaintApp* pa = nullptr;
-    EntityId cache = {};
-
-    static ImageLookup Of(PaintApp* pa) {
-        ImageLookup l;
-        l.pa = pa;
-        return l;
-    }
-    static ImageLookup Of(PaintCtx* ctx, EntityId cache = {}) {
-        ImageLookup l;
-        if (ctx) {
-            l.app = ctx->app;
-            l.win = ctx->window;
-            l.pa = ctx->pa;
-        }
-        l.cache = cache;
-        return l;
-    }
-};
-
-struct ImageCache {
-    ImageStore* store = nullptr;
-
-    ImageCache();
-    ImageCache(const ImageCache&) = delete;
-    ImageCache& operator=(const ImageCache&) = delete;
-    ~ImageCache();
-
-    void Clear();
-    void Remove(Str src);
-    int Len() const;
-    bool Empty() const { return Len() == 0; }
-};
-
-bool ImageDropEncoded(App* app, const uint8_t* bytes, int len);
-
-ImageStore* ImageStoreNew();
-void ImageStoreFree(ImageStore* s);
-
-RenderImage* ImageForSrc(const ImageLookup& cx, Str src);
-RenderImage* ImageForSrc(PaintApp* pa, Str src);
-RenderImage* ImageForSource(const ImageLookup& cx, const ImageSource& source);
-RenderImage* ImageForSource(PaintApp* pa, const ImageSource& source);
-
-ImageLoadState ImageSrcState(const ImageLookup& cx, Str src,
-                             double* loadingSeconds = nullptr);
-ImageLoadState ImageSrcState(PaintApp* pa, Str src,
-                             double* loadingSeconds = nullptr);
-ImageLoadState ImageSourceState(const ImageLookup& cx,
-                                const ImageSource& source,
-                                double* loadingSeconds = nullptr);
-ImageLoadState ImageSourceState(PaintApp* pa, const ImageSource& source,
-                                double* loadingSeconds = nullptr);
-
-int ImageFrameIndex(RenderImage* image, bool reducedMotion,
-                    bool* wantsAnimation);
-
-const uint8_t* ImageVectorForSrc(const ImageLookup& cx, Str src, int* lenOut);
-const uint8_t* ImageVectorForSrc(Str src, int* lenOut);
-const uint8_t* ImageVectorForSource(const ImageLookup& cx,
-                                    const ImageSource& source, int* lenOut);
-const uint8_t* ImageVectorForSource(PaintApp* pa, const ImageSource& source,
-                                    int* lenOut);
-
-bool ImageSrcIsLocal(Str src);
-
-Str ImageAssetFor(Arena* a, Str src);
-
-void ImageCacheClear();
-void ImageCacheClear(App* app);
-
-int ImageCacheResourceCount(App* app = nullptr);
-int ImageCacheEncodedCount(App* app = nullptr);
-
-}
-
-#line 1 "src/gpui/locale_apple.h"
-
-#define GPUI_DEFINE_APPLE_LOCALE()                                     \
-    TempStr PlatPreferredLocalesTemp() {                               \
-        CFArrayRef names = CFLocaleCopyPreferredLanguages();           \
-        if (!names) return {};                                         \
-        StrBuilder out(GetTempArena());                                \
-        CFIndex n = CFArrayGetCount(names);                            \
-        for (CFIndex i = 0; i < n; i++) {                              \
-            auto name = (CFStringRef)CFArrayGetValueAtIndex(names, i); \
-            char locale[256] = {};                                     \
-            if (CFStringGetCString(name, locale, sizeof(locale),       \
-                                   kCFStringEncodingUTF8)) {           \
-                PlatLocaleListAdd(&out, Str(locale));                  \
-            }                                                          \
-        }                                                              \
-        CFRelease(names);                                              \
-        return out.TakeStr();                                          \
-    }
-
-#line 1 "src/gpui/paint.h"
-
-#include <math.h>
-
-namespace gpui {
-
-#if GPUI_OS_WINDOWS
-
-HBITMAP WinDib32New(int w, int h, void** bits);
-#endif
-
-enum : uint8_t {
-    kFontWeightMask = 15,
-    kFontWeightNormal = 0,
-    kFontWeightThin = 1,
-    kFontWeightExtraLight = 2,
-    kFontWeightLight = 3,
-    kFontWeightExplicitNormal = 4,
-    kFontWeightMedium = 5,
-    kFontWeightSemibold = 6,
-    kFontWeightBold = 7,
-    kFontWeightExtraBold = 8,
-    kFontWeightBlack = 9,
-    kFontMono = 16,
-    kFontUnderline = 32,
-    kFontItalic = 64,
-
-    kFontStrike = 128
-};
-
-enum : uint16_t {
-    kFontTabularNums = 256
-};
-
-enum : uint16_t {
-    kFontFamilyShift = 9,
-    kFontFamilyMask = 0xFE00
-};
-
-uint8_t FontFamilyIntern(Str name);
-
-Str FontFamilyName(uint8_t id);
-inline uint16_t FontFamilyBits(uint8_t id) {
-    return (uint16_t)((uint16_t)(id & 0x7F) << kFontFamilyShift);
-}
-inline uint8_t FontFamilyOf(uint16_t weight) {
-    return (uint8_t)((weight & kFontFamilyMask) >> kFontFamilyShift);
-}
-
-const float kLineHeight = 1.618034f;
-
-PaintApp* PaintAppNew();
-void PaintAppFree(PaintApp* pa);
-
-const Str* PaintInstalledFontNames(PaintApp* pa, int* n);
-
-Str PaintSystemUIFontMappedFamily();
-
-bool PaintTargetBegin(PaintCtx* ctx, void* native, int pxW, int pxH);
-
-bool PaintWindowCanBeTransparent();
-
-bool PlatWindowCanBeTransparent();
-
-bool PaintTargetBeginOffscreen(PaintCtx* ctx, int pxW, int pxH);
-
-bool PaintTargetEndOffscreen(PaintCtx* ctx, uint8_t* outBgra);
-
-bool PaintTargetEnd(PaintCtx* ctx);
-
-void PaintTargetFree(PaintCtx* ctx);
-
-inline Rgba PaintFade(const PaintCtx* ctx, Rgba c) {
-    if (!ctx || ctx->opacity >= 1.f) {
-        return c;
-    }
-    float a = (float)c.a * (ctx->opacity < 0 ? 0 : ctx->opacity);
-    c.a = (uint8_t)(a <= 0 ? 0 : (a >= 255 ? 255 : lroundf(a)));
-    return c;
-}
-
-void CanvasClear(PaintCtx* ctx, Rgba c);
-void CanvasFillRect(PaintCtx* ctx, float x, float y, float w, float h, Rgba c);
-void CanvasFillRound(PaintCtx* ctx, float x, float y, float w, float h, float r,
-                     Rgba c);
-inline float ClampRadius(float r, float w, float h) {
-    float lim = (w < h ? w : h) * 0.5f;
-    if (lim < 0) lim = 0;
-    return r > lim ? lim : r;
-}
-inline void FillRound(PaintCtx* ctx, float x, float y, float w, float h,
-                      float r, Rgba c) {
-    CanvasFillRound(ctx, x, y, w, h, ClampRadius(r, w, h), c);
-}
-
-void CanvasStrokeRound(PaintCtx* ctx, float x, float y, float w, float h,
-                       float r, float stroke, Rgba c,
-                       const float* dash = nullptr);
-inline void DrawRoundStroke(PaintCtx* ctx, float x, float y, float w, float h,
-                            float r, float stroke, Rgba c) {
-    CanvasStrokeRound(ctx, x, y, w, h, ClampRadius(r, w, h), stroke, c);
-}
-void CanvasLine(PaintCtx* ctx, float x1, float y1, float x2, float y2,
-                float stroke, Rgba c, const float* dash = nullptr);
-
-void CanvasEllipse(PaintCtx* ctx, float cx, float cy, float rx, float ry,
-                   float stroke, Rgba c);
-
-void CanvasEllipseGradient(PaintCtx* ctx, float cx, float cy, float rx,
-                           float ry, float x0, float y0, float x1, float y1,
-                           Rgba from, Rgba to);
-void CanvasPushClip(PaintCtx* ctx, float x, float y, float w, float h);
-void CanvasPopClip(PaintCtx* ctx);
-
-bool CanvasScrollRect(PaintCtx* ctx, float x, float y, float w, float h,
-                      float dx, float dy);
-
-bool CanvasReadPixels(PaintCtx* ctx, float x, float y, float w, float h,
-                      uint8_t* bgra, int cap, int* outW, int* outH);
-
-#if GPUI_OS_LINUX || GPUI_OS_MAC || GPUI_OS_WASM
-inline bool CanvasScrollRect(PaintCtx*, float, float, float, float, float,
-                             float) {
-    return false;
-}
-inline bool CanvasReadPixels(PaintCtx*, float, float, float, float, uint8_t*,
-                             int, int*, int*) {
-    return false;
-}
-#endif
-
-struct Path;
-
-Path* PathNew(PaintCtx* ctx, bool winding);
-void PathFree(Path* p);
-void PathMoveTo(Path* p, float x, float y);
-void PathLineTo(Path* p, float x, float y);
-void PathCubicTo(Path* p, float x1, float y1, float x2, float y2, float x,
-                 float y);
-
-void PathArcTo(Path* p, float cx, float cy, float r, float a0, float a1,
-               bool clockwise);
-void PathClose(Path* p);
-
-void PathFill(PaintCtx* ctx, Path* p, Rgba c, float dx = 0, float dy = 0);
-
-void PathFillGradient(PaintCtx* ctx, Path* p, float x0, float y0, float x1,
-                      float y1, Rgba from, Rgba to, float dx = 0, float dy = 0);
-void PathFillGradientV(PaintCtx* ctx, Path* p, float y0, float y1, Rgba top,
-                       Rgba bot);
-void PathStroke(PaintCtx* ctx, Path* p, float stroke, Rgba c,
-                bool roundCaps = false, float dx = 0, float dy = 0);
-
-void PathStrokeGradient(PaintCtx* ctx, Path* p, float stroke, float x0,
-                        float y0, float x1, float y1, Rgba from, Rgba to,
-                        bool roundCaps = false, float dx = 0, float dy = 0);
-
-void PathRealize(PaintCtx* ctx, Path* p);
-
-#if GPUI_OS_LINUX || GPUI_OS_MAC || GPUI_OS_WASM
-inline void PathRealize(PaintCtx* ctx, Path* p) {
-    (void)ctx, (void)p;
-}
-#endif
-
-struct RenderImage;
-
-enum class RenderImageStatus : uint8_t {
-    Loading,
-    Ready,
-    Failed,
-};
-
-RenderImage* RenderImageDecode(PaintApp* pa, const uint8_t* bytes, int len);
-
-RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* bgra, int w,
-                                 int h);
-
-RenderImage* RenderImageNewLoading();
-void RenderImageComplete(RenderImage* img, RenderImage* decoded);
-
-void RenderImageRetain(RenderImage* img);
-void RenderImageRelease(RenderImage* img);
-
-uint64_t RenderImageGeneration(const RenderImage* img);
-RenderImageStatus RenderImageStatusGet(const RenderImage* img);
-
-Size RenderImageSizePx(const RenderImage* img, int frameIndex = 0);
-int RenderImageFrameCount(const RenderImage* img);
-int RenderImageFrameDurationMs(const RenderImage* img, int frameIndex);
-
-void RenderImageDraw(PaintCtx* ctx, RenderImage* img, Bounds bounds,
-                     Bounds imageBounds, int frameIndex, float radius = 0,
-                     bool grayscale = false);
-inline void RenderImageDraw(PaintCtx* ctx, RenderImage* img, Bounds bounds,
-                            float radius = 0) {
-    RenderImageDraw(ctx, img, bounds, bounds, 0, radius, false);
-}
-
-struct TextLayout;
-
-TextLayout* TextLayoutNew(PaintCtx* ctx, Str s, float fontSize, float maxW,
-                          bool wrap, uint16_t weight, float lineH,
-                          Size* outSize, TextAlign align = TextAlign::Left);
-
-Size TextLayoutSize(TextLayout* tl);
-void TextLayoutAddRef(TextLayout* tl);
-void TextLayoutRelease(TextLayout* tl);
-uint64_t TextLayoutGeneration(const TextLayout* tl);
-
-int TextLayoutTextLen(const TextLayout* tl);
-
-void TextLayoutDraw(PaintCtx* ctx, TextLayout* tl, float x, float y, Rgba c,
-                    bool clip, float clipW = 0);
-
-bool PaintTextLayoutSpans(PaintCtx* ctx, TextLayout* tl, Str text, float x,
-                          float y, Rgba base, const TextSpan* spans, int n);
-
-void TextLayoutDrawSpans(PaintCtx* ctx, TextLayout* tl, Str text, float x,
-                         float y, Rgba base, const TextSpan* spans, int n);
-void DrawTextAt(PaintCtx* ctx, Str s, float x, float y, float w, float h,
-                float fontSize, Rgba c, bool truncate, bool wrap = false,
-                float measMaxW = -1.f, int weight = 0, float lineH = 0);
-
-int TextLayoutHitPoint(TextLayout* tl, Str s, float relX, float relY);
-
-int TextLayoutRangeRects(TextLayout* tl, Str s, int u8a, int u8b, Bounds* out,
-                         int max);
-
-float TextLayoutBaseline(TextLayout* tl);
-
-}
-
-#line 1 "src/gpui/paint_backend.h"
-
-#if GPUI_OS_WINDOWS
-struct ID2D1Bitmap;
-#elif GPUI_OS_LINUX
-struct _cairo_surface;
-#elif GPUI_OS_MAC
-struct CGImage;
-#endif
-
-namespace gpui {
-
-uint64_t PaintResourceGenerationNew();
-
-bool PaintSceneFinish(PaintCtx* ctx, bool replayUnchanged);
-
-void PaintCopyBgraRows(uint8_t* dst, size_t dstStride, const uint8_t* src,
-                       size_t srcStride, int w, int h);
-
-void PaintGrayBgraRows(uint8_t* dst, size_t dstStride, const uint8_t* src,
-                       size_t srcStride, int w, int h);
-
-#if GPUI_OS_WINDOWS || GPUI_OS_LINUX || GPUI_OS_MAC || GPUI_OS_WASM
-#define GPUI_PAINT_IN_TREE 1
-#else
-#define GPUI_PAINT_IN_TREE 0
-#endif
-
-#if GPUI_OS_WINDOWS || GPUI_OS_LINUX || GPUI_OS_MAC
-#define GPUI_PAINT_IMAGE_FRAMES 1
-#else
-#define GPUI_PAINT_IMAGE_FRAMES 0
-#endif
-
-#if GPUI_OS_LINUX || GPUI_OS_MAC || GPUI_OS_WASM
-#define GPUI_PAINT_DIRECT 1
-#else
-#define GPUI_PAINT_DIRECT 0
-#endif
-
-#if GPUI_PAINT_IN_TREE
-
-struct TextLayoutHead {
-
-    int textLen = 0;
-    uint64_t generation = 0;
-    int refs = 1;
-
-    Size cover = {};
-};
-
-void TextLayoutDestroy(TextLayout* tl);
-
-void PaintListInstalledFonts(PaintApp* pa, Vec<Str>* out);
-
-#if GPUI_PAINT_IMAGE_FRAMES
-struct ImageFrame {
-    int w = 0;
-    int h = 0;
-    int durationMs = 100;
-#if GPUI_OS_WINDOWS
-    uint8_t* bgra = nullptr;
-    ID2D1Bitmap* bmp = nullptr;
-    ID2D1Bitmap* grayBmp = nullptr;
-
-    uint64_t bmpTargetGeneration = 0;
-#elif GPUI_OS_LINUX
-    _cairo_surface* surface = nullptr;
-    _cairo_surface* graySurface = nullptr;
-#elif GPUI_OS_MAC
-    CGImage* image = nullptr;
-    CGImage* grayImage = nullptr;
-#endif
-};
-
-void ImageFrameFree(ImageFrame* frame);
-#endif
-
-struct RenderImage {
-    int refs = 1;
-    uint64_t generation = 0;
-    RenderImageStatus status = RenderImageStatus::Ready;
-#if GPUI_PAINT_IMAGE_FRAMES
-    Vec<ImageFrame> frames;
-#endif
-#if GPUI_OS_WASM
-    int js = 0;
-#endif
-};
-
-#if GPUI_OS_WASM
-void RenderImageDropNative(RenderImage* img);
-#else
-inline void RenderImageDropNative(RenderImage*) {}
-#endif
-
-RenderImage* RenderImageAlloc(RenderImageStatus status);
-
-#if GPUI_PAINT_IMAGE_FRAMES
-
-int RenderImageFrameIndex(const RenderImage* img, int frameIndex);
-
-RenderImage* RenderImageWithFrame(const ImageFrame& frame);
-void RenderImageFramesFree(RenderImage* img);
-#endif
-
-#if GPUI_PAINT_DIRECT
-
-TextLayout* TextLayoutShape(PaintCtx* ctx, Str s, float fontSize, float maxW,
-                            bool wrap, uint16_t weight, float lineH,
-                            Size* outSize, TextAlign align);
-
-struct PathHead {
-
-    bool winding = true;
-
-    bool fig = false;
-};
-
-Path* PathAlloc();
-void PathDestroy(Path* p);
-void PathEmitMove(Path* p, float x, float y);
-void PathEmitLine(Path* p, float x, float y);
-void PathEmitCubic(Path* p, float x1, float y1, float x2, float y2, float x,
-                   float y);
-void PathEmitArc(Path* p, float cx, float cy, float r, float a0, float a1,
-                 bool clockwise);
-void PathEmitClose(Path* p);
-
-void PaintTargetDestroy(PaintTarget* rt);
-
-bool PaintTargetReplace(PaintCtx* ctx, void* native);
-#endif
-
-void PaintBackendCanvasClear(PaintCtx* ctx, Rgba c);
-void PaintBackendCanvasFillRect(PaintCtx* ctx, float x, float y, float w,
-                                float h, Rgba c);
-void PaintBackendCanvasFillRound(PaintCtx* ctx, float x, float y, float w,
-                                 float h, float r, Rgba c);
-void PaintBackendCanvasStrokeRound(PaintCtx* ctx, float x, float y, float w,
-                                   float h, float r, float stroke, Rgba c,
-                                   const float* dash);
-void PaintBackendCanvasLine(PaintCtx* ctx, float x1, float y1, float x2,
-                            float y2, float stroke, Rgba c, const float* dash);
-void PaintBackendCanvasEllipse(PaintCtx* ctx, float cx, float cy, float rx,
-                               float ry, float stroke, Rgba c);
-void PaintBackendCanvasPushClip(PaintCtx* ctx, float x, float y, float w,
-                                float h);
-void PaintBackendCanvasPopClip(PaintCtx* ctx);
-void PaintBackendPathFill(PaintCtx* ctx, Path* p, Rgba c, float dx, float dy);
-void PaintBackendPathFillGradient(PaintCtx* ctx, Path* p, float x0, float y0,
-                                  float x1, float y1, Rgba from, Rgba to,
-                                  float dx, float dy);
-void PaintBackendPathStroke(PaintCtx* ctx, Path* p, float stroke, Rgba c,
-                            bool roundCaps, float dx, float dy);
-void PaintBackendPathStrokeGradient(PaintCtx* ctx, Path* p, float stroke,
-                                    float x0, float y0, float x1, float y1,
-                                    Rgba from, Rgba to, bool roundCaps,
-                                    float dx, float dy);
-void PaintBackendRenderImageDraw(PaintCtx* ctx, RenderImage* img, Bounds bounds,
-                                 Bounds imageBounds, int frameIndex,
-                                 float radius, bool grayscale);
-void PaintBackendTextLayoutDraw(PaintCtx* ctx, TextLayout* tl, float x, float y,
-                                Rgba c, bool clip, float clipW);
-Path* PaintBackendPathNew(PaintCtx* ctx, bool winding);
-void PaintBackendPathFree(Path* p);
-void PaintBackendPathMoveTo(Path* p, float x, float y);
-void PaintBackendPathLineTo(Path* p, float x, float y);
-void PaintBackendPathCubicTo(Path* p, float x1, float y1, float x2, float y2,
-                             float x, float y);
-void PaintBackendPathArcTo(Path* p, float cx, float cy, float r, float a0,
-                           float a1, bool clockwise);
-void PaintBackendPathClose(Path* p);
-
-bool PaintBackendTextLayoutSpansAccepted(const TextLayout* tl, int n);
-bool PaintBackendTextLayoutSpans(PaintCtx* ctx, TextLayout* tl, Str text,
-                                 float x, float y, Rgba base,
-                                 const TextSpan* spans, int n);
-
-#endif
+using namespace base;
+
+struct DriverEncoder;
+
+DriverEncoder* DriverEncoderOpen(Str path, int width, int height, int fps,
+                                 StrBuilder* error);
+bool DriverEncoderWrite(DriverEncoder* encoder, const uint8_t* bgra,
+                        int byteCount);
+bool DriverEncoderFinish(DriverEncoder* encoder, StrBuilder* error);
+void DriverEncoderCancel(DriverEncoder* encoder);
 
 }
 
@@ -39603,6 +42921,8 @@ struct KeyDownFlags {
     bool preferCharacterInput = false;
     bool imeInProgress = false;
 };
+
+bool WindowDispatchActionAfterInput(Window* win, uint32_t action, int64_t arg);
 bool WindowKeyDown(Window* win, int key, bool shift, bool ctrl, bool alt,
                    bool platform = false, bool function = false,
                    KeyDownFlags flags = {});
@@ -39611,6 +42931,8 @@ void WindowKeyUp(Window* win, int key, bool shift, bool ctrl, bool alt,
                  bool platform = false, bool function = false);
 
 void WindowModifiersChanged(Window* win, Modifiers modifiers);
+
+Modifiers WindowPointerModifiers(const Window* win, Modifiers event);
 
 void WindowChar(Window* win, uint32_t ch, bool ctrl, bool alt);
 
@@ -39637,6 +42959,24 @@ PlatformInput InputTextDrop(FileDropPhase phase, float x, float y, Str text,
                             Str url);
 PlatformInput InputPinch(float x, float y, float delta, Modifiers modifiers,
                          TouchPhase phase);
+#if GPUI_OS_WINDOWS
+
+struct WinTouchpadTransform {
+    enum class Kind {
+        None,
+        Scroll,
+        Pinch
+    };
+
+    Kind kind = Kind::None;
+    float scale = 1.f;
+    Point offset = {};
+
+    void End(Point at, Modifiers mods, Vec<PlatformInput>* events);
+    void Apply(float nextScale, Point nextOffset, Point at, Modifiers mods,
+               Vec<PlatformInput>* events);
+};
+#endif
 PlatformInput InputGesture(const GestureEvent& ev);
 PlatformInput InputTouch(const TouchEvent& ev);
 
@@ -39660,6 +43000,14 @@ enum class PenTool : uint8_t {
     Eraser
 };
 PenTool PenToolOf(Str deviceName, bool hasTouch, bool hasPressure);
+
+struct ScrollAxisState {
+    double increment = 0;
+    double last = 0;
+    bool known = false;
+};
+
+float ScrollAxisNotches(ScrollAxisState* axis, double value);
 
 struct PenContact {
     bool pending = false;
@@ -39690,6 +43038,16 @@ int WindowClickCount(Window* win, float x, float y, MouseButton button);
 int WindowCurrentClickCount(Window* win);
 
 void WindowTimerTick(Window* win);
+
+void WindowFrameTick(Window* win);
+
+bool WindowWantsFrames(const Window* win);
+
+double WindowFrameDue(const Window* win);
+
+int WindowSetDisplayPaced(Window* win, bool on, int ms);
+
+double DisplayGridNext(double now, double period);
 
 int WindowChromeHit(Window* win, float x, float y);
 
@@ -39764,6 +43122,7 @@ void PlatClipboardSetText(Window* win, Str text);
 bool PlatClipboardSetImage(Window* win, const uint8_t* png, int pngLen);
 bool PlatClipboardSetPaths(Window* win, Str paths, bool cut);
 bool PlatClipboardHasPaths(Window* win);
+bool PlatClipboardHasImage(Window* win);
 void PlatClipboardClear(Window* win);
 
 WindowAppearance PlatWindowAppearance();
@@ -39772,6 +43131,9 @@ void PlatWatchWindowAppearance();
 void AppWindowAppearanceChanged(App* app);
 Str PlatClipboardGetText(Arena* a, Window* win);
 ClipboardItem PlatClipboardGetItem(Arena* a, Window* win);
+#else
+
+inline void AppWindowAppearanceChanged(App*) {}
 #endif
 #if GPUI_OS_WINDOWS
 void PlatInvalidate(Window* win);
@@ -39821,12 +43183,35 @@ double PlatDisplayRefreshPeriod(uint64_t display);
 
 void* PlatWindowHandle(Window* win);
 
+#if GPUI_OS_MAC
+
+Modifiers MacEventModifiers(void* event);
+#endif
+
 void PlatInstallAccessibilityHitTest(Window* win);
+bool AccessibilityRoleIsSelectionContainer(AccessibilityRole role);
 
 void PlatAccessibilityTreeChanged(Window* win);
 void PlatAccessibilityFocusChanged(Window* win, int focusId);
 
+#if GPUI_OS_LINUX
+
+void PlatAccessibilityAddWindowRoot(Window* win);
+inline constexpr bool kPlatAccessibilityTracksBounds = true;
+#else
+inline void PlatAccessibilityAddWindowRoot(Window*) {}
+inline constexpr bool kPlatAccessibilityTracksBounds = false;
+#endif
+
 bool PlatAccessibilityWanted(Window* win);
+
+#if GPUI_OS_MAC
+bool PlatAccessibilityLabelsWanted(Window* win);
+#else
+inline bool PlatAccessibilityLabelsWanted(Window* win) {
+    return PlatAccessibilityWanted(win);
+}
+#endif
 
 struct PlatMenuItem {
     const char* label = nullptr;
@@ -39887,12 +43272,840 @@ inline void PlatSetOsFullScreenMenuItem(bool shown) {
 #endif
 
 void AppMenuChosen(int id);
+bool AppMenuActionAvailable(int id);
 
 bool PathPatternExts(Str patterns, Vec<Str>* exts);
 
 TempStr PathWithDefaultExtTemp(Str path, Str ext);
 
+Str PathFileName(Str path);
+
 TempStr PathDropRepeatedExtTemp(Str path);
+
+}
+
+#line 1 "src/gpui/driver.h"
+
+namespace gpui {
+
+struct DriverRecording;
+
+struct DriverPacedStep {
+    PlatformInput input = {};
+    uint32_t character = 0;
+    int delayMs = 0;
+    bool text = false;
+    bool release = false;
+};
+
+struct DriverSession {
+    App* app = nullptr;
+    Window* target = nullptr;
+    Window* pointerWindow = nullptr;
+    Point lastClick = {};
+    double lastClickAt = -1;
+    MouseButton lastButton = MouseButton::Left;
+    MouseButton pressedButton = MouseButton::Left;
+    int clickCount = 0;
+    int nextWindowId = 0;
+    int waitMs = 0;
+    Vec<DriverPacedStep> pacedSteps;
+    int pacedAt = 0;
+    int pacedWindowId = 0;
+    DriverRecording* recording = nullptr;
+    bool waitingForRecording = false;
+    bool pressed = false;
+    bool pace = false;
+    bool quit = false;
+    bool failed = false;
+
+    void Execute(Str command, StrBuilder* reply);
+
+    int RunPacedStep();
+    ~DriverSession();
+};
+
+enum class DriverLaunchKind : uint8_t {
+    Disabled,
+    Refused,
+    Invalid,
+    Stdin,
+    Socket
+};
+
+struct DriverBuildFacts {
+    bool driver = false;
+    bool debugAssertions = false;
+    bool driverInRelease = false;
+};
+
+struct DriverLaunchResult {
+    DriverLaunchKind kind = DriverLaunchKind::Disabled;
+
+    Str socketPath = {};
+};
+
+DriverLaunchResult DriverLaunchDecide(DriverBuildFacts build, Str mode);
+void DriverNoteReleaseRefusal();
+
+#if (GPUI_OS_WINDOWS || GPUI_OS_LINUX || GPUI_OS_MAC) && \
+    (!defined(NDEBUG) || defined(GPUI_DRIVER_IN_RELEASE))
+#define GPUI_DRIVER_RUNTIME 1
+#else
+#define GPUI_DRIVER_RUNTIME 0
+#endif
+
+#if GPUI_DRIVER_RUNTIME
+bool DriverBackgroundRequested();
+void DriverPrepareWindow(int* w, int* h, WinOpts* options);
+void DriverWindowReady(Window* win, Str title, int width, int height);
+void DriverStop(App* app);
+#else
+inline bool DriverBackgroundRequested() {
+    return false;
+}
+inline void DriverPrepareWindow(int*, int*, WinOpts*) {}
+inline void DriverWindowReady(Window*, Str, int, int) {
+    DriverNoteReleaseRefusal();
+}
+inline void DriverStop(App*) {}
+#endif
+
+#if GPUI_DRIVER_RUNTIME && GPUI_OS_MAC
+bool DriverSetBackground(bool background);
+#else
+inline bool DriverSetBackground(bool) {
+    return false;
+}
+#endif
+
+#if GPUI_DRIVER_RUNTIME && (GPUI_OS_MAC || GPUI_OS_LINUX)
+#define GPUI_DRIVER_RECORDING 1
+#else
+#define GPUI_DRIVER_RECORDING 0
+#endif
+
+#if GPUI_DRIVER_RECORDING
+bool DriverCaptureFrame(Window* win, int pxW, int pxH, uint8_t* bgra);
+#endif
+
+}
+
+#line 1 "src/gpui/driver_recording.h"
+
+namespace gpui {
+
+struct DriverRecording;
+struct JsonWriter;
+
+#if GPUI_DRIVER_RECORDING
+const char* DriverRecordingStart(DriverSession* session, Window* win, Str path,
+                                 int fps, JsonWriter* reply);
+const char* DriverRecordingStop(DriverSession* session, JsonWriter* reply);
+void DriverRecordingCancel(DriverSession* session);
+#else
+inline const char* DriverRecordingStart(DriverSession*, Window*, Str, int,
+                                        JsonWriter*) {
+    return "window recording is available on Linux and macOS";
+}
+inline const char* DriverRecordingStop(DriverSession*, JsonWriter*) {
+    return "no recording is active";
+}
+inline void DriverRecordingCancel(DriverSession*) {}
+#endif
+
+}
+
+#line 1 "src/gpui/driver_transport.h"
+
+#define GPUI_DRIVER_UNIX_TRANSPORT (GPUI_OS_LINUX || GPUI_OS_MAC)
+#define GPUI_DRIVER_TRANSPORT_SUPPORTED \
+    (GPUI_OS_WINDOWS || GPUI_DRIVER_UNIX_TRANSPORT)
+
+namespace gpui {
+
+using namespace base;
+
+struct DriverTransport;
+using DriverTransportStopping = bool (*)(void*);
+
+DriverTransport* DriverTransportOpen(Str mode, StrBuilder* error);
+bool DriverTransportReadLine(DriverTransport* transport, StrBuilder* line,
+                             DriverTransportStopping stopping, void* data);
+
+bool DriverTransportWriteLine(DriverTransport* transport, Str line);
+void DriverTransportClose(DriverTransport* transport);
+
+#if GPUI_DRIVER_UNIX_TRANSPORT
+bool DriverTransportPublishSocket(Str staged, Str path);
+bool DriverTransportPeerIsOwner(int peer);
+#endif
+
+#if GPUI_OS_WINDOWS
+
+int DriverPipeName(Str path, wchar_t* out, int cap);
+#endif
+
+struct DriverTransportInput {
+    char bytes[4096];
+    int start = 0;
+    int end = 0;
+
+    bool Drain(StrBuilder* line, bool* complete) {
+        int first = start;
+        while (start < end && bytes[start] != '\n') {
+            start++;
+        }
+        if (!line->Append(Str(bytes + first, start - first))) {
+            return false;
+        }
+        *complete = start < end;
+        if (*complete) {
+            start++;
+            if (line->LastChar() == '\r') line->RemoveLast();
+        }
+        return true;
+    }
+};
+
+struct DriverTransportStop {
+    DriverTransportStopping fn = nullptr;
+    void* data = nullptr;
+
+    bool Requested() const { return fn && fn(data); }
+};
+
+}
+
+#line 1 "src/gpui/image.h"
+
+namespace gpui {
+
+struct RenderImage;
+struct ImageStore;
+
+struct ImageLookup {
+    App* app = nullptr;
+    Window* win = nullptr;
+    PaintApp* pa = nullptr;
+    EntityId cache = {};
+
+    static ImageLookup Of(PaintApp* pa) {
+        ImageLookup l;
+        l.pa = pa;
+        return l;
+    }
+    static ImageLookup Of(PaintCtx* ctx, EntityId cache = {}) {
+        ImageLookup l;
+        if (ctx) {
+            l.app = ctx->app;
+            l.win = ctx->window;
+            l.pa = ctx->pa;
+        }
+        l.cache = cache;
+        return l;
+    }
+};
+
+struct ImageCache {
+    ImageStore* store = nullptr;
+
+    ImageCache();
+    ImageCache(const ImageCache&) = delete;
+    ImageCache& operator=(const ImageCache&) = delete;
+    ~ImageCache();
+
+    void Clear();
+    void Remove(Str src);
+    int Len() const;
+    bool Empty() const { return Len() == 0; }
+};
+
+bool ImageDropEncoded(App* app, const uint8_t* bytes, int len);
+
+ImageStore* ImageStoreNew();
+void ImageStoreFree(ImageStore* s);
+
+RenderImage* ImageForSrc(const ImageLookup& cx, Str src);
+RenderImage* ImageForSrc(PaintApp* pa, Str src);
+RenderImage* ImageForSource(const ImageLookup& cx, const ImageSource& source);
+RenderImage* ImageForSource(PaintApp* pa, const ImageSource& source);
+
+ImageLoadState ImageSrcState(const ImageLookup& cx, Str src,
+                             double* loadingSeconds = nullptr);
+ImageLoadState ImageSrcState(PaintApp* pa, Str src,
+                             double* loadingSeconds = nullptr);
+ImageLoadState ImageSourceState(const ImageLookup& cx,
+                                const ImageSource& source,
+                                double* loadingSeconds = nullptr);
+ImageLoadState ImageSourceState(PaintApp* pa, const ImageSource& source,
+                                double* loadingSeconds = nullptr);
+
+int ImageFrameIndex(RenderImage* image, bool reducedMotion,
+                    bool* wantsAnimation);
+
+const uint8_t* ImageVectorForSrc(const ImageLookup& cx, Str src, int* lenOut);
+const uint8_t* ImageVectorForSrc(Str src, int* lenOut);
+const uint8_t* ImageVectorForSource(const ImageLookup& cx,
+                                    const ImageSource& source, int* lenOut);
+const uint8_t* ImageVectorForSource(PaintApp* pa, const ImageSource& source,
+                                    int* lenOut);
+
+bool ImageSrcIsLocal(Str src);
+
+Str ImageAssetFor(Arena* a, Str src);
+
+void ImageCacheClear();
+void ImageCacheClear(App* app);
+
+int ImageCacheResourceCount(App* app = nullptr);
+int ImageCacheEncodedCount(App* app = nullptr);
+
+}
+
+#line 1 "src/gpui/locale_apple.h"
+
+#define GPUI_DEFINE_APPLE_LOCALE()                                     \
+    TempStr PlatPreferredLocalesTemp() {                               \
+        CFArrayRef names = CFLocaleCopyPreferredLanguages();           \
+        if (!names) return {};                                         \
+        StrBuilder out(GetTempArena());                                \
+        CFIndex n = CFArrayGetCount(names);                            \
+        for (CFIndex i = 0; i < n; i++) {                              \
+            auto name = (CFStringRef)CFArrayGetValueAtIndex(names, i); \
+            char locale[256] = {};                                     \
+            if (CFStringGetCString(name, locale, sizeof(locale),       \
+                                   kCFStringEncodingUTF8)) {           \
+                PlatLocaleListAdd(&out, Str(locale));                  \
+            }                                                          \
+        }                                                              \
+        CFRelease(names);                                              \
+        return out.TakeStr();                                          \
+    }
+
+#line 1 "src/gpui/paint.h"
+
+#include <math.h>
+
+namespace gpui {
+
+float SnapToDevice(float value, float scale);
+
+float ScrollPainted(const PaintCtx* ctx, float offset);
+
+#if GPUI_OS_WINDOWS
+
+HBITMAP WinDib32New(int w, int h, void** bits);
+#endif
+
+enum : uint8_t {
+    kFontWeightMask = 15,
+    kFontWeightNormal = 0,
+    kFontWeightThin = 1,
+    kFontWeightExtraLight = 2,
+    kFontWeightLight = 3,
+    kFontWeightExplicitNormal = 4,
+    kFontWeightMedium = 5,
+    kFontWeightSemibold = 6,
+    kFontWeightBold = 7,
+    kFontWeightExtraBold = 8,
+    kFontWeightBlack = 9,
+    kFontMono = 16,
+    kFontUnderline = 32,
+    kFontItalic = 64,
+
+    kFontStrike = 128
+};
+
+enum : uint16_t {
+    kFontTabularNums = 256
+};
+
+enum : uint16_t {
+    kFontFamilyShift = 9,
+    kFontFamilyMask = 0xFE00
+};
+
+uint8_t FontFamilyIntern(Str name);
+
+Str FontFamilyName(uint8_t id);
+struct FontFallbackList {
+    const Str* families = nullptr;
+    int count = 0;
+};
+
+uint8_t FontFallbacksIntern(const Str* families, int count);
+FontFallbackList FontFamilyFallbacks(uint8_t family);
+inline uint16_t FontFamilyBits(uint8_t id) {
+    return (uint16_t)((uint16_t)(id & 0x7F) << kFontFamilyShift);
+}
+inline uint8_t FontFamilyOf(uint16_t weight) {
+    return (uint8_t)((weight & kFontFamilyMask) >> kFontFamilyShift);
+}
+
+const float kLineHeight = 1.618034f;
+
+PaintApp* PaintAppNew();
+void PaintAppFree(PaintApp* pa);
+
+const Str* PaintInstalledFontNames(PaintApp* pa, int* n);
+
+#if GPUI_OS_WINDOWS || GPUI_OS_LINUX || GPUI_OS_MAC
+bool PaintFontFamilyInstalled(PaintApp* pa, Str name);
+#else
+inline bool PaintFontFamilyInstalled(PaintApp* pa, Str name) {
+    if (!pa || len(name) == 0) return false;
+    int count = 0;
+    const Str* names = PaintInstalledFontNames(pa, &count);
+    for (int i = 0; i < count; i++) {
+        if (StrEqI(names[i], name)) return true;
+    }
+    return false;
+}
+#endif
+
+#if GPUI_OS_LINUX
+bool PaintFontFamilyHasBoldFace(PaintApp* pa, Str name);
+#else
+inline bool PaintFontFamilyHasBoldFace(PaintApp*, Str) {
+    return true;
+}
+#endif
+
+Str PaintSystemUIFontMappedFamily();
+
+bool PaintTargetBegin(PaintCtx* ctx, void* native, int pxW, int pxH);
+
+bool PaintWindowCanBeTransparent();
+
+bool PlatWindowCanBeTransparent();
+
+bool PaintTargetBeginOffscreen(PaintCtx* ctx, int pxW, int pxH);
+#if GPUI_OS_LINUX || GPUI_OS_MAC
+bool PaintTargetBeginOffscreenScaled(PaintCtx* ctx, int pxW, int pxH,
+                                     float scale);
+#endif
+
+bool PaintTargetEndOffscreen(PaintCtx* ctx, uint8_t* outBgra);
+
+bool PaintTargetEnd(PaintCtx* ctx);
+
+void PaintTargetFree(PaintCtx* ctx);
+
+inline Rgba PaintFade(const PaintCtx* ctx, Rgba c) {
+    if (!ctx || ctx->opacity >= 1.f) {
+        return c;
+    }
+    float a = (float)c.a * (ctx->opacity < 0 ? 0 : ctx->opacity);
+    c.a = (uint8_t)(a <= 0 ? 0 : (a >= 255 ? 255 : lroundf(a)));
+    return c;
+}
+
+void CanvasClear(PaintCtx* ctx, Rgba c);
+void CanvasFillRect(PaintCtx* ctx, float x, float y, float w, float h, Rgba c);
+void CanvasFillRound(PaintCtx* ctx, float x, float y, float w, float h, float r,
+                     Rgba c);
+inline float ClampRadius(float r, float w, float h) {
+    float lim = (w < h ? w : h) * 0.5f;
+    if (lim < 0) lim = 0;
+    return r > lim ? lim : r;
+}
+inline void FillRound(PaintCtx* ctx, float x, float y, float w, float h,
+                      float r, Rgba c) {
+    CanvasFillRound(ctx, x, y, w, h, ClampRadius(r, w, h), c);
+}
+
+void CanvasStrokeRound(PaintCtx* ctx, float x, float y, float w, float h,
+                       float r, float stroke, Rgba c,
+                       const float* dash = nullptr);
+inline void DrawRoundStroke(PaintCtx* ctx, float x, float y, float w, float h,
+                            float r, float stroke, Rgba c) {
+    CanvasStrokeRound(ctx, x, y, w, h, ClampRadius(r, w, h), stroke, c);
+}
+void CanvasLine(PaintCtx* ctx, float x1, float y1, float x2, float y2,
+                float stroke, Rgba c, const float* dash = nullptr);
+
+void CanvasEllipse(PaintCtx* ctx, float cx, float cy, float rx, float ry,
+                   float stroke, Rgba c);
+
+void CanvasEllipseGradient(PaintCtx* ctx, float cx, float cy, float rx,
+                           float ry, float x0, float y0, float x1, float y1,
+                           Rgba from, Rgba to);
+void CanvasPushClip(PaintCtx* ctx, float x, float y, float w, float h);
+void CanvasPopClip(PaintCtx* ctx);
+
+bool CanvasScrollRect(PaintCtx* ctx, float x, float y, float w, float h,
+                      float dx, float dy);
+
+bool CanvasReadPixels(PaintCtx* ctx, float x, float y, float w, float h,
+                      uint8_t* bgra, int cap, int* outW, int* outH);
+
+#if GPUI_OS_LINUX || GPUI_OS_MAC || GPUI_OS_WASM
+inline bool CanvasScrollRect(PaintCtx*, float, float, float, float, float,
+                             float) {
+    return false;
+}
+inline bool CanvasReadPixels(PaintCtx*, float, float, float, float, uint8_t*,
+                             int, int*, int*) {
+    return false;
+}
+#endif
+
+struct Path;
+
+Path* PathNew(PaintCtx* ctx, bool winding);
+void PathFree(Path* p);
+void PathMoveTo(Path* p, float x, float y);
+void PathLineTo(Path* p, float x, float y);
+void PathCubicTo(Path* p, float x1, float y1, float x2, float y2, float x,
+                 float y);
+
+void PathArcTo(Path* p, float cx, float cy, float r, float a0, float a1,
+               bool clockwise);
+void PathClose(Path* p);
+
+void PathFill(PaintCtx* ctx, Path* p, Rgba c, float dx = 0, float dy = 0);
+
+void PathFillGradient(PaintCtx* ctx, Path* p, float x0, float y0, float x1,
+                      float y1, Rgba from, Rgba to, float dx = 0, float dy = 0);
+void PathFillGradientV(PaintCtx* ctx, Path* p, float y0, float y1, Rgba top,
+                       Rgba bot);
+void PathStroke(PaintCtx* ctx, Path* p, float stroke, Rgba c,
+                bool roundCaps = false, float dx = 0, float dy = 0);
+
+void PathStrokeGradient(PaintCtx* ctx, Path* p, float stroke, float x0,
+                        float y0, float x1, float y1, Rgba from, Rgba to,
+                        bool roundCaps = false, float dx = 0, float dy = 0);
+
+void PathRealize(PaintCtx* ctx, Path* p);
+
+#if GPUI_OS_LINUX || GPUI_OS_MAC || GPUI_OS_WASM
+inline void PathRealize(PaintCtx* ctx, Path* p) {
+    (void)ctx, (void)p;
+}
+#endif
+
+struct RenderImage;
+
+enum class RenderImageStatus : uint8_t {
+    Loading,
+    Ready,
+    Failed,
+};
+
+RenderImage* RenderImageDecode(PaintApp* pa, const uint8_t* bytes, int len);
+
+enum class BgraFormat : uint8_t {
+    Premultiplied,
+    Straight,
+    Opaque,
+    Bgr24,
+};
+RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* pixels, int w,
+                                 int h, int stride, BgraFormat format);
+RenderImage* RenderImageFromBgra(PaintApp* pa, const uint8_t* bgra, int w,
+                                 int h);
+
+RenderImage* RenderImageNewLoading();
+void RenderImageComplete(RenderImage* img, RenderImage* decoded);
+
+void RenderImageRetain(RenderImage* img);
+void RenderImageRelease(RenderImage* img);
+
+uint64_t RenderImageGeneration(const RenderImage* img);
+RenderImageStatus RenderImageStatusGet(const RenderImage* img);
+
+Size RenderImageSizePx(const RenderImage* img, int frameIndex = 0);
+int RenderImageFrameCount(const RenderImage* img);
+int RenderImageFrameDurationMs(const RenderImage* img, int frameIndex);
+
+void RenderImageDraw(PaintCtx* ctx, RenderImage* img, Bounds bounds,
+                     Bounds imageBounds, int frameIndex, float radius = 0,
+                     bool grayscale = false);
+inline void RenderImageDraw(PaintCtx* ctx, RenderImage* img, Bounds bounds,
+                            float radius = 0) {
+    RenderImageDraw(ctx, img, bounds, bounds, 0, radius, false);
+}
+
+struct TextLayout;
+
+TextLayout* TextLayoutNew(PaintCtx* ctx, Str s, float fontSize, float maxW,
+                          bool wrap, uint16_t weight, float lineH,
+                          Size* outSize, TextAlign align = TextAlign::Left);
+
+Size TextLayoutSize(TextLayout* tl);
+void TextLayoutAddRef(TextLayout* tl);
+void TextLayoutRelease(TextLayout* tl);
+uint64_t TextLayoutGeneration(const TextLayout* tl);
+
+int TextLayoutTextLen(const TextLayout* tl);
+
+void TextLayoutDraw(PaintCtx* ctx, TextLayout* tl, float x, float y, Rgba c,
+                    bool clip, float clipW = 0);
+
+bool PaintTextLayoutSpans(PaintCtx* ctx, TextLayout* tl, Str text, float x,
+                          float y, Rgba base, const TextSpan* spans, int n);
+
+void TextLayoutDrawSpans(PaintCtx* ctx, TextLayout* tl, Str text, float x,
+                         float y, Rgba base, const TextSpan* spans, int n);
+void DrawTextAt(PaintCtx* ctx, Str s, float x, float y, float w, float h,
+                float fontSize, Rgba c, bool truncate, bool wrap = false,
+                float measMaxW = -1.f, int weight = 0, float lineH = 0);
+
+int TextLayoutHitPoint(TextLayout* tl, Str s, float relX, float relY);
+
+int TextLayoutRangeRects(TextLayout* tl, Str s, int u8a, int u8b, Bounds* out,
+                         int max);
+
+#if GPUI_OS_WINDOWS || GPUI_OS_LINUX || GPUI_OS_MAC || GPUI_OS_WASM
+#define GPUI_PAINT_CLUSTER_WIDTHS 1
+bool TextLayoutClusterWidths(TextLayout* tl, Str s, float* widths);
+#else
+#define GPUI_PAINT_CLUSTER_WIDTHS 0
+inline bool TextLayoutClusterWidths(TextLayout*, Str, float*) {
+    return false;
+}
+#endif
+
+bool TextLayoutRangeClusterWidths(TextLayout* tl, Str s, float* widths);
+
+#if GPUI_OS_WINDOWS || GPUI_OS_LINUX || GPUI_OS_MAC || GPUI_OS_WASM
+bool TextLayoutCaretPoint(TextLayout* tl, Str text, int offset, bool trailing,
+                          float* x, float* y, float* height);
+#else
+inline bool TextLayoutCaretPoint(TextLayout*, Str, int, bool, float*, float*,
+                                 float*) {
+    return false;
+}
+#endif
+
+float TextLayoutBaseline(TextLayout* tl);
+
+}
+
+#line 1 "src/gpui/paint_backend.h"
+
+#if GPUI_OS_WINDOWS && defined(_M_X64) && !defined(_M_ARM64EC)
+#define GPUI_PAINT_SSE2 1
+#elif GPUI_OS_MAC && defined(__aarch64__)
+#define GPUI_PAINT_NEON 1
+#endif
+
+#if GPUI_OS_WINDOWS
+struct ID2D1Bitmap;
+#elif GPUI_OS_LINUX
+struct _cairo_surface;
+#elif GPUI_OS_MAC
+struct CGImage;
+#endif
+
+namespace gpui {
+
+uint64_t PaintResourceGenerationNew();
+
+bool PaintSceneFinish(PaintCtx* ctx, bool replayUnchanged);
+
+#if GPUI_OS_WINDOWS || GPUI_OS_MAC || \
+    (GPUI_OS_LINUX && defined(GPUI_HAVE_X11_NATIVE_OVERLAY))
+#define GPUI_PAINT_NATIVE_OVERLAY 1
+
+bool PaintEnableNativeOverlay(PaintCtx* ctx);
+
+PaintTarget* PaintBeginDirectNativeOverlay(PaintCtx* ctx);
+void PaintEndDirectNativeOverlay(PaintCtx* ctx, PaintTarget* tree);
+#else
+#define GPUI_PAINT_NATIVE_OVERLAY 0
+#endif
+#if GPUI_OS_WINDOWS
+bool WinWindowNativeOverlayUsesComposition(Window* win);
+bool WinWindowPrepareNativeOverlay(PaintCtx* ctx, bool composition);
+bool WinWindowPresentNativeOverlay(Window* win, HDC dc, int width, int height);
+void WinWindowHideNativeOverlay(Window* win);
+void WinWindowScheduleNativeOverlayRetry(Window* win, int delayMs);
+void WinPaintNativeOverlayRetryReady(PaintCtx* ctx);
+void WinPaintCaptureNativeOverlay(PaintCtx* ctx, HDC dc, int x, int y);
+#endif
+#if GPUI_OS_MAC
+void MacWindowPresentNativeOverlay(Window* win, void* image);
+#endif
+#if GPUI_OS_LINUX
+bool LinuxOpaqueImage(RenderImage* img);
+bool LinuxMovePixels(PaintCtx* ctx, Bounds clip, float dx, float dy);
+#endif
+#if GPUI_OS_LINUX && defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
+_cairo_surface* LinuxWindowNativeOverlay(Window* win);
+void LinuxWindowNativeOverlayReady(Window* win);
+bool LinuxWindowHadNativeOverlay(Window* win);
+#endif
+
+void PaintCopyBgraRows(uint8_t* dst, size_t dstStride, const uint8_t* src,
+                       size_t srcStride, int w, int h,
+                       BgraFormat format = BgraFormat::Premultiplied);
+
+void PaintGrayBgraRows(uint8_t* dst, size_t dstStride, const uint8_t* src,
+                       size_t srcStride, int w, int h);
+
+#if GPUI_OS_WINDOWS || GPUI_OS_LINUX || GPUI_OS_MAC || GPUI_OS_WASM
+#define GPUI_PAINT_IN_TREE 1
+#else
+#define GPUI_PAINT_IN_TREE 0
+#endif
+
+#if GPUI_OS_WINDOWS || GPUI_OS_LINUX || GPUI_OS_MAC
+#define GPUI_PAINT_IMAGE_FRAMES 1
+#else
+#define GPUI_PAINT_IMAGE_FRAMES 0
+#endif
+
+#if GPUI_OS_LINUX || GPUI_OS_MAC || GPUI_OS_WASM
+#define GPUI_PAINT_DIRECT 1
+#else
+#define GPUI_PAINT_DIRECT 0
+#endif
+
+#if GPUI_PAINT_IN_TREE
+
+struct TextLayoutHead {
+
+    int textLen = 0;
+    uint64_t generation = 0;
+    int refs = 1;
+
+    Size cover = {};
+};
+
+void TextLayoutDestroy(TextLayout* tl);
+
+void PaintListInstalledFonts(PaintApp* pa, Vec<Str>* out);
+
+#if GPUI_PAINT_IMAGE_FRAMES
+struct ImageFrame {
+    int w = 0;
+    int h = 0;
+    int durationMs = 100;
+#if GPUI_OS_WINDOWS
+    uint8_t* bgra = nullptr;
+    ID2D1Bitmap* bmp = nullptr;
+    ID2D1Bitmap* grayBmp = nullptr;
+
+    uint64_t bmpTargetGeneration = 0;
+#elif GPUI_OS_LINUX
+    _cairo_surface* surface = nullptr;
+    _cairo_surface* graySurface = nullptr;
+#elif GPUI_OS_MAC
+    CGImage* image = nullptr;
+    CGImage* grayImage = nullptr;
+#endif
+};
+
+void ImageFrameFree(ImageFrame* frame);
+#endif
+
+struct RenderImage {
+    int refs = 1;
+    uint64_t generation = 0;
+    RenderImageStatus status = RenderImageStatus::Ready;
+#if GPUI_PAINT_IMAGE_FRAMES
+    Vec<ImageFrame> frames;
+#endif
+#if GPUI_OS_WASM
+    int js = 0;
+#endif
+};
+
+#if GPUI_OS_WASM
+void RenderImageDropNative(RenderImage* img);
+#else
+inline void RenderImageDropNative(RenderImage*) {}
+#endif
+
+RenderImage* RenderImageAlloc(RenderImageStatus status);
+
+#if GPUI_PAINT_IMAGE_FRAMES
+
+int RenderImageFrameIndex(const RenderImage* img, int frameIndex);
+
+RenderImage* RenderImageWithFrame(const ImageFrame& frame);
+void RenderImageFramesFree(RenderImage* img);
+#endif
+
+#if GPUI_PAINT_DIRECT
+
+TextLayout* TextLayoutShape(PaintCtx* ctx, Str s, float fontSize, float maxW,
+                            bool wrap, uint16_t weight, float lineH,
+                            Size* outSize, TextAlign align);
+
+struct PathHead {
+
+    bool winding = true;
+
+    bool fig = false;
+};
+
+Path* PathAlloc();
+void PathDestroy(Path* p);
+void PathEmitMove(Path* p, float x, float y);
+void PathEmitLine(Path* p, float x, float y);
+void PathEmitCubic(Path* p, float x1, float y1, float x2, float y2, float x,
+                   float y);
+void PathEmitArc(Path* p, float cx, float cy, float r, float a0, float a1,
+                 bool clockwise);
+void PathEmitClose(Path* p);
+
+void PaintTargetDestroy(PaintTarget* rt);
+
+bool PaintTargetReplace(PaintCtx* ctx, void* native);
+#endif
+
+RenderImage* PaintBackendImageFromBgra(const uint8_t* src, int w, int h,
+                                       int srcStride, BgraFormat format);
+
+void PaintBackendCanvasClear(PaintCtx* ctx, Rgba c);
+void PaintBackendCanvasFillRect(PaintCtx* ctx, float x, float y, float w,
+                                float h, Rgba c);
+void PaintBackendCanvasFillRound(PaintCtx* ctx, float x, float y, float w,
+                                 float h, float r, Rgba c);
+void PaintBackendCanvasStrokeRound(PaintCtx* ctx, float x, float y, float w,
+                                   float h, float r, float stroke, Rgba c,
+                                   const float* dash);
+void PaintBackendCanvasLine(PaintCtx* ctx, float x1, float y1, float x2,
+                            float y2, float stroke, Rgba c, const float* dash);
+void PaintBackendCanvasEllipse(PaintCtx* ctx, float cx, float cy, float rx,
+                               float ry, float stroke, Rgba c);
+void PaintBackendCanvasPushClip(PaintCtx* ctx, float x, float y, float w,
+                                float h);
+void PaintBackendCanvasPopClip(PaintCtx* ctx);
+void PaintBackendPathFill(PaintCtx* ctx, Path* p, Rgba c, float dx, float dy);
+void PaintBackendPathFillGradient(PaintCtx* ctx, Path* p, float x0, float y0,
+                                  float x1, float y1, Rgba from, Rgba to,
+                                  float dx, float dy);
+void PaintBackendPathStroke(PaintCtx* ctx, Path* p, float stroke, Rgba c,
+                            bool roundCaps, float dx, float dy);
+void PaintBackendPathStrokeGradient(PaintCtx* ctx, Path* p, float stroke,
+                                    float x0, float y0, float x1, float y1,
+                                    Rgba from, Rgba to, bool roundCaps,
+                                    float dx, float dy);
+void PaintBackendRenderImageDraw(PaintCtx* ctx, RenderImage* img, Bounds bounds,
+                                 Bounds imageBounds, int frameIndex,
+                                 float radius, bool grayscale);
+void PaintBackendTextLayoutDraw(PaintCtx* ctx, TextLayout* tl, float x, float y,
+                                Rgba c, bool clip, float clipW);
+Path* PaintBackendPathNew(PaintCtx* ctx, bool winding);
+void PaintBackendPathFree(Path* p);
+void PaintBackendPathMoveTo(Path* p, float x, float y);
+void PaintBackendPathLineTo(Path* p, float x, float y);
+void PaintBackendPathCubicTo(Path* p, float x1, float y1, float x2, float y2,
+                             float x, float y);
+void PaintBackendPathArcTo(Path* p, float cx, float cy, float r, float a0,
+                           float a1, bool clockwise);
+void PaintBackendPathClose(Path* p);
+
+bool PaintBackendTextLayoutSpansAccepted(const TextLayout* tl, int n);
+bool PaintBackendTextLayoutSpans(PaintCtx* ctx, TextLayout* tl, Str text,
+                                 float x, float y, Rgba base,
+                                 const TextSpan* spans, int n);
+
+#endif
 
 }
 
@@ -39905,6 +44118,15 @@ bool SceneOn();
 bool SceneTakeArg(Str arg);
 
 bool SceneDamageSupported();
+
+struct RetainedFrame {
+
+    Bounds damage = {};
+    bool valid = false;
+
+    bool (*opaque)(RenderImage*) = nullptr;
+    bool (*move)(PaintCtx*, Bounds, float, float) = nullptr;
+};
 
 namespace scene {
 
@@ -39921,8 +44143,19 @@ int CurrentContext(PaintCtx* ctx);
 void FrameBegin(PaintCtx* ctx);
 
 bool FrameEnd(PaintCtx* ctx, Bounds* damage);
+enum class ReplayLayers : uint8_t {
+    All,
+    Tree,
+    Deferred
+};
 
-void Replay(PaintCtx* ctx, const Bounds* damage);
+void Replay(PaintCtx* ctx, const Bounds* damage,
+            ReplayLayers layers = ReplayLayers::All);
+
+inline constexpr double kSvgSpinStep = 0.033;
+bool RecSpinningSvg(PaintCtx* ctx, Str path, float x, float y, float size,
+                    Rgba color, float durationMs, double epoch);
+bool ReplayAnimated(PaintCtx* ctx);
 
 bool SuspendBegin();
 void SuspendEnd(bool prev);
@@ -40021,6 +44254,14 @@ struct SceneStats {
 };
 const SceneStats& Stats(PaintCtx* ctx);
 
+struct PaintedShape {
+    Bounds bounds;
+    Bounds visible;
+    Rgba color;
+};
+void VisitPaintedShapes(const PaintCtx* ctx, Func1<const PaintedShape&> visit,
+                        bool includeRoundStrokes = false);
+
 }
 
 }
@@ -40044,6 +44285,20 @@ Window* TestWindowOpen(App* app, Entity<T> root, float w = 1920, float h = 1080,
 }
 
 void TestDraw(Window* win);
+
+struct TestElementSnapshot {
+    const AccessibilityNode* target = nullptr;
+    const AccessibilityNode* semantic = nullptr;
+
+    bool NumericValue(double* value) const;
+    Str Value() const;
+    bool TryFocused(const Window* win, bool* observed, bool* focused,
+                    StrBuilder* error) const;
+};
+
+bool TestTryFindAll(const Window* win, Str accessibilityId,
+                    Vec<TestElementSnapshot>* matches, StrBuilder* error,
+                    Str semanticOwnerId = {});
 
 int TestSimulateNextFrame(Window* win);
 
@@ -40108,7 +44363,819 @@ bool TestFinishDragOut(DragOutResult result);
 
 }
 
+#line 1 "src/gpui/unicode_bidi_data.h"
+
+namespace gpui {
+
+struct ParagraphBidiRange {
+    uint32_t first;
+    uint32_t last;
+    ParagraphBidi kind;
+};
+
+static constexpr ParagraphBidiRange kParagraphBidiRanges[] = {
+    {0x0000, 0x0009, ParagraphBidi::Neutral},
+    {0x000a, 0x000a, ParagraphBidi::Break},
+    {0x000b, 0x000c, ParagraphBidi::Neutral},
+    {0x000d, 0x000d, ParagraphBidi::Break},
+    {0x000e, 0x001b, ParagraphBidi::Neutral},
+    {0x001c, 0x001e, ParagraphBidi::Break},
+    {0x001f, 0x0040, ParagraphBidi::Neutral},
+    {0x005b, 0x0060, ParagraphBidi::Neutral},
+    {0x007b, 0x0084, ParagraphBidi::Neutral},
+    {0x0085, 0x0085, ParagraphBidi::Break},
+    {0x0086, 0x00a9, ParagraphBidi::Neutral},
+    {0x00ab, 0x00b4, ParagraphBidi::Neutral},
+    {0x00b6, 0x00b9, ParagraphBidi::Neutral},
+    {0x00bb, 0x00bf, ParagraphBidi::Neutral},
+    {0x00d7, 0x00d7, ParagraphBidi::Neutral},
+    {0x00f7, 0x00f7, ParagraphBidi::Neutral},
+    {0x02b9, 0x02ba, ParagraphBidi::Neutral},
+    {0x02c2, 0x02cf, ParagraphBidi::Neutral},
+    {0x02d2, 0x02df, ParagraphBidi::Neutral},
+    {0x02e5, 0x02ed, ParagraphBidi::Neutral},
+    {0x02ef, 0x036f, ParagraphBidi::Neutral},
+    {0x0374, 0x0375, ParagraphBidi::Neutral},
+    {0x037e, 0x037e, ParagraphBidi::Neutral},
+    {0x0384, 0x0385, ParagraphBidi::Neutral},
+    {0x0387, 0x0387, ParagraphBidi::Neutral},
+    {0x03f6, 0x03f6, ParagraphBidi::Neutral},
+    {0x0483, 0x0489, ParagraphBidi::Neutral},
+    {0x058a, 0x058a, ParagraphBidi::Neutral},
+    {0x058d, 0x058f, ParagraphBidi::Neutral},
+    {0x0590, 0x0590, ParagraphBidi::Right},
+    {0x0591, 0x05bd, ParagraphBidi::Neutral},
+    {0x05be, 0x05be, ParagraphBidi::Right},
+    {0x05bf, 0x05bf, ParagraphBidi::Neutral},
+    {0x05c0, 0x05c0, ParagraphBidi::Right},
+    {0x05c1, 0x05c2, ParagraphBidi::Neutral},
+    {0x05c3, 0x05c3, ParagraphBidi::Right},
+    {0x05c4, 0x05c5, ParagraphBidi::Neutral},
+    {0x05c6, 0x05c6, ParagraphBidi::Right},
+    {0x05c7, 0x05c7, ParagraphBidi::Neutral},
+    {0x05c8, 0x05ff, ParagraphBidi::Right},
+    {0x0600, 0x0607, ParagraphBidi::Neutral},
+    {0x0608, 0x0608, ParagraphBidi::Right},
+    {0x0609, 0x060a, ParagraphBidi::Neutral},
+    {0x060b, 0x060b, ParagraphBidi::Right},
+    {0x060c, 0x060c, ParagraphBidi::Neutral},
+    {0x060d, 0x060d, ParagraphBidi::Right},
+    {0x060e, 0x061a, ParagraphBidi::Neutral},
+    {0x061b, 0x064a, ParagraphBidi::Right},
+    {0x064b, 0x066c, ParagraphBidi::Neutral},
+    {0x066d, 0x066f, ParagraphBidi::Right},
+    {0x0670, 0x0670, ParagraphBidi::Neutral},
+    {0x0671, 0x06d5, ParagraphBidi::Right},
+    {0x06d6, 0x06e4, ParagraphBidi::Neutral},
+    {0x06e5, 0x06e6, ParagraphBidi::Right},
+    {0x06e7, 0x06ed, ParagraphBidi::Neutral},
+    {0x06ee, 0x06ef, ParagraphBidi::Right},
+    {0x06f0, 0x06f9, ParagraphBidi::Neutral},
+    {0x06fa, 0x0710, ParagraphBidi::Right},
+    {0x0711, 0x0711, ParagraphBidi::Neutral},
+    {0x0712, 0x072f, ParagraphBidi::Right},
+    {0x0730, 0x074a, ParagraphBidi::Neutral},
+    {0x074b, 0x07a5, ParagraphBidi::Right},
+    {0x07a6, 0x07b0, ParagraphBidi::Neutral},
+    {0x07b1, 0x07ea, ParagraphBidi::Right},
+    {0x07eb, 0x07f3, ParagraphBidi::Neutral},
+    {0x07f4, 0x07f5, ParagraphBidi::Right},
+    {0x07f6, 0x07f9, ParagraphBidi::Neutral},
+    {0x07fa, 0x07fc, ParagraphBidi::Right},
+    {0x07fd, 0x07fd, ParagraphBidi::Neutral},
+    {0x07fe, 0x0815, ParagraphBidi::Right},
+    {0x0816, 0x0819, ParagraphBidi::Neutral},
+    {0x081a, 0x081a, ParagraphBidi::Right},
+    {0x081b, 0x0823, ParagraphBidi::Neutral},
+    {0x0824, 0x0824, ParagraphBidi::Right},
+    {0x0825, 0x0827, ParagraphBidi::Neutral},
+    {0x0828, 0x0828, ParagraphBidi::Right},
+    {0x0829, 0x082d, ParagraphBidi::Neutral},
+    {0x082e, 0x0858, ParagraphBidi::Right},
+    {0x0859, 0x085b, ParagraphBidi::Neutral},
+    {0x085c, 0x088f, ParagraphBidi::Right},
+    {0x0890, 0x0891, ParagraphBidi::Neutral},
+    {0x0892, 0x0896, ParagraphBidi::Right},
+    {0x0897, 0x089f, ParagraphBidi::Neutral},
+    {0x08a0, 0x08c9, ParagraphBidi::Right},
+    {0x08ca, 0x0902, ParagraphBidi::Neutral},
+    {0x093a, 0x093a, ParagraphBidi::Neutral},
+    {0x093c, 0x093c, ParagraphBidi::Neutral},
+    {0x0941, 0x0948, ParagraphBidi::Neutral},
+    {0x094d, 0x094d, ParagraphBidi::Neutral},
+    {0x0951, 0x0957, ParagraphBidi::Neutral},
+    {0x0962, 0x0963, ParagraphBidi::Neutral},
+    {0x0981, 0x0981, ParagraphBidi::Neutral},
+    {0x09bc, 0x09bc, ParagraphBidi::Neutral},
+    {0x09c1, 0x09c4, ParagraphBidi::Neutral},
+    {0x09cd, 0x09cd, ParagraphBidi::Neutral},
+    {0x09e2, 0x09e3, ParagraphBidi::Neutral},
+    {0x09f2, 0x09f3, ParagraphBidi::Neutral},
+    {0x09fb, 0x09fb, ParagraphBidi::Neutral},
+    {0x09fe, 0x09fe, ParagraphBidi::Neutral},
+    {0x0a01, 0x0a02, ParagraphBidi::Neutral},
+    {0x0a3c, 0x0a3c, ParagraphBidi::Neutral},
+    {0x0a41, 0x0a42, ParagraphBidi::Neutral},
+    {0x0a47, 0x0a48, ParagraphBidi::Neutral},
+    {0x0a4b, 0x0a4d, ParagraphBidi::Neutral},
+    {0x0a51, 0x0a51, ParagraphBidi::Neutral},
+    {0x0a70, 0x0a71, ParagraphBidi::Neutral},
+    {0x0a75, 0x0a75, ParagraphBidi::Neutral},
+    {0x0a81, 0x0a82, ParagraphBidi::Neutral},
+    {0x0abc, 0x0abc, ParagraphBidi::Neutral},
+    {0x0ac1, 0x0ac5, ParagraphBidi::Neutral},
+    {0x0ac7, 0x0ac8, ParagraphBidi::Neutral},
+    {0x0acd, 0x0acd, ParagraphBidi::Neutral},
+    {0x0ae2, 0x0ae3, ParagraphBidi::Neutral},
+    {0x0af1, 0x0af1, ParagraphBidi::Neutral},
+    {0x0afa, 0x0aff, ParagraphBidi::Neutral},
+    {0x0b01, 0x0b01, ParagraphBidi::Neutral},
+    {0x0b3c, 0x0b3c, ParagraphBidi::Neutral},
+    {0x0b3f, 0x0b3f, ParagraphBidi::Neutral},
+    {0x0b41, 0x0b44, ParagraphBidi::Neutral},
+    {0x0b4d, 0x0b4d, ParagraphBidi::Neutral},
+    {0x0b55, 0x0b56, ParagraphBidi::Neutral},
+    {0x0b62, 0x0b63, ParagraphBidi::Neutral},
+    {0x0b82, 0x0b82, ParagraphBidi::Neutral},
+    {0x0bc0, 0x0bc0, ParagraphBidi::Neutral},
+    {0x0bcd, 0x0bcd, ParagraphBidi::Neutral},
+    {0x0bf3, 0x0bfa, ParagraphBidi::Neutral},
+    {0x0c00, 0x0c00, ParagraphBidi::Neutral},
+    {0x0c04, 0x0c04, ParagraphBidi::Neutral},
+    {0x0c3c, 0x0c3c, ParagraphBidi::Neutral},
+    {0x0c3e, 0x0c40, ParagraphBidi::Neutral},
+    {0x0c46, 0x0c48, ParagraphBidi::Neutral},
+    {0x0c4a, 0x0c4d, ParagraphBidi::Neutral},
+    {0x0c55, 0x0c56, ParagraphBidi::Neutral},
+    {0x0c62, 0x0c63, ParagraphBidi::Neutral},
+    {0x0c78, 0x0c7e, ParagraphBidi::Neutral},
+    {0x0c81, 0x0c81, ParagraphBidi::Neutral},
+    {0x0cbc, 0x0cbc, ParagraphBidi::Neutral},
+    {0x0ccc, 0x0ccd, ParagraphBidi::Neutral},
+    {0x0ce2, 0x0ce3, ParagraphBidi::Neutral},
+    {0x0d00, 0x0d01, ParagraphBidi::Neutral},
+    {0x0d3b, 0x0d3c, ParagraphBidi::Neutral},
+    {0x0d41, 0x0d44, ParagraphBidi::Neutral},
+    {0x0d4d, 0x0d4d, ParagraphBidi::Neutral},
+    {0x0d62, 0x0d63, ParagraphBidi::Neutral},
+    {0x0d81, 0x0d81, ParagraphBidi::Neutral},
+    {0x0dca, 0x0dca, ParagraphBidi::Neutral},
+    {0x0dd2, 0x0dd4, ParagraphBidi::Neutral},
+    {0x0dd6, 0x0dd6, ParagraphBidi::Neutral},
+    {0x0e31, 0x0e31, ParagraphBidi::Neutral},
+    {0x0e34, 0x0e3a, ParagraphBidi::Neutral},
+    {0x0e3f, 0x0e3f, ParagraphBidi::Neutral},
+    {0x0e47, 0x0e4e, ParagraphBidi::Neutral},
+    {0x0eb1, 0x0eb1, ParagraphBidi::Neutral},
+    {0x0eb4, 0x0ebc, ParagraphBidi::Neutral},
+    {0x0ec8, 0x0ece, ParagraphBidi::Neutral},
+    {0x0f18, 0x0f19, ParagraphBidi::Neutral},
+    {0x0f35, 0x0f35, ParagraphBidi::Neutral},
+    {0x0f37, 0x0f37, ParagraphBidi::Neutral},
+    {0x0f39, 0x0f3d, ParagraphBidi::Neutral},
+    {0x0f71, 0x0f7e, ParagraphBidi::Neutral},
+    {0x0f80, 0x0f84, ParagraphBidi::Neutral},
+    {0x0f86, 0x0f87, ParagraphBidi::Neutral},
+    {0x0f8d, 0x0f97, ParagraphBidi::Neutral},
+    {0x0f99, 0x0fbc, ParagraphBidi::Neutral},
+    {0x0fc6, 0x0fc6, ParagraphBidi::Neutral},
+    {0x102d, 0x1030, ParagraphBidi::Neutral},
+    {0x1032, 0x1037, ParagraphBidi::Neutral},
+    {0x1039, 0x103a, ParagraphBidi::Neutral},
+    {0x103d, 0x103e, ParagraphBidi::Neutral},
+    {0x1058, 0x1059, ParagraphBidi::Neutral},
+    {0x105e, 0x1060, ParagraphBidi::Neutral},
+    {0x1071, 0x1074, ParagraphBidi::Neutral},
+    {0x1082, 0x1082, ParagraphBidi::Neutral},
+    {0x1085, 0x1086, ParagraphBidi::Neutral},
+    {0x108d, 0x108d, ParagraphBidi::Neutral},
+    {0x109d, 0x109d, ParagraphBidi::Neutral},
+    {0x135d, 0x135f, ParagraphBidi::Neutral},
+    {0x1390, 0x1399, ParagraphBidi::Neutral},
+    {0x1400, 0x1400, ParagraphBidi::Neutral},
+    {0x1680, 0x1680, ParagraphBidi::Neutral},
+    {0x169b, 0x169c, ParagraphBidi::Neutral},
+    {0x1712, 0x1714, ParagraphBidi::Neutral},
+    {0x1732, 0x1733, ParagraphBidi::Neutral},
+    {0x1752, 0x1753, ParagraphBidi::Neutral},
+    {0x1772, 0x1773, ParagraphBidi::Neutral},
+    {0x17b4, 0x17b5, ParagraphBidi::Neutral},
+    {0x17b7, 0x17bd, ParagraphBidi::Neutral},
+    {0x17c6, 0x17c6, ParagraphBidi::Neutral},
+    {0x17c9, 0x17d3, ParagraphBidi::Neutral},
+    {0x17db, 0x17db, ParagraphBidi::Neutral},
+    {0x17dd, 0x17dd, ParagraphBidi::Neutral},
+    {0x17f0, 0x17f9, ParagraphBidi::Neutral},
+    {0x1800, 0x180f, ParagraphBidi::Neutral},
+    {0x1885, 0x1886, ParagraphBidi::Neutral},
+    {0x18a9, 0x18a9, ParagraphBidi::Neutral},
+    {0x1920, 0x1922, ParagraphBidi::Neutral},
+    {0x1927, 0x1928, ParagraphBidi::Neutral},
+    {0x1932, 0x1932, ParagraphBidi::Neutral},
+    {0x1939, 0x193b, ParagraphBidi::Neutral},
+    {0x1940, 0x1940, ParagraphBidi::Neutral},
+    {0x1944, 0x1945, ParagraphBidi::Neutral},
+    {0x19de, 0x19ff, ParagraphBidi::Neutral},
+    {0x1a17, 0x1a18, ParagraphBidi::Neutral},
+    {0x1a1b, 0x1a1b, ParagraphBidi::Neutral},
+    {0x1a56, 0x1a56, ParagraphBidi::Neutral},
+    {0x1a58, 0x1a5e, ParagraphBidi::Neutral},
+    {0x1a60, 0x1a60, ParagraphBidi::Neutral},
+    {0x1a62, 0x1a62, ParagraphBidi::Neutral},
+    {0x1a65, 0x1a6c, ParagraphBidi::Neutral},
+    {0x1a73, 0x1a7c, ParagraphBidi::Neutral},
+    {0x1a7f, 0x1a7f, ParagraphBidi::Neutral},
+    {0x1ab0, 0x1ace, ParagraphBidi::Neutral},
+    {0x1b00, 0x1b03, ParagraphBidi::Neutral},
+    {0x1b34, 0x1b34, ParagraphBidi::Neutral},
+    {0x1b36, 0x1b3a, ParagraphBidi::Neutral},
+    {0x1b3c, 0x1b3c, ParagraphBidi::Neutral},
+    {0x1b42, 0x1b42, ParagraphBidi::Neutral},
+    {0x1b6b, 0x1b73, ParagraphBidi::Neutral},
+    {0x1b80, 0x1b81, ParagraphBidi::Neutral},
+    {0x1ba2, 0x1ba5, ParagraphBidi::Neutral},
+    {0x1ba8, 0x1ba9, ParagraphBidi::Neutral},
+    {0x1bab, 0x1bad, ParagraphBidi::Neutral},
+    {0x1be6, 0x1be6, ParagraphBidi::Neutral},
+    {0x1be8, 0x1be9, ParagraphBidi::Neutral},
+    {0x1bed, 0x1bed, ParagraphBidi::Neutral},
+    {0x1bef, 0x1bf1, ParagraphBidi::Neutral},
+    {0x1c2c, 0x1c33, ParagraphBidi::Neutral},
+    {0x1c36, 0x1c37, ParagraphBidi::Neutral},
+    {0x1cd0, 0x1cd2, ParagraphBidi::Neutral},
+    {0x1cd4, 0x1ce0, ParagraphBidi::Neutral},
+    {0x1ce2, 0x1ce8, ParagraphBidi::Neutral},
+    {0x1ced, 0x1ced, ParagraphBidi::Neutral},
+    {0x1cf4, 0x1cf4, ParagraphBidi::Neutral},
+    {0x1cf8, 0x1cf9, ParagraphBidi::Neutral},
+    {0x1dc0, 0x1dff, ParagraphBidi::Neutral},
+    {0x1fbd, 0x1fbd, ParagraphBidi::Neutral},
+    {0x1fbf, 0x1fc1, ParagraphBidi::Neutral},
+    {0x1fcd, 0x1fcf, ParagraphBidi::Neutral},
+    {0x1fdd, 0x1fdf, ParagraphBidi::Neutral},
+    {0x1fed, 0x1fef, ParagraphBidi::Neutral},
+    {0x1ffd, 0x1ffe, ParagraphBidi::Neutral},
+    {0x2000, 0x200d, ParagraphBidi::Neutral},
+    {0x200f, 0x200f, ParagraphBidi::Right},
+    {0x2010, 0x2028, ParagraphBidi::Neutral},
+    {0x2029, 0x2029, ParagraphBidi::Break},
+    {0x202a, 0x2064, ParagraphBidi::Neutral},
+    {0x2066, 0x2068, ParagraphBidi::Isolate},
+    {0x2069, 0x2069, ParagraphBidi::EndIsolate},
+    {0x206a, 0x2070, ParagraphBidi::Neutral},
+    {0x2074, 0x207e, ParagraphBidi::Neutral},
+    {0x2080, 0x208e, ParagraphBidi::Neutral},
+    {0x20a0, 0x20f0, ParagraphBidi::Neutral},
+    {0x2100, 0x2101, ParagraphBidi::Neutral},
+    {0x2103, 0x2106, ParagraphBidi::Neutral},
+    {0x2108, 0x2109, ParagraphBidi::Neutral},
+    {0x2114, 0x2114, ParagraphBidi::Neutral},
+    {0x2116, 0x2118, ParagraphBidi::Neutral},
+    {0x211e, 0x2123, ParagraphBidi::Neutral},
+    {0x2125, 0x2125, ParagraphBidi::Neutral},
+    {0x2127, 0x2127, ParagraphBidi::Neutral},
+    {0x2129, 0x2129, ParagraphBidi::Neutral},
+    {0x212e, 0x212e, ParagraphBidi::Neutral},
+    {0x213a, 0x213b, ParagraphBidi::Neutral},
+    {0x2140, 0x2144, ParagraphBidi::Neutral},
+    {0x214a, 0x214d, ParagraphBidi::Neutral},
+    {0x2150, 0x215f, ParagraphBidi::Neutral},
+    {0x2189, 0x218b, ParagraphBidi::Neutral},
+    {0x2190, 0x2335, ParagraphBidi::Neutral},
+    {0x237b, 0x2394, ParagraphBidi::Neutral},
+    {0x2396, 0x2429, ParagraphBidi::Neutral},
+    {0x2440, 0x244a, ParagraphBidi::Neutral},
+    {0x2460, 0x249b, ParagraphBidi::Neutral},
+    {0x24ea, 0x26ab, ParagraphBidi::Neutral},
+    {0x26ad, 0x27ff, ParagraphBidi::Neutral},
+    {0x2900, 0x2b73, ParagraphBidi::Neutral},
+    {0x2b76, 0x2b95, ParagraphBidi::Neutral},
+    {0x2b97, 0x2bff, ParagraphBidi::Neutral},
+    {0x2ce5, 0x2cea, ParagraphBidi::Neutral},
+    {0x2cef, 0x2cf1, ParagraphBidi::Neutral},
+    {0x2cf9, 0x2cff, ParagraphBidi::Neutral},
+    {0x2d7f, 0x2d7f, ParagraphBidi::Neutral},
+    {0x2de0, 0x2e5d, ParagraphBidi::Neutral},
+    {0x2e80, 0x2e99, ParagraphBidi::Neutral},
+    {0x2e9b, 0x2ef3, ParagraphBidi::Neutral},
+    {0x2f00, 0x2fd5, ParagraphBidi::Neutral},
+    {0x2ff0, 0x3004, ParagraphBidi::Neutral},
+    {0x3008, 0x3020, ParagraphBidi::Neutral},
+    {0x302a, 0x302d, ParagraphBidi::Neutral},
+    {0x3030, 0x3030, ParagraphBidi::Neutral},
+    {0x3036, 0x3037, ParagraphBidi::Neutral},
+    {0x303d, 0x303f, ParagraphBidi::Neutral},
+    {0x3099, 0x309c, ParagraphBidi::Neutral},
+    {0x30a0, 0x30a0, ParagraphBidi::Neutral},
+    {0x30fb, 0x30fb, ParagraphBidi::Neutral},
+    {0x31c0, 0x31e5, ParagraphBidi::Neutral},
+    {0x31ef, 0x31ef, ParagraphBidi::Neutral},
+    {0x321d, 0x321e, ParagraphBidi::Neutral},
+    {0x3250, 0x325f, ParagraphBidi::Neutral},
+    {0x327c, 0x327e, ParagraphBidi::Neutral},
+    {0x32b1, 0x32bf, ParagraphBidi::Neutral},
+    {0x32cc, 0x32cf, ParagraphBidi::Neutral},
+    {0x3377, 0x337a, ParagraphBidi::Neutral},
+    {0x33de, 0x33df, ParagraphBidi::Neutral},
+    {0x33ff, 0x33ff, ParagraphBidi::Neutral},
+    {0x4dc0, 0x4dff, ParagraphBidi::Neutral},
+    {0xa490, 0xa4c6, ParagraphBidi::Neutral},
+    {0xa60d, 0xa60f, ParagraphBidi::Neutral},
+    {0xa66f, 0xa67f, ParagraphBidi::Neutral},
+    {0xa69e, 0xa69f, ParagraphBidi::Neutral},
+    {0xa6f0, 0xa6f1, ParagraphBidi::Neutral},
+    {0xa700, 0xa721, ParagraphBidi::Neutral},
+    {0xa788, 0xa788, ParagraphBidi::Neutral},
+    {0xa802, 0xa802, ParagraphBidi::Neutral},
+    {0xa806, 0xa806, ParagraphBidi::Neutral},
+    {0xa80b, 0xa80b, ParagraphBidi::Neutral},
+    {0xa825, 0xa826, ParagraphBidi::Neutral},
+    {0xa828, 0xa82c, ParagraphBidi::Neutral},
+    {0xa838, 0xa839, ParagraphBidi::Neutral},
+    {0xa874, 0xa877, ParagraphBidi::Neutral},
+    {0xa8c4, 0xa8c5, ParagraphBidi::Neutral},
+    {0xa8e0, 0xa8f1, ParagraphBidi::Neutral},
+    {0xa8ff, 0xa8ff, ParagraphBidi::Neutral},
+    {0xa926, 0xa92d, ParagraphBidi::Neutral},
+    {0xa947, 0xa951, ParagraphBidi::Neutral},
+    {0xa980, 0xa982, ParagraphBidi::Neutral},
+    {0xa9b3, 0xa9b3, ParagraphBidi::Neutral},
+    {0xa9b6, 0xa9b9, ParagraphBidi::Neutral},
+    {0xa9bc, 0xa9bd, ParagraphBidi::Neutral},
+    {0xa9e5, 0xa9e5, ParagraphBidi::Neutral},
+    {0xaa29, 0xaa2e, ParagraphBidi::Neutral},
+    {0xaa31, 0xaa32, ParagraphBidi::Neutral},
+    {0xaa35, 0xaa36, ParagraphBidi::Neutral},
+    {0xaa43, 0xaa43, ParagraphBidi::Neutral},
+    {0xaa4c, 0xaa4c, ParagraphBidi::Neutral},
+    {0xaa7c, 0xaa7c, ParagraphBidi::Neutral},
+    {0xaab0, 0xaab0, ParagraphBidi::Neutral},
+    {0xaab2, 0xaab4, ParagraphBidi::Neutral},
+    {0xaab7, 0xaab8, ParagraphBidi::Neutral},
+    {0xaabe, 0xaabf, ParagraphBidi::Neutral},
+    {0xaac1, 0xaac1, ParagraphBidi::Neutral},
+    {0xaaec, 0xaaed, ParagraphBidi::Neutral},
+    {0xaaf6, 0xaaf6, ParagraphBidi::Neutral},
+    {0xab6a, 0xab6b, ParagraphBidi::Neutral},
+    {0xabe5, 0xabe5, ParagraphBidi::Neutral},
+    {0xabe8, 0xabe8, ParagraphBidi::Neutral},
+    {0xabed, 0xabed, ParagraphBidi::Neutral},
+    {0xfb1d, 0xfb1d, ParagraphBidi::Right},
+    {0xfb1e, 0xfb1e, ParagraphBidi::Neutral},
+    {0xfb1f, 0xfb28, ParagraphBidi::Right},
+    {0xfb29, 0xfb29, ParagraphBidi::Neutral},
+    {0xfb2a, 0xfd3d, ParagraphBidi::Right},
+    {0xfd3e, 0xfd4f, ParagraphBidi::Neutral},
+    {0xfd50, 0xfdce, ParagraphBidi::Right},
+    {0xfdcf, 0xfdcf, ParagraphBidi::Neutral},
+    {0xfdf0, 0xfdfc, ParagraphBidi::Right},
+    {0xfdfd, 0xfe19, ParagraphBidi::Neutral},
+    {0xfe20, 0xfe52, ParagraphBidi::Neutral},
+    {0xfe54, 0xfe66, ParagraphBidi::Neutral},
+    {0xfe68, 0xfe6b, ParagraphBidi::Neutral},
+    {0xfe70, 0xfefe, ParagraphBidi::Right},
+    {0xfeff, 0xfeff, ParagraphBidi::Neutral},
+    {0xff01, 0xff20, ParagraphBidi::Neutral},
+    {0xff3b, 0xff40, ParagraphBidi::Neutral},
+    {0xff5b, 0xff65, ParagraphBidi::Neutral},
+    {0xffe0, 0xffe6, ParagraphBidi::Neutral},
+    {0xffe8, 0xffee, ParagraphBidi::Neutral},
+    {0xfff9, 0xfffd, ParagraphBidi::Neutral},
+    {0x10101, 0x10101, ParagraphBidi::Neutral},
+    {0x10140, 0x1018c, ParagraphBidi::Neutral},
+    {0x10190, 0x1019c, ParagraphBidi::Neutral},
+    {0x101a0, 0x101a0, ParagraphBidi::Neutral},
+    {0x101fd, 0x101fd, ParagraphBidi::Neutral},
+    {0x102e0, 0x102fb, ParagraphBidi::Neutral},
+    {0x10376, 0x1037a, ParagraphBidi::Neutral},
+    {0x10800, 0x1091e, ParagraphBidi::Right},
+    {0x1091f, 0x1091f, ParagraphBidi::Neutral},
+    {0x10920, 0x10a00, ParagraphBidi::Right},
+    {0x10a01, 0x10a03, ParagraphBidi::Neutral},
+    {0x10a04, 0x10a04, ParagraphBidi::Right},
+    {0x10a05, 0x10a06, ParagraphBidi::Neutral},
+    {0x10a07, 0x10a0b, ParagraphBidi::Right},
+    {0x10a0c, 0x10a0f, ParagraphBidi::Neutral},
+    {0x10a10, 0x10a37, ParagraphBidi::Right},
+    {0x10a38, 0x10a3a, ParagraphBidi::Neutral},
+    {0x10a3b, 0x10a3e, ParagraphBidi::Right},
+    {0x10a3f, 0x10a3f, ParagraphBidi::Neutral},
+    {0x10a40, 0x10ae4, ParagraphBidi::Right},
+    {0x10ae5, 0x10ae6, ParagraphBidi::Neutral},
+    {0x10ae7, 0x10b38, ParagraphBidi::Right},
+    {0x10b39, 0x10b3f, ParagraphBidi::Neutral},
+    {0x10b40, 0x10d23, ParagraphBidi::Right},
+    {0x10d24, 0x10d27, ParagraphBidi::Neutral},
+    {0x10d28, 0x10d2f, ParagraphBidi::Right},
+    {0x10d30, 0x10d39, ParagraphBidi::Neutral},
+    {0x10d3a, 0x10d3f, ParagraphBidi::Right},
+    {0x10d40, 0x10d49, ParagraphBidi::Neutral},
+    {0x10d4a, 0x10d68, ParagraphBidi::Right},
+    {0x10d69, 0x10d6e, ParagraphBidi::Neutral},
+    {0x10d6f, 0x10e5f, ParagraphBidi::Right},
+    {0x10e60, 0x10e7e, ParagraphBidi::Neutral},
+    {0x10e7f, 0x10eaa, ParagraphBidi::Right},
+    {0x10eab, 0x10eac, ParagraphBidi::Neutral},
+    {0x10ead, 0x10efb, ParagraphBidi::Right},
+    {0x10efc, 0x10eff, ParagraphBidi::Neutral},
+    {0x10f00, 0x10f45, ParagraphBidi::Right},
+    {0x10f46, 0x10f50, ParagraphBidi::Neutral},
+    {0x10f51, 0x10f81, ParagraphBidi::Right},
+    {0x10f82, 0x10f85, ParagraphBidi::Neutral},
+    {0x10f86, 0x10fff, ParagraphBidi::Right},
+    {0x11001, 0x11001, ParagraphBidi::Neutral},
+    {0x11038, 0x11046, ParagraphBidi::Neutral},
+    {0x11052, 0x11065, ParagraphBidi::Neutral},
+    {0x11070, 0x11070, ParagraphBidi::Neutral},
+    {0x11073, 0x11074, ParagraphBidi::Neutral},
+    {0x1107f, 0x11081, ParagraphBidi::Neutral},
+    {0x110b3, 0x110b6, ParagraphBidi::Neutral},
+    {0x110b9, 0x110ba, ParagraphBidi::Neutral},
+    {0x110c2, 0x110c2, ParagraphBidi::Neutral},
+    {0x11100, 0x11102, ParagraphBidi::Neutral},
+    {0x11127, 0x1112b, ParagraphBidi::Neutral},
+    {0x1112d, 0x11134, ParagraphBidi::Neutral},
+    {0x11173, 0x11173, ParagraphBidi::Neutral},
+    {0x11180, 0x11181, ParagraphBidi::Neutral},
+    {0x111b6, 0x111be, ParagraphBidi::Neutral},
+    {0x111c9, 0x111cc, ParagraphBidi::Neutral},
+    {0x111cf, 0x111cf, ParagraphBidi::Neutral},
+    {0x1122f, 0x11231, ParagraphBidi::Neutral},
+    {0x11234, 0x11234, ParagraphBidi::Neutral},
+    {0x11236, 0x11237, ParagraphBidi::Neutral},
+    {0x1123e, 0x1123e, ParagraphBidi::Neutral},
+    {0x11241, 0x11241, ParagraphBidi::Neutral},
+    {0x112df, 0x112df, ParagraphBidi::Neutral},
+    {0x112e3, 0x112ea, ParagraphBidi::Neutral},
+    {0x11300, 0x11301, ParagraphBidi::Neutral},
+    {0x1133b, 0x1133c, ParagraphBidi::Neutral},
+    {0x11340, 0x11340, ParagraphBidi::Neutral},
+    {0x11366, 0x1136c, ParagraphBidi::Neutral},
+    {0x11370, 0x11374, ParagraphBidi::Neutral},
+    {0x113bb, 0x113c0, ParagraphBidi::Neutral},
+    {0x113ce, 0x113ce, ParagraphBidi::Neutral},
+    {0x113d0, 0x113d0, ParagraphBidi::Neutral},
+    {0x113d2, 0x113d2, ParagraphBidi::Neutral},
+    {0x113e1, 0x113e2, ParagraphBidi::Neutral},
+    {0x11438, 0x1143f, ParagraphBidi::Neutral},
+    {0x11442, 0x11444, ParagraphBidi::Neutral},
+    {0x11446, 0x11446, ParagraphBidi::Neutral},
+    {0x1145e, 0x1145e, ParagraphBidi::Neutral},
+    {0x114b3, 0x114b8, ParagraphBidi::Neutral},
+    {0x114ba, 0x114ba, ParagraphBidi::Neutral},
+    {0x114bf, 0x114c0, ParagraphBidi::Neutral},
+    {0x114c2, 0x114c3, ParagraphBidi::Neutral},
+    {0x115b2, 0x115b5, ParagraphBidi::Neutral},
+    {0x115bc, 0x115bd, ParagraphBidi::Neutral},
+    {0x115bf, 0x115c0, ParagraphBidi::Neutral},
+    {0x115dc, 0x115dd, ParagraphBidi::Neutral},
+    {0x11633, 0x1163a, ParagraphBidi::Neutral},
+    {0x1163d, 0x1163d, ParagraphBidi::Neutral},
+    {0x1163f, 0x11640, ParagraphBidi::Neutral},
+    {0x11660, 0x1166c, ParagraphBidi::Neutral},
+    {0x116ab, 0x116ab, ParagraphBidi::Neutral},
+    {0x116ad, 0x116ad, ParagraphBidi::Neutral},
+    {0x116b0, 0x116b5, ParagraphBidi::Neutral},
+    {0x116b7, 0x116b7, ParagraphBidi::Neutral},
+    {0x1171d, 0x1171d, ParagraphBidi::Neutral},
+    {0x1171f, 0x1171f, ParagraphBidi::Neutral},
+    {0x11722, 0x11725, ParagraphBidi::Neutral},
+    {0x11727, 0x1172b, ParagraphBidi::Neutral},
+    {0x1182f, 0x11837, ParagraphBidi::Neutral},
+    {0x11839, 0x1183a, ParagraphBidi::Neutral},
+    {0x1193b, 0x1193c, ParagraphBidi::Neutral},
+    {0x1193e, 0x1193e, ParagraphBidi::Neutral},
+    {0x11943, 0x11943, ParagraphBidi::Neutral},
+    {0x119d4, 0x119d7, ParagraphBidi::Neutral},
+    {0x119da, 0x119db, ParagraphBidi::Neutral},
+    {0x119e0, 0x119e0, ParagraphBidi::Neutral},
+    {0x11a01, 0x11a06, ParagraphBidi::Neutral},
+    {0x11a09, 0x11a0a, ParagraphBidi::Neutral},
+    {0x11a33, 0x11a38, ParagraphBidi::Neutral},
+    {0x11a3b, 0x11a3e, ParagraphBidi::Neutral},
+    {0x11a47, 0x11a47, ParagraphBidi::Neutral},
+    {0x11a51, 0x11a56, ParagraphBidi::Neutral},
+    {0x11a59, 0x11a5b, ParagraphBidi::Neutral},
+    {0x11a8a, 0x11a96, ParagraphBidi::Neutral},
+    {0x11a98, 0x11a99, ParagraphBidi::Neutral},
+    {0x11c30, 0x11c36, ParagraphBidi::Neutral},
+    {0x11c38, 0x11c3d, ParagraphBidi::Neutral},
+    {0x11c92, 0x11ca7, ParagraphBidi::Neutral},
+    {0x11caa, 0x11cb0, ParagraphBidi::Neutral},
+    {0x11cb2, 0x11cb3, ParagraphBidi::Neutral},
+    {0x11cb5, 0x11cb6, ParagraphBidi::Neutral},
+    {0x11d31, 0x11d36, ParagraphBidi::Neutral},
+    {0x11d3a, 0x11d3a, ParagraphBidi::Neutral},
+    {0x11d3c, 0x11d3d, ParagraphBidi::Neutral},
+    {0x11d3f, 0x11d45, ParagraphBidi::Neutral},
+    {0x11d47, 0x11d47, ParagraphBidi::Neutral},
+    {0x11d90, 0x11d91, ParagraphBidi::Neutral},
+    {0x11d95, 0x11d95, ParagraphBidi::Neutral},
+    {0x11d97, 0x11d97, ParagraphBidi::Neutral},
+    {0x11ef3, 0x11ef4, ParagraphBidi::Neutral},
+    {0x11f00, 0x11f01, ParagraphBidi::Neutral},
+    {0x11f36, 0x11f3a, ParagraphBidi::Neutral},
+    {0x11f40, 0x11f40, ParagraphBidi::Neutral},
+    {0x11f42, 0x11f42, ParagraphBidi::Neutral},
+    {0x11f5a, 0x11f5a, ParagraphBidi::Neutral},
+    {0x11fd5, 0x11ff1, ParagraphBidi::Neutral},
+    {0x13440, 0x13440, ParagraphBidi::Neutral},
+    {0x13447, 0x13455, ParagraphBidi::Neutral},
+    {0x1611e, 0x16129, ParagraphBidi::Neutral},
+    {0x1612d, 0x1612f, ParagraphBidi::Neutral},
+    {0x16af0, 0x16af4, ParagraphBidi::Neutral},
+    {0x16b30, 0x16b36, ParagraphBidi::Neutral},
+    {0x16f4f, 0x16f4f, ParagraphBidi::Neutral},
+    {0x16f8f, 0x16f92, ParagraphBidi::Neutral},
+    {0x16fe2, 0x16fe2, ParagraphBidi::Neutral},
+    {0x16fe4, 0x16fe4, ParagraphBidi::Neutral},
+    {0x1bc9d, 0x1bc9e, ParagraphBidi::Neutral},
+    {0x1bca0, 0x1bca3, ParagraphBidi::Neutral},
+    {0x1cc00, 0x1ccd5, ParagraphBidi::Neutral},
+    {0x1ccf0, 0x1ccf9, ParagraphBidi::Neutral},
+    {0x1cd00, 0x1ceb3, ParagraphBidi::Neutral},
+    {0x1cf00, 0x1cf2d, ParagraphBidi::Neutral},
+    {0x1cf30, 0x1cf46, ParagraphBidi::Neutral},
+    {0x1d167, 0x1d169, ParagraphBidi::Neutral},
+    {0x1d173, 0x1d182, ParagraphBidi::Neutral},
+    {0x1d185, 0x1d18b, ParagraphBidi::Neutral},
+    {0x1d1aa, 0x1d1ad, ParagraphBidi::Neutral},
+    {0x1d1e9, 0x1d1ea, ParagraphBidi::Neutral},
+    {0x1d200, 0x1d245, ParagraphBidi::Neutral},
+    {0x1d300, 0x1d356, ParagraphBidi::Neutral},
+    {0x1d6c1, 0x1d6c1, ParagraphBidi::Neutral},
+    {0x1d6db, 0x1d6db, ParagraphBidi::Neutral},
+    {0x1d6fb, 0x1d6fb, ParagraphBidi::Neutral},
+    {0x1d715, 0x1d715, ParagraphBidi::Neutral},
+    {0x1d735, 0x1d735, ParagraphBidi::Neutral},
+    {0x1d74f, 0x1d74f, ParagraphBidi::Neutral},
+    {0x1d76f, 0x1d76f, ParagraphBidi::Neutral},
+    {0x1d789, 0x1d789, ParagraphBidi::Neutral},
+    {0x1d7a9, 0x1d7a9, ParagraphBidi::Neutral},
+    {0x1d7c3, 0x1d7c3, ParagraphBidi::Neutral},
+    {0x1d7ce, 0x1d7ff, ParagraphBidi::Neutral},
+    {0x1da00, 0x1da36, ParagraphBidi::Neutral},
+    {0x1da3b, 0x1da6c, ParagraphBidi::Neutral},
+    {0x1da75, 0x1da75, ParagraphBidi::Neutral},
+    {0x1da84, 0x1da84, ParagraphBidi::Neutral},
+    {0x1da9b, 0x1da9f, ParagraphBidi::Neutral},
+    {0x1daa1, 0x1daaf, ParagraphBidi::Neutral},
+    {0x1e000, 0x1e006, ParagraphBidi::Neutral},
+    {0x1e008, 0x1e018, ParagraphBidi::Neutral},
+    {0x1e01b, 0x1e021, ParagraphBidi::Neutral},
+    {0x1e023, 0x1e024, ParagraphBidi::Neutral},
+    {0x1e026, 0x1e02a, ParagraphBidi::Neutral},
+    {0x1e08f, 0x1e08f, ParagraphBidi::Neutral},
+    {0x1e130, 0x1e136, ParagraphBidi::Neutral},
+    {0x1e2ae, 0x1e2ae, ParagraphBidi::Neutral},
+    {0x1e2ec, 0x1e2ef, ParagraphBidi::Neutral},
+    {0x1e2ff, 0x1e2ff, ParagraphBidi::Neutral},
+    {0x1e4ec, 0x1e4ef, ParagraphBidi::Neutral},
+    {0x1e5ee, 0x1e5ef, ParagraphBidi::Neutral},
+    {0x1e800, 0x1e8cf, ParagraphBidi::Right},
+    {0x1e8d0, 0x1e8d6, ParagraphBidi::Neutral},
+    {0x1e8d7, 0x1e943, ParagraphBidi::Right},
+    {0x1e944, 0x1e94a, ParagraphBidi::Neutral},
+    {0x1e94b, 0x1eeef, ParagraphBidi::Right},
+    {0x1eef0, 0x1eef1, ParagraphBidi::Neutral},
+    {0x1eef2, 0x1efff, ParagraphBidi::Right},
+    {0x1f000, 0x1f02b, ParagraphBidi::Neutral},
+    {0x1f030, 0x1f093, ParagraphBidi::Neutral},
+    {0x1f0a0, 0x1f0ae, ParagraphBidi::Neutral},
+    {0x1f0b1, 0x1f0bf, ParagraphBidi::Neutral},
+    {0x1f0c1, 0x1f0cf, ParagraphBidi::Neutral},
+    {0x1f0d1, 0x1f0f5, ParagraphBidi::Neutral},
+    {0x1f100, 0x1f10f, ParagraphBidi::Neutral},
+    {0x1f12f, 0x1f12f, ParagraphBidi::Neutral},
+    {0x1f16a, 0x1f16f, ParagraphBidi::Neutral},
+    {0x1f1ad, 0x1f1ad, ParagraphBidi::Neutral},
+    {0x1f260, 0x1f265, ParagraphBidi::Neutral},
+    {0x1f300, 0x1f6d7, ParagraphBidi::Neutral},
+    {0x1f6dc, 0x1f6ec, ParagraphBidi::Neutral},
+    {0x1f6f0, 0x1f6fc, ParagraphBidi::Neutral},
+    {0x1f700, 0x1f776, ParagraphBidi::Neutral},
+    {0x1f77b, 0x1f7d9, ParagraphBidi::Neutral},
+    {0x1f7e0, 0x1f7eb, ParagraphBidi::Neutral},
+    {0x1f7f0, 0x1f7f0, ParagraphBidi::Neutral},
+    {0x1f800, 0x1f80b, ParagraphBidi::Neutral},
+    {0x1f810, 0x1f847, ParagraphBidi::Neutral},
+    {0x1f850, 0x1f859, ParagraphBidi::Neutral},
+    {0x1f860, 0x1f887, ParagraphBidi::Neutral},
+    {0x1f890, 0x1f8ad, ParagraphBidi::Neutral},
+    {0x1f8b0, 0x1f8bb, ParagraphBidi::Neutral},
+    {0x1f8c0, 0x1f8c1, ParagraphBidi::Neutral},
+    {0x1f900, 0x1fa53, ParagraphBidi::Neutral},
+    {0x1fa60, 0x1fa6d, ParagraphBidi::Neutral},
+    {0x1fa70, 0x1fa7c, ParagraphBidi::Neutral},
+    {0x1fa80, 0x1fa89, ParagraphBidi::Neutral},
+    {0x1fa8f, 0x1fac6, ParagraphBidi::Neutral},
+    {0x1face, 0x1fadc, ParagraphBidi::Neutral},
+    {0x1fadf, 0x1fae9, ParagraphBidi::Neutral},
+    {0x1faf0, 0x1faf8, ParagraphBidi::Neutral},
+    {0x1fb00, 0x1fb92, ParagraphBidi::Neutral},
+    {0x1fb94, 0x1fbf9, ParagraphBidi::Neutral},
+    {0xe0001, 0xe0001, ParagraphBidi::Neutral},
+    {0xe0020, 0xe007f, ParagraphBidi::Neutral},
+    {0xe0100, 0xe01ef, ParagraphBidi::Neutral},
+};
+
+}
+
+#line 1 "src/gpui/unicode_joining_data.h"
+
+namespace gpui {
+
+struct JoiningRange {
+    uint32_t first;
+    uint32_t last;
+
+    uint8_t flags;
+};
+
+static constexpr JoiningRange kJoiningRanges[] = {
+    {0x00ad, 0x00ad, 4},   {0x0300, 0x036f, 4},   {0x0483, 0x0489, 4},
+    {0x0591, 0x05bd, 4},   {0x05bf, 0x05bf, 4},   {0x05c1, 0x05c2, 4},
+    {0x05c4, 0x05c5, 4},   {0x05c7, 0x05c7, 4},   {0x0610, 0x061a, 4},
+    {0x061c, 0x061c, 4},   {0x0620, 0x0620, 3},   {0x0622, 0x0625, 1},
+    {0x0626, 0x0626, 3},   {0x0627, 0x0627, 1},   {0x0628, 0x0628, 3},
+    {0x0629, 0x0629, 1},   {0x062a, 0x062e, 3},   {0x062f, 0x0632, 1},
+    {0x0633, 0x0647, 3},   {0x0648, 0x0648, 1},   {0x0649, 0x064a, 3},
+    {0x064b, 0x065f, 4},   {0x066e, 0x066f, 3},   {0x0670, 0x0670, 4},
+    {0x0671, 0x0673, 1},   {0x0675, 0x0677, 1},   {0x0678, 0x0687, 3},
+    {0x0688, 0x0699, 1},   {0x069a, 0x06bf, 3},   {0x06c0, 0x06c0, 1},
+    {0x06c1, 0x06c2, 3},   {0x06c3, 0x06cb, 1},   {0x06cc, 0x06cc, 3},
+    {0x06cd, 0x06cd, 1},   {0x06ce, 0x06ce, 3},   {0x06cf, 0x06cf, 1},
+    {0x06d0, 0x06d1, 3},   {0x06d2, 0x06d3, 1},   {0x06d5, 0x06d5, 1},
+    {0x06d6, 0x06dc, 4},   {0x06df, 0x06e4, 4},   {0x06e7, 0x06e8, 4},
+    {0x06ea, 0x06ed, 4},   {0x06ee, 0x06ef, 1},   {0x06fa, 0x06fc, 3},
+    {0x06ff, 0x06ff, 3},   {0x070f, 0x070f, 4},   {0x0710, 0x0710, 1},
+    {0x0711, 0x0711, 4},   {0x0712, 0x0714, 3},   {0x0715, 0x0719, 1},
+    {0x071a, 0x071d, 3},   {0x071e, 0x071e, 1},   {0x071f, 0x0727, 3},
+    {0x0728, 0x0728, 1},   {0x0729, 0x0729, 3},   {0x072a, 0x072a, 1},
+    {0x072b, 0x072b, 3},   {0x072c, 0x072c, 1},   {0x072d, 0x072e, 3},
+    {0x072f, 0x072f, 1},   {0x0730, 0x074a, 4},   {0x074d, 0x074d, 1},
+    {0x074e, 0x0758, 3},   {0x0759, 0x075b, 1},   {0x075c, 0x076a, 3},
+    {0x076b, 0x076c, 1},   {0x076d, 0x0770, 3},   {0x0771, 0x0771, 1},
+    {0x0772, 0x0772, 3},   {0x0773, 0x0774, 1},   {0x0775, 0x0777, 3},
+    {0x0778, 0x0779, 1},   {0x077a, 0x077f, 3},   {0x07a6, 0x07b0, 4},
+    {0x07ca, 0x07ea, 3},   {0x07eb, 0x07f3, 4},   {0x07fa, 0x07fa, 3},
+    {0x07fd, 0x07fd, 4},   {0x0816, 0x0819, 4},   {0x081b, 0x0823, 4},
+    {0x0825, 0x0827, 4},   {0x0829, 0x082d, 4},   {0x0840, 0x0840, 1},
+    {0x0841, 0x0845, 3},   {0x0846, 0x0847, 1},   {0x0848, 0x0848, 3},
+    {0x0849, 0x0849, 1},   {0x084a, 0x0853, 3},   {0x0854, 0x0854, 1},
+    {0x0855, 0x0855, 3},   {0x0856, 0x0858, 1},   {0x0859, 0x085b, 4},
+    {0x0860, 0x0860, 3},   {0x0862, 0x0865, 3},   {0x0867, 0x0867, 1},
+    {0x0868, 0x0868, 3},   {0x0869, 0x086a, 1},   {0x0870, 0x0882, 1},
+    {0x0883, 0x0886, 3},   {0x0889, 0x088d, 3},   {0x088e, 0x088e, 1},
+    {0x088f, 0x088f, 3},   {0x0897, 0x089f, 4},   {0x08a0, 0x08a9, 3},
+    {0x08aa, 0x08ac, 1},   {0x08ae, 0x08ae, 1},   {0x08af, 0x08b0, 3},
+    {0x08b1, 0x08b2, 1},   {0x08b3, 0x08b8, 3},   {0x08b9, 0x08b9, 1},
+    {0x08ba, 0x08c8, 3},   {0x08ca, 0x08e1, 4},   {0x08e3, 0x0902, 4},
+    {0x093a, 0x093a, 4},   {0x093c, 0x093c, 4},   {0x0941, 0x0948, 4},
+    {0x094d, 0x094d, 4},   {0x0951, 0x0957, 4},   {0x0962, 0x0963, 4},
+    {0x0981, 0x0981, 4},   {0x09bc, 0x09bc, 4},   {0x09c1, 0x09c4, 4},
+    {0x09cd, 0x09cd, 4},   {0x09e2, 0x09e3, 4},   {0x09fe, 0x09fe, 4},
+    {0x0a01, 0x0a02, 4},   {0x0a3c, 0x0a3c, 4},   {0x0a41, 0x0a42, 4},
+    {0x0a47, 0x0a48, 4},   {0x0a4b, 0x0a4d, 4},   {0x0a51, 0x0a51, 4},
+    {0x0a70, 0x0a71, 4},   {0x0a75, 0x0a75, 4},   {0x0a81, 0x0a82, 4},
+    {0x0abc, 0x0abc, 4},   {0x0ac1, 0x0ac5, 4},   {0x0ac7, 0x0ac8, 4},
+    {0x0acd, 0x0acd, 4},   {0x0ae2, 0x0ae3, 4},   {0x0afa, 0x0aff, 4},
+    {0x0b01, 0x0b01, 4},   {0x0b3c, 0x0b3c, 4},   {0x0b3f, 0x0b3f, 4},
+    {0x0b41, 0x0b44, 4},   {0x0b4d, 0x0b4d, 4},   {0x0b55, 0x0b56, 4},
+    {0x0b62, 0x0b63, 4},   {0x0b82, 0x0b82, 4},   {0x0bc0, 0x0bc0, 4},
+    {0x0bcd, 0x0bcd, 4},   {0x0c00, 0x0c00, 4},   {0x0c04, 0x0c04, 4},
+    {0x0c3c, 0x0c3c, 4},   {0x0c3e, 0x0c40, 4},   {0x0c46, 0x0c48, 4},
+    {0x0c4a, 0x0c4d, 4},   {0x0c55, 0x0c56, 4},   {0x0c62, 0x0c63, 4},
+    {0x0c81, 0x0c81, 4},   {0x0cbc, 0x0cbc, 4},   {0x0cbf, 0x0cbf, 4},
+    {0x0cc6, 0x0cc6, 4},   {0x0ccc, 0x0ccd, 4},   {0x0ce2, 0x0ce3, 4},
+    {0x0d00, 0x0d01, 4},   {0x0d3b, 0x0d3c, 4},   {0x0d41, 0x0d44, 4},
+    {0x0d4d, 0x0d4d, 4},   {0x0d62, 0x0d63, 4},   {0x0d81, 0x0d81, 4},
+    {0x0dca, 0x0dca, 4},   {0x0dd2, 0x0dd4, 4},   {0x0dd6, 0x0dd6, 4},
+    {0x0e31, 0x0e31, 4},   {0x0e34, 0x0e3a, 4},   {0x0e47, 0x0e4e, 4},
+    {0x0eb1, 0x0eb1, 4},   {0x0eb4, 0x0ebc, 4},   {0x0ec8, 0x0ece, 4},
+    {0x0f18, 0x0f19, 4},   {0x0f35, 0x0f35, 4},   {0x0f37, 0x0f37, 4},
+    {0x0f39, 0x0f39, 4},   {0x0f71, 0x0f7e, 4},   {0x0f80, 0x0f84, 4},
+    {0x0f86, 0x0f87, 4},   {0x0f8d, 0x0f97, 4},   {0x0f99, 0x0fbc, 4},
+    {0x0fc6, 0x0fc6, 4},   {0x102d, 0x1030, 4},   {0x1032, 0x1037, 4},
+    {0x1039, 0x103a, 4},   {0x103d, 0x103e, 4},   {0x1058, 0x1059, 4},
+    {0x105e, 0x1060, 4},   {0x1071, 0x1074, 4},   {0x1082, 0x1082, 4},
+    {0x1085, 0x1086, 4},   {0x108d, 0x108d, 4},   {0x109d, 0x109d, 4},
+    {0x135d, 0x135f, 4},   {0x1712, 0x1714, 4},   {0x1732, 0x1733, 4},
+    {0x1752, 0x1753, 4},   {0x1772, 0x1773, 4},   {0x17b4, 0x17b5, 4},
+    {0x17b7, 0x17bd, 4},   {0x17c6, 0x17c6, 4},   {0x17c9, 0x17d3, 4},
+    {0x17dd, 0x17dd, 4},   {0x1807, 0x1807, 3},   {0x180a, 0x180a, 3},
+    {0x180b, 0x180d, 4},   {0x180f, 0x180f, 4},   {0x1820, 0x1878, 3},
+    {0x1885, 0x1886, 4},   {0x1887, 0x18a8, 3},   {0x18a9, 0x18a9, 4},
+    {0x18aa, 0x18aa, 3},   {0x1920, 0x1922, 4},   {0x1927, 0x1928, 4},
+    {0x1932, 0x1932, 4},   {0x1939, 0x193b, 4},   {0x1a17, 0x1a18, 4},
+    {0x1a1b, 0x1a1b, 4},   {0x1a56, 0x1a56, 4},   {0x1a58, 0x1a5e, 4},
+    {0x1a60, 0x1a60, 4},   {0x1a62, 0x1a62, 4},   {0x1a65, 0x1a6c, 4},
+    {0x1a73, 0x1a7c, 4},   {0x1a7f, 0x1a7f, 4},   {0x1ab0, 0x1add, 4},
+    {0x1ae0, 0x1aeb, 4},   {0x1b00, 0x1b03, 4},   {0x1b34, 0x1b34, 4},
+    {0x1b36, 0x1b3a, 4},   {0x1b3c, 0x1b3c, 4},   {0x1b42, 0x1b42, 4},
+    {0x1b6b, 0x1b73, 4},   {0x1b80, 0x1b81, 4},   {0x1ba2, 0x1ba5, 4},
+    {0x1ba8, 0x1ba9, 4},   {0x1bab, 0x1bad, 4},   {0x1be6, 0x1be6, 4},
+    {0x1be8, 0x1be9, 4},   {0x1bed, 0x1bed, 4},   {0x1bef, 0x1bf1, 4},
+    {0x1c2c, 0x1c33, 4},   {0x1c36, 0x1c37, 4},   {0x1cd0, 0x1cd2, 4},
+    {0x1cd4, 0x1ce0, 4},   {0x1ce2, 0x1ce8, 4},   {0x1ced, 0x1ced, 4},
+    {0x1cf4, 0x1cf4, 4},   {0x1cf8, 0x1cf9, 4},   {0x1dc0, 0x1dff, 4},
+    {0x200b, 0x200b, 4},   {0x200d, 0x200d, 3},   {0x200e, 0x200f, 4},
+    {0x202a, 0x202e, 4},   {0x2060, 0x2064, 4},   {0x206a, 0x206f, 4},
+    {0x20d0, 0x20f0, 4},   {0x2cef, 0x2cf1, 4},   {0x2d7f, 0x2d7f, 4},
+    {0x2de0, 0x2dff, 4},   {0x302a, 0x302d, 4},   {0x3099, 0x309a, 4},
+    {0xa66f, 0xa672, 4},   {0xa674, 0xa67d, 4},   {0xa69e, 0xa69f, 4},
+    {0xa6f0, 0xa6f1, 4},   {0xa802, 0xa802, 4},   {0xa806, 0xa806, 4},
+    {0xa80b, 0xa80b, 4},   {0xa825, 0xa826, 4},   {0xa82c, 0xa82c, 4},
+    {0xa840, 0xa871, 3},   {0xa872, 0xa872, 2},   {0xa8c4, 0xa8c5, 4},
+    {0xa8e0, 0xa8f1, 4},   {0xa8ff, 0xa8ff, 4},   {0xa926, 0xa92d, 4},
+    {0xa947, 0xa951, 4},   {0xa980, 0xa982, 4},   {0xa9b3, 0xa9b3, 4},
+    {0xa9b6, 0xa9b9, 4},   {0xa9bc, 0xa9bd, 4},   {0xa9e5, 0xa9e5, 4},
+    {0xaa29, 0xaa2e, 4},   {0xaa31, 0xaa32, 4},   {0xaa35, 0xaa36, 4},
+    {0xaa43, 0xaa43, 4},   {0xaa4c, 0xaa4c, 4},   {0xaa7c, 0xaa7c, 4},
+    {0xaab0, 0xaab0, 4},   {0xaab2, 0xaab4, 4},   {0xaab7, 0xaab8, 4},
+    {0xaabe, 0xaabf, 4},   {0xaac1, 0xaac1, 4},   {0xaaec, 0xaaed, 4},
+    {0xaaf6, 0xaaf6, 4},   {0xabe5, 0xabe5, 4},   {0xabe8, 0xabe8, 4},
+    {0xabed, 0xabed, 4},   {0xfb1e, 0xfb1e, 4},   {0xfe00, 0xfe0f, 4},
+    {0xfe20, 0xfe2f, 4},   {0xfeff, 0xfeff, 4},   {0xfff9, 0xfffb, 4},
+    {0x101fd, 0x101fd, 4}, {0x102e0, 0x102e0, 4}, {0x10376, 0x1037a, 4},
+    {0x10a01, 0x10a03, 4}, {0x10a05, 0x10a06, 4}, {0x10a0c, 0x10a0f, 4},
+    {0x10a38, 0x10a3a, 4}, {0x10a3f, 0x10a3f, 4}, {0x10ac0, 0x10ac4, 3},
+    {0x10ac5, 0x10ac5, 1}, {0x10ac7, 0x10ac7, 1}, {0x10ac9, 0x10aca, 1},
+    {0x10acd, 0x10acd, 2}, {0x10ace, 0x10ad2, 1}, {0x10ad3, 0x10ad6, 3},
+    {0x10ad7, 0x10ad7, 2}, {0x10ad8, 0x10adc, 3}, {0x10add, 0x10add, 1},
+    {0x10ade, 0x10ae0, 3}, {0x10ae1, 0x10ae1, 1}, {0x10ae4, 0x10ae4, 1},
+    {0x10ae5, 0x10ae6, 4}, {0x10aeb, 0x10aee, 3}, {0x10aef, 0x10aef, 1},
+    {0x10b80, 0x10b80, 3}, {0x10b81, 0x10b81, 1}, {0x10b82, 0x10b82, 3},
+    {0x10b83, 0x10b85, 1}, {0x10b86, 0x10b88, 3}, {0x10b89, 0x10b89, 1},
+    {0x10b8a, 0x10b8b, 3}, {0x10b8c, 0x10b8c, 1}, {0x10b8d, 0x10b8d, 3},
+    {0x10b8e, 0x10b8f, 1}, {0x10b90, 0x10b90, 3}, {0x10b91, 0x10b91, 1},
+    {0x10ba9, 0x10bac, 1}, {0x10bad, 0x10bae, 3}, {0x10d00, 0x10d00, 2},
+    {0x10d01, 0x10d21, 3}, {0x10d22, 0x10d22, 1}, {0x10d23, 0x10d23, 3},
+    {0x10d24, 0x10d27, 4}, {0x10d69, 0x10d6d, 4}, {0x10eab, 0x10eac, 4},
+    {0x10ec2, 0x10ec2, 1}, {0x10ec3, 0x10ec4, 3}, {0x10ec6, 0x10ec7, 3},
+    {0x10efa, 0x10eff, 4}, {0x10f30, 0x10f32, 3}, {0x10f33, 0x10f33, 1},
+    {0x10f34, 0x10f44, 3}, {0x10f46, 0x10f50, 4}, {0x10f51, 0x10f53, 3},
+    {0x10f54, 0x10f54, 1}, {0x10f70, 0x10f73, 3}, {0x10f74, 0x10f75, 1},
+    {0x10f76, 0x10f81, 3}, {0x10f82, 0x10f85, 4}, {0x10fb0, 0x10fb0, 3},
+    {0x10fb2, 0x10fb3, 3}, {0x10fb4, 0x10fb6, 1}, {0x10fb8, 0x10fb8, 3},
+    {0x10fb9, 0x10fba, 1}, {0x10fbb, 0x10fbc, 3}, {0x10fbd, 0x10fbd, 1},
+    {0x10fbe, 0x10fbf, 3}, {0x10fc1, 0x10fc1, 3}, {0x10fc2, 0x10fc3, 1},
+    {0x10fc4, 0x10fc4, 3}, {0x10fc9, 0x10fc9, 1}, {0x10fca, 0x10fca, 3},
+    {0x10fcb, 0x10fcb, 2}, {0x11001, 0x11001, 4}, {0x11038, 0x11046, 4},
+    {0x11070, 0x11070, 4}, {0x11073, 0x11074, 4}, {0x1107f, 0x11081, 4},
+    {0x110b3, 0x110b6, 4}, {0x110b9, 0x110ba, 4}, {0x110c2, 0x110c2, 4},
+    {0x11100, 0x11102, 4}, {0x11127, 0x1112b, 4}, {0x1112d, 0x11134, 4},
+    {0x11173, 0x11173, 4}, {0x11180, 0x11181, 4}, {0x111b6, 0x111be, 4},
+    {0x111c9, 0x111cc, 4}, {0x111cf, 0x111cf, 4}, {0x1122f, 0x11231, 4},
+    {0x11234, 0x11234, 4}, {0x11236, 0x11237, 4}, {0x1123e, 0x1123e, 4},
+    {0x11241, 0x11241, 4}, {0x112df, 0x112df, 4}, {0x112e3, 0x112ea, 4},
+    {0x11300, 0x11301, 4}, {0x1133b, 0x1133c, 4}, {0x11340, 0x11340, 4},
+    {0x11366, 0x1136c, 4}, {0x11370, 0x11374, 4}, {0x113bb, 0x113c0, 4},
+    {0x113ce, 0x113ce, 4}, {0x113d0, 0x113d0, 4}, {0x113d2, 0x113d2, 4},
+    {0x113e1, 0x113e2, 4}, {0x11438, 0x1143f, 4}, {0x11442, 0x11444, 4},
+    {0x11446, 0x11446, 4}, {0x1145e, 0x1145e, 4}, {0x114b3, 0x114b8, 4},
+    {0x114ba, 0x114ba, 4}, {0x114bf, 0x114c0, 4}, {0x114c2, 0x114c3, 4},
+    {0x115b2, 0x115b5, 4}, {0x115bc, 0x115bd, 4}, {0x115bf, 0x115c0, 4},
+    {0x115dc, 0x115dd, 4}, {0x11633, 0x1163a, 4}, {0x1163d, 0x1163d, 4},
+    {0x1163f, 0x11640, 4}, {0x116ab, 0x116ab, 4}, {0x116ad, 0x116ad, 4},
+    {0x116b0, 0x116b5, 4}, {0x116b7, 0x116b7, 4}, {0x1171d, 0x1171d, 4},
+    {0x1171f, 0x1171f, 4}, {0x11722, 0x11725, 4}, {0x11727, 0x1172b, 4},
+    {0x1182f, 0x11837, 4}, {0x11839, 0x1183a, 4}, {0x1193b, 0x1193c, 4},
+    {0x1193e, 0x1193e, 4}, {0x11943, 0x11943, 4}, {0x119d4, 0x119d7, 4},
+    {0x119da, 0x119db, 4}, {0x119e0, 0x119e0, 4}, {0x11a01, 0x11a0a, 4},
+    {0x11a33, 0x11a38, 4}, {0x11a3b, 0x11a3e, 4}, {0x11a47, 0x11a47, 4},
+    {0x11a51, 0x11a56, 4}, {0x11a59, 0x11a5b, 4}, {0x11a8a, 0x11a96, 4},
+    {0x11a98, 0x11a99, 4}, {0x11b60, 0x11b60, 4}, {0x11b62, 0x11b64, 4},
+    {0x11b66, 0x11b66, 4}, {0x11c30, 0x11c36, 4}, {0x11c38, 0x11c3d, 4},
+    {0x11c3f, 0x11c3f, 4}, {0x11c92, 0x11ca7, 4}, {0x11caa, 0x11cb0, 4},
+    {0x11cb2, 0x11cb3, 4}, {0x11cb5, 0x11cb6, 4}, {0x11d31, 0x11d36, 4},
+    {0x11d3a, 0x11d3a, 4}, {0x11d3c, 0x11d3d, 4}, {0x11d3f, 0x11d45, 4},
+    {0x11d47, 0x11d47, 4}, {0x11d90, 0x11d91, 4}, {0x11d95, 0x11d95, 4},
+    {0x11d97, 0x11d97, 4}, {0x11ef3, 0x11ef4, 4}, {0x11f00, 0x11f01, 4},
+    {0x11f36, 0x11f3a, 4}, {0x11f40, 0x11f40, 4}, {0x11f42, 0x11f42, 4},
+    {0x11f5a, 0x11f5a, 4}, {0x13430, 0x13440, 4}, {0x13447, 0x13455, 4},
+    {0x1611e, 0x16129, 4}, {0x1612d, 0x1612f, 4}, {0x16af0, 0x16af4, 4},
+    {0x16b30, 0x16b36, 4}, {0x16f4f, 0x16f4f, 4}, {0x16f8f, 0x16f92, 4},
+    {0x16fe4, 0x16fe4, 4}, {0x1bc9d, 0x1bc9e, 4}, {0x1bca0, 0x1bca3, 4},
+    {0x1cf00, 0x1cf2d, 4}, {0x1cf30, 0x1cf46, 4}, {0x1d167, 0x1d169, 4},
+    {0x1d173, 0x1d182, 4}, {0x1d185, 0x1d18b, 4}, {0x1d1aa, 0x1d1ad, 4},
+    {0x1d242, 0x1d244, 4}, {0x1da00, 0x1da36, 4}, {0x1da3b, 0x1da6c, 4},
+    {0x1da75, 0x1da75, 4}, {0x1da84, 0x1da84, 4}, {0x1da9b, 0x1da9f, 4},
+    {0x1daa1, 0x1daaf, 4}, {0x1e000, 0x1e006, 4}, {0x1e008, 0x1e018, 4},
+    {0x1e01b, 0x1e021, 4}, {0x1e023, 0x1e024, 4}, {0x1e026, 0x1e02a, 4},
+    {0x1e08f, 0x1e08f, 4}, {0x1e130, 0x1e136, 4}, {0x1e2ae, 0x1e2ae, 4},
+    {0x1e2ec, 0x1e2ef, 4}, {0x1e4ec, 0x1e4ef, 4}, {0x1e5ee, 0x1e5ef, 4},
+    {0x1e6e3, 0x1e6e3, 4}, {0x1e6e6, 0x1e6e6, 4}, {0x1e6ee, 0x1e6ef, 4},
+    {0x1e6f5, 0x1e6f5, 4}, {0x1e8d0, 0x1e8d6, 4}, {0x1e900, 0x1e943, 3},
+    {0x1e944, 0x1e94b, 4}, {0xe0001, 0xe0001, 4}, {0xe0020, 0xe007f, 4},
+    {0xe0100, 0xe01ef, 4},
+};
+
+}
+
 #line 1 "src/gpui/window_loop.h"
+
+#include <algorithm>
 
 namespace gpui {
 
@@ -40137,10 +45204,10 @@ double RunLoopWaitFor(App* app, bool* anyDirty) {
             *anyDirty = true;
         }
         if (plat->nextTick > 0) {
-            double d = plat->nextTick - now;
-            if (d < waitS) {
-                waitS = d;
-            }
+            waitS = std::min(waitS, plat->nextTick - now);
+        }
+        if (plat->nextFrame > 0) {
+            waitS = std::min(waitS, plat->nextFrame - now);
         }
     }
     return waitS;
@@ -40152,11 +45219,14 @@ void RunLoopTickDue(App* app) {
     for (int i = 0; i < len(app->windows); i++) {
         Window* w = app->windows[i];
         Plat* plat = w->plat;
-        if (!plat || plat->nextTick <= 0) {
+        if (!plat) {
             continue;
         }
-        if (now >= plat->nextTick) {
 
+        if (plat->nextFrame > 0 && now >= plat->nextFrame) {
+            plat->nextFrame = 0;
+            WindowFrameTick(w);
+        } else if (plat->nextTick > 0 && now >= plat->nextTick) {
             WindowTimerTick(w);
         }
     }
@@ -42267,6 +47337,10 @@ bool StorageReplaceFile(Str temporary, Str path, Str* error);
 struct StorageEntry {
     Str key;
     Str value;
+    uint64_t hash = 0;
+    StorageEntry* nextInBucket = nullptr;
+    int keyBytes = 0;
+    int valueBytes = 0;
 };
 
 struct StorageWrite {
@@ -42318,9 +47392,11 @@ class Storage {
 
   private:
     Vec<StorageEntry*> entries;
+    Vec<StorageEntry*> buckets;
     Vec<StorageWaiter*> waiters;
     Str path;
     bool persisted = false;
+    int encodedBytes = 2;
     uint64_t revision = 0;
     uint64_t written = 0;
     uint64_t inFlight = 0;
@@ -42328,7 +47404,9 @@ class Storage {
 
     bool Load(Str* error);
     bool Encode(Str* body, Str* error) const;
-    bool ValidateEncoded(Str* error) const;
+    StorageEntry* Find(Str key, uint64_t hash) const;
+    bool GrowBuckets();
+    bool Insert(Str key, uint64_t hash, Str value, int valueBytes, Str* error);
     void Touch();
     void ResetEntries();
     void ReadyThrough(uint64_t through, Vec<StorageWaiter*>* ready);
@@ -42669,7 +47747,7 @@ class RetainedStore {
                              int rows, App* app, EntityId owner,
                              void* application);
     EntityHandle CreateSlider(float min, float max, float step,
-                              SliderScale scale, SliderValue value, App* app,
+                              ValueMapping mapping, SliderValue value, App* app,
                               EntityId owner, void* application);
     EntityHandle CreateOtp(int length, Str value, bool masked, App* app,
                            EntityId owner, void* application);
@@ -42835,6 +47913,7 @@ class ShellRuntime {
     void RecordMaterialize(uint64_t nanos);
     void RecordStructure(bool repeated);
     int LiveCallbacks() const;
+    int LiveCallbackGenerations() const;
 
     int64_t MallocLimit() const;
     int LiveEntities() const;
@@ -42862,6 +47941,11 @@ class ShellRuntime {
 
     void DispatchClick(shell::CallbackId callback, const ClickEvent& event,
                        Window* window, App* app);
+    uint32_t CallbackApplicationGeneration(shell::CallbackId callback) const;
+    void DispatchSizeChange(shell::CallbackId callback, Size size,
+                            Window* window, App* app);
+    void DispatchPathDrop(shell::CallbackId callback, const DropEvent& event,
+                          Window* window, App* app);
     void DispatchMouseMove(shell::CallbackId callback,
                            const MouseMoveEvent& event, Window* window,
                            App* app);
@@ -42885,6 +47969,9 @@ class ShellRuntime {
                              const ScrollWheelEvent& event, Bounds bounds,
                              bool hasBounds, bool* propagate, Window* window,
                              App* app);
+    void DispatchPinch(shell::CallbackId callback, const PinchEvent& event,
+                       Bounds bounds, bool* propagate, Window* window,
+                       App* app);
     void DispatchAction(shell::CallbackId callback, Str action, bool* propagate,
                         Window* window, App* app);
     void DispatchCalendarEvent(shell::EntityHandle handle,
@@ -42977,7 +48064,7 @@ namespace gpui {
 
 El* ShellMaterialize(Ctx* cx, ShellRuntime* runtime,
                      const RenderSnapshot* snapshot,
-                     ShellError* error = nullptr);
+                     ShellError* error = nullptr, bool retainSpinners = false);
 El* ShellMaterializeSpec(Ctx* cx, ShellRuntime* runtime,
                          const shell::SpecArena* specs, shell::SpecId root,
                          ShellError* error = nullptr);
@@ -43083,10 +48170,17 @@ struct ShellNumberBinding {
     shell::CallbackId onStep = 0;
 };
 
+struct ShellPinchBinding {
+    shell::CallbackId callback = 0;
+    const El* target = nullptr;
+};
+
 struct ShellMouseButtonBinding {
     shell::CallbackId left = 0;
     shell::CallbackId right = 0;
     shell::CallbackId middle = 0;
+    shell::CallbackId back = 0;
+    shell::CallbackId forward = 0;
 };
 
 struct ShellActionBinding {
@@ -43106,6 +48200,8 @@ struct ScriptView {
     RenderSnapshot* snapshot = nullptr;
 
     Vec<RenderSnapshot*> frameSnapshots;
+
+    Vec<shell::SpecArena*> frameDescriptions;
     Policy* policy = nullptr;
     ShellError error = {};
 
@@ -43182,6 +48278,8 @@ struct ScriptView {
 
     static void OnScriptKey(ScriptView* self, Ctx* cx, const KeyEvent* event,
                             int64_t callback);
+    static void OnScriptPathDrop(ScriptView* self, Ctx* cx,
+                                 const DropEvent* event, int64_t callback);
     static void OnScriptMouseDown(ScriptView* self, Ctx* cx,
                                   const MouseDownEvent* event, int64_t binding);
     static void OnScriptMouseUp(ScriptView* self, Ctx* cx,
@@ -43191,11 +48289,16 @@ struct ScriptView {
                                      const MouseDownEvent* event,
                                      int64_t callback);
 
+    static void OnTrackedVirtualScroll(ScriptView* self, Ctx* cx,
+                                       const ScrollEvent* event,
+                                       int64_t handle);
     static void OnScrollPosition(ScriptView* self, Ctx* cx,
                                  const ScrollEvent* event, int64_t position);
     static void OnScriptScrollWheel(ScriptView* self, Ctx* cx,
                                     const ScrollWheelEvent* event,
                                     int64_t callback);
+    static void OnScriptPinch(ScriptView* self, Ctx* cx,
+                              const PinchEvent* event, int64_t binding);
     static void OnScriptAction(ScriptView* self, Ctx* cx,
                                const ActionEvent* event, int64_t binding);
 
@@ -43303,10 +48406,14 @@ struct ShellRoot {
 
     bool fpsHudVisible = false;
     FpsHudRequest fpsHud = {};
+    bool fitContent = false;
 
     ~ShellRoot();
 
     static Entity<ShellRoot> New(App* app, EntityId content);
+
+    void SetFitContent(bool fit, Ctx* cx);
+    bool FitsContent() const { return fitContent; }
     static El* Render(ShellRoot* self, Ctx* cx);
     static void OnToastTick(ShellRoot* self, Ctx* cx, const TickEvent* event);
 
@@ -43352,6 +48459,8 @@ bool ShellRootRemoveToast(Ctx* cx, Str id);
 void ShellRootClearToasts(Ctx* cx);
 
 int ShellRootToastCount(Ctx* cx);
+bool ShellRootToastClockRunning(Ctx* cx);
+TempStr ShellDraggedPathsLabelTemp(const Str* paths, int count);
 
 void ShellRootAdvanceToasts(Ctx* cx, int64_t nowMs);
 int64_t ShellRootNowMs();
@@ -43720,9 +48829,26 @@ struct HttpReq {
     void* onBodyCtx = nullptr;
 
     int waitMs = 0;
+
+    int totalTimeoutMs = 0;
+    int maxBodyBytes = 0;
+    int errorBodyBytes = 0;
 };
 
 int HttpWaitMs(const HttpReq& req);
+
+int HttpResponseBodyLimit(const HttpReq& req, int status);
+bool HttpTruncatesErrorBody(const HttpReq& req, int status);
+bool HttpDeclaredBodyTooLarge(const HttpReq& req, int status, Str value);
+
+enum class HttpBodyProgress : uint8_t {
+    More,
+    Complete,
+    Refused
+};
+HttpBodyProgress HttpAppendBufferedBody(const HttpReq& req, int status,
+                                        Vec<uint8_t>* body, const void* bytes,
+                                        int count);
 
 bool HttpSend(const HttpReq& req, HttpRsp* out);
 
@@ -44005,6 +49131,8 @@ struct ProcessOptions {
     bool inheritEnvironment = false;
 
     double timeoutSeconds = 0;
+
+    int maxOutputBytes = 0;
 };
 
 bool ProcessRunBounded(Str command, const Str* args, int count,
@@ -44024,11 +49152,14 @@ Str Utf8CarryFinish(Utf8Carry* carry);
 
 struct LineCarry {
     StrBuilder partial;
+    int maxBytes = kProcessMaxLineBytes;
+    bool skipLong = false;
+    bool skipping = false;
 };
 
-void LineCarryInit(LineCarry* carry);
+void LineCarryInit(LineCarry* carry, int maxBytes = 0, bool skipLong = false);
 void LineCarryFree(LineCarry* carry);
-bool LineCarryPush(LineCarry* carry, Str text, Vec<Str>* lines, Str* error);
+int LineCarryPush(LineCarry* carry, Str text, Vec<Str>* lines);
 Str LineCarryFinish(LineCarry* carry);
 
 struct ProcessSpawnOptions {
@@ -44036,6 +49167,9 @@ struct ProcessSpawnOptions {
     bool stdinPipe = false;
     bool lines = false;
     double timeoutSeconds = 0;
+
+    int maxLineBytes = 0;
+    bool skipLongLines = false;
 };
 
 struct ProcessStreamEvent {
@@ -44104,7 +49238,8 @@ void ProcessStdinFail(ProcessEventBox* box);
 
 bool ProcessStdinTake(ProcessEventBox* box, Vec<char>* out, bool* ended);
 
-void ProcessDecodeInit(ProcessDecodeState* state, bool lines);
+void ProcessDecodeInit(ProcessDecodeState* state, bool lines,
+                       int maxLineBytes = 0, bool skipLongLines = false);
 void ProcessDecodeFree(ProcessDecodeState* state);
 bool ProcessDecodeFeed(ProcessDecodeState* state, ProcessEventBox* box,
                        ProcessStreamEvent::Kind kind, const uint8_t* bytes,
@@ -44144,7 +49279,8 @@ void ProcessEventPushExit(ProcessEventBox* box, ProcessStreamEvent event);
 int ProcessTimeoutMilliseconds(double seconds);
 
 bool ProcessCaptureAppend(StrBuilder* out, const char* bytes, int count,
-                          Str* error, const char* name);
+                          Str* error, const char* name,
+                          const ProcessOptions* options);
 
 double ProcessBoundedTimeoutSeconds(const ProcessOptions* options);
 
@@ -44164,7 +49300,8 @@ bool ProcessBoundedPump(Str command, const ProcessOptions* options,
         if (ok && !closed[1]) ok = drain(1, err, &closed[1], "stderr");
         bool cancelled = cancellation && cancellation->IsCancelled();
         if (!ok || cancelled ||
-            ClockMonotonicSecondsSinceStart() - started >= timeoutSeconds) {
+            (timeoutSeconds > 0 &&
+             ClockMonotonicSecondsSinceStart() - started >= timeoutSeconds)) {
             if (ok)
                 ProcessBoundedStopError(command, cancelled, timeoutSeconds,
                                         error);
@@ -44269,10 +49406,9 @@ bool SecureRandom(uint8_t* bytes, int count);
 
 bool SecureRandomFromUrandom(uint8_t* bytes, int offset, int count);
 
-bool ZlibDeflate(Str input, bool gzip, Str* output, Str* error = nullptr);
-bool ZlibInflate(Str input, bool gzip, Str* output, Str* error = nullptr);
-
-bool ZlibInflateRaw(Str input, Str* output, Str* error = nullptr);
+using base::ZlibDeflate;
+using base::ZlibInflate;
+using base::ZlibInflateRaw;
 
 }
 
@@ -44486,6 +49622,8 @@ int ExecDrain();
 int ExecQueued();
 
 TaskId ExecSpawn(Func0 work, Func0 done = Func0{});
+
+TaskId ExecSpawn(Func0 work, Func0 done, Func0 discard);
 
 bool ExecCancel(TaskId id);
 
@@ -45187,13 +50325,14 @@ OofBoxLayout LayoutOofBox(TaffyTree* tree, const OofCandidate& candidate,
                           SizeF areaSize, PointF areaOffset,
                           Direction direction, bool resolveGridArea,
                           NodeId gridOwner, PointOverflow containerOverflow,
-                          bool* cacheHit);
+                          ScrollOrigin reversed, bool* cacheHit);
 
 void PerformOofLayout(TaffyTree* tree, NodeId nodeId, OofCandidates candidates,
                       SizeF areaSize, PointF areaOffset, Direction direction,
                       ContainingBlockClaims claims,
-                      PointOverflow containerOverflow, Vec<NodeId>* hoisted,
-                      OofCandidates* unclaimed, RectF* overflowOut);
+                      PointOverflow containerOverflow, ScrollOrigin reversed,
+                      Vec<NodeId>* hoisted, OofCandidates* unclaimed,
+                      RectF* overflowOut);
 
 float ResolveStaticOffsetAxis(AxisStaticPosition position, float size,
                               float marginStart, float marginEnd);
@@ -45306,6 +50445,15 @@ inline PointF RelativePositionOffset(RectFOpt inset, Direction direction) {
     return {UnwrapOr(dx, 0.0f), UnwrapOr(Or(inset.top, negBottom), 0.0f)};
 }
 
+inline Optf ChildFirstBaseline(Optf firstBaseline, float height,
+                               Overflow overflowY) {
+    if (IsScrollContainer(overflowY)) {
+        return Some(
+            F32Max(0.0f, F32Min(UnwrapOr(firstBaseline, height), height)));
+    }
+    return firstBaseline;
+}
+
 inline AlignItemsKeyword ResolveSelfAlignmentSafety(AlignItems alignment,
                                                     bool overflows) {
     if (alignment.safety == AlignmentSafety::Safe && overflows) {
@@ -45360,11 +50508,24 @@ int GridPlaceForTest(TaffyTree* tree, NodeId parent, uint16_t explicitColCount,
                      GridPlacementForTest* out, int cap, uint16_t* outColCounts,
                      uint16_t* outRowCounts);
 
-RectF ComputeScrollableOverflowContribution(PointF location, SizeF size,
-                                            RectF scrollableOverflowRect,
-                                            PointOverflow overflow,
-                                            Contain contain,
-                                            bool parentIsScrollContainer);
+struct ScrollableOverflowContainer {
+    bool isScrollContainer = false;
+    SizeF size;
+    ScrollOrigin reversed;
+    RectF padding;
+};
+
+RectF ComputeScrollableOverflowContribution(
+    PointF location, SizeF size, RectF scrollableOverflowRect, RectF border,
+    PointOverflow overflow, Contain contain,
+    const ScrollableOverflowContainer& container, RectF margin = {});
+
+ScrollableOverflow FinalizeScrollableOverflow(RectF rect, SizeF size,
+                                              ScrollOrigin reversed,
+                                              bool isScrollContainer);
+ScrollableOverflow FinalizeInFlowScrollableOverflow(
+    RectF rect, const ScrollableOverflowContainer& container,
+    Direction direction);
 
 }
 
@@ -45421,7 +50582,7 @@ inline SizingKeywordResolution ResolveSizingKeyword(Dimension style,
                 out.isSome = true;
                 out.kind = SizingKeywordKind::Measure;
                 out.measure = AvailableSpace::Definite(
-                    calc.Resolve(style.raw.CalcValue(), percentBasis));
+                    calc.Resolve(style.raw.CalcHandleValue(), percentBasis));
             }
             break;
         case CompactLength::kFitContentKeywordTag:
@@ -45444,7 +50605,7 @@ inline SizingKeywordResolution ResolveSizingKeyword(Dimension style,
     return out;
 }
 
-inline void ResolveAbsoluteSizingKeywords(TaffyTree* tree, NodeId node,
+inline bool ResolveAbsoluteSizingKeywords(TaffyTree* tree, NodeId node,
                                           SizeFOpt* knownDimensions,
                                           SizeDim sizeStyle, SizeF areaSize,
                                           RectFOpt inset, RectFOpt margin,
@@ -45478,7 +50639,7 @@ inline void ResolveAbsoluteSizingKeywords(TaffyTree* tree, NodeId node,
             {keywordWidth.measure, keywordHeight.measure}, sizingMode,
             LineBool::False());
         *knownDimensions = AsOptional(measured);
-        return;
+        return true;
     }
 
     if (keywordWidth.isSome) {
@@ -45503,13 +50664,1089 @@ inline void ResolveAbsoluteSizingKeywords(TaffyTree* tree, NodeId node,
                 node, *knownDimensions, AsOptional(areaSize),
                 {widthAvail, keywordHeight.measure}, sizingMode,
                 AbsoluteAxis::Vertical, LineBool::False()));
+            return true;
         }
     }
+    return false;
 }
 
 }
 
 #endif
+
+#line 1 "src/ui/diff_width_data.h"
+
+namespace gpui::component {
+
+struct DiffWidthClassRange {
+    uint32_t lo;
+    uint32_t hi;
+    uint8_t id;
+};
+
+static constexpr DiffWidthClassRange kDiffWidthClassRanges[] = {
+    {0xA, 0xA, 1},          {0xD, 0xD, 2},          {0x23, 0x23, 3},
+    {0x2A, 0x2A, 3},        {0x30, 0x39, 3},        {0xA9, 0xA9, 3},
+    {0xAD, 0xAD, 4},        {0xAE, 0xAE, 3},        {0x300, 0x34E, 4},
+    {0x34F, 0x34F, 5},      {0x350, 0x36F, 4},      {0x483, 0x489, 4},
+    {0x591, 0x5BD, 4},      {0x5BF, 0x5BF, 4},      {0x5C1, 0x5C2, 4},
+    {0x5C4, 0x5C5, 4},      {0x5C7, 0x5C7, 4},      {0x5D0, 0x5D0, 6},
+    {0x5DC, 0x5DC, 7},      {0x605, 0x605, 8},      {0x610, 0x61A, 4},
+    {0x61C, 0x61C, 4},      {0x622, 0x623, 9},      {0x625, 0x625, 9},
+    {0x627, 0x627, 9},      {0x644, 0x644, 10},     {0x64B, 0x65F, 4},
+    {0x670, 0x670, 4},      {0x671, 0x673, 9},      {0x675, 0x675, 9},
+    {0x6B5, 0x6B8, 10},     {0x6D6, 0x6DC, 4},      {0x6DF, 0x6E4, 4},
+    {0x6E7, 0x6E8, 4},      {0x6EA, 0x6ED, 4},      {0x70F, 0x70F, 4},
+    {0x711, 0x711, 4},      {0x730, 0x74A, 4},      {0x76A, 0x76A, 10},
+    {0x773, 0x774, 9},      {0x7A6, 0x7B0, 4},      {0x7EB, 0x7F3, 4},
+    {0x7FD, 0x7FD, 4},      {0x816, 0x819, 4},      {0x81B, 0x823, 4},
+    {0x825, 0x827, 4},      {0x829, 0x82D, 4},      {0x859, 0x85B, 4},
+    {0x870, 0x882, 9},      {0x890, 0x891, 8},      {0x897, 0x89F, 4},
+    {0x8A6, 0x8A6, 10},     {0x8C7, 0x8C7, 10},     {0x8CA, 0x8E1, 4},
+    {0x8E2, 0x8E2, 8},      {0x8E3, 0x902, 4},      {0x93A, 0x93A, 4},
+    {0x93C, 0x93C, 4},      {0x941, 0x948, 4},      {0x94D, 0x94D, 4},
+    {0x951, 0x957, 4},      {0x962, 0x963, 4},      {0x981, 0x981, 4},
+    {0x9BC, 0x9BC, 4},      {0x9BE, 0x9BE, 8},      {0x9C1, 0x9C4, 4},
+    {0x9CD, 0x9CD, 4},      {0x9D7, 0x9D7, 8},      {0x9E2, 0x9E3, 4},
+    {0x9FE, 0x9FE, 4},      {0xA01, 0xA02, 4},      {0xA3C, 0xA3C, 4},
+    {0xA41, 0xA42, 4},      {0xA47, 0xA48, 4},      {0xA4B, 0xA4D, 4},
+    {0xA51, 0xA51, 4},      {0xA70, 0xA71, 4},      {0xA75, 0xA75, 4},
+    {0xA81, 0xA82, 4},      {0xABC, 0xABC, 4},      {0xAC1, 0xAC5, 4},
+    {0xAC7, 0xAC8, 4},      {0xACD, 0xACD, 4},      {0xAE2, 0xAE3, 4},
+    {0xAFA, 0xAFF, 4},      {0xB01, 0xB01, 4},      {0xB3C, 0xB3C, 4},
+    {0xB3E, 0xB3E, 8},      {0xB3F, 0xB3F, 4},      {0xB41, 0xB44, 4},
+    {0xB4D, 0xB4D, 4},      {0xB55, 0xB56, 4},      {0xB57, 0xB57, 8},
+    {0xB62, 0xB63, 4},      {0xB82, 0xB82, 4},      {0xBBE, 0xBBE, 8},
+    {0xBC0, 0xBC0, 4},      {0xBCD, 0xBCD, 4},      {0xBD7, 0xBD7, 8},
+    {0xC00, 0xC00, 4},      {0xC04, 0xC04, 4},      {0xC3C, 0xC3C, 4},
+    {0xC3E, 0xC40, 4},      {0xC46, 0xC48, 4},      {0xC4A, 0xC4D, 4},
+    {0xC55, 0xC56, 4},      {0xC62, 0xC63, 4},      {0xC81, 0xC81, 4},
+    {0xCBC, 0xCBC, 4},      {0xCBF, 0xCBF, 4},      {0xCC0, 0xCC0, 8},
+    {0xCC2, 0xCC2, 8},      {0xCC6, 0xCC6, 4},      {0xCC7, 0xCC8, 8},
+    {0xCCA, 0xCCB, 8},      {0xCCC, 0xCCD, 4},      {0xCD5, 0xCD6, 8},
+    {0xCE2, 0xCE3, 4},      {0xD00, 0xD01, 4},      {0xD3B, 0xD3C, 4},
+    {0xD3E, 0xD3E, 8},      {0xD41, 0xD44, 4},      {0xD4D, 0xD4D, 4},
+    {0xD4E, 0xD4E, 8},      {0xD57, 0xD57, 8},      {0xD62, 0xD63, 4},
+    {0xD81, 0xD81, 4},      {0xDCA, 0xDCA, 4},      {0xDCF, 0xDCF, 8},
+    {0xDD2, 0xDD4, 4},      {0xDD6, 0xDD6, 4},      {0xDDF, 0xDDF, 8},
+    {0xE31, 0xE31, 4},      {0xE34, 0xE3A, 4},      {0xE47, 0xE4E, 4},
+    {0xEB1, 0xEB1, 4},      {0xEB4, 0xEBC, 4},      {0xEC8, 0xECE, 4},
+    {0xF18, 0xF19, 4},      {0xF35, 0xF35, 4},      {0xF37, 0xF37, 4},
+    {0xF39, 0xF39, 4},      {0xF71, 0xF7E, 4},      {0xF80, 0xF84, 4},
+    {0xF86, 0xF87, 4},      {0xF8D, 0xF97, 4},      {0xF99, 0xFBC, 4},
+    {0xFC6, 0xFC6, 4},      {0x102D, 0x1030, 4},    {0x1032, 0x1037, 4},
+    {0x1039, 0x103A, 4},    {0x103D, 0x103E, 4},    {0x1058, 0x1059, 4},
+    {0x105E, 0x1060, 4},    {0x1071, 0x1074, 4},    {0x1082, 0x1082, 4},
+    {0x1085, 0x1086, 4},    {0x108D, 0x108D, 4},    {0x109D, 0x109D, 4},
+    {0x1100, 0x115F, 11},   {0x1160, 0x11FF, 8},    {0x135D, 0x135F, 4},
+    {0x1712, 0x1714, 4},    {0x1715, 0x1715, 8},    {0x1732, 0x1733, 4},
+    {0x1734, 0x1734, 8},    {0x1752, 0x1753, 4},    {0x1772, 0x1773, 4},
+    {0x1780, 0x1782, 12},   {0x1784, 0x1787, 12},   {0x1789, 0x178C, 12},
+    {0x178E, 0x1793, 12},   {0x1795, 0x1798, 12},   {0x179B, 0x179D, 12},
+    {0x17A0, 0x17A0, 12},   {0x17A2, 0x17A2, 12},   {0x17A4, 0x17A4, 11},
+    {0x17A7, 0x17A7, 12},   {0x17AB, 0x17AC, 12},   {0x17AF, 0x17AF, 12},
+    {0x17B4, 0x17B5, 5},    {0x17B7, 0x17BD, 4},    {0x17C6, 0x17C6, 4},
+    {0x17C9, 0x17D1, 4},    {0x17D2, 0x17D2, 13},   {0x17D3, 0x17D3, 4},
+    {0x17D8, 0x17D8, 14},   {0x17DD, 0x17DD, 4},    {0x180B, 0x180D, 5},
+    {0x180E, 0x180E, 8},    {0x180F, 0x180F, 5},    {0x1885, 0x1886, 4},
+    {0x18A9, 0x18A9, 4},    {0x1920, 0x1922, 4},    {0x1927, 0x1928, 4},
+    {0x1932, 0x1932, 4},    {0x1939, 0x193B, 4},    {0x1A10, 0x1A10, 15},
+    {0x1A15, 0x1A15, 16},   {0x1A17, 0x1A17, 17},   {0x1A18, 0x1A18, 4},
+    {0x1A1B, 0x1A1B, 4},    {0x1A56, 0x1A56, 4},    {0x1A58, 0x1A5E, 4},
+    {0x1A60, 0x1A60, 4},    {0x1A62, 0x1A62, 4},    {0x1A65, 0x1A6C, 4},
+    {0x1A73, 0x1A7C, 4},    {0x1A7F, 0x1A7F, 4},    {0x1AB0, 0x1ADD, 4},
+    {0x1AE0, 0x1AEB, 4},    {0x1B00, 0x1B03, 4},    {0x1B34, 0x1B34, 4},
+    {0x1B35, 0x1B35, 8},    {0x1B36, 0x1B3A, 4},    {0x1B3B, 0x1B3B, 8},
+    {0x1B3C, 0x1B3C, 4},    {0x1B3D, 0x1B3D, 8},    {0x1B42, 0x1B42, 4},
+    {0x1B43, 0x1B44, 8},    {0x1B6B, 0x1B73, 4},    {0x1B80, 0x1B81, 4},
+    {0x1BA2, 0x1BA5, 4},    {0x1BA8, 0x1BA9, 4},    {0x1BAA, 0x1BAA, 8},
+    {0x1BAB, 0x1BAD, 4},    {0x1BE6, 0x1BE6, 4},    {0x1BE8, 0x1BE9, 4},
+    {0x1BED, 0x1BED, 4},    {0x1BEF, 0x1BF1, 4},    {0x1BF2, 0x1BF3, 8},
+    {0x1C2C, 0x1C33, 4},    {0x1C36, 0x1C37, 4},    {0x1CD0, 0x1CD2, 4},
+    {0x1CD4, 0x1CE0, 4},    {0x1CE2, 0x1CE8, 4},    {0x1CED, 0x1CED, 4},
+    {0x1CF4, 0x1CF4, 4},    {0x1CF8, 0x1CF9, 4},    {0x1DC0, 0x1DFF, 4},
+    {0x200B, 0x200B, 4},    {0x200C, 0x200C, 8},    {0x200D, 0x200D, 18},
+    {0x200E, 0x200F, 4},    {0x2018, 0x2019, 19},   {0x201C, 0x201D, 19},
+    {0x202A, 0x202E, 4},    {0x203C, 0x203C, 3},    {0x2049, 0x2049, 3},
+    {0x2060, 0x2064, 4},    {0x2065, 0x2069, 8},    {0x206A, 0x206F, 4},
+    {0x20D0, 0x20E2, 4},    {0x20E3, 0x20E3, 20},   {0x20E4, 0x20F0, 4},
+    {0x2122, 0x2122, 3},    {0x2139, 0x2139, 3},    {0x2194, 0x2199, 3},
+    {0x21A9, 0x21AA, 3},    {0x231A, 0x231B, 21},   {0x2328, 0x2328, 3},
+    {0x2329, 0x232A, 11},   {0x23CF, 0x23CF, 3},    {0x23E9, 0x23EC, 21},
+    {0x23ED, 0x23EF, 3},    {0x23F0, 0x23F0, 21},   {0x23F1, 0x23F2, 3},
+    {0x23F3, 0x23F3, 21},   {0x23F8, 0x23FA, 3},    {0x24C2, 0x24C2, 3},
+    {0x25AA, 0x25AB, 3},    {0x25B6, 0x25B6, 3},    {0x25C0, 0x25C0, 3},
+    {0x25FB, 0x25FC, 3},    {0x25FD, 0x25FE, 21},   {0x2600, 0x2604, 3},
+    {0x260E, 0x260E, 3},    {0x2611, 0x2611, 3},    {0x2614, 0x2615, 21},
+    {0x2618, 0x2618, 3},    {0x261D, 0x261D, 22},   {0x2620, 0x2620, 3},
+    {0x2622, 0x2623, 3},    {0x2626, 0x2626, 3},    {0x262A, 0x262A, 3},
+    {0x262E, 0x262F, 3},    {0x2630, 0x2637, 11},   {0x2638, 0x263A, 3},
+    {0x2640, 0x2640, 3},    {0x2642, 0x2642, 3},    {0x2648, 0x2653, 21},
+    {0x265F, 0x2660, 3},    {0x2663, 0x2663, 3},    {0x2665, 0x2666, 3},
+    {0x2668, 0x2668, 3},    {0x267B, 0x267B, 3},    {0x267E, 0x267E, 3},
+    {0x267F, 0x267F, 21},   {0x268A, 0x268F, 11},   {0x2692, 0x2692, 3},
+    {0x2693, 0x2693, 21},   {0x2694, 0x2697, 3},    {0x2699, 0x2699, 3},
+    {0x269B, 0x269C, 3},    {0x26A0, 0x26A0, 3},    {0x26A1, 0x26A1, 21},
+    {0x26A7, 0x26A7, 3},    {0x26AA, 0x26AB, 21},   {0x26B0, 0x26B1, 3},
+    {0x26BD, 0x26BE, 21},   {0x26C4, 0x26C5, 21},   {0x26C8, 0x26C8, 3},
+    {0x26CE, 0x26CE, 21},   {0x26CF, 0x26CF, 3},    {0x26D1, 0x26D1, 3},
+    {0x26D3, 0x26D3, 3},    {0x26D4, 0x26D4, 21},   {0x26E9, 0x26E9, 3},
+    {0x26EA, 0x26EA, 21},   {0x26F0, 0x26F1, 3},    {0x26F2, 0x26F3, 21},
+    {0x26F4, 0x26F4, 3},    {0x26F5, 0x26F5, 21},   {0x26F7, 0x26F8, 3},
+    {0x26F9, 0x26F9, 22},   {0x26FA, 0x26FA, 21},   {0x26FD, 0x26FD, 21},
+    {0x2702, 0x2702, 3},    {0x2705, 0x2705, 21},   {0x2708, 0x2709, 3},
+    {0x270A, 0x270B, 23},   {0x270C, 0x270D, 22},   {0x270F, 0x270F, 3},
+    {0x2712, 0x2712, 3},    {0x2714, 0x2714, 3},    {0x2716, 0x2716, 3},
+    {0x271D, 0x271D, 3},    {0x2721, 0x2721, 3},    {0x2728, 0x2728, 21},
+    {0x2733, 0x2734, 3},    {0x2744, 0x2744, 3},    {0x2747, 0x2747, 3},
+    {0x274C, 0x274C, 21},   {0x274E, 0x274E, 21},   {0x2753, 0x2755, 21},
+    {0x2757, 0x2757, 21},   {0x2763, 0x2764, 3},    {0x2795, 0x2797, 21},
+    {0x27A1, 0x27A1, 3},    {0x27B0, 0x27B0, 21},   {0x27BF, 0x27BF, 21},
+    {0x2934, 0x2935, 3},    {0x2B05, 0x2B07, 3},    {0x2B1B, 0x2B1C, 21},
+    {0x2B50, 0x2B50, 21},   {0x2B55, 0x2B55, 21},   {0x2CEF, 0x2CF1, 4},
+    {0x2D31, 0x2D65, 24},   {0x2D6F, 0x2D6F, 24},   {0x2D7F, 0x2D7F, 25},
+    {0x2DE0, 0x2DFF, 4},    {0x2E80, 0x2E99, 11},   {0x2E9B, 0x2EF3, 11},
+    {0x2F00, 0x2FD5, 11},   {0x2FF0, 0x3029, 11},   {0x302A, 0x302D, 4},
+    {0x302E, 0x302F, 8},    {0x3030, 0x3030, 26},   {0x3031, 0x303C, 11},
+    {0x303D, 0x303D, 26},   {0x303E, 0x303E, 11},   {0x3041, 0x3096, 11},
+    {0x3099, 0x309A, 4},    {0x309B, 0x30FF, 11},   {0x3105, 0x312F, 11},
+    {0x3131, 0x3163, 11},   {0x3164, 0x3164, 8},    {0x3165, 0x318E, 11},
+    {0x3190, 0x31E5, 11},   {0x31EF, 0x321E, 11},   {0x3220, 0x3247, 11},
+    {0x3250, 0x3296, 11},   {0x3297, 0x3297, 26},   {0x3298, 0x3298, 11},
+    {0x3299, 0x3299, 26},   {0x329A, 0xA48C, 11},   {0xA490, 0xA4C6, 11},
+    {0xA4F8, 0xA4FB, 27},   {0xA4FC, 0xA4FD, 28},   {0xA66F, 0xA672, 4},
+    {0xA674, 0xA67D, 4},    {0xA69E, 0xA69F, 4},    {0xA6F0, 0xA6F1, 4},
+    {0xA802, 0xA802, 4},    {0xA806, 0xA806, 4},    {0xA80B, 0xA80B, 4},
+    {0xA825, 0xA826, 4},    {0xA82C, 0xA82C, 4},    {0xA8C4, 0xA8C5, 4},
+    {0xA8E0, 0xA8F1, 4},    {0xA8FA, 0xA8FA, 8},    {0xA8FF, 0xA8FF, 4},
+    {0xA926, 0xA92D, 4},    {0xA947, 0xA951, 4},    {0xA953, 0xA953, 8},
+    {0xA960, 0xA97C, 11},   {0xA980, 0xA982, 4},    {0xA9B3, 0xA9B3, 4},
+    {0xA9B6, 0xA9B9, 4},    {0xA9BC, 0xA9BD, 4},    {0xA9C0, 0xA9C0, 8},
+    {0xA9E5, 0xA9E5, 4},    {0xAA29, 0xAA2E, 4},    {0xAA31, 0xAA32, 4},
+    {0xAA35, 0xAA36, 4},    {0xAA43, 0xAA43, 4},    {0xAA4C, 0xAA4C, 4},
+    {0xAA7C, 0xAA7C, 4},    {0xAAB0, 0xAAB0, 4},    {0xAAB2, 0xAAB4, 4},
+    {0xAAB7, 0xAAB8, 4},    {0xAABE, 0xAABF, 4},    {0xAAC1, 0xAAC1, 4},
+    {0xAAEC, 0xAAED, 4},    {0xAAF6, 0xAAF6, 4},    {0xABE5, 0xABE5, 4},
+    {0xABE8, 0xABE8, 4},    {0xABED, 0xABED, 4},    {0xAC00, 0xD7A3, 11},
+    {0xD7B0, 0xD7C6, 8},    {0xD7CB, 0xD7FB, 8},    {0xF900, 0xFAFF, 11},
+    {0xFB1E, 0xFB1E, 4},    {0xFE00, 0xFE00, 5},    {0xFE01, 0xFE01, 29},
+    {0xFE02, 0xFE0D, 5},    {0xFE0E, 0xFE0E, 30},   {0xFE0F, 0xFE0F, 31},
+    {0xFE10, 0xFE19, 11},   {0xFE20, 0xFE2F, 4},    {0xFE30, 0xFE52, 11},
+    {0xFE54, 0xFE66, 11},   {0xFE68, 0xFE6B, 11},   {0xFEFF, 0xFEFF, 4},
+    {0xFF01, 0xFF60, 11},   {0xFF9E, 0xFFA0, 8},    {0xFFE0, 0xFFE6, 11},
+    {0xFFF0, 0xFFF8, 8},    {0x101FD, 0x101FD, 4},  {0x102E0, 0x102E0, 4},
+    {0x10376, 0x1037A, 4},  {0x10A01, 0x10A03, 4},  {0x10A05, 0x10A06, 4},
+    {0x10A0C, 0x10A0F, 4},  {0x10A38, 0x10A3A, 4},  {0x10A3F, 0x10A3F, 4},
+    {0x10AE5, 0x10AE6, 4},  {0x10C03, 0x10C03, 32}, {0x10C32, 0x10C32, 33},
+    {0x10D24, 0x10D27, 4},  {0x10D69, 0x10D6D, 4},  {0x10EAB, 0x10EAC, 4},
+    {0x10EFA, 0x10EFF, 4},  {0x10F46, 0x10F50, 4},  {0x10F82, 0x10F85, 4},
+    {0x11001, 0x11001, 4},  {0x11038, 0x11046, 4},  {0x11070, 0x11070, 4},
+    {0x11073, 0x11074, 4},  {0x1107F, 0x11081, 4},  {0x110B3, 0x110B6, 4},
+    {0x110B9, 0x110BA, 4},  {0x110C2, 0x110C2, 4},  {0x11100, 0x11102, 4},
+    {0x11127, 0x1112B, 4},  {0x1112D, 0x11134, 4},  {0x11173, 0x11173, 4},
+    {0x11180, 0x11181, 4},  {0x111B6, 0x111BE, 4},  {0x111C0, 0x111C0, 8},
+    {0x111C2, 0x111C3, 8},  {0x111C9, 0x111CC, 4},  {0x111CF, 0x111CF, 4},
+    {0x1122F, 0x11231, 4},  {0x11234, 0x11234, 4},  {0x11235, 0x11235, 8},
+    {0x11236, 0x11237, 4},  {0x1123E, 0x1123E, 4},  {0x11241, 0x11241, 4},
+    {0x112DF, 0x112DF, 4},  {0x112E3, 0x112EA, 4},  {0x11300, 0x11301, 4},
+    {0x1133B, 0x1133C, 4},  {0x1133E, 0x1133E, 8},  {0x11340, 0x11340, 4},
+    {0x1134D, 0x1134D, 8},  {0x11357, 0x11357, 8},  {0x11366, 0x1136C, 4},
+    {0x11370, 0x11374, 4},  {0x113B8, 0x113B8, 8},  {0x113BB, 0x113C0, 4},
+    {0x113C2, 0x113C2, 8},  {0x113C5, 0x113C5, 8},  {0x113C7, 0x113C9, 8},
+    {0x113CE, 0x113CE, 4},  {0x113CF, 0x113CF, 8},  {0x113D0, 0x113D0, 4},
+    {0x113D1, 0x113D1, 8},  {0x113D2, 0x113D2, 4},  {0x113E1, 0x113E2, 4},
+    {0x11438, 0x1143F, 4},  {0x11442, 0x11444, 4},  {0x11446, 0x11446, 4},
+    {0x1145E, 0x1145E, 4},  {0x114B0, 0x114B0, 8},  {0x114B3, 0x114B8, 4},
+    {0x114BA, 0x114BA, 4},  {0x114BD, 0x114BD, 8},  {0x114BF, 0x114C0, 4},
+    {0x114C2, 0x114C3, 4},  {0x115AF, 0x115AF, 8},  {0x115B2, 0x115B5, 4},
+    {0x115BC, 0x115BD, 4},  {0x115BF, 0x115C0, 4},  {0x115DC, 0x115DD, 4},
+    {0x11633, 0x1163A, 4},  {0x1163D, 0x1163D, 4},  {0x1163F, 0x11640, 4},
+    {0x116AB, 0x116AB, 4},  {0x116AD, 0x116AD, 4},  {0x116B0, 0x116B5, 4},
+    {0x116B6, 0x116B6, 8},  {0x116B7, 0x116B7, 4},  {0x1171D, 0x1171D, 4},
+    {0x1171F, 0x1171F, 4},  {0x11722, 0x11725, 4},  {0x11727, 0x1172B, 4},
+    {0x1182F, 0x11837, 4},  {0x11839, 0x1183A, 4},  {0x11930, 0x11930, 8},
+    {0x1193B, 0x1193C, 4},  {0x1193D, 0x1193D, 8},  {0x1193E, 0x1193E, 4},
+    {0x1193F, 0x1193F, 8},  {0x11941, 0x11941, 8},  {0x11943, 0x11943, 4},
+    {0x119D4, 0x119D7, 4},  {0x119DA, 0x119DB, 4},  {0x119E0, 0x119E0, 4},
+    {0x11A01, 0x11A0A, 4},  {0x11A33, 0x11A38, 4},  {0x11A3B, 0x11A3E, 4},
+    {0x11A47, 0x11A47, 4},  {0x11A51, 0x11A56, 4},  {0x11A59, 0x11A5B, 4},
+    {0x11A84, 0x11A89, 8},  {0x11A8A, 0x11A96, 4},  {0x11A98, 0x11A99, 4},
+    {0x11B60, 0x11B60, 4},  {0x11B62, 0x11B64, 4},  {0x11B66, 0x11B66, 4},
+    {0x11C30, 0x11C36, 4},  {0x11C38, 0x11C3D, 4},  {0x11C3F, 0x11C3F, 4},
+    {0x11C92, 0x11CA7, 4},  {0x11CAA, 0x11CB0, 4},  {0x11CB2, 0x11CB3, 4},
+    {0x11CB5, 0x11CB6, 4},  {0x11D31, 0x11D36, 4},  {0x11D3A, 0x11D3A, 4},
+    {0x11D3C, 0x11D3D, 4},  {0x11D3F, 0x11D45, 4},  {0x11D46, 0x11D46, 8},
+    {0x11D47, 0x11D47, 4},  {0x11D90, 0x11D91, 4},  {0x11D95, 0x11D95, 4},
+    {0x11D97, 0x11D97, 4},  {0x11EF3, 0x11EF4, 4},  {0x11F00, 0x11F01, 4},
+    {0x11F02, 0x11F02, 8},  {0x11F36, 0x11F3A, 4},  {0x11F40, 0x11F40, 4},
+    {0x11F41, 0x11F41, 8},  {0x11F42, 0x11F42, 4},  {0x11F5A, 0x11F5A, 4},
+    {0x13440, 0x13440, 4},  {0x13447, 0x13455, 4},  {0x1611E, 0x16129, 4},
+    {0x1612D, 0x1612F, 4},  {0x16AF0, 0x16AF4, 4},  {0x16B30, 0x16B36, 4},
+    {0x16D63, 0x16D63, 34}, {0x16D67, 0x16D67, 35}, {0x16D68, 0x16D68, 36},
+    {0x16D69, 0x16D69, 37}, {0x16F4F, 0x16F4F, 4},  {0x16F8F, 0x16F92, 4},
+    {0x16FE0, 0x16FE3, 11}, {0x16FE4, 0x16FE4, 4},  {0x16FF0, 0x16FF1, 8},
+    {0x16FF2, 0x16FF6, 11}, {0x17000, 0x18CD5, 11}, {0x18CFF, 0x18D1E, 11},
+    {0x18D80, 0x18DF2, 11}, {0x1AFF0, 0x1AFF3, 11}, {0x1AFF5, 0x1AFFB, 11},
+    {0x1AFFD, 0x1AFFE, 11}, {0x1B000, 0x1B122, 11}, {0x1B132, 0x1B132, 11},
+    {0x1B150, 0x1B152, 11}, {0x1B155, 0x1B155, 11}, {0x1B164, 0x1B167, 11},
+    {0x1B170, 0x1B2FB, 11}, {0x1BC9D, 0x1BC9E, 4},  {0x1BCA0, 0x1BCA3, 4},
+    {0x1CF00, 0x1CF2D, 4},  {0x1CF30, 0x1CF46, 4},  {0x1D165, 0x1D166, 8},
+    {0x1D167, 0x1D169, 4},  {0x1D16D, 0x1D172, 8},  {0x1D173, 0x1D182, 4},
+    {0x1D185, 0x1D18B, 4},  {0x1D1AA, 0x1D1AD, 4},  {0x1D242, 0x1D244, 4},
+    {0x1D300, 0x1D356, 11}, {0x1D360, 0x1D376, 11}, {0x1DA00, 0x1DA36, 4},
+    {0x1DA3B, 0x1DA6C, 4},  {0x1DA75, 0x1DA75, 4},  {0x1DA84, 0x1DA84, 4},
+    {0x1DA9B, 0x1DA9F, 4},  {0x1DAA1, 0x1DAAF, 4},  {0x1E000, 0x1E006, 4},
+    {0x1E008, 0x1E018, 4},  {0x1E01B, 0x1E021, 4},  {0x1E023, 0x1E024, 4},
+    {0x1E026, 0x1E02A, 4},  {0x1E08F, 0x1E08F, 4},  {0x1E130, 0x1E136, 4},
+    {0x1E2AE, 0x1E2AE, 4},  {0x1E2EC, 0x1E2EF, 4},  {0x1E4EC, 0x1E4EF, 4},
+    {0x1E5EE, 0x1E5EF, 4},  {0x1E6E3, 0x1E6E3, 4},  {0x1E6E6, 0x1E6E6, 4},
+    {0x1E6EE, 0x1E6EF, 4},  {0x1E6F5, 0x1E6F5, 4},  {0x1E8D0, 0x1E8D6, 4},
+    {0x1E944, 0x1E94A, 4},  {0x1F004, 0x1F004, 21}, {0x1F0CF, 0x1F0CF, 38},
+    {0x1F170, 0x1F171, 3},  {0x1F17E, 0x1F17F, 3},  {0x1F18E, 0x1F18E, 38},
+    {0x1F191, 0x1F19A, 38}, {0x1F1E6, 0x1F1FF, 39}, {0x1F200, 0x1F200, 11},
+    {0x1F201, 0x1F201, 38}, {0x1F202, 0x1F202, 26}, {0x1F210, 0x1F219, 11},
+    {0x1F21A, 0x1F21A, 40}, {0x1F21B, 0x1F22E, 11}, {0x1F22F, 0x1F22F, 40},
+    {0x1F230, 0x1F231, 11}, {0x1F232, 0x1F236, 38}, {0x1F237, 0x1F237, 26},
+    {0x1F238, 0x1F23A, 38}, {0x1F23B, 0x1F23B, 11}, {0x1F240, 0x1F248, 11},
+    {0x1F250, 0x1F251, 38}, {0x1F260, 0x1F265, 11}, {0x1F300, 0x1F30C, 38},
+    {0x1F30D, 0x1F30F, 21}, {0x1F310, 0x1F314, 38}, {0x1F315, 0x1F315, 21},
+    {0x1F316, 0x1F31B, 38}, {0x1F31C, 0x1F31C, 21}, {0x1F31D, 0x1F320, 38},
+    {0x1F321, 0x1F321, 3},  {0x1F324, 0x1F32C, 3},  {0x1F32D, 0x1F335, 38},
+    {0x1F336, 0x1F336, 3},  {0x1F337, 0x1F377, 38}, {0x1F378, 0x1F378, 21},
+    {0x1F379, 0x1F37C, 38}, {0x1F37D, 0x1F37D, 3},  {0x1F37E, 0x1F384, 38},
+    {0x1F385, 0x1F385, 41}, {0x1F386, 0x1F392, 38}, {0x1F393, 0x1F393, 21},
+    {0x1F396, 0x1F397, 3},  {0x1F399, 0x1F39B, 3},  {0x1F39E, 0x1F39F, 3},
+    {0x1F3A0, 0x1F3A6, 38}, {0x1F3A7, 0x1F3A7, 21}, {0x1F3A8, 0x1F3AB, 38},
+    {0x1F3AC, 0x1F3AE, 21}, {0x1F3AF, 0x1F3C1, 38}, {0x1F3C2, 0x1F3C2, 23},
+    {0x1F3C3, 0x1F3C3, 41}, {0x1F3C4, 0x1F3C4, 23}, {0x1F3C5, 0x1F3C5, 38},
+    {0x1F3C6, 0x1F3C6, 21}, {0x1F3C7, 0x1F3C7, 41}, {0x1F3C8, 0x1F3C9, 38},
+    {0x1F3CA, 0x1F3CA, 23}, {0x1F3CB, 0x1F3CC, 22}, {0x1F3CD, 0x1F3CE, 3},
+    {0x1F3CF, 0x1F3D3, 38}, {0x1F3D4, 0x1F3DF, 3},  {0x1F3E0, 0x1F3E0, 21},
+    {0x1F3E1, 0x1F3EC, 38}, {0x1F3ED, 0x1F3ED, 21}, {0x1F3EE, 0x1F3F0, 38},
+    {0x1F3F3, 0x1F3F3, 3},  {0x1F3F4, 0x1F3F4, 42}, {0x1F3F5, 0x1F3F5, 3},
+    {0x1F3F7, 0x1F3F7, 3},  {0x1F3F8, 0x1F3FA, 38}, {0x1F3FB, 0x1F3FF, 43},
+    {0x1F400, 0x1F407, 38}, {0x1F408, 0x1F408, 21}, {0x1F409, 0x1F414, 38},
+    {0x1F415, 0x1F415, 21}, {0x1F416, 0x1F41E, 38}, {0x1F41F, 0x1F41F, 21},
+    {0x1F420, 0x1F425, 38}, {0x1F426, 0x1F426, 21}, {0x1F427, 0x1F43E, 38},
+    {0x1F43F, 0x1F43F, 3},  {0x1F440, 0x1F440, 38}, {0x1F441, 0x1F441, 3},
+    {0x1F442, 0x1F442, 23}, {0x1F443, 0x1F443, 41}, {0x1F444, 0x1F445, 38},
+    {0x1F446, 0x1F449, 23}, {0x1F44A, 0x1F44C, 41}, {0x1F44D, 0x1F44E, 23},
+    {0x1F44F, 0x1F450, 41}, {0x1F451, 0x1F452, 38}, {0x1F453, 0x1F453, 21},
+    {0x1F454, 0x1F465, 38}, {0x1F466, 0x1F469, 41}, {0x1F46A, 0x1F46A, 23},
+    {0x1F46B, 0x1F478, 41}, {0x1F479, 0x1F47B, 38}, {0x1F47C, 0x1F47C, 41},
+    {0x1F47D, 0x1F47D, 21}, {0x1F47E, 0x1F480, 38}, {0x1F481, 0x1F483, 41},
+    {0x1F484, 0x1F484, 38}, {0x1F485, 0x1F487, 41}, {0x1F488, 0x1F48E, 38},
+    {0x1F48F, 0x1F48F, 41}, {0x1F490, 0x1F490, 38}, {0x1F491, 0x1F491, 41},
+    {0x1F492, 0x1F4A2, 38}, {0x1F4A3, 0x1F4A3, 21}, {0x1F4A4, 0x1F4A9, 38},
+    {0x1F4AA, 0x1F4AA, 41}, {0x1F4AB, 0x1F4AF, 38}, {0x1F4B0, 0x1F4B0, 21},
+    {0x1F4B1, 0x1F4B2, 38}, {0x1F4B3, 0x1F4B3, 21}, {0x1F4B4, 0x1F4BA, 38},
+    {0x1F4BB, 0x1F4BB, 21}, {0x1F4BC, 0x1F4BE, 38}, {0x1F4BF, 0x1F4BF, 21},
+    {0x1F4C0, 0x1F4CA, 38}, {0x1F4CB, 0x1F4CB, 21}, {0x1F4CC, 0x1F4D9, 38},
+    {0x1F4DA, 0x1F4DA, 21}, {0x1F4DB, 0x1F4DE, 38}, {0x1F4DF, 0x1F4DF, 21},
+    {0x1F4E0, 0x1F4E3, 38}, {0x1F4E4, 0x1F4E6, 21}, {0x1F4E7, 0x1F4E9, 38},
+    {0x1F4EA, 0x1F4ED, 21}, {0x1F4EE, 0x1F4F6, 38}, {0x1F4F7, 0x1F4F7, 21},
+    {0x1F4F8, 0x1F4F8, 38}, {0x1F4F9, 0x1F4FB, 21}, {0x1F4FC, 0x1F4FC, 38},
+    {0x1F4FD, 0x1F4FD, 3},  {0x1F4FF, 0x1F507, 38}, {0x1F508, 0x1F508, 21},
+    {0x1F509, 0x1F50C, 38}, {0x1F50D, 0x1F50D, 21}, {0x1F50E, 0x1F511, 38},
+    {0x1F512, 0x1F513, 21}, {0x1F514, 0x1F53D, 38}, {0x1F549, 0x1F54A, 3},
+    {0x1F54B, 0x1F54E, 38}, {0x1F550, 0x1F567, 21}, {0x1F56F, 0x1F570, 3},
+    {0x1F573, 0x1F573, 3},  {0x1F574, 0x1F575, 22}, {0x1F576, 0x1F579, 3},
+    {0x1F57A, 0x1F57A, 41}, {0x1F587, 0x1F587, 3},  {0x1F58A, 0x1F58D, 3},
+    {0x1F590, 0x1F590, 22}, {0x1F595, 0x1F596, 41}, {0x1F5A4, 0x1F5A4, 38},
+    {0x1F5A5, 0x1F5A5, 3},  {0x1F5A8, 0x1F5A8, 3},  {0x1F5B1, 0x1F5B2, 3},
+    {0x1F5BC, 0x1F5BC, 3},  {0x1F5C2, 0x1F5C4, 3},  {0x1F5D1, 0x1F5D3, 3},
+    {0x1F5DC, 0x1F5DE, 3},  {0x1F5E1, 0x1F5E1, 3},  {0x1F5E3, 0x1F5E3, 3},
+    {0x1F5E8, 0x1F5E8, 3},  {0x1F5EF, 0x1F5EF, 3},  {0x1F5F3, 0x1F5F3, 3},
+    {0x1F5FA, 0x1F5FA, 3},  {0x1F5FB, 0x1F60F, 38}, {0x1F610, 0x1F610, 21},
+    {0x1F611, 0x1F644, 38}, {0x1F645, 0x1F647, 41}, {0x1F648, 0x1F64A, 38},
+    {0x1F64B, 0x1F64F, 41}, {0x1F680, 0x1F686, 38}, {0x1F687, 0x1F687, 21},
+    {0x1F688, 0x1F68C, 38}, {0x1F68D, 0x1F68D, 21}, {0x1F68E, 0x1F690, 38},
+    {0x1F691, 0x1F691, 21}, {0x1F692, 0x1F693, 38}, {0x1F694, 0x1F694, 21},
+    {0x1F695, 0x1F697, 38}, {0x1F698, 0x1F698, 21}, {0x1F699, 0x1F6A2, 38},
+    {0x1F6A3, 0x1F6A3, 41}, {0x1F6A4, 0x1F6AC, 38}, {0x1F6AD, 0x1F6AD, 21},
+    {0x1F6AE, 0x1F6B1, 38}, {0x1F6B2, 0x1F6B2, 21}, {0x1F6B3, 0x1F6B3, 38},
+    {0x1F6B4, 0x1F6B6, 41}, {0x1F6B7, 0x1F6B8, 38}, {0x1F6B9, 0x1F6BA, 21},
+    {0x1F6BB, 0x1F6BB, 38}, {0x1F6BC, 0x1F6BC, 21}, {0x1F6BD, 0x1F6BF, 38},
+    {0x1F6C0, 0x1F6C0, 41}, {0x1F6C1, 0x1F6C5, 38}, {0x1F6CB, 0x1F6CB, 3},
+    {0x1F6CC, 0x1F6CC, 41}, {0x1F6CD, 0x1F6CF, 3},  {0x1F6D0, 0x1F6D2, 38},
+    {0x1F6D5, 0x1F6D8, 38}, {0x1F6DC, 0x1F6DF, 38}, {0x1F6E0, 0x1F6E5, 3},
+    {0x1F6E9, 0x1F6E9, 3},  {0x1F6EB, 0x1F6EC, 38}, {0x1F6F0, 0x1F6F0, 3},
+    {0x1F6F3, 0x1F6F3, 3},  {0x1F6F4, 0x1F6FC, 38}, {0x1F7E0, 0x1F7EB, 38},
+    {0x1F7F0, 0x1F7F0, 38}, {0x1F90C, 0x1F90C, 41}, {0x1F90D, 0x1F90E, 38},
+    {0x1F90F, 0x1F90F, 41}, {0x1F910, 0x1F917, 38}, {0x1F918, 0x1F91F, 41},
+    {0x1F920, 0x1F925, 38}, {0x1F926, 0x1F926, 41}, {0x1F927, 0x1F92F, 38},
+    {0x1F930, 0x1F939, 41}, {0x1F93A, 0x1F93A, 38}, {0x1F93C, 0x1F93E, 41},
+    {0x1F93F, 0x1F945, 38}, {0x1F947, 0x1F976, 38}, {0x1F977, 0x1F977, 41},
+    {0x1F978, 0x1F9B4, 38}, {0x1F9B5, 0x1F9B6, 41}, {0x1F9B7, 0x1F9B7, 38},
+    {0x1F9B8, 0x1F9B9, 41}, {0x1F9BA, 0x1F9BA, 38}, {0x1F9BB, 0x1F9BB, 41},
+    {0x1F9BC, 0x1F9CC, 38}, {0x1F9CD, 0x1F9CF, 41}, {0x1F9D0, 0x1F9D0, 38},
+    {0x1F9D1, 0x1F9DD, 41}, {0x1F9DE, 0x1F9FF, 38}, {0x1FA70, 0x1FA7C, 38},
+    {0x1FA80, 0x1FA8A, 38}, {0x1FA8E, 0x1FAC2, 38}, {0x1FAC3, 0x1FAC5, 41},
+    {0x1FAC6, 0x1FAC6, 38}, {0x1FAC8, 0x1FAC8, 38}, {0x1FACD, 0x1FADC, 38},
+    {0x1FADF, 0x1FAEA, 38}, {0x1FAEF, 0x1FAEF, 38}, {0x1FAF0, 0x1FAF8, 41},
+    {0x20000, 0x2FFFD, 11}, {0x30000, 0x3FFFD, 11}, {0xE0000, 0xE0000, 8},
+    {0xE0001, 0xE0001, 4},  {0xE0002, 0xE001F, 8},  {0xE0020, 0xE002F, 4},
+    {0xE0030, 0xE0039, 44}, {0xE003A, 0xE0060, 4},  {0xE0061, 0xE007A, 45},
+    {0xE007B, 0xE007E, 4},  {0xE007F, 0xE007F, 46}, {0xE0080, 0xE00FF, 8},
+    {0xE0100, 0xE01EF, 5},  {0xE01F0, 0xE0FFF, 8},
+};
+static constexpr uint16_t kDiffWidthTransitions[][132] = {
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101,
+        0x101, 0x101,
+    },
+    {
+        0x100, 0x000, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x206, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x206, 0x100, 0x100, 0x206, 0x100, 0x100, 0x206, 0x100, 0x100, 0x100,
+        0x206, 0x100, 0x100, 0x100, 0x100, 0x100, 0x206, 0x100, 0x100, 0x206,
+        0x100, 0x100, 0x100, 0x206, 0x100, 0x100, 0x100, 0x206, 0x100, 0x206,
+        0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x100, 0x100, 0x100,
+        0x206, 0x100, 0x206, 0x206, 0x100, 0x006, 0x100, 0x100, 0x100, 0x100,
+        0x206, 0x100, 0x100, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206,
+        0x100, 0x100, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x100, 0x100, 0x206, 0x100, 0x206, 0x206, 0x206, 0x006,
+        0x100, 0x100, 0x100, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x206, 0x100, 0x206, 0x206, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x100, 0x100, 0x100, 0x206, 0x206, 0x206, 0x206, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x000, 0x000, 0x000, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x003, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000,
+    },
+    {
+        0x000, 0x000, 0x002, 0x003, 0x004, 0x005, 0x000, 0x007, 0x008, 0x000,
+        0x000, 0x000, 0x00C, 0x000, 0x000, 0x000, 0x000, 0x011, 0x002, 0x002,
+        0x002, 0x003, 0x003, 0x003, 0x004, 0x004, 0x004, 0x01B, 0x005, 0x005,
+        0x005, 0x000, 0x020, 0x021, 0x007, 0x007, 0x007, 0x008, 0x008, 0x008,
+        0x028, 0x00C, 0x00C, 0x00C, 0x000, 0x011, 0x011, 0x011, 0x012, 0x002,
+        0x002, 0x000, 0x003, 0x003, 0x018, 0x004, 0x004, 0x039, 0x01B, 0x01B,
+        0x01B, 0x01C, 0x005, 0x005, 0x000, 0x000, 0x000, 0x000, 0x020, 0x020,
+        0x020, 0x021, 0x021, 0x021, 0x022, 0x007, 0x007, 0x025, 0x008, 0x008,
+        0x028, 0x028, 0x028, 0x029, 0x00C, 0x00C, 0x02D, 0x011, 0x011, 0x012,
+        0x000, 0x018, 0x039, 0x039, 0x039, 0x03A, 0x01B, 0x01B, 0x01C, 0x000,
+        0x000, 0x000, 0x000, 0x044, 0x020, 0x020, 0x047, 0x021, 0x021, 0x022,
+        0x025, 0x050, 0x028, 0x028, 0x029, 0x02D, 0x05C, 0x039, 0x039, 0x03A,
+        0x000, 0x000, 0x000, 0x044, 0x047, 0x050, 0x05C, 0x000, 0x000, 0x000,
+        0x000, 0x000,
+    },
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x000, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x000, 0x000, 0x000, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x000, 0x000, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102, 0x102,
+        0x102, 0x102,
+    },
+    {
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000,
+    },
+    {
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103, 0x103,
+        0x103, 0x103,
+    },
+    {
+        0x100, 0x100, 0x100, 0x000, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x000, 0x000, 0x000, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x000, 0x000, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x200,
+    },
+    {
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104, 0x104,
+        0x104, 0x104,
+    },
+    {
+        0x000, 0x000, 0x000, 0x003, 0xFF00, 0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000,  0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x003, 0x003, 0x003, 0xFF00, 0xFF00, 0xFF00, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000,  0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000,  0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x000, 0x003, 0x003, 0x000,  0xFF00, 0xFF00, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000,  0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000,  0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000,  0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000,  0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000,  0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000,  0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000,  0x000,  0x000,  0x000, 0x000, 0x000,
+        0x000, 0x000,
+    },
+    {
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300, 0x300,
+        0x300, 0x300,
+    },
+    {
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105, 0x105,
+        0x105, 0x105,
+    },
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x000, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x000, 0x000, 0x000, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x000, 0x000, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x000, 0x000, 0x000, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x003, 0x003, 0x003, 0x000, 0x000, 0x000, 0x039, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x039, 0x039,
+        0x039, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x039, 0x039, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000,
+    },
+    {
+        0x000, 0x000, 0x011, 0x000, 0x004, 0x01B, 0x01F, 0x020, 0x008, 0x000,
+        0x000, 0x000, 0x028, 0x000, 0x000, 0x000, 0x01F, 0x011, 0x011, 0x011,
+        0x011, 0x000, 0x000, 0x000, 0x004, 0x004, 0x004, 0x01B, 0x01B, 0x01B,
+        0x01B, 0x000, 0x020, 0x021, 0x020, 0x020, 0x020, 0x008, 0x008, 0x008,
+        0x028, 0x028, 0x028, 0x028, 0x01F, 0x011, 0x011, 0x011, 0x02D, 0x011,
+        0x011, 0x000, 0x000, 0x000, 0x018, 0x004, 0x004, 0x039, 0x01B, 0x01B,
+        0x01B, 0x03A, 0x01B, 0x01B, 0x000, 0x000, 0x000, 0x000, 0x020, 0x020,
+        0x020, 0x021, 0x021, 0x021, 0x044, 0x020, 0x020, 0x025, 0x008, 0x008,
+        0x028, 0x028, 0x028, 0x050, 0x028, 0x028, 0x02D, 0x011, 0x011, 0x02D,
+        0x000, 0x018, 0x039, 0x039, 0x039, 0x03A, 0x01B, 0x01B, 0x03A, 0x000,
+        0x01F, 0x000, 0x000, 0x044, 0x020, 0x020, 0x047, 0x021, 0x021, 0x044,
+        0x025, 0x050, 0x028, 0x028, 0x050, 0x02D, 0x05C, 0x039, 0x039, 0x03A,
+        0x01F, 0x000, 0x000, 0x044, 0x047, 0x050, 0x05C, 0x000, 0x000, 0x000,
+        0x000, 0x000,
+    },
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x200,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x200, 0x100,
+        0x100, 0x200, 0x100, 0x100, 0x200, 0x100, 0x100, 0x100, 0x200, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x200, 0x100, 0x100, 0x200, 0x100, 0x100,
+        0x100, 0x200, 0x100, 0x100, 0x100, 0x200, 0x100, 0x100, 0x100, 0x200,
+        0x100, 0x100, 0x200, 0x100, 0x100, 0x200, 0x100, 0x100, 0x200, 0x100,
+        0x100, 0x100, 0x200, 0x100, 0x100, 0x100, 0x100, 0x100, 0x200, 0x100,
+        0x100, 0x200, 0x100, 0x100, 0x100, 0x200, 0x100, 0x100, 0x200, 0x100,
+        0x200, 0x100, 0x100, 0x100, 0x200, 0x100, 0x100, 0x200, 0x100, 0x100,
+        0x100, 0x100, 0x200, 0x100, 0x100, 0x100, 0x200, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x200, 0x100, 0x100, 0x200, 0x100, 0x100,
+        0x100, 0x100, 0x200, 0x100, 0x100, 0x100, 0x100, 0x200, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x000, 0x000, 0x000, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x003, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x040, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000,
+    },
+    {
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x100, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x100,
+        0x206, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206, 0x100,
+        0x206, 0x006, 0x206, 0x206, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206,
+        0x206, 0x206, 0x100, 0x206, 0x206, 0x206, 0x100, 0x206, 0x100, 0x206,
+        0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206, 0x206, 0x100,
+        0x206, 0x100, 0x206, 0x206, 0x206, 0x006, 0x206, 0x206, 0x206, 0x100,
+        0x206, 0x206, 0x100, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206,
+        0x206, 0x100, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x100, 0x206, 0x100, 0x206, 0x206, 0x206, 0x006,
+        0x206, 0x206, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x206, 0x100, 0x206, 0x206, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206,
+    },
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x206, 0x100, 0x100, 0x100, 0x100, 0x006, 0x100, 0x100, 0x100,
+        0x206, 0x100, 0x100, 0x206, 0x100, 0x100, 0x206, 0x100, 0x100, 0x100,
+        0x206, 0x100, 0x100, 0x100, 0x100, 0x100, 0x206, 0x100, 0x100, 0x206,
+        0x100, 0x100, 0x100, 0x206, 0x100, 0x100, 0x100, 0x206, 0x100, 0x206,
+        0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x100, 0x100, 0x100,
+        0x206, 0x100, 0x206, 0x206, 0x100, 0x006, 0x100, 0x100, 0x100, 0x100,
+        0x206, 0x100, 0x100, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206,
+        0x100, 0x100, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x100, 0x100, 0x206, 0x100, 0x206, 0x206, 0x206, 0x006,
+        0x100, 0x100, 0x100, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x206, 0x100, 0x206, 0x206, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x100, 0x100, 0x100, 0x206, 0x206, 0x206, 0x206, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x100, 0x206, 0x206, 0x206, 0x206, 0x206, 0x006, 0x206, 0x206, 0x100,
+        0x206, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206, 0x100,
+        0x206, 0x006, 0x206, 0x206, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206,
+        0x206, 0x206, 0x100, 0x206, 0x206, 0x206, 0x100, 0x206, 0x100, 0x206,
+        0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206, 0x206, 0x100,
+        0x206, 0x100, 0x206, 0x206, 0x206, 0x006, 0x206, 0x206, 0x206, 0x100,
+        0x206, 0x206, 0x100, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206,
+        0x206, 0x100, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x100, 0x206, 0x100, 0x206, 0x206, 0x206, 0x006,
+        0x206, 0x206, 0x206, 0x100, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x206, 0x100, 0x206, 0x206, 0x206, 0x206, 0x100, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206,
+    },
+    {
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x000, 0xFF00, 0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x000, 0x000,  0x000, 0xFF00,
+        0xFF00, 0xFF00, 0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x000, 0x000,  0x107, 0xFF00,
+        0xFF00, 0x107,  0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x107, 0x107,  0x107, 0x107,
+        0x107,  0x107,  0x107, 0x107, 0x107, 0x107,
+    },
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x121, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x121, 0x100, 0x121, 0x121, 0x121, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x121, 0x121,
+        0x121, 0x100, 0x100, 0x100, 0x100, 0x121, 0x121, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x121, 0x121, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x200, 0x206, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200, 0x200,
+        0x206, 0x200, 0x200, 0x206, 0x200, 0x200, 0x206, 0x200, 0x200, 0x200,
+        0x206, 0x200, 0x200, 0x200, 0x200, 0x200, 0x206, 0x200, 0x200, 0x206,
+        0x200, 0x200, 0x200, 0x206, 0x200, 0x200, 0x200, 0x206, 0x200, 0x206,
+        0x206, 0x200, 0x206, 0x206, 0x200, 0x206, 0x206, 0x200, 0x200, 0x200,
+        0x206, 0x200, 0x206, 0x206, 0x200, 0x006, 0x200, 0x200, 0x200, 0x200,
+        0x206, 0x200, 0x200, 0x206, 0x200, 0x206, 0x206, 0x200, 0x206, 0x206,
+        0x200, 0x200, 0x206, 0x200, 0x206, 0x206, 0x200, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x200, 0x200, 0x206, 0x200, 0x206, 0x206, 0x206, 0x006,
+        0x200, 0x200, 0x200, 0x200, 0x206, 0x206, 0x200, 0x206, 0x206, 0x206,
+        0x206, 0x200, 0x206, 0x206, 0x206, 0x206, 0x200, 0x206, 0x206, 0x206,
+        0x200, 0x200, 0x200, 0x206, 0x206, 0x206, 0x206, 0x200, 0x200, 0x200,
+        0x200, 0x200,
+    },
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x000, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x000, 0x000, 0x000,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x000, 0x000,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108, 0x108,
+        0x108, 0x108,
+    },
+    {
+        0x009, 0x009, 0x012, 0x015, 0x018, 0x01C, 0x009, 0x022, 0x025, 0x009,
+        0x009, 0x009, 0x029, 0x009, 0x009, 0x009, 0x009, 0x02D, 0x012, 0x030,
+        0x012, 0x015, 0x033, 0x015, 0x018, 0x036, 0x018, 0x03A, 0x01C, 0x03D,
+        0x01C, 0x009, 0x044, 0x047, 0x022, 0x04A, 0x022, 0x025, 0x04D, 0x025,
+        0x050, 0x029, 0x053, 0x029, 0x009, 0x02D, 0x056, 0x02D, 0x030, 0x012,
+        0x030, 0x033, 0x015, 0x033, 0x036, 0x018, 0x036, 0x05C, 0x03A, 0x05F,
+        0x03A, 0x03D, 0x01C, 0x03D, 0x009, 0x009, 0x009, 0x009, 0x044, 0x067,
+        0x044, 0x047, 0x06A, 0x047, 0x04A, 0x022, 0x04A, 0x04D, 0x025, 0x04D,
+        0x050, 0x06F, 0x050, 0x053, 0x029, 0x053, 0x056, 0x02D, 0x056, 0x030,
+        0x033, 0x036, 0x05C, 0x074, 0x05C, 0x05F, 0x03A, 0x05F, 0x03D, 0x009,
+        0x009, 0x009, 0x009, 0x067, 0x044, 0x067, 0x06A, 0x047, 0x06A, 0x04A,
+        0x04D, 0x06F, 0x050, 0x06F, 0x053, 0x056, 0x074, 0x05C, 0x074, 0x05F,
+        0x009, 0x009, 0x009, 0x067, 0x06A, 0x06F, 0x074, 0x009, 0x009, 0x009,
+        0x009, 0x009,
+    },
+    {
+        0x00A, 0x00A, 0x013, 0x016, 0x019, 0x01D, 0x00A, 0x023, 0x026, 0x00A,
+        0x00A, 0x00A, 0x02A, 0x00A, 0x00A, 0x00A, 0x00A, 0x02E, 0x030, 0x013,
+        0x013, 0x033, 0x016, 0x016, 0x036, 0x019, 0x019, 0x03B, 0x03D, 0x01D,
+        0x01D, 0x00A, 0x045, 0x048, 0x04A, 0x023, 0x023, 0x04D, 0x026, 0x026,
+        0x051, 0x053, 0x02A, 0x02A, 0x00A, 0x056, 0x02E, 0x02E, 0x030, 0x030,
+        0x013, 0x033, 0x033, 0x016, 0x036, 0x036, 0x019, 0x05D, 0x05F, 0x03B,
+        0x03B, 0x03D, 0x03D, 0x01D, 0x00A, 0x00A, 0x00A, 0x00A, 0x067, 0x045,
+        0x045, 0x06A, 0x048, 0x048, 0x04A, 0x04A, 0x023, 0x04D, 0x04D, 0x026,
+        0x06F, 0x051, 0x051, 0x053, 0x053, 0x02A, 0x056, 0x056, 0x02E, 0x030,
+        0x033, 0x036, 0x074, 0x05D, 0x05D, 0x05F, 0x05F, 0x03B, 0x03D, 0x00A,
+        0x00A, 0x00A, 0x00A, 0x067, 0x067, 0x045, 0x06A, 0x06A, 0x048, 0x04A,
+        0x04D, 0x06F, 0x06F, 0x051, 0x053, 0x056, 0x074, 0x074, 0x05D, 0x05F,
+        0x00A, 0x00A, 0x00A, 0x067, 0x06A, 0x06F, 0x074, 0x00A, 0x00A, 0x00A,
+        0x00A, 0x00A,
+    },
+    {
+        0x00B, 0x00B, 0x014, 0x017, 0x01A, 0x01E, 0x00B, 0x024, 0x027, 0x00B,
+        0x00B, 0x00B, 0x02B, 0x00B, 0x00B, 0x00B, 0x00B, 0x02F, 0x031, 0x032,
+        0x014, 0x034, 0x035, 0x017, 0x037, 0x038, 0x01A, 0x03C, 0x03E, 0x03F,
+        0x01E, 0x041, 0x046, 0x049, 0x04B, 0x04C, 0x024, 0x04E, 0x04F, 0x027,
+        0x052, 0x054, 0x055, 0x02B, 0x00B, 0x057, 0x058, 0x02F, 0x059, 0x031,
+        0x032, 0x05A, 0x034, 0x035, 0x05B, 0x037, 0x038, 0x05E, 0x060, 0x061,
+        0x03C, 0x062, 0x03E, 0x03F, 0x063, 0x00B, 0x00B, 0x00B, 0x068, 0x069,
+        0x046, 0x06B, 0x06C, 0x049, 0x06D, 0x04B, 0x04C, 0x06E, 0x04E, 0x04F,
+        0x070, 0x071, 0x052, 0x072, 0x054, 0x055, 0x073, 0x057, 0x058, 0x059,
+        0x05A, 0x05B, 0x075, 0x076, 0x05E, 0x077, 0x060, 0x061, 0x062, 0x00B,
+        0x00B, 0x00B, 0x00B, 0x07B, 0x068, 0x069, 0x07C, 0x06B, 0x06C, 0x06D,
+        0x06E, 0x07D, 0x070, 0x071, 0x072, 0x073, 0x07E, 0x075, 0x076, 0x077,
+        0x00B, 0x00B, 0x00B, 0x07B, 0x07C, 0x07D, 0x07E, 0x00B, 0x00B, 0x00B,
+        0x00B, 0x00B,
+    },
+    {
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C, 0x10C,
+        0x10C, 0x10C,
+    },
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x000, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x000, 0x000, 0x000, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x000, 0x000, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x000, 0x000, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x00E, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D, 0x10D,
+        0x10D, 0x10D,
+    },
+    {
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10D, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E, 0x10E,
+        0x10E, 0x10E,
+    },
+    {
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x000, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100,
+        0x100, 0x100,
+    },
+    {
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x006, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206,
+    },
+    {
+        0x10F,  0x10F, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x10F,  0x10F, 0x10F, 0x10F, 0x10F, 0x12C, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x10F,  0x10F, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x10F,  0x142, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x10F,  0x10F, 0x10F, 0x10F, 0x12C, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x10F,  0x10F, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x10F,  0x10F, 0x10F, 0x10F, 0x10F, 0x10F, 0xFF64, 0x10F, 0x10F, 0x10F,
+        0x10F,  0x10F, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x10F,  0x10F, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x10F,  0x10F, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x378,  0x10F, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x10F,  0x10F, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0xFF64, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F, 0x10F,  0x10F, 0x10F, 0x10F,
+        0x10F,  0x10F,
+    },
+    {
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x006, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x006, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x006,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206,
+    },
+    {
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x006, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x006, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206,
+    },
+    {
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x006, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206,
+        0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x206, 0x006, 0x006, 0x006,
+        0x006, 0x006,
+    },
+    {
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x010, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+        0x210, 0x210,
+    },
+    {
+        0x000, 0x000, 0x000, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x003, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x065, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x079, 0x065, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x07F, 0x065, 0x000, 0x000, 0x000, 0x000, 0x000, 0x065, 0x065,
+        0x000, 0x000,
+    },
+    {
+        0x000, 0x000, 0x000, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x003, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x066, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x07A, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x080, 0x000, 0x000, 0x000, 0x000, 0x000, 0x081, 0x082,
+        0x083, 0x000,
+    },
+    {
+        0x000, 0x000, 0x000, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x003, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x043, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x003, 0x003, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
+        0x000, 0x000,
+    },
+};
+
+}
 
 #line 1 "src/ui/element_ext.h"
 
@@ -46942,6 +53179,31 @@ void CookieListFree(Vec<Cookie>* cookies);
 bool MacCookieMatchesUrl(const Cookie* cookie, Str scheme, Str domain);
 Str MacDownloadFileNameTemp(Str suggested, int collision);
 
+enum class PermissionKind : uint8_t {
+    Microphone,
+    Camera,
+    Geolocation,
+    Notifications,
+    ClipboardRead,
+    DisplayCapture,
+    Midi,
+    Sensors,
+    MediaKeySystemAccess,
+    LocalFonts,
+    WindowManagement,
+    PointerLock,
+    AutomaticDownloads,
+    FileSystemAccess,
+    Autoplay,
+    Other,
+};
+
+enum class PermissionResponse : uint8_t {
+    Default,
+    Allow,
+    Deny
+};
+
 struct WebViewHandlers {
     static bool AllowDownload(void*, Str, Str*) { return true; }
 
@@ -46959,11 +53221,16 @@ struct WebViewHandlers {
     DownloadStartedHandler downloadStartedHandler = AllowDownload;
     DownloadCompletedHandler downloadCompletedHandler = nullptr;
     DragDropHandler dragDropHandler = nullptr;
+    PermissionResponse (*permissionHandler)(void* ctx,
+                                            PermissionKind kind) = nullptr;
 
     NewWindowResponse (*newWindowReqHandler)(
         void* ctx, Str url, const NewWindowFeatures* features,
         WebView** createdWebView) = nullptr;
 };
+
+PermissionResponse WebViewMediaPermission(const WebViewHandlers* handlers,
+                                          bool audio, bool video);
 
 inline void WebViewHandlersSet(WebViewHandlers* dst,
                                const WebViewHandlers* attrs) {
@@ -46988,6 +53255,7 @@ struct WebViewAttributes : WebViewHandlers {
 
     Str html;
     bool zoomHotkeysEnabled = false;
+    bool generalAutofillEnabled = true;
     const InitializationScript* initializationScripts = nullptr;
     int initializationScriptCount = 0;
     const CustomProtocol* customProtocols = nullptr;
@@ -47063,10 +53331,39 @@ bool WebViewLoadUrlWithHeaders(WebView* webview, Str url, const Header* headers,
 bool WebViewLoadHtml(WebView* webview, Str html);
 
 bool WebViewReload(WebView* webview);
+bool WebViewGoBack(WebView* webview);
+bool WebViewGoForward(WebView* webview);
+bool WebViewCanGoBack(WebView* webview, bool* out);
+bool WebViewCanGoForward(WebView* webview, bool* out);
 
 bool WebViewBounds(WebView* webview, Rect* out);
 
 bool WebViewSetBounds(WebView* webview, Rect bounds);
+#if GPUI_OS_MAC || (GPUI_OS_LINUX && !GPUI_WRY_UNSUPPORTED)
+#define GPUI_WRY_CLIPPED_CHILD 1
+
+bool WebViewSetClippedBounds(WebView* webview, Rect document, Rect visible);
+
+bool WebViewSetVisibleRegion(WebView* webview, const Rect* pieces, int count);
+#else
+#define GPUI_WRY_CLIPPED_CHILD 0
+#endif
+#if GPUI_OS_MAC || \
+    (GPUI_WRY_CLIPPED_CHILD && defined(GPUI_HAVE_X11_NATIVE_OVERLAY))
+#define GPUI_WRY_INPUT_REGION 1
+
+bool WebViewSetInputRegion(WebView* webview, const Rect* pieces, int count);
+#else
+#define GPUI_WRY_INPUT_REGION 0
+#endif
+#if GPUI_OS_WINDOWS || GPUI_WRY_CLIPPED_CHILD
+#define GPUI_WRY_SNAPSHOT 1
+
+using WebViewSnapshotFn = void (*)(void*, const uint8_t*, int);
+void WebViewSnapshot(WebView* webview, void* user, WebViewSnapshotFn complete);
+#else
+#define GPUI_WRY_SNAPSHOT 0
+#endif
 
 bool WebViewSetVisible(WebView* webview, bool visible);
 
@@ -47124,6 +53421,9 @@ bool WebViewIsDevtoolsOpen(WebView* webview);
 
 void* WebViewControllerRaw(WebView* webview);
 void* WebViewEnvironmentRaw(WebView* webview);
+void* WebViewNativeRaw(WebView* webview);
+#elif GPUI_OS_MAC
+
 void* WebViewNativeRaw(WebView* webview);
 #endif
 
@@ -47187,6 +53487,7 @@ namespace gpui {
 
 struct WebView;
 struct WebViewHandleState;
+struct WebViewBackdrop;
 
 struct WebViewHandle {
     WebViewHandle() = default;
@@ -47201,15 +53502,15 @@ struct WebViewHandle {
     WebViewHandleState* state = nullptr;
 
     explicit WebViewHandle(WebViewHandleState* state);
-    friend Entity<WebView> WebViewNew(Ctx* cx,
-                                      const wry::WebViewAttributes* attrs);
+    friend struct WebView;
 };
 
 struct WebView {
     WebViewHandle owned;
+    FocusHandle focus = {};
     bool visible = true;
 
-    bool nativeShown = true;
+    bool nativeShown = false;
 
     bool geometryFailed = false;
 
@@ -47219,6 +53520,16 @@ struct WebView {
     Bounds appliedVisible = {};
     float appliedScale = 0;
     bool hasApplied = false;
+    Vec<Bounds> visibleRegion;
+    bool hasVisibleRegion = false;
+    bool visibleRegionNeedsUpdate = false;
+#if GPUI_WRY_INPUT_REGION || GPUI_OS_WINDOWS
+#define GPUI_WEBVIEW_LIVE_OVERLAY 1
+    bool liveOverlay = false;
+#else
+#define GPUI_WEBVIEW_LIVE_OVERLAY 0
+#endif
+    WebViewBackdrop* backdrop = nullptr;
 
     int32_t clip[4] = {};
     bool hasClip = false;
@@ -47231,9 +53542,6 @@ struct WebView {
     Window* window = nullptr;
     App* app = nullptr;
     EntityId selfId = {};
-
-    bool subscribed = false;
-
     ~WebView();
 
     static void OnWindowMouseDown(WebView* self, Ctx* cx,
@@ -47241,21 +53549,69 @@ struct WebView {
 
     static void OnPageClick(void* user, int button, float x, float y,
                             float gdkScale);
+
+  private:
+    Subscription keyboardBlur = {};
+    void AttachNative(wry::WebView* raw);
+    void PostPageInput(PlatformInput input, bool synthesizeRelease = false);
+#if GPUI_OS_LINUX || GPUI_OS_MAC
+#define GPUI_WEBVIEW_KEYBOARD_BLUR 1
+    void InstallKeyboardBlur();
+    static void OnKeyboardBlur(WebView* self, Ctx* cx, const FocusHandle*);
+#else
+#define GPUI_WEBVIEW_KEYBOARD_BLUR 0
+    void InstallKeyboardBlur() {}
+#endif
+#if GPUI_OS_MAC
+    void* pageMonitor = nullptr;
+    void InstallPageMonitor(wry::WebView* raw);
+    void RemovePageMonitor();
+    void InstallEditActions(El* el);
+    static void OnEditAction(WebView* self, Ctx* cx, const ActionEvent* ev);
+#else
+    void InstallPageMonitor(wry::WebView*) {}
+    void RemovePageMonitor() {}
+    void InstallEditActions(El*) {}
+#endif
+    friend Entity<WebView> WebViewNew(Ctx*, const wry::WebViewAttributes*);
+    friend Entity<WebView> WebViewAdopt(Ctx*, wry::WebView*);
+    friend El* WebViewEl(Entity<WebView>, Ctx*);
 };
+
+#if GPUI_OS_MAC
+bool WebViewReleaseKeyboard(wry::WebView* raw);
+#else
+inline bool WebViewReleaseKeyboard(wry::WebView* raw) {
+    return wry::WebViewFocusParent(raw);
+}
+#endif
 
 Entity<WebView> WebViewNew(Ctx* cx, const wry::WebViewAttributes* attrs);
 
+Entity<WebView> WebViewAdopt(Ctx* cx, wry::WebView* raw);
+
+bool WebViewSetVisible(WebView* self, bool visible);
+
 void WebViewShow(WebView* self);
 void WebViewHide(WebView* self);
+
 bool WebViewVisible(const WebView* self);
 
 Bounds WebViewBounds(const WebView* self);
 
+bool WebViewSetBounds(WebView* self, wry::Rect bounds);
+
+bool WebViewSetGeometry(WebView* self, Bounds document, Bounds clip);
+
+FocusHandle WebViewFocusHandle(const WebView* self);
+
+bool WebViewFocus(WebView* self);
+
 void WebViewLoadUrl(WebView* self, Str url);
 
-void WebViewBack(WebView* self);
+bool WebViewBack(WebView* self);
 
-void WebViewForward(WebView* self);
+bool WebViewForward(WebView* self);
 
 bool WebViewSetPageZoom(WebView* self, double zoom);
 double WebViewPageZoom(const WebView* self);
@@ -47274,7 +53630,16 @@ El* WebViewEl(Entity<WebView> view, Ctx* cx);
 #define GPUI_WEBVIEW_WHOLE_POINT_FRAME 0
 #endif
 
+#if GPUI_OS_LINUX
+#define GPUI_WEBVIEW_DEVICE_GEOMETRY 1
+#else
+#define GPUI_WEBVIEW_DEVICE_GEOMETRY 0
+#endif
+
 Bounds WebViewDocumentFrame(Bounds document);
+
+void WebViewVisibleRegion(Bounds viewport, const Bounds* boxes, int count,
+                          Vec<Bounds>* out);
 
 #if GPUI_OS_WINDOWS
 #define GPUI_WEBVIEW_NATIVE_CLIP 1
@@ -47291,6 +53656,8 @@ bool WebViewNativeClipSet(WebView* self, wry::WebView* raw, Bounds document,
                           Bounds visible);
 
 bool WebViewNativeClipClear(WebView* self, wry::WebView* raw);
+bool WebViewNativeVisibleRegionSet(WebView* self, wry::WebView* raw,
+                                   const Bounds* pieces, int count);
 #endif
 
 }

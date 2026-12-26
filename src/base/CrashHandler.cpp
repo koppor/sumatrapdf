@@ -81,6 +81,7 @@ static Str gSystemInfo;
 static HANDLE gDumpEvent = nullptr;
 static ThreadHandle gDumpThread = nullptr;
 static bool gCrashed = false;
+static bool gCrashUploadDialog = false;
 static AtomicBool gCrashHandlerStarted = 0;
 static ThreadId gCrashThreadId = 0;
 static ThreadId gDumpThreadId = 0;
@@ -161,11 +162,14 @@ static Str BuildCrashComment(Str condStr, Str fileLine, bool isCrash) {
     return gCfg.getCrashComment(gCrashHandlerArena, condStr, fileLine, isCrash);
 }
 
-// Writes the .dmp with logText attached as its comment stream, then uploads it
-// if shouldUpload. Writing it is unconditional: a local .dmp is useful even in
-// a build that must not send anything.
-// mei is null for a debug report (no exception to describe).
-static void WriteAndUploadMinidump(Str logText, MINIDUMP_EXCEPTION_INFORMATION* mei, bool shouldUpload) {
+enum class DumpKind {
+    Report,
+    FatalCrash
+};
+
+// Writes a local dump, then uploads it if enabled. A debug report has no exception.
+static void WriteAndUploadMinidump(Str logText, MINIDUMP_EXCEPTION_INFORMATION* mei, bool shouldUpload,
+                                   DumpKind kind = DumpKind::Report) {
     bool fullDump = false;
     if (len(gCfg.fullDumpEnvVar) > 0) {
         fullDump = GetEnvironmentVariableA(CStrTemp(gCfg.fullDumpEnvVar), nullptr, 0) != 0;
@@ -177,7 +181,7 @@ static void WriteAndUploadMinidump(Str logText, MINIDUMP_EXCEPTION_INFORMATION* 
     TempWStr ws = ToWStrTemp(gDumpPath);
     dbghelp::WriteMiniDump(ws, mei, fullDump, logText);
 
-    if (!shouldUpload) {
+    if (!shouldUpload || gCfg.UploadsDisabled()) {
         log(StrL("WriteAndUploadMinidump: skipping upload, !shouldUpload\n"));
         return;
     }
@@ -196,10 +200,13 @@ static void WriteAndUploadMinidump(Str logText, MINIDUMP_EXCEPTION_INFORMATION* 
         return;
     }
 
-    HttpRsp rsp;
-    bool ok = HttpPostUrl(gCfg.submitUrl, StrL("application/octet-stream"), {}, dump, &rsp);
-    logf("WriteAndUploadMinidump: upload ok=%d status=%u err=%u bytes=%d url=%s\n", (int)ok,
-         (unsigned)rsp.httpStatusCode, (unsigned)rsp.error, dump.len, gCfg.submitUrl);
+    HttpRsp* rsp = HttpPostUrl(gCfg.submitUrl, StrL("application/octet-stream"), {}, dump);
+    logf("WriteAndUploadMinidump: upload ok=%d status=%u err=%u bytes=%d url=%s\n", (int)rsp->ok,
+         (unsigned)rsp->httpStatusCode, (unsigned)rsp->error, dump.len, gCfg.submitUrl);
+    if (rsp->ok && kind == DumpKind::FatalCrash && gCfg.onCrashUploaded && !gCfg.UploadsDisabled()) {
+        gCrashUploadDialog = gCfg.onCrashUploaded(gDumpPath, ToStr(rsp->data));
+    }
+    delete rsp;
 }
 
 static void HandleCrashWithMinidump() {
@@ -209,7 +216,7 @@ static void HandleCrashWithMinidump() {
     bool shouldUpload = gCfg.uploadCrashes && !gCfg.localOnly;
     Str logText = BuildCrashComment(Str(), StrL(""), true);
     WriteCrashInfoToStdErr(logText);
-    WriteAndUploadMinidump(logText, &gMei, shouldUpload);
+    WriteAndUploadMinidump(logText, &gMei, shouldUpload, DumpKind::FatalCrash);
 }
 
 /* A thread cannot dump itself usefully. MiniDumpWriteDump() records a context
@@ -320,6 +327,9 @@ static void WriteAndUploadDebugReportMinidump(Str logText, bool shouldUpload, vo
 // NO_INLINE because _ReturnAddress() below must be our caller, i.e. the
 // ReportIf() that fired
 NO_INLINE void _uploadDebugReport(Str condStr, Str fileLine, bool isCrash) {
+    if (!gCrashHandlerArena) {
+        return;
+    }
     // in release builds ReportIf() will break if running under
     // the debugger. In other builds it sends a debug report
     if (condStr) {
@@ -329,6 +339,14 @@ NO_INLINE void _uploadDebugReport(Str condStr, Str fileLine, bool isCrash) {
     }
 
     bool shouldUpload = isCrash ? gCfg.uploadCrashes : gCfg.uploadDebugReports;
+    // a ReportIf in a hot path would walk the stack and copy log and settings
+    // into the never-reset crash arena on every hit: build one per session
+    static AtomicInt didBuildDebugReport = 0;
+    if (!isCrash && !IsDebuggerPresent()) {
+        if (AtomicIntInc(&didBuildDebugReport) > 1) {
+            return;
+        }
+    }
 
     if (gCfg.localOnly) {
         auto s = BuildCrashComment(condStr, fileLine, isCrash);
@@ -366,7 +384,7 @@ NO_INLINE void _uploadDebugReport(Str condStr, Str fileLine, bool isCrash) {
     // we want to avoid submitting multiple reports for the same
     // condition. I'm too lazy to implement tracking this granularly
     // so only allow once submission in a given session
-    static bool didSubmitDebugReport = false;
+    static AtomicInt didSubmitDebugReport = 0;
 
     // don't send report if this is me debugging
     if (IsDebuggerPresent()) {
@@ -375,10 +393,9 @@ NO_INLINE void _uploadDebugReport(Str condStr, Str fileLine, bool isCrash) {
         return;
     }
 
-    if (didSubmitDebugReport) {
+    if (AtomicIntInc(&didSubmitDebugReport) > 1) {
         return;
     }
-    didSubmitDebugReport = true;
 
     logf("_uploadDebugReport: isCrash: %d\n", (int)isCrash);
 
@@ -417,7 +434,7 @@ static LONG HandleCrash(EXCEPTION_POINTERS* exceptionInfo, Str who) {
     SetEvent(gDumpEvent);
     WaitForSingleObject(gDumpThread, INFINITE);
 
-    if (!gCfg.localOnly) {
+    if (!gCfg.localOnly && !gCrashUploadDialog) {
         CallCb(gCfg.showCrashMessage);
     }
     TerminateProcess(GetCurrentProcess(), 1);
@@ -524,8 +541,8 @@ static LONG WINAPI CrashDumpExceptionHandler(EXCEPTION_POINTERS* exceptionInfo) 
 
 static void GetOsVersion() {
     OSVERSIONINFOEX ver{};
-    bool ok = GetOsVersion(ver);
     ver.dwOSVersionInfoSize = sizeof(ver);
+    bool ok = GetOsVersion(ver);
     if (!ok) {
         return;
     }
@@ -709,6 +726,7 @@ void InstallCrashHandler(const CrashHandlerConfig& cfg) {
     gCfg.fullDumpEnvVar = str::Dup(gCrashHandlerArena, cfg.fullDumpEnvVar);
     gCrashThreadId = 0;
     gDumpThreadId = 0;
+    gCrashUploadDialog = false;
     AtomicBoolSet(&gCrashHandlerStarted, false);
 
     BuildSystemInfo();
@@ -716,11 +734,23 @@ void InstallCrashHandler(const CrashHandlerConfig& cfg) {
     gDumpEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
     if (!gDumpEvent) {
         log(StrL("InstallCrashHandler: skipping because !gDumpEvent\n"));
+        gSystemInfo = {};
+        gCfg = {};
+        ArenaDelete(gCrashHandlerArena);
+        gCrashInfo = nullptr;
+        gCrashHandlerArena = nullptr;
         return;
     }
     gDumpThread = CreateThread(nullptr, 0, CrashDumpThread, nullptr, 0, &gDumpThreadId);
     if (!gDumpThread) {
         log(StrL("InstallCrashHandler: skipping because !gDumpThread\n"));
+        CloseHandle(gDumpEvent);
+        gDumpEvent = nullptr;
+        gSystemInfo = {};
+        gCfg = {};
+        ArenaDelete(gCrashHandlerArena);
+        gCrashInfo = nullptr;
+        gCrashHandlerArena = nullptr;
         return;
     }
     gPrevExceptionFilter = SetUnhandledExceptionFilter(CrashDumpExceptionHandler);
@@ -760,9 +790,9 @@ void UninstallCrashHandler() {
         return;
     }
 
-    if (gPrevExceptionFilter) {
-        SetUnhandledExceptionFilter(gPrevExceptionFilter);
-    }
+    // null restores the system default; skipping it left our filter running on a torn-down handler
+    SetUnhandledExceptionFilter(gPrevExceptionFilter);
+    gPrevExceptionFilter = nullptr;
     // must go before we close the handles it waits on: left registered, it
     // would run on a heap corruption during shutdown and SetEvent() / wait on
     // closed handles, whose values may since have been recycled
@@ -782,7 +812,11 @@ void UninstallCrashHandler() {
 
     // those are allocated from gCrashHandlerArena so are freed by ArenaDelete()
     gSystemInfo = {};
+    gDumpPath = {};
+    gEndedThreadLogText = {};
     gCfg = {};
+    gCrashed = false;
+    gEndedCrashedThread = false;
     ArenaDelete(gCrashHandlerArena);
     gCrashInfo = nullptr;
     gCrashHandlerArena = nullptr;

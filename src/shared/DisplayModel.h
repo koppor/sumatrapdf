@@ -4,7 +4,14 @@
 // define the following if you want shadows drawn around the pages
 // #define DRAW_PAGE_SHADOWS
 
+#include "SmartMargins.h"
+
 constexpr int kInvalidPageNo = -1;
+
+// edges of a page, for the smart trim of its top and bottom
+constexpr int kPageEdgeTop = 1;
+constexpr int kPageEdgeBottom = 2;
+constexpr int kPageEdgesAll = kPageEdgeTop | kPageEdgeBottom;
 
 struct Annotation;
 struct PageRenderRequest;
@@ -95,7 +102,11 @@ struct Synchronizer;
 enum class HeadingTocStart;
 
 struct DisplayModel : DocController {
+  private:
     DisplayModel(EngineBase* engine, DocControllerCallback* cb);
+
+  public:
+    static DisplayModel* Create(EngineBase* engine, DocControllerCallback* cb);
     DisplayModel(DisplayModel const&) = delete;
     DisplayModel& operator=(DisplayModel const&) = delete;
 
@@ -133,10 +144,9 @@ struct DisplayModel : DocController {
 
     void GetDisplayState(FileState* fs) override;
     // asynchronously calls saveThumbnail (fails silently)
-    void CreateThumbnail(Size size, const OnBitmapRendered* saveThumbnail) override;
 
     bool HasPageLabels() const override;
-    TempStr GetPageLabeTemp(int pageNo) const override;
+    TempStr GetPageLabelTemp(int pageNo) const override;
     int GetPageByLabel(Str label) const override;
     int LogicalPageCount() const;
 
@@ -175,6 +185,11 @@ struct DisplayModel : DocController {
     PageInfo* GetPageInfo(int pageNo) const;
     RectF PageMediaBox(int pageNo) const;
     RectF PageMediaBoxForLayout(int pageNo) const;
+    // the same for a page shown with rotation rot (0: the upright page)
+    RectF PageVerticalTrimBox(int pageNo, int rot) const;
+    // the box PageMediaBoxForLayout starts from, before the top / bottom trims:
+    // the zoom is computed from it so those never change how large text renders
+    RectF PageZoomBox(int pageNo) const;
     void UpdateEstimatedMediaBox();
     bool EnsureMediaBoxesForVisiblePages();
     void EnsureMediaBoxForRender(int pageNo);
@@ -197,6 +212,8 @@ struct DisplayModel : DocController {
     Rect GetViewPort() const;
     bool NeedHScroll() const;
     bool NeedVScroll() const;
+    // The vertical scrollbar tracks page numbers instead of a pixel offset.
+    bool UsesPageScrollbar() const;
     bool CanScrollRight() const;
     bool CanScrollLeft() const;
     bool CanScrollDown() const;
@@ -263,8 +280,77 @@ struct DisplayModel : DocController {
     bool GetUniformPageWidth() const;
     void SetTrimEmptyMargins(bool enable);
     bool GetTrimEmptyMargins() const;
+
+    // background scan of every page's content box and body (SmartMargins.h);
+    // pageTrims stays empty until its results land
+    // headers: also look for running headers / footers. A no-op when a scan
+    // that covers that is running or done; one without headers is replaced.
+    // force: scan again even if the results at hand cover this (the content changed)
+    void StartTrimScan(bool withHeaders, bool force = false);
+    // forget the results, make a running scan's results be dropped
+    void InvalidateTrimScan();
+    // stop a running scan: its worker quits early and its results are dropped
+    void CancelTrimScan();
+    // the page content changed (annotations, edits): scan again if a trim needs it
+    // dropResults: the page numbering changed too, so the old results are wrong
+    void RestartTrimScanIfNeeded(bool dropResults);
+    // nullptr until the scan's results are in
+    const PageTrimInfo* PageTrim(int pageNo) const;
+
+    // Trim Top and Bottom / Trim Headers and Footers: vertical trims from the
+    // scan's results, and the manual trim (fractions of the page height)
+    void SetTrimTopBottom(bool enable);
+    bool GetTrimTopBottom() const;
+    void SetTrimHeadersFooters(bool enable);
+    bool GetTrimHeadersFooters() const;
+    void SetManualTrim(float top, float bottom);
+    float GetManualTrimTop() const;
+    float GetManualTrimBottom() const;
+    bool HasManualTrim() const;
+    // a trim of the top / bottom is on that PageMediaBoxForLayout applies
+    bool HasVerticalTrim() const;
+    // Save Trimmed Pages has something to write; not while the scan the trim
+    // comes from is still running (the pages would be saved whole)
+    bool HasSaveableTrim() const;
+    // give back (or trim again) edges of one page, e.g. from the gap chevron
+    int PageMarginExpandedEdges(int pageNo) const;
+    void SetPageMarginExpanded(int pageNo, int edges, bool expanded);
+    // the edges shown shorter than the page's zoom box by more than 1 pt
+    int PageMarginTrimmedEdges(int pageNo) const;
+    // top / bottom trims for the manual trim dialog, as fractions of the page
+    // height; false when the document has no running header / footer
+    bool SuggestHeaderFooterTrim(float* top, float* bottom);
+    struct MarginExpansion {
+        int pageNo;
+        int edges;
+    };
+    Vec<MarginExpansion> marginExpanded;
+    bool trimTopBottom = false;
+    bool trimHeadersFooters = false;
+    float manualTrimTop = 0.0f;
+    float manualTrimBottom = 0.0f;
+    Vec<PageTrimInfo> pageTrims;
+    // process-wide unique id of the scan whose results are wanted (0: none), so a
+    // model recycled at the same address never accepts an old scan's results
+    int trimScanGen = 0;
+    struct TrimScanRun* trimScanRun = nullptr; // the running scan, UI thread only
+    bool trimScanRunning = false;
+    bool trimScanNoCache = false;   // the content differs from the file on disk
+    bool trimScanFromCache = false; // last finished scan was loaded from the disk cache
+    // what the running / finished scan covers
+    bool trimScanHeaders = false;
+    // the scan has looked for the document-wide bands (hfTopPt / hfBottomPt valid)
+    bool trimScanHasBands = false;
+    float hfTopPt = 0.0f;
+    float hfBottomPt = 0.0f;
     void SetUserCrop(RectF box);
     RectF GetUserCrop() const;
+    RectF GetPageCrop(int pageNo) const;
+    bool HasUserCrop() const;
+    bool GetCropPreview() const;
+    void SetCropPreview(bool enable);
+    bool SetBatchCrop(const Vec<int>& pages, RectF box);
+    void SetPageCrop(int pageNo, RectF box);
     void SetAutoScrollSpeed(float speed);
     void SetReadColumns(bool enable);
     bool GetReadColumns() const;
@@ -279,17 +365,33 @@ struct DisplayModel : DocController {
     bool GetFreePan() const;
     void SetFacingStepOne(bool enable);
     bool GetFacingStepOne() const;
+    // multi-column layout: fixed count (0 follows the display mode: 1 single,
+    // 2 facing / book) and the automatic mode that fits as many columns at the
+    // current zoom as the viewport holds
+    void SetPageLayout(DisplayMode newDisplayMode, int columns, bool automatic);
+    DisplayMode ResolveDisplayMode(DisplayMode mode, bool keepContinuous) const;
+    void SetColumns(int columns);
+    int GetColumns() const;
+    void SetAutomaticColumns(bool enable);
+    bool GetAutomaticColumns() const;
+    bool UsesAutomaticColumns() const;
+    int GetLayoutColumns() const;
+    float ZoomForAutomaticColumns() const;
     void SetMirror(bool enable);
     bool GetMirror() const;
     void SetPageAdjust(int brightness, int contrast);
     Size PanSlack() const;
     bool EnsureTrimEmptyMarginsForVisiblePages();
     void RelayoutForTrim();
+    RectF PageTrimmedBox(int pageNo, RectF zoomBox, int rot) const;
+    RectF ApplyManualTrim(RectF box, RectF media, bool flipped) const;
+    void TrimModeChanged();
     bool GoToPageHorizontal(bool toRight);
 
     bool ShouldCacheRendering(int pageNo) const;
     void RepaintDisplay();
     void SyncWithEngineLayout();
+    void ReloadPages(const ScrollState& ss);
     // valid only during the PagesRenumbered callback
     int RemapPageNo(int oldPageNo);
     int FindPageNoByLoc(Location loc) const;
@@ -299,14 +401,20 @@ struct DisplayModel : DocController {
 
     void BuildPagesInfo();
     float ZoomRealFromVirtualForPage(float zoomVirtual, int pageNo) const;
+    int LayoutColumnsForFit() const;
+    void AutomaticPageWidths(Vec<int>& widths, bool stacked) const;
+    bool HasAutomaticRows() const;
+    int AutomaticAnchorPage() const;
+    bool FollowAutomaticAnchor(int anchorPageNo, ScrollState& ss);
     SizeF PageSizeAfterRotation(int pageNo, bool fitToContent = false, float contentPad = 0) const;
     bool ShouldTreatLandscapeAsSpread() const;
-    void BuildSpreadFlags();
-    bool HasSpreadFlags() const;
+    void BuildPageRows();
+    bool HasPageRows() const;
     bool StepsOnePage() const;
     int FirstPageInRow(int pageNo) const;
     int LastPageInRow(int pageNo) const;
     int RowStartForPage(int pageNo) const;
+    int LastRowStart() const;
     void ChangeStartPage(int startPage);
     Point GetContentStart(int pageNo) const;
     void RecalcVisibleParts() const;
@@ -314,9 +422,14 @@ struct DisplayModel : DocController {
     void AddNavPoint(bool rememberZoom = false);
     RectF GetContentBox(int pageNo, float pad = 0) const;
     void CalcZoomReal(float zoomVirtual);
-    void GoToPage(int pageNo, int scrollY, bool addNavPt = false, int scrollX = -1);
+    // Defer: the caller calls PageNoChanged() once the view is where it should be
+    enum class PageNotify {
+        Now,
+        Defer
+    };
+    void GoToPage(int pageNo, int scrollY, bool addNavPt = false, int scrollX = -1, bool toBottom = false,
+                  PageNotify notify = PageNotify::Now);
     bool GoToNextPage(bool keepViewOffset);
-    bool GoToPrevPage(int scrollY);
     int GetPageNextToPoint(Point pt) const;
 
     EngineBase* engine = nullptr;
@@ -385,26 +498,18 @@ struct DisplayModel : DocController {
     DisplayMode presDisplayMode{DisplayMode::Automatic};
     DisplayMode fsSavedDisplayMode{DisplayMode::Automatic};
     bool fsDisplayModeSaved = false;
+    // the columns that go with presDisplayMode / fsSavedDisplayMode
+    int presReadingPage = 0;
+    int fsReadingPage = 0;
+    int presPageColumns = 0;
+    int fsSavedPageColumns = 0;
+    bool presAutomaticColumns = false;
+    bool fsSavedAutomaticColumns = false;
 
     Vec<ScrollState> navHistory;
     /* index of the "current" history entry (to be updated on navigation),
        resp. number of Back history entries */
     int navHistoryIdx = 0;
-
-    /* Stable-view nav point tracking (see DisplayModel.cpp): a view the user
-       dwelled on is committed into navHistory by the next view change, so
-       Back / Forward also work for plain scrolling and page turns, not just
-       for ToC / link / bookmark jumps (which call AddNavPoint() directly) */
-    struct StableNavPointState {
-        ScrollState pending;
-        ScrollState lastCommitted;
-        u64 pendingTick = 0;
-        bool hasPending = false;
-        bool hasLastCommitted = false;
-        /* set while SetScrollState() restores a view (session restore,
-           Back / Forward themselves) so the restore isn't recorded */
-        bool suppress = false;
-    } stableNavPoint;
 
     /* whether to display pages Left-to-Right or Right-to-Left.
        this value is extracted from the PDF document */
@@ -414,6 +519,8 @@ struct DisplayModel : DocController {
     bool inTrimMarginsUpdate = false;
     // part of every page shown, as fractions of its media box; empty: whole page
     RectF userCrop;
+    Vec<RectF> batchCrops;
+    bool cropPreview = true;
     // Automatically Scroll px/s for this document; 0: the global setting
     float autoScrollSpeed = 0;
     // Read Columns: scrolling goes down a page's left column, then its right one
@@ -433,6 +540,16 @@ struct DisplayModel : DocController {
     bool freePan = false;
     // facing / book view moves one page at a time (#6487)
     bool facingStepOne = false;
+    // View / Page Display multi-column layout. pageColumns is the explicit
+    // count (0 follows the display mode); automaticColumns picks it from the
+    // viewport width and current zoom on every layout
+    int pageColumns = 0;
+    bool automaticColumns = false;
+    // maximum number of pages in any row of the last automatic layout
+    int automaticLayoutColumns = 1;
+    // the page to keep on screen when a non-continuous automatic row changes, if
+    // it isn't the row's first page. See AutomaticAnchorPage()
+    int automaticAnchorPage = 0;
     // CmdToggleMirror: pages shown mirrored left to right
     bool mirror = false;
     // set by GoToNextPage() when stepping one page: GoToPage() starts the row
@@ -447,13 +564,26 @@ struct DisplayModel : DocController {
     Vec<u8> spreadFlags;
     Vec<int> rowFirst;
     Vec<int> rowLast;
-    bool spreadCacheValid = false;
+    bool automaticRowsCached = false;
+    // Paged PDF layout at a fixed percentage. A zero scale disables reuse.
+    struct AutomaticRowKey {
+        float scale = 0;
+        int rotation = 0;
+        int available = 0;
+        int spacing = 0;
+        bool book = false;
+        bool step = false;
+        bool operator==(const AutomaticRowKey&) const = default;
+    };
+    AutomaticRowKey automaticRowKey;
 
     /* when we're in presentation mode, _pres* contains the pre-presentation values */
     bool inPresentation = false;
 
     /* allow resizing a window without triggering a new rendering (needed for window destruction) */
     bool pauseRendering = false;
+    // A background tab retains its last layout, including page visibility.
+    AtomicBool backgroundTab = 0;
 
     bool pendingRelayout = false;
     bool inSetViewPortSize = false;

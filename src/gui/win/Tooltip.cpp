@@ -62,7 +62,7 @@ void TooltipRemoveAll(HWND hwnd) {
 }
 
 static TempStr TooltipGetTextTemp(HWND hwnd, HWND owner, int id) {
-    WCHAR buf[512];
+    WCHAR buf[512] = {};
     TOOLINFOW ti = {};
     ti.cbSize = sizeof(ti);
     ti.hwnd = owner;
@@ -239,10 +239,6 @@ Size Tooltip::GetIdealSize() {
     return {100, 32};
 }
 
-void Tooltip::SetMaxWidth(int dx) {
-    SendMessageW(hwnd, TTM_SETMAXTIPWIDTH, 0, dx);
-}
-
 int Tooltip::Add(Str s, const Rect& rc, bool multiline) {
     TooltipApplyColors(hwnd);
     int id = GetNextTooltipID();
@@ -310,12 +306,12 @@ int Tooltip::SetSingle(Str s, const Rect& rc, bool multiline) {
 // Like SetSingle, but pins the tip at screenPos. If maxRightScreen > 0, shifts
 // left so the bubble's right edge does not pass that x (e.g. last thumbnail).
 // Also keeps the bubble inside the monitor work area when size is known.
-int Tooltip::SetSingleAt(Str s, const Rect& rc, Point screenPos, bool multiline, int maxRightScreen) {
+int Tooltip::SetSingleAt(Str s, const Rect& rc, Point screenPos, bool multiline, int maxRightScreen, int maxLen) {
     if (!hwnd || !parent) {
         return -1;
     }
-    if (len(s) > 256) {
-        s = Str(ShortenStringUtf8InTheMiddleTemp(s, 250));
+    if (len(s) > maxLen) {
+        s = Str(ShortenStringUtf8InTheMiddleTemp(s, maxLen - 6));
     }
 
     int id = -1;

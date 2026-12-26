@@ -2,10 +2,21 @@
 // on macOS a control request blocks the test's thread until the app replies,
 // and TestAIChat replies only after this server has answered.
 
+import { isMainThread } from "node:worker_threads";
+
 declare const self: Worker;
+
+// Run on its own (bun tests/custom-ai-server.ts, or a loop over tests/*.ts) the
+// server would wait for a test that never comes.
+if (isMainThread) {
+  console.log("custom-ai-server: the server tests/custom-ai.ts starts in a worker; run that test");
+  process.exit(0);
+}
 
 let secret = "";
 let unexpected = 0;
+// last user prompt, so tests can check what the app sent
+let lastPrompt = "";
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -24,7 +35,9 @@ const server = Bun.serve({
     };
     if (body.model !== "fixture-model" || body.stream !== true) return new Response("bad payload", { status: 400 });
     const prompt = body.messages.at(-1)?.content;
-    if (prompt === "unauthorized")
+    lastPrompt = prompt ?? "";
+    // translation wraps the selected text in a prompt, so match a marker inside it
+    if (prompt === "unauthorized" || prompt?.includes("translate-unauthorized"))
       return Response.json({ error: { message: `invalid key ${secret}` } }, { status: 401 });
     if (prompt === "redirect") return new Response(null, { status: 302, headers: { location: "/unexpected" } });
     if (prompt === "stream-error")
@@ -61,6 +74,10 @@ const server = Bun.serve({
 });
 
 self.onmessage = (e: MessageEvent) => {
+  if (e.data === "lastPrompt") {
+    postMessage({ lastPrompt });
+    return;
+  }
   if (e.data === "stop") {
     server.stop(true);
     postMessage({ unexpected });

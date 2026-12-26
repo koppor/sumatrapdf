@@ -248,6 +248,9 @@ const kernel32 = loadDll("kernel32.dll", {
   Process32NextW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
   Module32FirstW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
   Module32NextW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
+  OpenThread: { args: [FFIType.u32, FFIType.bool, FFIType.u32], returns: FFIType.u64 },
+  SuspendThread: { args: [FFIType.u64], returns: FFIType.u32 },
+  ResumeThread: { args: [FFIType.u64], returns: FFIType.u32 },
   OpenProcess: { args: [FFIType.u32, FFIType.bool, FFIType.u32], returns: FFIType.u64 },
   TerminateProcess: { args: [FFIType.u64, FFIType.u32], returns: FFIType.bool },
   WaitForSingleObject: { args: [FFIType.u64, FFIType.u32], returns: FFIType.u32 },
@@ -648,22 +651,49 @@ export function getWindowPid(hwnd: number): number {
   return out[0];
 }
 
-// Which window has keyboard focus in the thread that owns hwnd. GetFocus() only
-// answers for the calling thread, so a test in another process must go through
-// GUITHREADINFO { DWORD cbSize, flags; HWND active, focus, capture, menuOwner,
-// moveSize, caret; RECT rcCaret; } = 72 bytes on x64, focus at offset 16.
-export function getFocusedHwnd(hwndInSameThread: number): number {
+export function getWindowThreadId(hwnd: number): number {
   if (IS_MAC) {
-    return hwndInSameThread;
+    return 0;
   }
-  const tid = user32.symbols.GetWindowThreadProcessId(hwndInSameThread, null);
+  return user32.symbols.GetWindowThreadProcessId(hwnd, null);
+}
+
+export async function withWindowThreadSuspended<T>(hwnd: number, run: () => Promise<T>): Promise<T> {
+  const THREAD_SUSPEND_RESUME = 0x0002;
+  const invalidSuspendCount = 0xffffffff;
+  const handle = kernel32.symbols.OpenThread(THREAD_SUSPEND_RESUME, false, getWindowThreadId(hwnd));
+  if (!handle) throw new Error("OpenThread failed");
+  try {
+    if (kernel32.symbols.SuspendThread(handle) === invalidSuspendCount) throw new Error("SuspendThread failed");
+    try {
+      return await run();
+    } finally {
+      if (kernel32.symbols.ResumeThread(handle) === invalidSuspendCount) throw new Error("ResumeThread failed");
+    }
+  } finally {
+    kernel32.symbols.CloseHandle(handle);
+  }
+}
+
+// GetFocus() and GetCapture() only report state for the calling thread.
+// GUITHREADINFO has focus at offset 16 and capture at offset 24 on x64.
+function guiThreadInfo(hwnd: number): DataView | null {
+  const tid = getWindowThreadId(hwnd);
   const buf = new ArrayBuffer(72);
   const dv = new DataView(buf);
   dv.setUint32(0, 72, true);
   if (!user32.symbols.GetGUIThreadInfo(tid, ptr(buf))) {
-    return 0;
+    return null;
   }
-  return Number(dv.getBigUint64(16, true));
+  return dv;
+}
+
+export function getFocusedHwnd(hwnd: number): number {
+  return IS_MAC ? hwnd : Number(guiThreadInfo(hwnd)?.getBigUint64(16, true) ?? 0n);
+}
+
+export function getCapturedHwnd(hwnd: number): number {
+  return IS_WIN ? Number(guiThreadInfo(hwnd)?.getBigUint64(24, true) ?? 0n) : 0;
 }
 
 // visit returns false to stop enumeration early
@@ -717,6 +747,24 @@ export function findTopWindow(pid: number, className: string): number {
     return true;
   });
   return found;
+}
+
+// Puts a process's visible top-level windows above every non-topmost window,
+// without activating them. Injected touch and pen input goes to whatever window
+// is under the point, so a window in front (a terminal) would get it instead.
+export function raiseProcessWindows(pid: number): void {
+  if (IS_MAC) {
+    return;
+  }
+  const flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+  enumWindows((hwnd) => {
+    if (getWindowPid(hwnd) === pid && isWindowVisible(hwnd)) {
+      // topmost lifts it over everything; not-topmost keeps it at the top of the normal band
+      user32.symbols.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+      user32.symbols.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+    }
+    return true;
+  });
 }
 
 // find a descendant window of a given class (0 if none)
@@ -831,7 +879,7 @@ export function getScrollPos(hwnd: number, bar: number = SB_VERT): number {
 }
 
 const WM_RBUTTONDBLCLK = 0x0206;
-const WM_MBUTTONUP = 0x0208;
+export const WM_MBUTTONUP = 0x0208;
 const WM_MBUTTONDBLCLK = 0x0209;
 const WM_MOUSEWHEEL = 0x020a;
 const WM_MOUSEHWHEEL = 0x020e;
@@ -991,6 +1039,32 @@ export function sendCopyDataW(hwnd: number, dataId: number, text: string): bigin
   return sendMessage(hwnd, WM_COPYDATA, 0, BigInt(ptr(cds)));
 }
 
+// Same payload, but returns when the window has not answered. A modal dialog
+// runs on that thread, and a plain SendMessage would block the suite.
+const SMTO_ABORTIFHUNG = 0x0002;
+
+export function sendCopyDataWTimeout(hwnd: number, dataId: number, text: string, timeoutMs: number): boolean {
+  if (IS_MAC) {
+    return sendCopyDataW(hwnd, dataId, text) !== 0n;
+  }
+  const payload = wideZ(text);
+  const cds = new Uint8Array(24);
+  const view = new DataView(cds.buffer);
+  view.setBigUint64(0, BigInt(dataId), true);
+  view.setUint32(8, payload.byteLength, true);
+  view.setBigUint64(16, BigInt(ptr(payload)), true);
+  const ret = user32.symbols.SendMessageTimeoutW(
+    hwnd,
+    WM_COPYDATA,
+    0n,
+    BigInt(ptr(cds)),
+    SMTO_ABORTIFHUNG,
+    timeoutMs,
+    null,
+  );
+  return ret !== 0n;
+}
+
 // The reuse-instance open request (kCopyDataOpen): u32 newWindow, then the
 // UTF-8 path, NUL-terminated. The receiver loads it after replying.
 export function sendOpenCopyData(hwnd: number, path: string, newWindow = 0): bigint {
@@ -1092,6 +1166,9 @@ export function moveWindow(hwnd: number, x: number, y: number, w: number, h: num
 
 // SWP_* flags (subset)
 export const HWND_TOPMOST = -1;
+export const HWND_NOTOPMOST = -2;
+export const SWP_NOSIZE = 0x0001;
+export const SWP_NOMOVE = 0x0002;
 export const SWP_NOZORDER = 0x0004;
 export const SWP_NOACTIVATE = 0x0010;
 export const SWP_FRAMECHANGED = 0x0020;
@@ -1132,13 +1209,12 @@ export function setWindowPos(
 ): boolean {
   // macOS: a tool window is moved by name. A frame's "place" takes its index.
   if (IS_MAC) {
-    const listed = macWindow(hwnd);
+    const windows = macWindows();
+    const listed = windows.find((m) => m.hwnd === hwnd);
     if (listed?.toolName) {
       return macPlaceToolWindow(listed.toolName, x, y, w, h);
     }
-    const idx = macWindows()
-      .filter((m) => !m.toolName)
-      .findIndex((m) => m.hwnd === hwnd);
+    const idx = windows.filter((m) => !m.toolName).findIndex((m) => m.hwnd === hwnd);
     const above = insertAfter === HWND_TOPMOST ? 1 : 0;
     return macControlRequest(TestUiState, ["place", x, y, w, h, idx, above])[0] === 0;
   }
@@ -1292,6 +1368,11 @@ const MODIFIER_RELEASE_TRIES = 10;
 // the keys we last warned about as impossible to release, so a session that
 // stays disconnected doesn't repeat the warning before every test
 let unreleasedWarned = "";
+let manageModifiers = true;
+
+export function disableModifierRelease(): void {
+  manageModifiers = false;
+}
 
 function heldModifierKeys(): [string, number][] {
   return MODIFIER_KEYS.filter(([, vk]) => isKeyDownAsync(vk));
@@ -1302,7 +1383,7 @@ function modifierNames(keys: [string, number][]): string {
 }
 
 export async function ensureModifierKeysUp(): Promise<void> {
-  if (!IS_WIN) {
+  if (!IS_WIN || !manageModifiers) {
     return;
   }
   let held = heldModifierKeys();
@@ -1661,8 +1742,7 @@ export function getWindowRect(hwnd: number): Rect {
   if (IS_MAC) {
     // TestWindows already has every frame and tool window. Aiming TestLayout
     // at a tool window's id finds no frame and reports an empty rect.
-    const id = hwnd > 0 ? hwnd : (macWindows().find((m) => !m.toolName)?.hwnd ?? 0);
-    const listed = macWindow(id);
+    const listed = macWindows().find((m) => (hwnd > 0 ? m.hwnd === hwnd : !m.toolName));
     if (listed) {
       return listed.rect;
     }
@@ -1955,8 +2035,10 @@ export function hasInteractiveDesktop(): boolean {
 // ExitFullScreen (issue #5866). Always restore the previous value in a finally.
 const ABM_GETSTATE = 0x4;
 const ABM_SETSTATE = 0xa;
+const ABM_GETAUTOHIDEBAREX = 0xb;
 const ABS_AUTOHIDE = 0x1;
 const ABS_ALWAYSONTOP = 0x2;
+const ABE_BOTTOM = 3;
 
 function appBarData(lParam: number): Uint8Array {
   const buf = new Uint8Array(48); // x64 APPBARDATA
@@ -1972,6 +2054,17 @@ function taskbarState(): number {
 
 export function getTaskbarAutoHide(): boolean {
   return (taskbarState() & ABS_AUTOHIDE) !== 0;
+}
+
+export function hasBottomAutoHideTaskbar(hwnd: number): boolean {
+  const { left, top, right, bottom } = monitorRectOfWindow(hwnd);
+  const buf = appBarData(0);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(20, ABE_BOTTOM, true);
+  for (const [i, edge] of [left, top, right, bottom].entries()) {
+    dv.setInt32(24 + i * 4, edge, true);
+  }
+  return shell32.symbols.SHAppBarMessage(ABM_GETAUTOHIDEBAREX, ptr(buf)) !== 0n;
 }
 
 export function setTaskbarAutoHide(on: boolean): void {
@@ -2783,6 +2876,7 @@ export function getMenuItemText(hmenu: bigint, pos: number): string {
 
 export const MF_BYPOSITION = 0x400;
 export const MF_GRAYED = 0x0001;
+export const MF_CHECKED = 0x0008;
 export const MF_DISABLED = 0x0002;
 
 // the shortcut a menu item advertises (the part after the tab), "" if none
@@ -2797,7 +2891,7 @@ export function getMenuItemAccel(hmenu: bigint, pos: number): string {
   return parts.length > 1 ? parts[1]!.replace(/&/g, "") : "";
 }
 
-export type MenuItem = { text: string; accel?: string; items?: MenuItem[]; disabled?: boolean };
+export type MenuItem = { text: string; accel?: string; items?: MenuItem[]; disabled?: boolean; checked?: boolean };
 
 export function getMenuItemDisabled(hmenu: bigint, pos: number): boolean {
   const st = user32.symbols.GetMenuState(hmenu, pos, MF_BYPOSITION);
@@ -2805,6 +2899,11 @@ export function getMenuItemDisabled(hmenu: bigint, pos: number): boolean {
     return false;
   }
   return (st & (MF_GRAYED | MF_DISABLED)) !== 0;
+}
+
+export function getMenuItemChecked(hmenu: bigint, pos: number): boolean {
+  const st = user32.symbols.GetMenuState(hmenu, pos, MF_BYPOSITION);
+  return st !== 0xffffffff && (st & MF_CHECKED) !== 0;
 }
 
 // the whole menu tree, submenus included. Separators (empty labels) are skipped
@@ -2824,6 +2923,9 @@ export function readMenuTree(hmenu: bigint): MenuItem[] {
       }
       if (getMenuItemDisabled(hmenu, i)) {
         item.disabled = true;
+      }
+      if (getMenuItemChecked(hmenu, i)) {
+        item.checked = true;
       }
       out.push(item);
     }
@@ -2913,6 +3015,10 @@ const ddeml = IS_WIN
       },
       DdeGetData: { args: [FFIType.u64, FFIType.ptr, FFIType.u32, FFIType.u32], returns: FFIType.u32 },
       DdeFreeDataHandle: { args: [FFIType.u64], returns: FFIType.i32 },
+      DdeNameService: { args: [FFIType.u32, FFIType.u64, FFIType.u64, FFIType.u32], returns: FFIType.u64 },
+      DdeCmpStringHandles: { args: [FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+      PeekMessageW: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32], returns: FFIType.i32 },
+      DispatchMessageW: { args: [FFIType.ptr], returns: FFIType.i64 },
     })
   : null;
 
@@ -2955,4 +3061,77 @@ export function ddeRequest(item: string, service = "SUMATRA", topic = "control")
   dde.DdeUninitialize(inst[0]!);
   cb.close();
   return answer;
+}
+
+// --- DDE server: an application SumatraPDF tells about selections (DdeNotifyServer) ---
+
+const XTYP_CONNECT = 0x1062;
+const XTYP_EXECUTE = 0x4050;
+const DDE_FACK = 0x8000;
+const DNS_REGISTER = 1;
+const PM_REMOVE = 1;
+
+export type DdeServer = {
+  // the [...] commands executed on it, in order
+  received: string[];
+  // runs this thread's message loop, which DDE needs, for ms
+  pump(ms: number): Promise<void>;
+  close(): void;
+};
+
+// Registers `service` and takes execute transactions on `topic`.
+export function startDdeServer(service: string, topic: string): DdeServer | null {
+  if (!ddeml) {
+    return null;
+  }
+  const dde = ddeml.symbols;
+  const received: string[] = [];
+  const wz = (s: string) => Buffer.from(s + "\0", "utf16le");
+  const inst = new Uint32Array(1);
+  let hszTopic = 0n;
+  const cb = new JSCallback(
+    (type: number, _fmt: number, _conv: bigint, hsz1: bigint, _hsz2: bigint, data: bigint) => {
+      if (type === XTYP_CONNECT) {
+        return dde.DdeCmpStringHandles(hsz1, hszTopic) === 0 ? 1n : 0n;
+      }
+      if (type === XTYP_EXECUTE && data) {
+        const n = dde.DdeGetData(data, null, 0, 0);
+        const buf = Buffer.alloc(n);
+        dde.DdeGetData(data, ptr(buf), n, 0);
+        received.push(buf.toString("utf16le").replace(/\0+$/, ""));
+        return BigInt(DDE_FACK);
+      }
+      return 0n;
+    },
+    {
+      args: [FFIType.u32, FFIType.u32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64],
+      returns: FFIType.u64,
+    },
+  );
+  if (dde.DdeInitializeW(ptr(inst), cb.ptr, 0, 0) !== 0) {
+    cb.close();
+    return null;
+  }
+  const hszService = dde.DdeCreateStringHandleW(inst[0]!, ptr(wz(service)), CP_WINUNICODE);
+  hszTopic = dde.DdeCreateStringHandleW(inst[0]!, ptr(wz(topic)), CP_WINUNICODE);
+  dde.DdeNameService(inst[0]!, hszService, 0n, DNS_REGISTER);
+  const msg = Buffer.alloc(48);
+  return {
+    received,
+    async pump(ms: number) {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        while (dde.PeekMessageW(ptr(msg), null, 0, 0, PM_REMOVE)) {
+          dde.DispatchMessageW(ptr(msg));
+        }
+        await sleep(10);
+      }
+    },
+    close() {
+      dde.DdeFreeStringHandle(inst[0]!, hszService);
+      dde.DdeFreeStringHandle(inst[0]!, hszTopic);
+      dde.DdeUninitialize(inst[0]!);
+      cb.close();
+    },
+  };
 }

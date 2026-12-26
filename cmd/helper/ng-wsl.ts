@@ -3,12 +3,14 @@
 // The inner script is base64-encoded so neither wsl.exe's argument handling
 // nor bash can mangle quotes, `$` or newlines.
 
+import { uploadKeyEnv } from "./ng-version";
+
 const distro = "Ubuntu";
 
 const bunHint = [
   "bun was not found in WSL (looked in $HOME/.bun/bin/bun).",
   "Install it with: curl -fsSL https://bun.sh/install | bash",
-  "The build also needs: sudo apt install build-essential pkg-config libx11-dev libxcursor-dev libxi-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libssl-dev",
+  "The build also needs: sudo apt install build-essential pkg-config libx11-dev libxcursor-dev libxi-dev libxrandr-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libssl-dev libxext-dev libwebkit2gtk-4.1-dev",
 ].join("\\n");
 
 export function shellQuote(s: string): string {
@@ -28,6 +30,7 @@ export async function runBuildInWsl(root: string, args: string[]): Promise<numbe
     return 1;
   }
   const quoted = args.map(shellQuote).join(" ");
+  const key = process.env[uploadKeyEnv];
   const script = [
     "set -euo pipefail",
     `cd ${shellQuote(toWslPath(root))}`,
@@ -36,6 +39,7 @@ export async function runBuildInWsl(root: string, args: string[]): Promise<numbe
     `  printf '%b\\n' ${shellQuote(bunHint)} >&2`,
     "  exit 1",
     "fi",
+    ...(key ? [`export ${uploadKeyEnv}=${shellQuote(key)}`] : []),
     `exec bun cmd/ng-build.ts ${quoted}`,
     "",
   ].join("\n");

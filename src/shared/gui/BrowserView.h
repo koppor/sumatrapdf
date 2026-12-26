@@ -1,6 +1,9 @@
 /* Copyright 2026 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
+#ifndef SUMATRA_BROWSER_VIEW_H
+#define SUMATRA_BROWSER_VIEW_H
+
 // Browser host shared by the document models. The original uses WebView2/IE;
 // ng uses the GPUI WebView.
 
@@ -24,6 +27,10 @@ struct BrowserViewCallback {
     // returning nullptr means data wasn't provided.
     virtual Str GetDataForUrl(Str url) = 0;
 
+    // ng: the Markdown source of a page, for a view made with
+    // BrowserViewCreateMarkdown(). The caller frees it; null when there is none.
+    virtual Str GetMarkdownForUrl(Str /*url*/) { return {}; }
+
     // called when left mouse button is clicked in the web control window.
     // we use it to maintain proper focus (since it's stolen by left click)
     virtual void OnLButtonDown() = 0;
@@ -45,8 +52,13 @@ struct BrowserViewCallback {
     virtual ~BrowserViewCallback() = default;
 };
 
-// takes ownership of nothing; `cb` outlives the view (the model owns it)
+// The caller keeps cb alive until BrowserViewDelete() returns.
 BrowserView* BrowserViewCreate(MainWindow* win, HWND hwndParent, BrowserViewCallback* cb, Str virtualHost);
+#if defined(SUMATRA_NG)
+// ng: a view of Markdown pages, drawn with gpui elements: no web view is needed
+BrowserView* BrowserViewCreateMarkdown(MainWindow* win, BrowserViewCallback* cb, Str virtualHost);
+bool BrowserViewIsMarkdown(BrowserView*);
+#endif
 void BrowserViewDelete(BrowserView*);
 MainWindow* BrowserViewWindow(BrowserView*);
 // for a view in a window of its own whose main window closed
@@ -92,6 +104,7 @@ bool BrowserViewCreateInProgress();
 
 // the element the webview is positioned over; asked once a frame by the shell
 gpui::El* BrowserViewBuild(BrowserView*, gpui::Ctx* cx, int clipTop = 0);
+void BrowserViewSetHoles(BrowserView*, const Vec<Rect>& holes);
 // the shell's tick: makes the views BrowserViewBuild() asked for
 void BrowserViewCreatePending(MainWindow* win, gpui::Ctx* cx);
 // ng: for a view shown in a tool window (the F1 manual): the frame's tick
@@ -102,3 +115,5 @@ void BrowserViewSetBackground(BrowserView*, Color);
 
 // is there an embedded browser at all (WebView2 runtime installed)
 bool BrowserViewAvailable();
+
+#endif

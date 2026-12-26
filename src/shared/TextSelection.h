@@ -15,6 +15,14 @@ enum class TextSelectUnit {
     Line,  // one visual line of text
 };
 
+// a run of glyphs, from start (inclusive) to end (exclusive) in either order
+struct TextRange {
+    int startPage = -1;
+    int startGlyph = -1;
+    int endPage = -1;
+    int endGlyph = -1;
+};
+
 struct TextSelection {
     int startPage = -1;
     int endPage = -1;
@@ -29,6 +37,11 @@ struct TextSelection {
     int wordEndGlyph = -1;
 
     EngineBase* engine = nullptr;
+
+    // ranges selected before the current one (start/end above), kept when a
+    // word is added with Ctrl+double-click. result has their rects too, and
+    // ExtractTextTemp their text, in the order they were selected.
+    Vec<TextRange> added;
 
     explicit TextSelection(EngineBase* engine);
 
@@ -46,6 +59,8 @@ struct TextSelection {
     void CopySelection(TextSelection* orig);
     TempStr ExtractTextTemp(Str lineSep);
     void Reset();
+    // added ranges and the current one, if any
+    Vec<TextRange> Ranges() const;
 
     Vec<TextSel> result;
 
@@ -54,6 +69,8 @@ struct TextSelection {
 
 uint distSq(int x, int y);
 bool isWordChar(int c);
+bool GlyphHasBox(Rect* coords, int i);
+int NearestGlyphWithBox(Rect* coords, int textLen, int ix, bool* isBeforeOut = nullptr);
 bool TextPosMoveBy(EngineBase*, int& page, int& glyph, TextSelectUnit unit, int dir);
 void FillSelectionRects(Vec<TextSel>* result, int pageNo, Rect* coords, int textLen, int glyph, int length,
                         Rect mediabox, QuadF* glyphQuads = nullptr);

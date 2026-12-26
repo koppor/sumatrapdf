@@ -3,6 +3,8 @@
 
 #include "base/Base.h"
 #include <locale.h>
+#include <io.h>
+#include <fcntl.h>
 #include "base/Pixmap.h"
 #include "base/WinDynCalls.h"
 #include "base/DirScan.h"
@@ -53,6 +55,7 @@
 #include "Annotation.h"
 #include "FormFields.h"
 #include "PdfTools.h"
+#include "shared/PdfToolsCommon.h"
 #include "MergePdf.h"
 #include "ChmModel.h"
 #include "MarkdownModel.h"
@@ -75,9 +78,11 @@
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "UpdateCheck.h"
+#include "UpdateCheckCommon.h"
 #include "ImageReplace.h"
 #include "resource.h"
 #include "Commands.h"
+#include "CommandAvailability.h"
 #include "Flags.h"
 #include "AppSettings.h"
 #include "AppTools.h"
@@ -99,6 +104,7 @@
 #include "KeyboardHelp.h"
 #include "SelectionToolbar.h"
 #include "AnnotEditToolbar.h"
+#include "AnnotTextPopup.h"
 #include "AnnotFilterToolbar.h"
 #include "ScreenshotCapture.h"
 #include "Screenshot.h"
@@ -112,6 +118,7 @@
 #include "PageThumbnails.h"
 #include "SidebarPanel.h"
 #include "TableOfContents.h"
+#include "TableOfContentsCommon.h"
 #include "Tabs.h"
 #include "StripGroups.h"
 #include "HexView.h"
@@ -129,9 +136,12 @@
 #include "GoogleLens.h"
 #include "CommandPalette.h"
 #include "SumatraDialogs.h"
+#include "TrimDialog.h"
+#include "IssueReport.h"
 #include "BrightnessContrastDialog.h"
 #include "NavFilesInFolder.h"
 #include "Installer.h"
+#include "InstallerUtil.h"
 #include "RegistryPreview.h"
 #include "RegistrySearchFilter.h"
 #include "Theme.h"
@@ -140,6 +150,7 @@
 #include "ReadingAutoScroll.h"
 #include "ReadingBar.h"
 #include "MeasurementToolbar.h"
+#include "ContentEditCommon.h"
 #include "ExplorerQuickLook.h"
 #include "PagePosition.h"
 #include "base/DbgHelpDyn.h"
@@ -155,14 +166,18 @@
 #include "Version.h"
 #include "CachedObjects.h"
 #include "SumatraPDF.h"
+#include "PdfScriptEvents.h"
 #include "PerfLog.h"
 #include "CanvasCommon.h"
 #include "SumatraPDFCommon.h"
+#include "MouseMode.h"
 #include "VirtualDesktop.h"
 #include "SumatraCrashCommon.h"
 #include "OpenFileFilters.h"
 #include "OpenFromUrlCommon.h"
 #include "AppHelpersCommon.h"
+#include "SessionStateCommon.h"
+#include "ToolPipe.h"
 #include "SumatraLog.h"
 
 using Gdiplus::Graphics;
@@ -186,8 +201,13 @@ bool SettingsUseTabs() {
     return gSettings->useTabs && !gMyWindowWasEmbedded;
 }
 
+// -tool-pipe <name>: sumatrapdf-tool.exe drives us (ToolPipe.h). Our command
+// line is the args it sends; stdout / stderr go back to it. A fresh instance:
+// no single-instance reuse, no session restore, no settings save.
+static bool gDrivenByTool = false;
+
 static bool SettingsRestoreSession() {
-    return gSettings->restoreSession && !gMyWindowWasEmbedded && !gForTesting;
+    return gSettings->restoreSession && !gMyWindowWasEmbedded && !gForTesting && !gDrivenByTool;
 }
 
 // Page Up/Down decide "did it move" from the content axis when the stack follows rotation.
@@ -212,6 +232,32 @@ bool gSupressNextAltMenuTrigger = false;
 
 static bool gCrashOnOpen = false;
 bool gRedrawLog = false;
+
+static TimeStamp gStartupTime;
+static double gTimeBeforeWinMainMs;
+
+static void InitStartupTiming() {
+    gStartupTime = TimeGet();
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    FILETIME created, exited, kernel, user;
+    if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        u64 start = FileTimeToU64(created);
+        u64 sample = FileTimeToU64(now);
+        if (sample >= start) {
+            gTimeBeforeWinMainMs = (double)(sample - start) * 1000.0 / (double)kFileTimeTicksPerSec;
+        }
+    }
+}
+
+// Milliseconds since process creation. Checkpoint intervals use the monotonic clock.
+static void LogStartupTime(Str message) {
+    logf("pt: %.3f %s\n", gTimeBeforeWinMainMs + TimeSinceInMs(gStartupTime), message);
+}
+
+void LogFirstPageBitmap() {
+    LogStartupTime(StrL("first-page-bitmap-drawn"));
+}
 
 // Test/debug code can inspect every part of the completed layout through win.
 Func1<MainWindow*> gAfterLayout;
@@ -261,8 +307,14 @@ static void LogRedraw(Str what, HWND hwnd, const RECT* rc = nullptr) {
 
 static int gNextPrevDirScanGen = 0;
 
-static void CloseDocumentInCurrentTab(MainWindow* /*win*/, bool keepUIEnabled, bool deleteModel);
+enum class CanvasClear {
+    Yes,
+    No
+};
+static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool deleteModel,
+                                      CanvasClear clear = CanvasClear::Yes);
 static void SetFrameTitleForTab(WindowTab* tab, bool needRefresh);
+
 static void OnSidebarSplitterMove(VirtSplitter::MoveEvent* /*ev*/);
 static void OnPanelsSplitterMove(VirtSplitter::MoveEvent* /*ev*/);
 static void OnMiddleSplitterMove(VirtSplitter::MoveEvent* /*ev*/);
@@ -288,6 +340,16 @@ LoadArgs::LoadArgs(Str origPath, MainWindow* win) {
 }
 
 LoadArgs::~LoadArgs() {
+    if (deferLoadingUi) {
+        MainWindow* owner = FindMainWindowByTab(targetTab);
+        if (owner && targetTab->pendingFolderLoad == this) {
+            targetTab->ClearPendingFolderLoad();
+            if (IsCurrentTab(owner, targetTab)) {
+                HwndInvalidate(owner->hwndCanvas);
+            }
+        }
+    }
+    NotifyFinished(LoadResult::Canceled);
     if (ownsTabState) {
         DeleteTabState(tabState);
     }
@@ -297,6 +359,12 @@ LoadArgs::~LoadArgs() {
     delete fileArgs;
     str::Free(fileName);
     str::Free(displayName);
+}
+
+void LoadArgs::NotifyFinished(LoadResult result) {
+    auto fn = onFinished;
+    onFinished = {};
+    fn.Call(result);
 }
 
 Str LoadArgs::FilePath() const {
@@ -315,7 +383,8 @@ void LoadArgs::SetDisplayName(Str name) {
     str::ReplaceWithCopy(&displayName, name);
 }
 
-LoadArgs* LoadArgs::Clone() {
+// The async copy owns the completion callback from here on.
+LoadArgs* LoadArgs::CloneForAsync() {
     LoadArgs* res = new LoadArgs(fileName, win);
     res->SetDisplayName(displayName);
     if (tabState) {
@@ -332,7 +401,9 @@ LoadArgs* LoadArgs::Clone() {
     res->lazyLoad = this->lazyLoad;
     res->activateExistingInWindow = this->activateExistingInWindow;
     res->noSavePrefs = this->noSavePrefs;
-    res->onFinished = this->onFinished;
+    res->onFinished = onFinished;
+    onFinished = {};
+    res->deferLoadingUi = deferLoadingUi;
     res->hwndPwdParent = this->hwndPwdParent;
     res->engine = this->engine;
     res->initialDisplayMode = this->initialDisplayMode;
@@ -380,13 +451,14 @@ bool SumatraLaunchBrowser(Str url) {
     return LaunchFileShell(url, {}, StrL("open"));
 }
 
-void SwitchToDisplayMode(MainWindow* win, DisplayMode displayMode, bool keepContinuous) {
-    if (!win->IsDocLoaded()) {
-        return;
-    }
+void PdfScriptMsgBox(MainWindow* win, Str msg, Str caption, bool askYesNo, const Func1<bool>& onAnswer) {
+    uint flags = askYesNo ? MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 : MB_OK | MB_ICONINFORMATION;
+    int res = MessageBoxW(win->hwndFrame, ToWStrTemp(msg).s, ToWStrTemp(caption).s, flags | MB_SETFOREGROUND);
+    onAnswer.Call(res == IDYES || res == IDOK);
+}
 
-    win->ctrl->SetDisplayMode(displayMode, keepContinuous);
-    UpdateToolbarState(win);
+void PdfScriptRunCommand(MainWindow* win, int cmdId) {
+    HwndPostCommand(win->hwndFrame, cmdId);
 }
 
 WindowTab* FindTabByController(DocController* ctrl) {
@@ -761,6 +833,24 @@ void RememberDefaultWindowPosition(MainWindow* win) {
     }
 }
 
+static void EnsureFrameVisibility(Rect& rect) {
+    Rect work = GetWorkAreaRect(rect, nullptr);
+    int dpi = DpiGetForPoint(rect.x + rect.dx / 2, rect.y + rect.dy / 2);
+    int resizeDy = DpiGetSystemMetrics(SM_CYFRAME, dpi) + DpiGetSystemMetrics(SM_CXPADDEDBORDER, dpi);
+    int beforeTop = work.y - rect.y;
+    int afterBottom = rect.y + rect.dy - work.y - work.dy;
+    bool spansWorkHeight = beforeTop >= 0 && beforeTop <= resizeDy && afterBottom >= 0 && afterBottom <= resizeDy;
+
+    // A vertically snapped frame can extend past the work area by its invisible resize margins.
+    int top = rect.y;
+    int height = rect.dy;
+    EnsureAreaVisibility(rect);
+    if (spansWorkHeight) {
+        rect.y = top;
+        rect.dy = height;
+    }
+}
+
 static void UpdateDisplayStateWindowRect(MainWindow* win, FileState* fs, bool updateGlobal = true) {
     if (updateGlobal) {
         RememberDefaultWindowPosition(win);
@@ -777,8 +867,10 @@ static void UpdateSidebarDisplayState(WindowTab* tab, FileState* fs) {
     fs->showToc = tab->showToc;
     str::ReplaceWithCopy(&fs->sidebarView, SidebarViewToStr(tab->sidebarView));
     if (win->tocLoaded && IsCurrentTab(win, tab)) {
-        TocTree* tocTree = tab->ctrl->GetToc();
-        UpdateTocExpansionState(tab->tocState, win->tocTreeView, tocTree);
+        TocTree* tocTree = tab->currToc;
+        if (tocTree) {
+            UpdateTocExpansionState(tab->tocState, win->tocTreeView, tocTree);
+        }
     }
     *fs->tocState = tab->tocState;
 }
@@ -815,9 +907,33 @@ void MessageBoxWarning(HWND hwnd, Str msg, Str title) {
     MsgBox(hwnd, msg, title, type);
 }
 
-static BOOL CALLBACK SetRtlCallback(HWND hwnd, LPARAM lParam) {
-    HwndSetRtl(hwnd, (bool)lParam);
+static BOOL CALLBACK CollectChildrenCallback(HWND hwnd, LPARAM lp) {
+    VecAppend(*(Vec<HWND>*)lp, hwnd);
     return TRUE;
+}
+
+// Changes the direction of the frame's children that follow the UI language.
+static void SetFrameChildrenRtl(MainWindow* win, bool isRtl) {
+    // What the canvas holds is not ours to mirror: a browser that shows the
+    // document positions its own windows, and once they were mirrored it ended up
+    // over the rest of the frame after a resize (#6785). The AI chat panel has a
+    // browser too. The bookmarks tree follows the document's language.
+    HWND skip[] = {win->hwndCanvas, win->hwndAiChatBox, win->tocTreeView ? win->tocTreeView->hwnd : nullptr};
+    Vec<HWND> children;
+    EnumChildWindows(win->hwndFrame, CollectChildrenCallback, (LPARAM)&children);
+    for (HWND hwnd : children) {
+        bool skipIt = false;
+        for (HWND h : skip) {
+            skipIt = skipIt || (h && (h == hwnd || IsChild(h, hwnd)));
+        }
+        if (!skipIt) {
+            HwndSetRtl(hwnd, isRtl);
+        }
+    }
+    if (win->homeSearch) {
+        HwndSetRtl(win->homeSearch->hwnd, isRtl);
+    }
+    UpdateAIChatPanelRtl(win, isRtl);
 }
 
 // updates the layout for a window to either left-to-right or right-to-left
@@ -831,7 +947,7 @@ static void UpdateWindowRtlLayout(MainWindow* win) {
 
     // https://www.microsoft.com/middleeast/msdn/mirror.aspx
     HwndSetRtl(win->hwndFrame, isRTL);
-    EnumChildWindows(win->hwndFrame, SetRtlCallback, (LPARAM)isRTL);
+    SetFrameChildrenRtl(win, isRTL);
 
     // https://github.com/sumatrapdfreader/sumatrapdf/issues/5326
     // Rtl reverses mouse positions on x-axis which messes up
@@ -839,13 +955,13 @@ static void UpdateWindowRtlLayout(MainWindow* win) {
     // I could 1. UnmirrorRtl() or 2. make canvas always non-rtl
     // for now chose 2
     HwndSetRtl(win->hwndCanvas, false);
+    UpdateSidebarPanelsRtl(win, isRTL);
     // tabs use LTR hwnd coords for painting/hit-testing; RTL tab order follows parent
     if (win->tabsCtrl) {
         HwndSetRtl(win->tabsCtrl->hwnd, false);
     }
-    // Setting WS_EX_LAYOUTRTL on the canvas (EnumChildWindows above) can
-    // recreate the double-buffer from an RTL DC. Rebuild it now that the
-    // canvas is LTR again, or the page stays mirrored after leaving RTL.
+    // The double-buffer can have been created from an RTL DC. Rebuild it, or
+    // the page stays mirrored after leaving RTL.
     if (win->buffer) {
         delete win->buffer;
         win->buffer = nullptr;
@@ -890,11 +1006,11 @@ static void UpdateWindowRtlLayout(MainWindow* win) {
     RedrawWindow(win->hwndFrame, nullptr, nullptr, redrawFlags);
 }
 
-static bool IsMenubarVisible() {
-    if (SettingsUseTabs()) {
-        return gSettings->showMenubarWithTabs;
-    }
-    return gSettings->showMenubar;
+// Without a menu bar the custom caption provides the menu button even
+// when there is no tab strip (#6752).
+static bool UseCustomCaption() {
+    return SettingsUseTabs() || !gSettings->showCaption ||
+           (!gSettings->showMenubar && !gPluginMode && !gMyWindowWasEmbedded);
 }
 
 static bool MenuBarButtonsNeedRebuild(HMENU oldMenu, HMENU newMenu) {
@@ -939,7 +1055,7 @@ static bool MenuBarButtonsNeedRebuild(HMENU oldMenu, HMENU newMenu) {
 // After the menu changes (e.g. home page -> document), repaint the menu bar so
 // stale caption/rebar pixels are not left behind (issue #5763).
 static void RedrawMenuBarForWindow(MainWindow* win) {
-    if (!win || win->IsFullScreenOrPresentation() || !IsMenubarVisible()) {
+    if (!win || win->IsFullScreenOrPresentation() || !gSettings->showMenubar) {
         return;
     }
     if (win->tabsInTitlebar) {
@@ -966,7 +1082,7 @@ void RebuildMenuBarForWindow(MainWindow* win) {
     HMENU oldMenu = win->menu;
     win->menu = BuildMenu(win);
     bool redrawMenuBar = false;
-    if (!win->IsFullScreenOrPresentation() && IsMenubarVisible()) {
+    if (!win->IsFullScreenOrPresentation() && gSettings->showMenubar) {
         if (win->tabsInTitlebar) {
             // use rebar menu bar instead of native menu when tabs are in titlebar
             if (IsShowingMenuBarRebar(win)) {
@@ -1000,7 +1116,6 @@ struct ControllerCallbackHandler : DocControllerCallback {
     void RequestRendering(DisplayModel* dm, int pageNo) override;
     void RequestPredictiveRendering(DisplayModel* dm, int originPageNo, const int* pages, int nPages) override;
     void CleanUp(DisplayModel* dm) override;
-    void RenderThumbnail(DisplayModel* dm, Size size, const OnBitmapRendered* /*saveThumbnail*/) override;
     void GotoLink(IPageDestination* dest) override { win->linkHandler->GotoLink(dest); }
     void FocusFrame(bool always) override;
     void SaveDownload(Str url, Str /*data*/) override;
@@ -1010,6 +1125,14 @@ struct ControllerCallbackHandler : DocControllerCallback {
     void FindAllResultReceived(Str payload) override { BrowserFindAllResultReceived(win, payload); }
     void TocChanged(DocController* ctrl) override;
     void PagesRenumbered(DisplayModel* dm) override;
+    void TrimScanProgress(DisplayModel* dm, int done, int total) override {
+        // a scan that ended (or was cancelled) removes the notification whichever
+        // tab is showing; progress only shows for the tab that is
+        bool ended = total <= 0 || done >= total;
+        if (ended || win->AsFixed() == dm) {
+            ShowTrimScanProgress(win, done, total);
+        }
+    }
 };
 
 void ControllerCallbackHandler::TocChanged(DocController* ctrl) {
@@ -1024,11 +1147,10 @@ void ControllerCallbackHandler::TocChanged(DocController* ctrl) {
     }
     if (win->tocLoaded) {
         ReloadTocTree(tab);
-        return;
-    }
-    if (tab->showToc) {
+    } else if (tab->showToc) {
         SetTocVisibility(win, true);
     }
+    ToolbarUpdateStateForWindow(win, false);
 }
 
 // a chapter shifted dm's flat page numbering; refresh everything keyed by
@@ -1053,45 +1175,6 @@ DocControllerCallback* CreateControllerCallbackHandler(MainWindow* win) {
     return new ControllerCallbackHandler(win);
 }
 
-struct ThumbnailRenderData {
-    const OnBitmapRendered* saveThumbnail = nullptr;
-};
-
-static void ThumbnailRenderFinished(ThumbnailRenderData* d, PageRenderRequest* req) {
-    // extract bitmap from request and pass to original callback
-    // the callback takes ownership of the bitmap (the present-layer handle)
-    RenderedBitmap* bmp = RenderedBitmapFromPixmap(req->bmp);
-    req->bmp = nullptr; // prevent double-free
-    d->saveThumbnail->Call(bmp);
-    delete d->saveThumbnail;
-    delete d;
-}
-
-void ControllerCallbackHandler::RenderThumbnail(DisplayModel* dm, Size size, const OnBitmapRendered* saveThumbnail) {
-    auto* engine = dm->GetEngine();
-    RectF pageRect = engine->PageMediabox(1);
-    if (pageRect.IsEmpty()) {
-        // saveThumbnail must always be called for clean-up code
-        saveThumbnail->Call(nullptr);
-        return;
-    }
-
-    pageRect = engine->Transform(pageRect, 1, 1.0f, 0);
-    float zoom = (float)size.dx / pageRect.dx;
-    pageRect.dy = std::min(pageRect.dy, (float)size.dy / zoom);
-    pageRect = engine->Transform(pageRect, 1, 1.0f, 0, true);
-
-    // always render thumbnails with anti-aliasing for quality
-    bool savedAntiAlias = engine->disableAntiAlias;
-    engine->disableAntiAlias = false;
-
-    auto* td = new ThumbnailRenderData();
-    td->saveThumbnail = saveThumbnail;
-    auto cb = MkFunc1(ThumbnailRenderFinished, td);
-    gRenderCache->Render(dm, 1, 0, zoom, pageRect, cb);
-    engine->disableAntiAlias = savedAntiAlias;
-}
-
 EngineBase* CreateEngineForThumbnail(Str path) {
     HwndPasswordUI pwdUI(nullptr);
     return CreateEngineFromFile(path, &pwdUI, true);
@@ -1109,6 +1192,7 @@ void ControllerCallbackHandler::RequestRendering(DisplayModel* dm, int pageNo) {
     if (dm->ShouldCacheRendering(pageNo)) {
         gRenderCache->RequestRendering(dm, pageNo);
     }
+    ScheduleAutoOcr(win, dm);
 }
 
 void ControllerCallbackHandler::RequestPredictiveRendering(DisplayModel* dm, int originPageNo, const int* pages,
@@ -1330,10 +1414,10 @@ OverlayScrollbar::Mode ScrollbarsOverlayMode() {
     return OverlayScrollbar::Mode::Smart;
 }
 
-// Reverse the content-row HBox so the sidebar is on the right. RTL frames
-// already mirror via WS_EX_LAYOUTRTL, so don't also reverse the HBox.
-static bool SidebarOnRightLayout() {
-    return gSettings && gSettings->sidebarOnRight && !IsUIRtl();
+// Frame coordinates already follow WS_EX_LAYOUTRTL. Reverse the row only
+// when the user requests the opposite of the language's default side.
+static bool SidebarOnOppositeSide() {
+    return gSettings && gSettings->sidebarOnOppositeSide;
 }
 
 void ControllerCallbackHandler::UpdateScrollbars(DisplayModel* dm, Size canvas) {
@@ -1407,9 +1491,8 @@ void ControllerCallbackHandler::UpdateScrollbars(DisplayModel* dm, Size canvas) 
         si.fMask = SIF_ALL;
     }
 
-    bool isSinglePageMode = gSettings->scrollbarInSinglePage && (dm->GetDisplayMode() == DisplayMode::SinglePage);
     bool showVScroll = true;
-    if (isSinglePageMode) {
+    if (dm->UsesPageScrollbar()) {
         int pageCount = dm->PageCount();
         int currentPage = dm->CurrentPageNo();
         si.nPos = currentPage - 1; // 0-based position
@@ -1518,6 +1601,7 @@ void ControllerCallbackHandler::ZoomChanged(DocController* ctrl, float /*zoomVir
     if (win->ctrl != ctrl) {
         return;
     }
+    UpdateToolbarZoomText(win);
     PageInfoBarUpdate(win);
     NotificationWnd* wnd = GetNotificationForGroup(win, kNotifPageInfo);
     if (!wnd) {
@@ -1556,7 +1640,7 @@ void ControllerCallbackHandler::PageNoChanged(DocController* ctrl, int pageNo) {
                 win->pageEdit->SetText(fmt("%d", cur.page));
             }
         } else if (win->pageEdit) {
-            TempStr label = win->ctrl->GetPageLabeTemp(pageNo);
+            TempStr label = win->ctrl->GetPageLabelTemp(pageNo);
             win->pageEdit->SetText(label);
         }
         ToolbarUpdateStateForWindow(win, false);
@@ -1565,6 +1649,8 @@ void ControllerCallbackHandler::PageNoChanged(DocController* ctrl, int pageNo) {
             UpdateToolbarPageText(win, win->ctrl->PageCount(), true);
         }
         UpdateTabPageText(win->CurrentTab());
+        win->annotPlacement.inkGroupId = 0;
+        AnnotFilterPageChanged(win);
     }
 
     // Markdown multi-file: each .md is a "page". Keep tab path/title/tooltip and
@@ -1670,8 +1756,11 @@ static DocController* CreateControllerForChm(Str path, PasswordUI* pwdUI, MainWi
             return nullptr;
         }
         ReportIf(engine->kind != kindEngineChm);
-        ctrl = new DisplayModel(engine, win->cbHandler);
-        ReportIf(!ctrl || !ctrl->AsFixed() || ctrl->AsChm());
+        ctrl = DisplayModel::Create(engine, win->cbHandler);
+        if (!ctrl) {
+            return nullptr;
+        }
+        ReportIf(!ctrl->AsFixed() || ctrl->AsChm());
     } else {
         // another ChmModel might still be active
         chmModel->RemoveParentWindow();
@@ -1728,13 +1817,11 @@ DocController* CreateControllerForEngineOrFile(EngineBase* engine, Str path, Pas
     int nPages = engine ? engine->pageCount : 0;
     auto dur = TimeSinceInMs(timeStart);
     logf("CreateControllerForEngineOrFile: '%s', %d pages, took %2.f ms\n", path, nPages, dur);
-    if (nPages <= 0) {
-        // seen nPages < 0 in a crash in epub file
-        SafeEngineRelease(&engine);
+    DocController* ctrl = DisplayModel::Create(engine, win->cbHandler);
+    if (!ctrl) {
         return nullptr;
     }
-    DocController* ctrl = new DisplayModel(engine, win->cbHandler);
-    ReportIf(!ctrl || !ctrl->AsFixed() || ctrl->AsChm());
+    ReportIf(!ctrl->AsFixed() || ctrl->AsChm());
     VerifyController(ctrl, path);
     SetMostRecentlyOpenedDoc(ctrl);
     return ctrl;
@@ -1773,7 +1860,7 @@ static void SetFrameTitleForTab(WindowTab* tab, bool needRefresh) {
     Str titlePath = tab->displayName ? Str(tab->displayName) : tab->filePath;
     // the Home tab has no file; name it like its tab (issue #6367)
     if (tab->IsAboutTab()) {
-        titlePath = StrL("Home");
+        titlePath = Tr("Home");
     }
     if (tab->IsHexTab()) {
         titlePath = tab->GetTabTitle();
@@ -1833,7 +1920,7 @@ static void UpdateUiForCurrentTab(MainWindow* win) {
 
     int pageCount = win->ctrl ? win->ctrl->PageCount() : 0;
     UpdateToolbarPageText(win, pageCount);
-    UpdateToolbarFindText(win);
+    FindBarReposition(win);
 
     // Keep / restore page-info tip after reload or tab switch (issue #4454)
     ShowPageInfoIfWanted(win);
@@ -1859,7 +1946,7 @@ static void UpdateUiForCurrentTab(MainWindow* win) {
         if (hasChapters) {
             win->pageEdit->SetText(fmt("%d", win->ctrl->CurrentLocation().page));
         } else if (hasDoc) {
-            win->pageEdit->SetText(win->ctrl->GetPageLabeTemp(win->ctrl->CurrentPageNo()));
+            win->pageEdit->SetText(win->ctrl->GetPageLabelTemp(win->ctrl->CurrentPageNo()));
         } else {
             win->pageEdit->SetText({});
         }
@@ -1880,17 +1967,7 @@ static void ApplyPageAspectView(EngineBase* engine, DisplayMode* modeOut, float*
     if (!engine || engine->PageCount() < 1) {
         return;
     }
-    RectF box = engine->PageMediabox(1);
-    if (box.dx <= 0 || box.dy <= 0) {
-        return;
-    }
-    if (box.dx > box.dy) {
-        *modeOut = DisplayMode::SinglePage;
-        *zoomOut = kZoomFitPage;
-    } else {
-        *modeOut = DisplayMode::Continuous;
-        *zoomOut = kZoomFitWidth;
-    }
+    GetPageAspectView(engine->PageMediabox(1), modeOut, zoomOut);
 }
 
 // Document is represented as DocController. Replace current DocController (if any) with ctrl
@@ -2009,7 +2086,7 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
             if (fs->windowPos.IsEmpty()) {
                 fs->windowPos = gSettings->windowPos;
             }
-            EnsureAreaVisibility(fs->windowPos);
+            EnsureFrameVisibility(fs->windowPos);
         }
     }
     if (fs && fs->useDefaultState) {
@@ -2065,8 +2142,15 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
     AbortFinding(args->win, true);
 
     DocController* prevCtrl = win->ctrl;
+    delete tab->ocrBatchReport;
+    tab->ocrBatchReport = nullptr;
+    VecReset(tab->autoOcrAttempted);
     tab->ctrl = ctrl;
     win->ctrl = tab->ctrl;
+    // the toolbar shows the new document's initial page before its scroll position
+    // is restored: the old document's page must not make that look like no change
+    win->currPageNo = 0;
+    PdfScriptEventsDocShown(win);
     // a Discard answered for the previous document doesn't cover this one
     tab->askedToSaveAnnotations = false;
     // the new document paints its theme background until its first page renders
@@ -2125,14 +2209,20 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
             // WindowMargin / PageSpacing follow the window's dpi, not the
             // (physical-size) CustomScreenDPI used for zoom
             dm->SetUiDpi(win->frameDpi > 0 ? win->frameDpi : DpiGetForHwnd(win->hwndFrame));
+            dm->SetFacingStepOne(fs ? fs->facingStepOne : gSettings->defaultFacingStepOne);
             if (fs) {
                 dm->SetUniformPageWidth(fs->uniformPageWidth);
+                // headers first: it implies top and bottom and starts the one scan that is needed
+                dm->SetTrimHeadersFooters(fs->trimHeadersFooters);
+                dm->SetTrimTopBottom(fs->trimTopBottom);
                 dm->SetTrimEmptyMargins(fs->trimEmptyMargins);
+                dm->SetManualTrim(fs->trimTop, fs->trimBottom);
                 dm->SetUserCrop(fs->userCrop);
                 dm->SetAutoScrollSpeed(fs->readingAutoScrollSpeed);
                 dm->SetReadColumns(fs->readColumns);
                 dm->SetFreePan(fs->freePan);
-                dm->SetFacingStepOne(fs->facingStepOne);
+                dm->SetColumns(fs->columns);
+                dm->SetAutomaticColumns(fs->automaticColumns);
                 dm->SetMirror(fs->mirror);
                 dm->SetPageAdjust(fs->brightness, fs->contrast);
                 EngineMupdfSetLayerStates(dm->GetEngine(), fs->layerStates);
@@ -2290,11 +2380,13 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
     if (args->noPlaceWindow) {
         shouldPlace = false;
     }
+    bool firstShow = shouldPlace && args->showWin && !HwndIsVisible(win->hwndFrame);
     if (shouldPlace) {
         bool fixedWindowPos = gCli && !gCli->windowPos.IsEmpty();
         if (!fixedWindowPos && args->isNewWindow && fs && !fs->windowPos.IsEmpty() && showType == SW_NORMAL) {
-            // Make sure it doesn't have a position like outside of the screen etc.
-            Rect rect = ShiftRectToWorkArea(fs->windowPos);
+            // Make sure it fits the monitor and its title bar is on screen
+            Rect rect = fs->windowPos;
+            EnsureFrameVisibility(rect);
             // This shouldn't happen until !win.IsAboutWindow(), so that we don't
             // accidentally update gGlobalState with this window's dimensions
             HwndMoveWindow(win->hwndFrame, &rect);
@@ -2439,6 +2531,9 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
     // This should only happen after everything else is ready
     if ((args->isNewWindow || args->placeWindow) && args->showWin && showAsFullScreen) {
         EnterFullScreen(win);
+    } else if (firstShow) {
+        // nothing of the window has painted yet: frame, toolbar, tabs and canvas
+        win->RedrawAllIncludingNonClient();
     } else {
         win->RedrawAll(false);
     }
@@ -2451,7 +2546,111 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
     StartPendingSearch(win);
 }
 
-void ReloadDocument(MainWindow* win, bool autoRefresh, bool canAskForPassword) {
+static void StartReloadDocumentAsync(MainWindow* win, WindowTab* tab, bool canAskForPassword);
+
+// Capture the current view state and swap in the freshly loaded controller
+// (null ctrl = load failed). Runs on the UI thread while the old document is
+// still in place, so nothing flickers and the view state is up to date.
+static void FinishReloadDocument(MainWindow* win, WindowTab* tab, DocController* ctrl, bool autoRefresh) {
+    auto timeStart = TimeGet();
+    Str path = tab->filePath;
+
+    if (ctrl || !autoRefresh) {
+        // before the state is saved, which must not have a previewed layout
+        CloseConfigureView(win);
+    }
+    // Save display state before destroying the old controller
+    FileState* fs = NewFileState(path);
+    tab->ctrl->GetDisplayState(fs);
+    UpdateDisplayStateWindowRect(win, fs);
+    UpdateSidebarDisplayState(tab, fs);
+
+    // We don't allow PDF-repair if it is an autorefresh because
+    // a refresh event can occur before the file is finished being written,
+    // in which case the repair could fail. Instead, if the file is broken,
+    // we postpone the reload until the next autorefresh event
+    if (!ctrl && autoRefresh) {
+        SetFrameTitleForTab(tab, true);
+        HwndSetText(win->hwndFrame, tab->frameTitle);
+        DeleteFileState(fs);
+        return;
+    }
+    // Set the windows state based on the actual window's placement
+    int wstate = WIN_STATE_NORMAL;
+    if (win->IsFullScreen()) {
+        wstate = WIN_STATE_FULLSCREEN;
+    } else {
+        if (IsZoomed(win->hwndFrame)) {
+            wstate = WIN_STATE_MAXIMIZED;
+        } else if (IsIconic(win->hwndFrame)) {
+            wstate = WIN_STATE_MINIMIZED;
+        }
+    }
+    fs->windowState = wstate;
+    fs->useDefaultState = false;
+
+    // The reloaded file may have different content (Overleaf recompile), so
+    // in-memory marker positions are stale: drop them and let the next paint
+    // re-load (stamp-checked) and re-scan the visible pages.
+    delete tab->pushedCitations;
+    tab->pushedCitations = nullptr;
+    tab->pushedCitationsLoaded = false;
+    VecClear(tab->bibScanPages);
+
+    LoadArgs args(tab->filePath, win);
+    args.showWin = true;
+    args.placeWindow = false;
+    // the old engine is deleted below. A background reload leaves the document
+    // usable while it loads, so a form-field edit can have started since
+    // ReloadDocumentImpl committed the previous one
+    CommitFormFieldEdit(false);
+    // Canvas and compact toolbar keep non-owning Annotation* from the engine.
+    // Clear those pointers before a replacement controller is opened (or a
+    // manual reload is about to replace the document with an error page).
+    CloseAnnotationUiForTab(tab);
+    tab->selectedAnnotation = nullptr;
+    EndPdfEditOperation(win);
+    win->annotationBeingDragged = nullptr;
+    win->annotationBeingResized = false;
+    win->annotationUnderCursor = nullptr;
+    ReplaceDocumentInCurrentTab(&args, ctrl, fs);
+
+    RefreshEditAnnotationsAfterEngineChange(tab);
+    CommandPaletteOnDocumentReloaded(win);
+
+    if (!ctrl) {
+        DeleteFileState(fs);
+        return;
+    }
+
+    tab->reloadOnFocus = false;
+
+    if (gSettings->showStartPage) {
+        // refresh the thumbnail for this file
+        FileState* state = FileHistoryFindByPath(fs->filePath);
+        if (state) {
+            CreateThumbnailForFile(win, state);
+        }
+    }
+
+    if (tab->AsFixed()) {
+        // save a newly remembered password into file history so that
+        // we don't ask again at the next refresh
+        Str decryptionKey = tab->AsFixed()->GetEngine()->decryptionKey;
+        if (decryptionKey) {
+            FileState* fs2 = FileHistoryFindByPath(fs->filePath);
+            if (fs2 && !str::Eq(fs2->decryptionKey, decryptionKey)) {
+                str::ReplaceWithCopy(&fs2->decryptionKey, decryptionKey);
+            }
+        }
+    }
+
+    logf("FinishReloadDocument: %s swapped in %.1f ms\n", path, TimeSinceInMs(timeStart));
+    DeleteFileState(fs);
+}
+
+// inBackground: create the engine on a background thread (see AutoReloadDocument)
+static void ReloadDocumentImpl(MainWindow* win, bool autoRefresh, bool canAskForPassword, bool inBackground) {
     WindowTab* tab = win->CurrentTab();
 
     if (!tab) {
@@ -2501,90 +2700,44 @@ void ReloadDocument(MainWindow* win, bool autoRefresh, bool canAskForPassword) {
         return;
     }
     logf("ReloadDocument: %s, auto refresh: %d\n", path, (int)autoRefresh);
+
+    // Reading the file can hang on a cloud placeholder being hydrated or a
+    // network drive; an auto-reload the user didn't ask for must not freeze
+    // the UI, so create the engine on a background thread and swap when done.
+    // CHM and browser-view documents can only load on the UI thread.
+    FileType kind = GuessFileTypeFromName(path);
+    bool uiThreadOnly =
+        ShouldUseBrowserView(kind) || (!gSettings->chmUI.useFixedPageUI && ChmModel::IsSupportedFileType(kind));
+    if (inBackground && !uiThreadOnly) {
+        if (!tab->autoReloadInFlight) {
+            StartReloadDocumentAsync(win, tab, canAskForPassword);
+        }
+        return;
+    }
+
     auto timeStart = TimeGet();
-
-    // Save display state before potentially destroying the old controller
-    FileState* fs = NewFileState(path);
-    tab->ctrl->GetDisplayState(fs);
-    UpdateDisplayStateWindowRect(win, fs);
-    UpdateSidebarDisplayState(tab, fs);
-
     float aspect = EbookLayoutAspectForView(win, path, tab->ctrl->GetDisplayMode(), tab->ctrl->GetZoomVirtual());
     float previousAspect = EngineMupdfSetEbookLayoutAspect(aspect);
     defer {
         EngineMupdfSetEbookLayoutAspect(previousAspect);
     };
-    DocController* ctrl = CreateControllerForEngineOrFile(nullptr, path, &pwdUI, win);
-    // We don't allow PDF-repair if it is an autorefresh because
-    // a refresh event can occur before the file is finished being written,
-    // in which case the repair could fail. Instead, if the file is broken,
-    // we postpone the reload until the next autorefresh event
-    if (!ctrl && autoRefresh) {
-        SetFrameTitleForTab(tab, true);
-        HwndSetText(win->hwndFrame, tab->frameTitle);
-        DeleteFileState(fs);
-        return;
-    }
-    // Set the windows state based on the actual window's placement
-    int wstate = WIN_STATE_NORMAL;
-    if (win->IsFullScreen()) {
-        wstate = WIN_STATE_FULLSCREEN;
-    } else {
-        if (IsZoomed(win->hwndFrame)) {
-            wstate = WIN_STATE_MAXIMIZED;
-        } else if (IsIconic(win->hwndFrame)) {
-            wstate = WIN_STATE_MINIMIZED;
-        }
-    }
-    fs->windowState = wstate;
-    fs->useDefaultState = false;
-
-    LoadArgs args(tab->filePath, win);
-    args.showWin = true;
-    args.placeWindow = false;
-    // Canvas and compact toolbar keep non-owning Annotation* from the engine.
-    // Clear those pointers before a replacement controller is opened (or a
-    // manual reload is about to replace the document with an error page).
-    CloseAnnotationUiForTab(tab);
-    tab->selectedAnnotation = nullptr;
-    EndPdfEditOperation(win);
-    win->annotationBeingDragged = nullptr;
-    win->annotationBeingResized = false;
-    win->annotationUnderCursor = nullptr;
-    ReplaceDocumentInCurrentTab(&args, ctrl, fs);
-
-    RefreshEditAnnotationsAfterEngineChange(tab);
-
-    if (!ctrl) {
-        DeleteFileState(fs);
-        return;
-    }
-
-    tab->reloadOnFocus = false;
-
-    if (gSettings->showStartPage) {
-        // refresh the thumbnail for this file
-        FileState* state = FileHistoryFindByPath(fs->filePath);
-        if (state) {
-            CreateThumbnailForFile(win, state);
-        }
-    }
-
-    if (tab->AsFixed()) {
-        // save a newly remembered password into file history so that
-        // we don't ask again at the next refresh
-        Str decryptionKey = tab->AsFixed()->GetEngine()->decryptionKey;
-        if (decryptionKey) {
-            FileState* fs2 = FileHistoryFindByPath(fs->filePath);
-            if (fs2 && !str::Eq(fs2->decryptionKey, decryptionKey)) {
-                str::ReplaceWithCopy(&fs2->decryptionKey, decryptionKey);
-            }
-        }
-    }
-
     // reopening reads the file again: slow on a network / cloud drive
+    DocController* ctrl = CreateControllerForEngineOrFile(nullptr, path, &pwdUI, win);
     logf("ReloadDocument: %s reloaded in %.1f ms\n", path, TimeSinceInMs(timeStart));
-    DeleteFileState(fs);
+    FinishReloadDocument(win, tab, ctrl, autoRefresh);
+}
+
+// Synchronous: callers like DDE [Open(..., forceRefresh)] followed by
+// [ForwardSearch] or the post-save reload act on the new document right after.
+void ReloadDocument(MainWindow* win, bool autoRefresh, bool canAskForPassword) {
+    ReloadDocumentImpl(win, autoRefresh, canAskForPassword, false);
+}
+
+// A reload of a file that changed on disk (file watcher timer, tab focus):
+// nothing acts on the document right after, so the old one stays visible and
+// usable while the new one loads in the background.
+void AutoReloadDocument(MainWindow* win, bool canAskForPassword) {
+    ReloadDocumentImpl(win, true, canAskForPassword, true);
 }
 
 constexpr int kSplitterDy = 4;
@@ -2595,10 +2748,22 @@ static void SetVis(ILayout* l, bool visible) {
     l->SetVisibility(visible ? Visibility::Visible : Visibility::Collapse);
 }
 
+// The pane layout uses the frame's native (mirrored in RTL) coordinates for
+// child HWNDs. Virtual controls paint and hit-test from the physical left.
+struct FrameSplitter : VirtSplitter {
+    void SetBounds(Rect r) override {
+        HWND hwnd = GetHwnd();
+        if (hwnd) {
+            r.x = HwndMapChildXForRtlParent(hwnd, r.x, r.dx);
+        }
+        VirtSplitter::SetBounds(r);
+    }
+};
+
 // A splitter is a virtual control in the frame's tree: the frame paints it and
 // hands it the mouse. `isLive` false means the panes only move on release
 static VirtSplitter* NewFrameSplitter(SplitterType type, bool isLive) {
-    auto* s = new VirtSplitter();
+    auto* s = new FrameSplitter();
     s->type = type;
     s->isLive = isLive;
     s->SetIsVisible(false); // shown by the relayout when the pane is up
@@ -2809,7 +2974,7 @@ static void CreateSidebar(MainWindow* win) {
 
 static void UpdateToolbarSidebarText(MainWindow* win) {
     UpdateToolbarPageText(win, -1);
-    UpdateToolbarFindText(win);
+    FindBarReposition(win);
     UpdateToolbarButtonsToolTipsForWindow(win);
 
     UpdateSidebarPanelsText(win);
@@ -2852,7 +3017,7 @@ static MainWindow* CreateMainWindow() {
     bool fixedPos = gCli && !gCli->windowPos.IsEmpty();
     Rect windowPos = fixedPos ? gCli->windowPos : gSettings->windowPos;
     if (!windowPos.IsEmpty()) {
-        EnsureAreaVisibility(windowPos);
+        EnsureFrameVisibility(windowPos);
     } else {
         windowPos = GetDefaultWindowPos();
     }
@@ -2881,6 +3046,8 @@ static MainWindow* CreateMainWindow() {
     HWND hwndFrame =
         CreateWindowExW(WS_EX_APPWINDOW, clsName.s, title.s, style, x, y, dx, dy, nullptr, nullptr, h, nullptr);
     if (!hwndFrame) {
+        LogCreateWindowFailed(StrL("CreateMainWindow frame"), GetLastError(), h, clsName.s, style, WS_EX_APPWINDOW,
+                              nullptr);
         return nullptr;
     }
     // WM_NCCALCSIZE returning 0 disables DWM rounded corners; re-enable them.
@@ -2909,6 +3076,7 @@ static MainWindow* CreateMainWindow() {
     win->hwndCanvas =
         CreateWindowExW(0, clsName.s, nullptr, style, 0, 0, rcFrame.dx, rcFrame.dy, hwndFrame, nullptr, h, nullptr);
     if (!win->hwndCanvas) {
+        LogCreateWindowFailed(StrL("CreateMainWindow canvas"), GetLastError(), h, clsName.s, style, 0, hwndFrame);
         delete win;
         return nullptr;
     }
@@ -2975,7 +3143,7 @@ static MainWindow* CreateMainWindow() {
     // is deferred to ShowMainWindow so the shell sees a normal frame during
     // the first ShowWindow and creates the taskbar button.
     {
-        bool inTitleBar = SettingsUseTabs() || !gSettings->showCaption;
+        bool inTitleBar = UseCustomCaption();
         win->tabsInTitlebar = inTitleBar;
         win->tabsCtrl->inTitleBar = inTitleBar;
         if (inTitleBar) {
@@ -2984,7 +3152,7 @@ static MainWindow* CreateMainWindow() {
     }
 
     // now show the menu bar in the appropriate style
-    if (IsMenubarVisible() && !NeedsWindowEmbeddingHacks()) {
+    if (gSettings->showMenubar && !NeedsWindowEmbeddingHacks()) {
         if (win->tabsInTitlebar) {
             CreateMenuBarRebar(win);
         } else {
@@ -3009,6 +3177,7 @@ static MainWindow* CreateMainWindow() {
 }
 
 void ShowMainWindow(MainWindow* win, int windowState) {
+    bool firstShow = !HwndIsVisible(win->hwndFrame);
     // fullscreen enters from the normal window: exiting fullscreen returns to
     // the state it was entered from, which a saved session doesn't record
     if (WIN_STATE_MAXIMIZED == windowState) {
@@ -3046,7 +3215,7 @@ void ShowMainWindow(MainWindow* win, int windowState) {
     RelayoutFrame(win);
     RefreshTocTreeIfNeeded(win);
     UpdateWindow(win->hwndFrame);
-    UpdateToolbarFindText(win);
+    FindBarReposition(win);
     HwndEnsureOnScreen(win->hwndFrame);
 
     // the `true ||` is deliberate (always foreground); silence /analyze C6286/C6240
@@ -3055,7 +3224,12 @@ void ShowMainWindow(MainWindow* win, int windowState) {
         HwndToForeground(win->hwndFrame);
     }
 
-    if (win->tabsInTitlebar && !win->IsFullScreen()) {
+    if (firstShow) {
+        // paint the whole window and its children now, not piecemeal as the
+        // queued paints come in (a maximized start showed the restored-size
+        // pixels in the upper left until then)
+        win->RedrawAllIncludingNonClient();
+    } else if (win->tabsInTitlebar && !win->IsFullScreen()) {
         RECT r = ToRECT(win->captionRect);
         HwndInvalidateRect(win->hwndFrame, win->captionRect, true);
         RedrawWindow(win->hwndFrame, &r, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME);
@@ -3066,6 +3240,11 @@ void ShowMainWindow(MainWindow* win, int windowState) {
         if (win->tabsCtrl && win->tabsCtrl->IsVisible()) {
             RedrawWindow(win->tabsCtrl->hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW);
         }
+    }
+    static bool loggedFirstWindow = false;
+    if (!loggedFirstWindow) {
+        loggedFirstWindow = true;
+        LogStartupTime(StrL("first-window-shown"));
     }
 }
 
@@ -3130,8 +3309,12 @@ MainWindow* CreateAndShowMainWindow(SessionData* data, bool showWin) {
 
     if (data) {
         windowState = data->windowState;
-        Rect rect = ShiftRectToWorkArea(data->windowPos);
-        HwndMoveWindow(win->hwndFrame, &rect);
+        // the saved monitor may be gone or smaller; an empty position keeps the default
+        if (!data->windowPos.IsEmpty()) {
+            Rect rect = data->windowPos;
+            EnsureFrameVisibility(rect);
+            HwndMoveWindow(win->hwndFrame, &rect);
+        }
         // TODO: also restore data->sidebarDx
     }
 
@@ -3160,6 +3343,7 @@ void DeleteMainWindow(MainWindow* win) {
     DeletePropertiesWindow(win->hwndFrame);
     DestroyToolbar(win);
     CloseMeasurement(win);
+    DeleteContentEdit(win);
     RevokeCanvasDropTarget(win->hwndCanvas);
 
     ReportIf(win->findThread && WaitForSingleObject(win->findThread, 0) == WAIT_TIMEOUT);
@@ -3171,6 +3355,7 @@ void DeleteMainWindow(MainWindow* win) {
 }
 
 void UpdateAfterThemeChange() {
+    logf("UpdateAfterThemeChange: theme='%s'\n", gSettings->theme);
     // the icon pixmaps are rendered in the theme's colors and the cache is keyed
     // by them, so the home page has to re-fetch them: without a relayout it keeps
     // painting the pixmaps of the previous theme
@@ -3200,11 +3385,13 @@ void UpdateAfterThemeChange() {
     UpdateDocumentColors();
 }
 
-void ReloadSettingsUpdateWindows(bool showToolbarBefore) {
+void ReloadSettingsUpdateWindows() {
+    // the palette's and favorites dialog's rows point into the old gSettings
+    CommandPaletteOnSettingsReloaded();
+    AddFavoriteOnSettingsReloaded();
     for (MainWindow* win : gWindows) {
-        if (gSettings->showToolbar != showToolbarBefore) {
-            ShowOrHideToolbar(win);
-        }
+        // does nothing if the mode didn't change
+        ShowOrHideToolbar(win);
         UpdateFavoritesTree(win);
         UpdateControlsColors(win);
         if (DisplayModel* dm = win->AsFixed()) {
@@ -3215,13 +3402,7 @@ void ReloadSettingsUpdateWindows(bool showToolbarBefore) {
     }
 }
 
-void ReloadTab(WindowTab* tab) {
-    // tab might have been closed, so first ensure it's still valid
-    // https://github.com/sumatrapdfreader/sumatrapdf/issues/1958
-    MainWindow* win = FindMainWindowByTab(tab);
-    if (win == nullptr) {
-        return;
-    }
+void ReloadTab(MainWindow* win, WindowTab* tab) {
     tab->reloadOnFocus = true;
     if (IsCurrentTab(win, tab)) {
         // delay the reload slightly, in case we get another request immediately after this one
@@ -3439,8 +3620,6 @@ void ShowErrorLoadingNotification(MainWindow* win, Str path, bool noSavePrefs, b
     LoadDocumentMarkNotExist(win, path, noSavePrefs, showWin);
 }
 
-static void SetTabState(WindowTab* tab, TabState* state);
-
 // delete a loaded-but-not-yet-attached controller when its target window went
 // away mid-load. If the window was already destroyed, its cbHandler is gone
 // too, so null cb to keep ~DisplayModel from calling into freed memory
@@ -3456,10 +3635,40 @@ static void DeleteOrphanedController(MainWindow* win, DocController*& ctrl) {
     ctrl = nullptr;
 }
 
+static bool IsLoadTargetValid(LoadArgs* args);
+
+static bool PrepareFolderReplacement(LoadArgs* args) {
+    MainWindow* win = args->win;
+    WindowTab* tab = args->targetTab;
+    bool canReplace = tab->pendingFolderLoad == args && MaybeSaveAnnotations(tab);
+    if (!IsLoadTargetValid(args) || tab->pendingFolderLoad != args) {
+        return false;
+    }
+    tab->ClearPendingFolderLoad();
+    if (!canReplace || !IsCurrentTab(win, tab)) {
+        HwndInvalidate(win->hwndCanvas);
+        return false;
+    }
+    UpdateTabFileDisplayStateForTab(tab);
+    DeleteOldSelectionInfo(win, true);
+    // Keep the current pixels until the new page's render can replace them.
+    CloseDocumentInCurrentTab(win, true, true, CanvasClear::No);
+    if (!IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab)) {
+        return false;
+    }
+    tab->skipHistory = args->skipHistory;
+    return true;
+}
+
 MainWindow* LoadDocumentFinish(LoadArgs* args) {
     MainWindow* win = args->win;
     Str fullPath = args->FilePath();
     WindowTab* targetTab = args->targetTab;
+
+    if (args->deferLoadingUi && !PrepareFolderReplacement(args)) {
+        DeleteOrphanedController(win, args->ctrl);
+        return nullptr;
+    }
 
     // it loaded, so it's no longer one of the files next/prev skips
     MarkFileOpenedOk(fullPath);
@@ -3481,6 +3690,7 @@ MainWindow* LoadDocumentFinish(LoadArgs* args) {
             DeleteOrphanedController(win, args->ctrl);
             return nullptr;
         }
+        targetTab->ClearPendingFolderLoad();
         targetTab->loadState = WindowTab::LoadState::None;
         targetTab->loadCopyBytesCopied = -1;
         targetTab->loadCopyBytesTotal = 0;
@@ -3491,8 +3701,17 @@ MainWindow* LoadDocumentFinish(LoadArgs* args) {
         // there's no tab to reuse at this point
         args->forceReuse = false;
     } else {
+        if (args->forceReuse && win->CurrentTab()) {
+            win->CurrentTab()->ClearPendingFolderLoad();
+        }
         if (openNewTab) {
             SaveCurrentWindowTab(args->win);
+        } else if (win->CurrentTab() && !str::EqI(win->CurrentTab()->filePath, fullPath)) {
+            MarkTabDocumentClosed(win->CurrentTab());
+        }
+        WindowTab* closing = win->CurrentTab();
+        if (closing && args->forceReuse && !str::EqI(closing->filePath, fullPath)) {
+            RefreshThumbnailOnClose(closing->ctrl, closing->skipHistory);
         }
         CloseDocumentInCurrentTab(win, true, args->forceReuse);
     }
@@ -3553,14 +3772,16 @@ MainWindow* LoadDocumentFinish(LoadArgs* args) {
     currTab->loadCopyBytesTotal = 0;
     UpdateTabIsError(currTab);
     Str path = currTab->filePath;
-    // when lazy loading: first time remember tab state, second time is
-    // real loading so restore tab state
-    if (!currTab->ctrl && !currTab->tabState) {
-        currTab->tabState = args->tabState;
+    // when lazy loading: first time remember tab state (a new tab already has
+    // it), second time is real loading so restore tab state
+    if (!currTab->ctrl) {
+        if (!currTab->tabState) {
+            currTab->tabState = args->tabState;
+        }
     } else if (currTab->tabState) {
         SetTabState(currTab, currTab->tabState);
         currTab->tabState = nullptr;
-    } else if (currTab->ctrl && args->tabState) {
+    } else if (args->tabState) {
         // a session tab loaded right away (StartLoadDocument finishes here
         // asynchronously, so RestoreTabOnStartup can't do it after the load)
         SetTabState(currTab, args->tabState);
@@ -3582,13 +3803,7 @@ MainWindow* LoadDocumentFinish(LoadArgs* args) {
 
     // a lazy tab gets these when it's selected and loads
     if (gSettings->reloadModifiedDocuments && !transient && !lazyLoad) {
-        auto fn = MkFunc0(ScheduleReloadTab, currTab);
-        // was gSettings->enableTeXEnhancements because people complained
-        // about network traffic. but then people complained it stopped working
-        // we'll now recommend ReloadModifiedDocuments = false for those
-        // who complain
-        bool enableManualCheck = true;
-        currTab->watcher = FileWatcherSubscribe(path, fn, enableManualCheck);
+        currTab->watcher = WatchTabChanges(currTab, path);
     }
 
     if (SettingsRememberOpenedFiles() && !skipHistory) {
@@ -3614,6 +3829,9 @@ MainWindow* LoadDocumentFinish(LoadArgs* args) {
         file::DeleteZoneIdentifier(fullPath);
     }
 
+    if (!lazyLoad) {
+        StartAutoOpenAnnotList(currTab);
+    }
     return win;
 }
 
@@ -3687,6 +3905,18 @@ static int gMaxLoadThreads = 0;
 static Vec<LoadDocumentAsyncData*> gLoadQueue;
 static bool gLoadQueueDispatchPosted = false;
 static UINT_PTR gLoadingMessageTimer = 0;
+constexpr u64 kFolderLoadFeedbackMs = 2000;
+
+static bool ShowFolderLoadFeedback(WindowTab* tab, u64 now) {
+    return tab->pendingFolderLoad && tab->loadStartedAt && now - tab->loadStartedAt >= kFolderLoadFeedbackMs;
+}
+
+TempStr FolderLoadingMessageTemp(WindowTab* tab) {
+    if (!tab || !ShowFolderLoadFeedback(tab, GetTickCount64())) {
+        return {};
+    }
+    return LoadingMessageTemp(tab, tab->pendingFolderLoad->FilePath());
+}
 
 bool AreLoadThreadsActive() {
     return gLoadThreadsActive > 0 || AreThumbnailThreadsActive();
@@ -3713,11 +3943,13 @@ static void CALLBACK LoadingMessageTimerProc(HWND /*hwnd*/, UINT /*msg*/, UINT_P
     u64 now = GetTickCount64();
     for (MainWindow* win : gWindows) {
         for (WindowTab* tab : win->Tabs()) {
-            if (tab->loadState != WindowTab::LoadState::Loading) {
+            bool loading = tab->loadState == WindowTab::LoadState::Loading;
+            if (!loading && !tab->pendingFolderLoad) {
                 continue;
             }
             hasLoadingTabs = true;
-            if (IsCurrentTab(win, tab) && tab->loadStartedAt != 0 && now - tab->loadStartedAt >= 1000) {
+            bool showElapsed = loading && tab->loadStartedAt && now - tab->loadStartedAt >= 1000;
+            if (IsCurrentTab(win, tab) && (showElapsed || ShowFolderLoadFeedback(tab, now))) {
                 HwndInvalidate(win->hwndCanvas);
             }
         }
@@ -3748,6 +3980,7 @@ static bool IsLoadTargetValid(LoadArgs* args) {
 }
 
 static void DispatchQueuedDocumentLoads();
+static bool IsLoadStillWanted(LoadArgs* args);
 
 static void StartLoadDocumentThread(LoadDocumentAsyncData* data) {
     // loading status is painted on the tab canvas (StartLoadingMessageTimer);
@@ -3761,6 +3994,11 @@ static void StartLoadDocumentThread(LoadDocumentAsyncData* data) {
     StartLoadingMessageTimer(args->targetTab);
     gLoadThreadsActive++;
     data->fileEBookUI = CopyFileEBookUIForPath(args->FilePath());
+    static bool loggedFirstLoad = false;
+    if (!loggedFirstLoad) {
+        loggedFirstLoad = true;
+        LogStartupTime(StrL("first-async-document-load-start"));
+    }
     auto fn = MkFunc0<LoadDocumentAsyncData>(LoadDocumentAsync, data);
     RunAsync(fn, StrL("LoadDocumentThread"));
 }
@@ -3798,9 +4036,8 @@ static void DispatchQueuedDocumentLoads() {
             }
         }
         LoadDocumentAsyncData* next = VecPopAt(gLoadQueue, idx);
-        if (!IsLoadTargetValid(next->args)) {
+        if (!IsLoadTargetValid(next->args) || (next->args->deferLoadingUi && !IsLoadStillWanted(next->args))) {
             EndDocumentLoad(next->args->FilePath());
-            next->args->onFinished.Call(false);
             delete next;
             continue;
         }
@@ -3824,6 +4061,9 @@ static void OnLoadDocumentThreadFinished() {
 static bool IsLoadStillWanted(LoadArgs* args) {
     if (!args || !args->targetTab) {
         return true;
+    }
+    if (args->deferLoadingUi) {
+        return args->targetTab->pendingFolderLoad == args;
     }
     Str want = args->targetTab->filePath;
     Str got = args->FilePath();
@@ -3855,14 +4095,12 @@ static void LoadDocumentAsyncFinish(LoadDocumentAsyncData* d) {
     MainWindow* win = args->win;
     if (!IsLoadTargetValid(args)) {
         DiscardFailedAsyncLoad(args);
-        args->onFinished.Call(false);
         return;
     }
     // forceReuse next/prev can start a newer load into the same tab while this
     // one is still finishing; drop the stale result instead of swapping docs
     if (!IsLoadStillWanted(args)) {
         DiscardFailedAsyncLoad(args);
-        args->onFinished.Call(false);
         return;
     }
 
@@ -3881,12 +4119,20 @@ static void LoadDocumentAsyncFinish(LoadDocumentAsyncData* d) {
         args->targetTab->loadCopyBytesTotal = 0;
     }
     if (!args->ctrl) {
+        if (args->deferLoadingUi) {
+            args->targetTab->ClearPendingFolderLoad();
+            if (IsCurrentTab(win, args->targetTab)) {
+                HwndInvalidate(win->hwndCanvas);
+            }
+            args->NotifyFinished(LoadResult::Failed);
+            return;
+        }
         ShowLoadErrorInTab(win, args, path);
         // re-sync win->ctrl with current tab after ShowErrorLoadingNotification
         // which can pump messages and change tab selection
         WindowTab* currTab = win->CurrentTab();
         win->ctrl = currTab ? currTab->ctrl : nullptr;
-        args->onFinished.Call(false);
+        args->NotifyFinished(LoadResult::Failed);
         return;
     }
     if (args->targetTab && !IsCurrentTab(win, args->targetTab)) {
@@ -3898,12 +4144,15 @@ static void LoadDocumentAsyncFinish(LoadDocumentAsyncData* d) {
         tab->DropPendingLoad();
         tab->pendingLoadArgs = args;
         d->args = nullptr;
-        args->onFinished.Call(true);
+        if (!args->deferLoadingUi) {
+            args->NotifyFinished(LoadResult::Loaded);
+        }
         return;
     }
     args->activateExisting = false;
-    LoadDocumentFinish(args);
-    args->onFinished.Call(true);
+    if (LoadDocumentFinish(args)) {
+        args->NotifyFinished(LoadResult::Loaded);
+    }
 }
 
 // Network-drive cbx cache copy progress. Stored on the loading tab and
@@ -3912,6 +4161,7 @@ static void LoadDocumentAsyncFinish(LoadDocumentAsyncData* d) {
 // copy message.
 struct CopyProgressUITask {
     WindowTab* targetTab = nullptr;
+    LoadArgs* folderLoad = nullptr;
     i64 bytesCopied = 0;
     i64 bytesTotal = 0;
 };
@@ -3920,19 +4170,20 @@ static void UpdateCopyProgressUI(CopyProgressUITask* task) {
     AutoDelete delTask(task);
     WindowTab* tab = task->targetTab;
     MainWindow* win = FindMainWindowByTab(tab);
-    if (!win) {
+    if (!win || (task->folderLoad && tab->pendingFolderLoad != task->folderLoad)) {
         return;
     }
     ReportIf(tab->win != win);
     tab->loadCopyBytesCopied = task->bytesCopied;
     tab->loadCopyBytesTotal = task->bytesTotal;
-    if (IsCurrentTab(win, tab)) {
+    if (IsCurrentTab(win, tab) && (!task->folderLoad || ShowFolderLoadFeedback(tab, GetTickCount64()))) {
         HwndInvalidate(tab->win->hwndCanvas);
     }
 }
 
 struct CopyProgressState {
     WindowTab* targetTab = nullptr;
+    LoadArgs* folderLoad = nullptr;
 };
 
 static void OnFileCopyProgress(CopyProgressState* s, file::CopyProgress* p) {
@@ -3941,6 +4192,7 @@ static void OnFileCopyProgress(CopyProgressState* s, file::CopyProgress* p) {
     }
     auto* task = new CopyProgressUITask;
     task->targetTab = s->targetTab;
+    task->folderLoad = s->folderLoad;
     task->bytesCopied = p->bytesCopied;
     task->bytesTotal = p->bytesTotal;
     auto fn = MkFunc0<CopyProgressUITask>(UpdateCopyProgressUI, task);
@@ -3971,15 +4223,17 @@ static void LoadDocumentAsync(LoadDocumentAsyncData* d) {
     // targetTab is only used to post UI tasks; FindMainWindowByTab rejects dead tabs.
     CopyProgressState copyState;
     copyState.targetTab = args->targetTab;
+    copyState.folderLoad = args->deferLoadingUi ? args : nullptr;
+    file::CopyProgressCb copyProgress;
     if (args->targetTab) {
-        file::gFileCopyProgressCb = MkFunc1<CopyProgressState, file::CopyProgress*>(OnFileCopyProgress, &copyState);
+        copyProgress = MkFunc1<CopyProgressState, file::CopyProgress*>(OnFileCopyProgress, &copyState);
     }
 
     HwndPasswordUI pwdUI(args->hwndPwdParent);
     bool chmInFixedUI = gSettings->chmUI.useFixedPageUI;
     if (!engine) {
         MaybeTestLoadDelay();
-        engine = CreateEngineFromFile(path, &pwdUI, chmInFixedUI);
+        engine = CreateEngineFromFile(path, &pwdUI, chmInFixedUI, copyProgress);
     }
     if (engine && engine->pageCount <= 0) {
         // same guard as CreateControllerForEngineOrFile
@@ -3988,12 +4242,124 @@ static void LoadDocumentAsync(LoadDocumentAsyncData* d) {
     args->engine = engine;
     // args->ctrl stays null until LoadDocumentAsyncFinish
 
-    file::gFileCopyProgressCb = {};
     SetLoadThreadFileEBookUI(nullptr);
 
     auto fn = MkFunc0<LoadDocumentAsyncData>(LoadDocumentAsyncFinish, d);
     uitask::Post(fn, "TaskLoadDocumentAsyncFinish");
     AtomicIntDec(&gDangerousThreadCount);
+}
+
+// Async auto-reload: the engine loads on a background thread while the old
+// document stays visible and interactive, then FinishReloadDocument swaps it
+// in on the UI thread.
+struct ReloadAsyncData {
+    MainWindow* win = nullptr;
+    u64 winLifetimeId = 0;
+    WindowTab* tab = nullptr;
+    u64 tabLifetimeId = 0;
+    // lifetimeId of the controller the tab had when the reload started: a
+    // different one at finish means the tab shows another document now (or the
+    // same file loaded again), so the result is stale
+    int oldCtrlLifetimeId = 0;
+    Str path;
+    float ebookAspect = 0.f;
+    // read on the UI thread: the load thread can't walk the file history (#4600)
+    // or read gSettings, which a settings reload can free
+    FileEBookUI* fileEBookUI = nullptr;
+    bool chmInFixedUI = false;
+    HWND hwndPwdParent = nullptr;
+    EngineBase* engine = nullptr;
+    u64 startMs = 0;
+
+    ~ReloadAsyncData() {
+        str::Free(path);
+        DeleteFileEBookUI(fileEBookUI);
+    }
+};
+
+static void ReloadDocumentAsyncFinish(ReloadAsyncData* d) {
+    MainWindow* win = d->win;
+    WindowTab* tab = d->tab;
+    bool tabAlive = IsMainWindowValid(win) && win->lifetimeId == d->winLifetimeId && IsWindowTabValid(tab) &&
+                    tab->lifetimeId == d->tabLifetimeId;
+    if (tabAlive) {
+        tab->autoReloadInFlight = false;
+    }
+    bool sameDoc = tabAlive && tab->ctrl && tab->ctrl->lifetimeId == d->oldCtrlLifetimeId && tab->IsDocLoaded() &&
+                   path::IsSame(tab->filePath, d->path);
+    if (!sameDoc) {
+        SafeEngineRelease(&d->engine);
+        delete d;
+        return;
+    }
+    if (!IsCurrentTab(win, tab)) {
+        // only the visible tab can swap documents; retry when it is selected
+        tab->reloadOnFocus = true;
+        SafeEngineRelease(&d->engine);
+        delete d;
+        return;
+    }
+
+    DocController* ctrl = nullptr;
+    if (d->engine) {
+        EngineBase* eng = d->engine;
+        d->engine = nullptr;
+        ctrl = CreateControllerForEngineOrFile(eng, d->path, nullptr, win);
+    }
+    // StartReloadDocumentAsync cleared reloadOnFocus: set again, the file
+    // changed while it was loading and what we loaded can be out of date
+    bool changedWhileLoading = tab->reloadOnFocus;
+    FinishReloadDocument(win, tab, ctrl, true);
+    if (changedWhileLoading || !ctrl) {
+        // a failed load (e.g. file still being written) is retried on the
+        // next change or focus, like the synchronous reload
+        tab->reloadOnFocus = true;
+    }
+    if (changedWhileLoading) {
+        SetTimer(win->hwndCanvas, kAutoReloadTimerID, kAutoReloadDelayInMs, nullptr);
+    }
+    logf("ReloadDocumentAsyncFinish: %s reloaded in %d ms, changed while loading: %d\n", d->path,
+         (int)(GetTickCount64() - d->startMs), (int)changedWhileLoading);
+    delete d;
+}
+
+static void ReloadDocumentAsyncLoad(ReloadAsyncData* d) {
+    AtomicIntInc(&gDangerousThreadCount);
+    // load threads are reused, so this has to be cleared before we return
+    SetLoadThreadFileEBookUI(d->fileEBookUI);
+    float previousAspect = EngineMupdfSetEbookLayoutAspect(d->ebookAspect);
+    HwndPasswordUI pwdUI(d->hwndPwdParent);
+    MaybeTestLoadDelay();
+    EngineBase* engine = CreateEngineFromFile(d->path, &pwdUI, d->chmInFixedUI, {});
+    if (engine && engine->pageCount <= 0) {
+        SafeEngineRelease(&engine);
+    }
+    d->engine = engine;
+    EngineMupdfSetEbookLayoutAspect(previousAspect);
+    SetLoadThreadFileEBookUI(nullptr);
+    auto fn = MkFunc0<ReloadAsyncData>(ReloadDocumentAsyncFinish, d);
+    uitask::Post(fn, "ReloadDocumentAsyncFinish");
+    AtomicIntDec(&gDangerousThreadCount);
+}
+
+static void StartReloadDocumentAsync(MainWindow* win, WindowTab* tab, bool canAskForPassword) {
+    auto* d = new ReloadAsyncData;
+    d->win = win;
+    d->winLifetimeId = win->lifetimeId;
+    d->tab = tab;
+    d->tabLifetimeId = tab->lifetimeId;
+    d->oldCtrlLifetimeId = tab->ctrl->lifetimeId;
+    d->path = str::Dup(tab->filePath);
+    d->ebookAspect = EbookLayoutAspectForView(win, d->path, tab->ctrl->GetDisplayMode(), tab->ctrl->GetZoomVirtual());
+    d->fileEBookUI = CopyFileEBookUIForPath(d->path);
+    d->chmInFixedUI = gSettings->chmUI.useFixedPageUI;
+    d->hwndPwdParent = canAskForPassword ? win->hwndFrame : nullptr;
+    d->startMs = GetTickCount64();
+    tab->autoReloadInFlight = true;
+    // set again by a change while loading (ReloadTab); see ReloadDocumentAsyncFinish
+    tab->reloadOnFocus = false;
+    auto fn = MkFunc0<ReloadAsyncData>(ReloadDocumentAsyncLoad, d);
+    RunAsync(fn, StrL("ReloadDocumentAsync"));
 }
 
 // height / width of the area a document is displayed in, 0 if not known yet
@@ -4084,6 +4450,11 @@ static float EbookLayoutAspectForLoad(LoadArgs* args, MainWindow* win) {
 
 static void MaybeDetachEphemeralHostFile(LoadArgs* args);
 
+static bool RequiresUiThreadForLoad(Str path) {
+    FileType kind = GuessFileTypeFromName(path);
+    return (!gSettings->chmUI.useFixedPageUI && ChmModel::IsSupportedFileType(kind)) || ShouldUseBrowserView(kind);
+}
+
 void StartLoadDocument(LoadArgs* argsIn) {
     if (gCrashOnOpen) {
         log(StrL("LoadDocumentAsync: about to call CrashMe()\n"));
@@ -4094,8 +4465,10 @@ void StartLoadDocument(LoadArgs* argsIn) {
     bool failEarly = AdjustPathForMaybeMovedFile(argsIn);
     Str path = argsIn->FilePath();
     if (failEarly) {
-        ShowFileNotFound(win, path, argsIn->noSavePrefs, argsIn->showWin);
-        argsIn->onFinished.Call(false);
+        if (!argsIn->deferLoadingUi) {
+            ShowFileNotFound(win, path, argsIn->noSavePrefs, argsIn->showWin);
+        }
+        argsIn->NotifyFinished(LoadResult::Failed);
         return;
     }
 
@@ -4104,31 +4477,38 @@ void StartLoadDocument(LoadArgs* argsIn) {
         MainWindow* existing = FindMainWindowToActivate(path, limitWin);
         if (existing) {
             existing->Focus();
-            argsIn->onFinished.Call(true);
+            argsIn->NotifyFinished(LoadResult::Loaded);
             return;
         }
         // Tab is created only after load finishes; without this, a second open of
         // the same path while a password dialog is up creates a duplicate tab.
         if (IndexOfLoadingFile(path) >= 0) {
             logf("StartLoadDocument: skipping in-flight load of '%s'\n", path);
-            argsIn->onFinished.Call(true);
+            argsIn->NotifyFinished(LoadResult::Loaded);
             return;
         }
     }
 
     win = MaybeCreateWindowForFileLoad(argsIn);
     if (!win) {
-        argsIn->onFinished.Call(false);
+        argsIn->NotifyFinished(LoadResult::Failed);
         return;
     }
 
     MaybeDetachEphemeralHostFile(argsIn);
     path = argsIn->FilePath();
+    bool loadOnUiThread = RequiresUiThreadForLoad(path);
+    if (loadOnUiThread) {
+        argsIn->deferLoadingUi = false;
+    }
     // overlap folder listing with the document load so next/prev and the
     // last-page hint are ready without a UI-thread scan
     EnsureNextPrevDirScan(path);
 
-    if (argsIn->targetTab) {
+    if (argsIn->deferLoadingUi) {
+        argsIn->targetTab = win->CurrentTab();
+    } else if (argsIn->targetTab) {
+        argsIn->targetTab->ClearPendingFolderLoad();
         argsIn->targetTab->skipHistory = argsIn->skipHistory;
         argsIn->targetTab->loadState = WindowTab::LoadState::Loading;
         if (IsCurrentTab(win, argsIn->targetTab)) {
@@ -4152,11 +4532,13 @@ void StartLoadDocument(LoadArgs* argsIn) {
             TabsOnChangedDoc(win);
         }
     } else if (argsIn->forceReuse && win->CurrentTab() && !win->IsCurrentTabAbout()) {
-        // Reuse current tab (next/prev in folder, navigate dialog, etc.): drop the
-        // old document immediately so the canvas paints the standard "Loading ..."
-        // message while the engine loads on a background thread.
+        // This tab shows the standard loading screen while the engine loads.
         WindowTab* tab = win->CurrentTab();
+        tab->ClearPendingFolderLoad();
         DeleteOldSelectionInfo(win, true);
+        if (!str::EqI(tab->filePath, path)) {
+            MarkTabDocumentClosed(tab);
+        }
         if (tab->ctrl || win->ctrl) {
             CloseDocumentInCurrentTab(win, true, true);
         }
@@ -4178,6 +4560,7 @@ void StartLoadDocument(LoadArgs* argsIn) {
         UpdateWindow(win->hwndCanvas);
     } else if (SettingsUseTabs() && win->CurrentTab()) {
         argsIn->targetTab = win->CurrentTab();
+        argsIn->targetTab->ClearPendingFolderLoad();
         argsIn->targetTab->skipHistory = argsIn->skipHistory;
         argsIn->targetTab->loadState = WindowTab::LoadState::Loading;
         HwndInvalidate(win->hwndCanvas);
@@ -4189,7 +4572,16 @@ void StartLoadDocument(LoadArgs* argsIn) {
     // Compute this here because the load thread must not touch MainWindow.
     argsIn->ebookLayoutAspect = EbookLayoutAspectForLoad(argsIn, win);
 
-    LoadArgs* args = argsIn->Clone();
+    LoadArgs* args = argsIn->CloneForAsync();
+    if (args->deferLoadingUi) {
+        WindowTab* tab = args->targetTab;
+        bool hadFeedback = ShowFolderLoadFeedback(tab, GetTickCount64());
+        tab->ClearPendingFolderLoad();
+        tab->pendingFolderLoad = args;
+        if (hadFeedback) {
+            HwndInvalidate(win->hwndCanvas);
+        }
+    }
     BeginDocumentLoad(path);
 
     // when using mshtml to display CHM files, we can't load in a thread
@@ -4197,10 +4589,7 @@ void StartLoadDocument(LoadArgs* argsIn) {
     // violates threading rules and that happens as part of CreateControllerForEngineOrFile()
     // we could probably delay creating web control but that's more complicated
     {
-        FileType kind = GuessFileTypeFromName(path);
-        bool isChm = !gSettings->chmUI.useFixedPageUI && ChmModel::IsSupportedFileType(kind);
-        bool isMd = ShouldUseBrowserView(kind);
-        if (isChm || isMd) {
+        if (loadOnUiThread) {
             // TODO: repeating the code below
             HwndPasswordUI pwdUI(win->hwndFrame ? win->hwndFrame : nullptr);
             EngineBase* engine = args->engine;
@@ -4215,7 +4604,6 @@ void StartLoadDocument(LoadArgs* argsIn) {
             // CreateController can pump messages (WebView2 / COM / password UI)
             if (!IsLoadTargetValid(args)) {
                 DiscardFailedAsyncLoad(args);
-                args->onFinished.Call(false);
                 delete args;
                 return;
             }
@@ -4225,7 +4613,7 @@ void StartLoadDocument(LoadArgs* argsIn) {
                 // which can pump messages and change tab selection
                 WindowTab* currTab = win->CurrentTab();
                 win->ctrl = currTab ? currTab->ctrl : nullptr;
-                args->onFinished.Call(false);
+                args->NotifyFinished(LoadResult::Failed);
                 delete args;
                 return;
             }
@@ -4239,12 +4627,13 @@ void StartLoadDocument(LoadArgs* argsIn) {
                 tab->loadState = WindowTab::LoadState::LoadedPending;
                 tab->DropPendingLoad();
                 tab->pendingLoadArgs = args;
-                args->onFinished.Call(true);
+                args->NotifyFinished(LoadResult::Loaded);
                 return;
             }
             args->activateExisting = false;
-            LoadDocumentFinish(args);
-            args->onFinished.Call(true);
+            if (LoadDocumentFinish(args)) {
+                args->NotifyFinished(LoadResult::Loaded);
+            }
             delete args;
             return;
         }
@@ -4380,7 +4769,8 @@ MainWindow* LoadDocument(LoadArgs* args) {
         return nullptr;
     }
 
-    if (!args->lazyLoad) {
+    // an already-open engine (a tab moved to another window) keeps its path
+    if (!args->lazyLoad && !args->engine) {
         MaybeDetachEphemeralHostFile(args);
     }
     path = args->FilePath();
@@ -4398,6 +4788,8 @@ MainWindow* LoadDocument(LoadArgs* args) {
     if (!args->lazyLoad) {
         MaybeTestLoadDelay();
         ctrl = CreateControllerForEngineOrFile(args->engine, path, &pwdUI, win);
+        // the controller took the engine (or released it); ~LoadArgs must not
+        args->engine = nullptr;
         {
             auto durMs = TimeSinceInMs(timeStart);
             if (ctrl) {
@@ -4478,10 +4870,12 @@ void LoadModelIntoTab(WindowTab* tab) {
     StopSelectTextWithKeyboard(win);
     // the tab bar already selected tab but win->ctrl is still the outgoing
     // document; keep CurrentTab() matching win->ctrl until that document is
-    // closed (paints, toolbar updates from cancelled placement)
+    // closed (paints, toolbar updates from cancelled placement or content edit)
     if (win->ctrl) {
         win->currentTabTemp = FindTabByController(win->ctrl);
     }
+    ExitContentEdit(win);
+    CloseConfigureView(win);
     if (gSettings->lazyLoading && win->ctrl && !tab->ctrl && !tab->IsNonDocumentTab() &&
         tab->loadState == WindowTab::LoadState::None) {
         ShowWarningNotification(win, Tr("Loading..."), kNotifNoTimeout);
@@ -4498,18 +4892,31 @@ void LoadModelIntoTab(WindowTab* tab) {
     if (prevDm && win->IsFullScreen()) {
         prevDm->ApplyFullscreenDisplayMode(false);
     }
-    CloseDocumentInCurrentTab(win, true, false);
+    // Keep the old page visible until the incoming fixed-page tab paints.
+    CanvasClear clear = prevDm && tab->AsFixed() ? CanvasClear::No : CanvasClear::Yes;
+    CloseDocumentInCurrentTab(win, true, false, clear);
 
     win->currentTabTemp = tab;
     win->ctrl = tab->ctrl;
+    if (DisplayModel* dm = tab->AsFixed()) {
+        AtomicBoolSet(&dm->backgroundTab, false);
+    }
 
     if (tab->loadState == WindowTab::LoadState::LoadedPending) {
         LoadArgs* args = tab->pendingLoadArgs;
         tab->pendingLoadArgs = nullptr;
-        win->ctrl = nullptr;
-        LoadDocumentFinish(args);
+        tab->loadState = WindowTab::LoadState::None;
+        if (!args->deferLoadingUi) {
+            win->ctrl = nullptr;
+        }
+        bool attached = LoadDocumentFinish(args) != nullptr;
+        if (attached) {
+            args->NotifyFinished(LoadResult::Loaded);
+        }
         delete args;
-        return;
+        if (attached || !IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab)) {
+            return;
+        }
     }
 
     // Favorites tab: no document, no viewport — full-area tree via RelayoutFrame
@@ -4623,17 +5030,8 @@ void LoadModelIntoTab(WindowTab* tab) {
     } else if (!tab->IsAboutTab()) {
         if (gSettings->lazyLoading && !tab->ctrl && tab->loadState == WindowTab::LoadState::None) {
             StartLazyTabLoad(win);
-        } else {
-            if (tab->reloadOnFocus) {
-                tab->reloadOnFocus = false;
-                if (tab->ignoreNextAutoReload) {
-                    // our own save's watcher event, not consumed by the timer
-                    // because the tab lost focus first
-                    tab->ignoreNextAutoReload = false;
-                } else {
-                    ReloadDocument(win, true);
-                }
-            }
+        } else if (DecideAutoReload(tab, AutoReloadTrigger::TabFocus) == AutoReloadAction::Reload) {
+            AutoReloadDocument(win, true);
         }
     }
     HwndInvalidate(win->hwndCanvas);
@@ -4655,6 +5053,7 @@ void LoadModelIntoTab(WindowTab* tab) {
     }
     if (IsMainWindowValidAndNotClosing(win)) {
         ReadingAutoScrollSyncToTab(tab);
+        MaybeAutoOpenAnnotList(tab);
     }
 }
 
@@ -4784,7 +5183,7 @@ void UpdateDocumentColors() {
     Color bg;
     Color text = ThemePageRenderColors(bg);
     bool pagesDark = !IsLightColor(bg);
-    Color link = pagesDark ? ThemeWindowLinkColor() : 0;
+    Color link = ThemePageLinkColor(bg);
 
     // dark-mode options that also affect rendered pages but not the two
     // cache colors; a change must invalidate cached renders the same way
@@ -4793,17 +5192,20 @@ void UpdateDocumentColors() {
     bool preservePdfImages = pagesDark && GetPreservePdfImagesInDarkMode();
     int documentColorsFollowTheme = (int)GetDocumentColorsFollowTheme();
     bool grayscale = gSettings->fixedPageUI.grayscale;
+    int nightLight = NightLightStrength();
 
     if ((text == gRenderCache->textColor) && (bg == gRenderCache->backgroundColor) &&
         (link == gRenderCache->linkColor) && preservePdfImages == s_lastPreservePdfImages &&
         documentColorsFollowTheme == s_lastDocumentColorsFollowTheme &&
-        grayscale == AtomicBoolGet(&gRenderCache->grayscalePageColors)) {
+        grayscale == AtomicBoolGet(&gRenderCache->grayscalePageColors) &&
+        nightLight == AtomicIntGet(&gRenderCache->nightLight)) {
         return; // colors didn't change
     }
     s_lastPreservePdfImages = preservePdfImages;
     s_lastDocumentColorsFollowTheme = documentColorsFollowTheme;
 
     AtomicBoolSet(&gRenderCache->grayscalePageColors, grayscale);
+    AtomicIntSet(&gRenderCache->nightLight, nightLight);
     gRenderCache->textColor = text;
     gRenderCache->backgroundColor = bg;
     gRenderCache->linkColor = link;
@@ -4872,9 +5274,11 @@ static void OnMenuExit() {
     // since we are closing the windows one by one,
     // CloseWindow() must not save the session state every time
     // (or we will end up with just the last window)
+    MarkAllDocumentsClosed();
     ScheduleSaveSettings();
     FlushScheduledSaveSettings();
     gDontSaveSettings = true;
+    gAppQuitting = true;
 
     // CloseWindow removes the MainWindow from gWindows,
     // so use a stable copy for iteration
@@ -4886,6 +5290,7 @@ static void OnMenuExit() {
     // saving its settings
     if (len(gWindows) > 0) {
         gDontSaveSettings = false;
+        gAppQuitting = false;
     }
 }
 
@@ -4904,12 +5309,17 @@ void PostAppExit() {
 // about window (set keepUIEnabled if a new document will be loaded
 // into the tab right afterwards and ReplaceDocumentInCurrentTab would revert
 // the UI disabling afterwards anyway)
-static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool deleteModel) {
+static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool deleteModel, CanvasClear clear) {
     // tear down any in-place form-field edit before the model/engine goes away,
     // so the overlay's widget pointer can't dangle (cancel: don't write/re-render
     // a document that's being closed or reloaded)
     CommitFormFieldEdit(false);
+    // a tab switch clears the selection below, which would drop typed contents
+    if (IsEditingAnnotContents(win)) {
+        EndAnnotContentsEdit(true);
+    }
     CloseMeasurement(win);
+    ExitContentEdit(win);
     CancelAnnotationPlacement(win);
     // signing writes into this document's engine; a tab switch or close would
     // leave the hidden placement dialog aimed at a dead model
@@ -4917,7 +5327,7 @@ static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool 
     bool wasntFixed = !win->AsFixed();
     // the canvas HWND is shared across tabs; wipe leftover page pixels so a
     // following markdown/CHM tab cannot flash this document on resize
-    if (!wasntFixed) {
+    if (!wasntFixed && clear == CanvasClear::Yes) {
         FillCanvasThemeBackground(win->hwndCanvas);
     }
     if (win->AsBrowser()) {
@@ -5011,7 +5421,7 @@ static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool 
         SetTocVisibility(win, false);
         ToolbarUpdateStateForWindow(win, true);
         UpdateToolbarPageText(win, 0);
-        UpdateToolbarFindText(win);
+        FindBarReposition(win);
         UpdateFindbox(win);
         UpdateTabWidth(win);
         win->currPageNo = 0;
@@ -5091,7 +5501,7 @@ bool SaveAnnotationsToExistingFile(WindowTab* tab) {
     engine->AddRef();
     AutoCall releaseEngine(SafeEngineRelease<EngineBase>, &engine);
     Str path = engine->FilePath();
-    tab->ignoreNextAutoReload = true;
+    BeginOwnSave(tab);
     ShowErrorData data{tab, path};
     auto fn = MkFunc1(ShowSaveAnnotationError, &data);
     bool ok = EngineMupdfSaveUpdated(engine, {}, fn);
@@ -5102,6 +5512,7 @@ bool SaveAnnotationsToExistingFile(WindowTab* tab) {
         tab->ignoreNextAutoReload = false;
         return false;
     }
+    EndOwnSave(tab);
     ShowSavedAnnotationsNotification(win->hwndCanvas, path);
 
     ReloadDocument(win, false);
@@ -5144,8 +5555,7 @@ static void SaveTrimmedPagesAs(MainWindow* win) {
     ofn.lpstrFilter = CWStrTemp(filter);
     ofn.nFilterIndex = 1;
     ofn.lpstrDefExt = L".pdf";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return;
     }
     // the dialog pumps messages: the tab may be gone
@@ -5210,9 +5620,8 @@ bool SaveAnnotationsToMaybeNewPdfFile(WindowTab* tab) {
     // ofn.lpstrTitle = Tr("Rename To");
     // ofn.lpstrInitialDir = initDir;
     ofn.lpstrDefExt = L".pdf";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
 
-    bool ok = (TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn));
+    bool ok = ShowSaveFileDialog(&ofn);
     if (!ok) {
         return false;
     }
@@ -5225,7 +5634,7 @@ bool SaveAnnotationsToMaybeNewPdfFile(WindowTab* tab) {
         return false;
     }
     TempStr dstFilePath = ToUtf8Temp(dstFileName);
-    bool savingToExisting = str::Eq(dstFilePath, srcFileName);
+    bool savingToExisting = path::IsSame(dstFilePath, srcFileName);
     if (savingToExisting) {
         return SaveAnnotationsToExistingFile(tab);
     }
@@ -5454,7 +5863,7 @@ bool ResolveUnsavedChanges(WindowTab* tab, UnsavedChangesAction action, Str newP
             tab->askedToSaveAnnotations = true;
             return true;
         case UnsavedChangesAction::SaveExisting:
-            tab->ignoreNextAutoReload = true;
+            BeginOwnSave(tab);
             return EngineMupdfSaveUpdated(engine, {}, {});
         case UnsavedChangesAction::SaveNew:
             return EngineMupdfSaveUpdated(engine, newPath, {});
@@ -5488,8 +5897,10 @@ void CloseTab(WindowTab* tab, bool quitIfLast) {
         HideAnnotationHoverOverlay(win);
         // cancel now, while win->ctrl still matches this tab: RemoveTab nulls
         // win->ctrl before LoadModelIntoTab cancels it, and the toolbar update
-        // would then see the newly selected tab loaded but no win->ctrl
+        // would then see the newly selected tab loaded but no win->ctrl.
+        // Same for leaving content edit.
         CancelAnnotationPlacement(win);
+        ExitContentEdit(win);
         if (!TabStillInWindow(win, tab)) {
             return;
         }
@@ -5506,6 +5917,7 @@ void CloseTab(WindowTab* tab, bool quitIfLast) {
     if (!canClose) {
         return;
     }
+    MarkTabDocumentClosed(tab);
     // MaybeSaveAnnotations() can show a dialog that pumps messages.
     // During message pumping, the window might be destroyed
     // (e.g., WM_DESTROY from a plugin host). If so, everything
@@ -5639,6 +6051,8 @@ void CloseWindow(MainWindow* win, bool quitIfLast, bool forceClose) {
     }
     logf("CloseWindow: win: 0x%p, hwndFrame: 0x%x, quitIfLast: %d, forceClose: %d\n", win, win->hwndFrame,
          (int)quitIfLast, (int)forceClose);
+    // Undo live layout previews before saving the closed window or session.
+    CloseConfigureView(win);
     win->isBeingClosed = true;
     ReportIf(forceClose && !quitIfLast);
     if (forceClose) {
@@ -5696,11 +6110,17 @@ void CloseWindow(MainWindow* win, bool quitIfLast, bool forceClose) {
         return;
     }
 
+    for (WindowTab* tab : win->Tabs()) {
+        MarkTabDocumentClosed(tab);
+    }
     RememberClosedWindow(win);
     SyncTabGroup(win);
     // Stop eventual TTS reading
     StopReadAloudIfSourceWindow(win);
     bool lastWindow = (1 == len(gWindows));
+    if (lastWindow && quitIfLast) {
+        gAppQuitting = true;
+    }
     // if not the last window, save after the window is removed from gWindows
     // (so its now-closed state isn't re-saved); via defer so it also runs on the
     // reentrant early-return path below (#5418, #5668)
@@ -5838,12 +6258,11 @@ static void SaveCurrentFileAs(MainWindow* win) {
         defExtNoDot = Str(defExtNoDot.s + 1, defExtNoDot.len - 1);
     }
     ofn.lpstrDefExt = CWStrTemp(defExtNoDot);
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     // note: explicitly not setting lpstrInitialDir so that the OS
     // picks a reasonable default (in particular, we don't want this
     // in plugin mode, which is likely the main reason for saving as...)
 
-    bool ok = (TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn));
+    bool ok = ShowSaveFileDialog(&ofn);
     if (!ok) {
         // GetSaveFileNameW() returns FALSE both on user cancellation (extended
         // error == 0) and on an actual failure such as a path that is too long
@@ -6041,7 +6460,7 @@ WindowTab* FindTabInWindow(Str path, MainWindow* win) {
     if (!IsMainWindowValidAndNotClosing(win)) {
         return nullptr;
     }
-    WindowTab* t = FindTabByFilePath(path);
+    WindowTab* t = FindTabByFilePath(path, win);
     if (!t || t->win != win) {
         return nullptr;
     }
@@ -6244,10 +6663,10 @@ static void RenameCurrentFile(MainWindow* win) {
     auto s = Tr("Rename To");
     ofn.lpstrTitle = CWStrTemp(s);
     ofn.lpstrInitialDir = initDir.s;
-    ofn.lpstrDefExt = defExtW.s + 1;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    // without the leading dot; nullptr when there is no extension
+    ofn.lpstrDefExt = len(defExtW) > 1 ? defExtW.s + 1 : nullptr;
 
-    ok = (TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn));
+    ok = ShowSaveFileDialog(&ofn);
     if (!ok) {
         return;
     }
@@ -6360,9 +6779,8 @@ static void CreateLnkShortcut(MainWindow* win) {
     ofn.lpstrFilter = fileFilterW;
     ofn.nFilterIndex = 1;
     ofn.lpstrDefExt = L"lnk";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
 
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return;
     }
     // the dialog runs a message loop: DDE or a reload can close or replace
@@ -6396,26 +6814,33 @@ static void CreateLnkShortcut(MainWindow* win) {
 
     TempStr args = fmt("\"%s\" -page %d -view \"%s\" -zoom %s -scroll %d,%d", path, ss.page, viewMode, zoomVirtual,
                        (int)ss.x, (int)ss.y);
-    TempStr label = ctrl->GetPageLabeTemp(ss.page);
+    TempStr label = ctrl->GetPageLabelTemp(ss.page);
     TempStr desc = fmt(Tr("Bookmark shortcut to page %s of %s").s, label, path);
     auto exePath = GetSelfExePathTemp();
     CreateShortcut(fileName, exePath, args, desc, 1);
 }
 
-static TabState* NewTabStateFromTab(WindowTab* tab) {
-    if (!tab || !tab->ctrl || len(tab->filePath) == 0) {
-        return nullptr;
+// Copies the view of a duplicated tab onto the tab its load created. A failed
+// load leaves some other tab current (the error tab, or one already open), so
+// only the tab showing this load's controller gets the state. Right-to-left
+// isn't in TabState: the load takes it from file history, which may be stale.
+static void ApplyDuplicatedTabState(MainWindow* loadedWin, const LoadArgs& args, TabState* state, bool r2l) {
+    if (!state || !args.ctrl || !IsMainWindowValidAndNotClosing(loadedWin)) {
+        return;
     }
+    WindowTab* newTab = loadedWin->CurrentTab();
+    if (!newTab || newTab->ctrl != args.ctrl) {
+        return;
+    }
+    if (DisplayModel* dm = newTab->AsFixed()) {
+        dm->SetDisplayR2L(r2l);
+    }
+    SetTabState(newTab, state);
+}
 
-    FileState* fs = NewFileState(tab->filePath);
-    tab->ctrl->GetDisplayState(fs);
-    fs->showToc = tab->showToc;
-    str::ReplaceWithCopy(&fs->sidebarView, SidebarViewToStr(tab->sidebarView));
-    *fs->tocState = tab->tocState;
-
-    TabState* state = NewTabState(fs);
-    DeleteFileState(fs);
-    return state;
+static bool TabDisplayR2L(WindowTab* tab) {
+    DisplayModel* dm = tab ? tab->AsFixed() : nullptr;
+    return dm && dm->GetDisplayR2L();
 }
 
 void DuplicateTabInNewWindow(WindowTab* tab) {
@@ -6436,15 +6861,13 @@ void DuplicateTabInNewWindow(WindowTab* tab) {
         return;
     }
 
+    bool r2l = TabDisplayR2L(tab);
     LoadArgs args(path, newWin);
     args.showWin = true;
     args.noPlaceWindow = true;
-    LoadDocument(&args);
-
-    if (state) {
-        SetTabState(newWin->CurrentTab(), state);
-        DeleteTabState(state);
-    }
+    MainWindow* loadedWin = LoadDocument(&args);
+    ApplyDuplicatedTabState(loadedWin, args, state, r2l);
+    DeleteTabState(state);
 }
 
 // create a new window and load currently shown document into it
@@ -6460,6 +6883,21 @@ static void DuplicateInNewWindow(MainWindow* win) {
     DuplicateTabInNewWindow(tab);
 }
 
+// like a browser, the duplicate goes right after its source (not at the end of
+// the strip) and into the source's tab group (#6708)
+static void PlaceDuplicateNextTo(MainWindow* win, WindowTab* src) {
+    if (!IsMainWindowValidAndNotClosing(win) || !win->tabsCtrl) {
+        return;
+    }
+    WindowTab* dup = win->CurrentTab();
+    int from = win->GetTabIdx(dup);
+    int srcIdx = win->GetTabIdx(src);
+    if (dup == src || from < 0 || srcIdx < 0) {
+        return;
+    }
+    StripGroupDropTab(win, from, srcIdx + 1, src->stripGroupId);
+}
+
 // open the tab's document in a new tab of its window, at the same view
 void DuplicateTabInNewTab(WindowTab* tab) {
     if (!tab || tab->IsAboutTab() || len(tab->filePath) == 0) {
@@ -6468,17 +6906,16 @@ void DuplicateTabInNewTab(WindowTab* tab) {
     MainWindow* win = tab->win;
     Str path = tab->filePath;
     TabState* state = NewTabStateFromTab(tab);
+    bool r2l = TabDisplayR2L(tab);
 
     LoadArgs args(path, win);
     args.showWin = true;
     args.noPlaceWindow = true;
     args.forceReuse = false; // Force creation of new tab instead of reusing current
-    LoadDocument(&args);
-
-    if (state) {
-        SetTabState(win->CurrentTab(), state);
-        DeleteTabState(state);
-    }
+    MainWindow* loadedWin = LoadDocument(&args);
+    ApplyDuplicatedTabState(loadedWin, args, state, r2l);
+    DeleteTabState(state);
+    PlaceDuplicateNextTo(loadedWin, tab);
 }
 
 // Standard Windows IFileOpenDialog multi-select open.
@@ -6763,6 +7200,8 @@ void OnDocumentVerticalScrollIntent(MainWindow* win, bool down) {
 
 struct NextPrevFileInFolderData {
     MainWindow* win = nullptr;
+    WindowTab* tab = nullptr;
+    u64 tabId = 0;
     bool forward = true;
     Str path;         // the file we tried to load; owned
     Str pathToDelete; // deleted only after another document loads; owned
@@ -6772,28 +7211,57 @@ struct NextPrevFileInFolderData {
     }
 };
 
-static void OnNextPrevFileInFolderLoaded(NextPrevFileInFolderData* d, bool ok) {
+static void OpenNextPrevFrom(MainWindow* win, bool forward, Str pathToDelete, Str fromPath);
+
+static void OnNextPrevFileInFolderLoaded(NextPrevFileInFolderData* d, LoadResult result) {
     AutoDelete delData(d);
+    if (result == LoadResult::Canceled) {
+        return;
+    }
+    if (result == LoadResult::Failed) {
+        MarkFileFailedToOpen(d->path);
+    }
     MainWindow* win = d->win;
     if (!IsMainWindowValidAndNotClosing(win)) {
         return;
     }
-    // superseded: user advanced next/prev again (or navigated elsewhere) while loading
     WindowTab* tab = win->CurrentTab();
-    if (tab && tab->filePath && d->path && !str::EqI(tab->filePath, d->path) && !path::IsSame(tab->filePath, d->path)) {
+    if (!tab || tab != d->tab || tab->lifetimeId != d->tabId) {
         return;
     }
-    if (ok) {
+    if (result == LoadResult::Loaded) {
         if (d->pathToDelete) {
             DeleteFileFromDiskAndHistory(d->pathToDelete);
         }
         HwndRepaintNow(win->tabsCtrl->hwnd);
         return;
     }
-    // remember the failure so GetNextPrevFilesReady skips this file, then
-    // advance to the one after it in the same direction
-    MarkFileFailedToOpen(d->path);
-    OpenNextPrevFileInFolder(win, d->forward, d->pathToDelete);
+    OpenNextPrevFrom(win, d->forward, d->pathToDelete, d->path);
+}
+
+static void ShowFolderLoadError(WindowTab* tab, Str path) {
+    MainWindow* win = tab->win;
+    LoadArgs args(path, win);
+    u64 tabId = tab->lifetimeId;
+    if (!MaybeSaveAnnotations(tab) || !IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab) ||
+        tab->lifetimeId != tabId || tab->pendingFolderLoad) {
+        return;
+    }
+    UpdateTabFileDisplayStateForTab(tab);
+    DeleteOldSelectionInfo(win, true);
+    CloseDocumentInCurrentTab(win, true, true);
+    if (!IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab) || tab->lifetimeId != tabId) {
+        return;
+    }
+    tab->skipHistory = false;
+    tab->SetFilePath(args.FilePath());
+    tab->SetDisplayName({});
+    args.targetTab = tab;
+    ShowLoadErrorInTab(win, &args, args.FilePath());
+    if (IsMainWindowValidAndNotClosing(win) && IsCurrentTab(win, tab)) {
+        UpdateUiForCurrentTab(win);
+        TabsOnChangedDoc(win);
+    }
 }
 
 // .md / .html open in a browser view whose "pages" are the sibling files in the
@@ -6817,6 +7285,10 @@ static bool GoToFileInBrowserView(MainWindow* win, Str path) {
 }
 
 void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete) {
+    OpenNextPrevFrom(win, forward, pathToDelete, {});
+}
+
+static void OpenNextPrevFrom(MainWindow* win, bool forward, Str pathToDelete, Str fromPath) {
     ReportIf(win->IsCurrentTabAbout());
     if (win->IsCurrentTabAbout()) {
         return;
@@ -6830,7 +7302,10 @@ void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete) {
     DismissNextFileScrollHint(win);
 
     WindowTab* tab = win->CurrentTab();
-    Str path = tab->filePath;
+    Str path = fromPath;
+    if (len(path) == 0) {
+        path = tab->pendingFolderLoad ? tab->pendingFolderLoad->FilePath() : tab->filePath;
+    }
     StrVec* files = GetNextPrevFilesReady(path);
     if (!files) {
         DeferNextPrevNav(win, tab, forward, pathToDelete);
@@ -6838,22 +7313,13 @@ void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete) {
              (int)uitask::IsMainUIThread());
         return;
     }
-    if (len(*files) < 2) {
-        ShowNoFileToOpenNotif(win, forward);
-        return;
-    }
-
     int nFiles = len(*files);
     int idx = files->Find(path);
-    if (idx < 0) {
-        ShowNoFileToOpenNotif(win, forward);
-        return;
-    }
     // do not wrap around at the ends of the folder; skip files that vanished
     int step = forward ? 1 : -1;
     int next = idx + step;
     Str chosen = {};
-    while (next >= 0 && next < nFiles) {
+    while (idx >= 0 && next >= 0 && next < nFiles) {
         Str cand = files->At(next);
         if (file::Exists(cand)) {
             chosen = cand;
@@ -6862,10 +7328,24 @@ void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete) {
         next += step;
     }
     if (len(chosen) == 0) {
+        // Keep an error page for the last failed file so the user can act on it.
+        if (fromPath && tab->AsFixed() && !path::IsSame(tab->filePath, fromPath)) {
+            ShowFolderLoadError(tab, fromPath);
+        }
+        if (!IsMainWindowValidAndNotClosing(win)) {
+            return;
+        }
         ShowNoFileToOpenNotif(win, forward);
         return;
     }
     path = chosen;
+
+    if (tab->pendingFolderLoad && path::IsSame(path, tab->filePath)) {
+        tab->ClearPendingFolderLoad();
+        tab->askedToSaveAnnotations = false;
+        HwndInvalidate(win->hwndCanvas);
+        return;
+    }
 
     // with pathToDelete the caller wants the old file deleted once the new one
     // loaded, which only the load path does
@@ -6873,24 +7353,31 @@ void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete) {
         return;
     }
 
+    LoadArgs args(path, win);
+    u64 tabId = tab->lifetimeId;
     if (!MaybeSaveAnnotations(tab)) {
         return;
     }
-    if (!IsMainWindowValidAndNotClosing(win)) {
+    if (!IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab) || tab->lifetimeId != tabId) {
         return;
     }
-    tab->askedToSaveAnnotations = false;
-    UpdateTabFileDisplayStateForTab(tab);
+    args.forceReuse = true;
+    args.deferLoadingUi = len(pathToDelete) == 0 && !tab->askedToSaveAnnotations && tab->AsFixed() &&
+                          tab->loadState == WindowTab::LoadState::None && !RequiresUiThreadForLoad(args.FilePath());
+    if (!args.deferLoadingUi) {
+        tab->askedToSaveAnnotations = false;
+        UpdateTabFileDisplayStateForTab(tab);
+    }
     // load on a background thread; if the file fails to load, the
     // callback marks it as failed and advances to the next/prev file
     auto* d = new NextPrevFileInFolderData;
     d->win = win;
+    d->tab = tab;
+    d->tabId = tabId;
     d->forward = forward;
-    d->path = str::Dup(path);
+    d->path = str::Dup(args.FilePath());
     d->pathToDelete = str::Dup(pathToDelete);
-    LoadArgs args(path, win);
-    args.forceReuse = true;
-    args.onFinished = MkFunc1<NextPrevFileInFolderData, bool>(OnNextPrevFileInFolderLoaded, d);
+    args.onFinished = MkFunc1<NextPrevFileInFolderData, LoadResult>(OnNextPrevFileInFolderLoaded, d);
     StartLoadDocument(&args);
 }
 
@@ -6908,7 +7395,7 @@ static bool IsUiLayoutEq(UILayout* s1, UILayout* s2) {
            s1->sidebarMiddleVisible == s2->sidebarMiddleVisible && s1->favoritesAsTab == s2->favoritesAsTab &&
            s1->sigBarVisible == s2->sigBarVisible && s1->pageInfoBar == s2->pageInfoBar &&
            s1->showMenuBarRebar == s2->showMenuBarRebar && s1->aiChatVisible == s2->aiChatVisible &&
-           s1->aiChatDx == s2->aiChatDx && s1->sidebarOnRight == s2->sidebarOnRight &&
+           s1->aiChatDx == s2->aiChatDx && s1->sidebarOnOppositeSide == s2->sidebarOnOppositeSide &&
            s1->sidebarAutoHide == s2->sidebarAutoHide;
 }
 
@@ -6929,40 +7416,6 @@ static void BindSlot(HwndSlot* slot, HWND hwnd, DeferWinPosHelper* dh, bool move
 
 static void ClearSlotDefer(HwndSlot* slot) {
     slot->winPos = nullptr;
-}
-
-// Keep x/width, apply the layout's y/height. Used on a live frame resize so
-// the sidebar is not nudged 1px when the caption-border inset changes.
-// A right sidebar follows the frame's right edge, so it takes x too (#6203).
-static void StretchHwndHeight(DeferWinPosHelper& dh, HWND hwnd, const Rect& want) {
-    if (!hwnd) {
-        return;
-    }
-    Rect cur = ChildPosWithinParent(hwnd);
-    Rect next{cur.x, want.y, cur.dx, want.dy};
-    if (SidebarOnRightLayout()) {
-        next.x = want.x;
-    }
-    if (next != cur) {
-        dh.MoveWindow(hwnd, next);
-    }
-}
-
-// Keep x/y/height, apply a new width. Used on a live sidebar-splitter drag so
-// the TOC (label, filter, tree) is not nudged 1-2px; only the right edge moves.
-// A right sidebar's left edge is the one that moves (#6203).
-static void StretchHwndWidth(DeferWinPosHelper& dh, HWND hwnd, const Rect& want) {
-    if (!hwnd) {
-        return;
-    }
-    Rect cur = ChildPosWithinParent(hwnd);
-    Rect next{cur.x, cur.y, want.dx, cur.dy};
-    if (SidebarOnRightLayout()) {
-        next.x = want.x;
-    }
-    if (next != cur) {
-        dh.MoveWindow(hwnd, next);
-    }
 }
 
 // sizes and shows the caption-tree children for the current mode (single row
@@ -7089,17 +7542,15 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     curState.showMenuBarRebar = IsShowingMenuBarRebar(win);
     curState.aiChatVisible = win->uiState.aiChatVisible;
     curState.aiChatDx = win->aiChatDx;
-    curState.sidebarOnRight = SidebarOnRightLayout();
+    curState.sidebarOnOppositeSide = SidebarOnOppositeSide();
     curState.sidebarAutoHide = SidebarFloats(win);
 
     // A top-level size change is already a live, batched sibling resize.
     // Toggling WM_SETREDRAW on the frame for every step makes Windows discard
     // the visible TOC and repaint the whole tree instead of preserving its
     // unchanged rows, which visibly flashes while dragging the window border.
-    bool isFrameResize = !win->uiState.lastFrameRc.IsEmpty() && !(curState.rc == win->uiState.lastFrameRc);
-    win->uiState.lastFrameRc = curState.rc;
-    const auto& prevLayout = win->uiState.layout;
-    bool prevSidebar = prevLayout.sidebarTopVisible || (prevLayout.sidebarBottomVisible && !prevLayout.favoritesAsTab);
+    const Rect& previous = win->uiState.layout.rc;
+    bool isFrameResize = !previous.IsEmpty() && curState.rc != previous && HwndIsVisible(win->hwndFrame);
 
     // skip redundant relayouts when all layout-affecting state is unchanged
     if (IsUiLayoutEq(&curState, &win->uiState.layout) && updateToolbars && sidebarDx == -1) {
@@ -7192,7 +7643,9 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     // Fullscreen changes both the canvas origin and size while frame redraw is
     // disabled. Preserving its old screen bits copies the normal-window tabs,
     // toolbar, and document into the fullscreen surface until a later paint.
-    bool discardCanvasBits = win->suppressFrameRedraw || (isSplitterDrag && IsBrowserDocController(win->ctrl));
+    // At startup the restored-size canvas never painted: its bits are garbage.
+    bool discardCanvasBits =
+        gIsStartup || win->suppressFrameRedraw || (isSplitterDrag && IsBrowserDocController(win->ctrl));
     bool suppressIntermediateRedraws =
         !isLiveDrag && !isFrameResize && !win->suppressFrameRedraw && HwndIsVisible(win->hwndFrame);
     if (suppressIntermediateRedraws) {
@@ -7286,27 +7739,6 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
         win->sidebarDx = sidebarDxApplied; // remember what's applied
     }
 
-    // A live frame or splitter resize must not nudge the sidebar origin. The
-    // 1px caption-border inset can disagree with the HWND's x. Only pin when
-    // the sidebar is on the left: on the right, side.x is the right pane and
-    // using it as rc.x stacked fav+canvas at the same x (issue-2165).
-    if ((isFrameResize || isSplitterDrag) && laySidebar && prevSidebar && !prevLayout.sidebarAutoHide &&
-        !SidebarOnRightLayout()) {
-        HWND sideHwnd = topVisible ? win->sidebarTop->hwnd : win->sidebarBottom->hwnd;
-        if (sideHwnd) {
-            Rect side = ChildPosWithinParent(sideHwnd);
-            if (!side.IsEmpty()) {
-                int right = rc.x + rc.dx;
-                rc.x = side.x;
-                rc.dx = std::max(0, right - rc.x);
-                if (isFrameResize) {
-                    sidebarDxApplied = side.dx;
-                    win->sidebarDx = side.dx;
-                }
-            }
-        }
-    }
-
     int chromeDy = captionHeight + (showTabsBar ? tabHeight : 0) + menuBarDy + rebarDy + sigBarDy + infoBarDy;
     int contentDy = std::max(rc.dy - chromeDy, 0);
 
@@ -7361,7 +7793,7 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     win->sidebarBottomSlot->dx = sidebarDxApplied;
     win->aiChatSlot->dx = aiChatDx;
     if (win->frameLayout) {
-        win->frameLayout->rtl = SidebarOnRightLayout();
+        win->frameLayout->rtl = SidebarOnOppositeSide();
     }
 
     // chrome HWNDs only move when updateToolbars (splitter drag skips them)
@@ -7381,9 +7813,11 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     HWND topHwnd = win->sidebarTop->hwnd;
     HWND middleHwnd = win->sidebarMiddle->hwnd;
     HWND bottomHwnd = win->sidebarBottom->hwnd;
-    BindSlot(win->sidebarTopSlot, topHwnd, &dh, layTop && !isFrameResize && !isSplitterDrag);
-    BindSlot(win->sidebarMiddleSlot, middleHwnd, &dh, layMiddle && !isFrameResize && !isSplitterDrag);
-    BindSlot(win->sidebarBottomSlot, bottomHwnd, &dh, layBottom && !isFrameResize && !isSplitterDrag);
+    // Always use the layout's bounds, including on the first resize during
+    // session restore. HwndSlot skips unchanged rectangles to avoid flicker.
+    BindSlot(win->sidebarTopSlot, topHwnd, &dh, layTop);
+    BindSlot(win->sidebarMiddleSlot, middleHwnd, &dh, layMiddle);
+    BindSlot(win->sidebarBottomSlot, bottomHwnd, &dh, layBottom);
     BindSlot(win->favoritesTabSlot, win->favoritesTabPanel->hwnd, &dh, favAsTab);
     BindSlot(win->canvasSlot, win->hwndCanvas, &dh, !discardCanvasBits);
     BindSlot(win->aiChatSlot, win->hwndAiChatBox, &dh, aiChatVisible);
@@ -7393,30 +7827,6 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     if (discardCanvasBits) {
         dh.MoveWindowNoCopyBits(win->hwndCanvas, win->canvasSlot->lastBounds);
     }
-    // Frame resize: keep the sidebar's x/width, only stretch its height.
-    // Splitter drag: keep x/y/height, only stretch its width.
-    if (isFrameResize) {
-        if (layTop) {
-            StretchHwndHeight(dh, topHwnd, win->sidebarTopSlot->lastBounds);
-        }
-        if (layMiddle) {
-            StretchHwndHeight(dh, middleHwnd, win->sidebarMiddleSlot->lastBounds);
-        }
-        if (layBottom) {
-            StretchHwndHeight(dh, bottomHwnd, win->sidebarBottomSlot->lastBounds);
-        }
-    } else if (isSplitterDrag) {
-        if (layTop) {
-            StretchHwndWidth(dh, topHwnd, win->sidebarTopSlot->lastBounds);
-        }
-        if (layMiddle) {
-            StretchHwndWidth(dh, middleHwnd, win->sidebarMiddleSlot->lastBounds);
-        }
-        if (layBottom) {
-            StretchHwndWidth(dh, bottomHwnd, win->sidebarBottomSlot->lastBounds);
-        }
-    }
-
     HwndSlot* chromeSlots[] = {
         win->tabsSlot,         win->menuSlot,    win->toolbarTopSlot, win->toolbarBottomSlot, win->capMenuSlot,
         win->capTabsRow1,      win->capTabsRow2, win->sidebarTopSlot, win->sidebarMiddleSlot, win->sidebarBottomSlot,
@@ -7453,7 +7863,7 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     if (sidebarFloats) {
         Rect canvasRc = win->canvasSlot->lastBounds;
         int dx = std::min(sidebarDxApplied, canvasRc.dx);
-        int x = SidebarOnRightLayout() ? canvasRc.x + canvasRc.dx - dx : canvasRc.x;
+        int x = SidebarOnOppositeSide() ? canvasRc.x + canvasRc.dx - dx : canvasRc.x;
         win->sidebarOverlayRc = {x, canvasRc.y, dx, canvasRc.dy};
         win->sidebarOverlayTopDy = bottomVisible ? tocDy : canvasRc.dy;
         win->sidebarOverlayMiddleDy = middleDy;
@@ -7802,7 +8212,7 @@ static void ApplyMainWindowDpiChromeRefresh(MainWindow* win, HWND hwnd) {
     RebuildMenuBarForWindow(win);
     ReCreateToolbar(win);
 
-    if (menuRebarVisible && IsMenubarVisible()) {
+    if (menuRebarVisible && gSettings->showMenubar) {
         CreateMenuBarRebar(win);
         ShowMenuBarRebar(win);
     }
@@ -7852,8 +8262,7 @@ static void ScheduleDpiChromeRefresh(MainWindow* win) {
         return;
     }
     win->dpiChromeRefreshPosted = true;
-    // Post, not PostOptimized: we are already on the UI thread inside
-    // WM_DPICHANGED; running now would re-enter on this stack.
+    // Defer the refresh so it does not re-enter WM_DPICHANGED.
     PostForWindow(win, RunPostedDpiChromeRefresh, "DpiChromeRefresh");
 }
 
@@ -7951,7 +8360,7 @@ static BOOL CALLBACK CollectTopWindowsProc(HWND hwnd, LPARAM lp) {
 }
 
 // Debug: pretend the app moved to a monitor with a different scaling. Cycles
-// gDpiOverride 0 (system) -> 125% -> 150% -> 75% and sends every top-level
+// DPI override 0 (system) -> 125% -> 150% -> 75% and sends every top-level
 // window a WM_DPICHANGED with a suggested rect scaled the way Windows would, so
 // DPI change handling can be exercised without a second monitor. 75% is there
 // because the interesting bugs are in the direction where the window's DPI is
@@ -7964,11 +8373,12 @@ static void ToggleDpiOverride() {
         return;
     }
     int next = 125;
-    if (gDpiOverride == 125) {
+    int current = GetDpiOverride();
+    if (current == 125) {
         next = 150;
-    } else if (gDpiOverride == 150) {
+    } else if (current == 150) {
         next = 75;
-    } else if (gDpiOverride == 75) {
+    } else if (current == 75) {
         next = 0;
     }
 
@@ -7986,12 +8396,11 @@ static void ToggleDpiOverride() {
         VecAppend(dpis, DpiGetForHwnd(hwnd));
     }
 
-    gDpiOverride = next;
+    SetDpiOverride(next);
     // not DpiGetForHwnd(HWND_DESKTOP): the override deliberately doesn't apply there,
     // so that still reports the (unchanged) system DPI
     int newDpi = n > 0 ? DpiGetForHwnd(hwnds[0]) : DpiGetForHwnd(HWND_DESKTOP);
-    logf("ToggleDpiOverride: gDpiOverride=%d, windowDpi=%d systemDpi=%d\n", gDpiOverride, newDpi,
-         DpiGetForHwnd(HWND_DESKTOP));
+    logf("ToggleDpiOverride: gDpiOverride=%d, windowDpi=%d systemDpi=%d\n", next, newDpi, DpiGetForHwnd(HWND_DESKTOP));
 
     for (int i = 0; i < n; i++) {
         int oldDpi = dpis[i] > 0 ? dpis[i] : 96;
@@ -8024,14 +8433,31 @@ void SetCurrentLanguageAndRefreshUI(Str langCode) {
         return;
     }
     SetCurrentLang(langCode);
+    RefreshUIForLanguage();
+    ScheduleSaveSettings();
+}
+
+// the current language changed: update everything that shows text
+void RefreshUIForLanguage() {
+    HomePageInvalidateLayoutCache();
+    NavFilesLanguageChanged();
 
     for (MainWindow* win : gWindows) {
         RebuildMenuBarForWindow(win);
         UpdateToolbarSidebarText(win);
+        FindBarLanguageChanged(win);
+        FindWindowLanguageChanged(win);
+        HomePageLanguageChanged(win);
+        RefreshSelectionToolbarIcons(win);
+        RefreshAnnotEditToolbar(win);
+        AnnotFilterLanguageChanged(win);
+        AnnotTextPopupLanguageChanged(win);
+        ReadingAutoScrollLanguageChanged(win);
+        ReadAloudLanguageChanged(win);
+        AIChatLanguageChanged(win);
+        TabsLanguageChanged(win);
         UpdateWindowRtlLayout(win);
     }
-
-    ScheduleSaveSettings();
 }
 
 // cycle the toolbar mode show -> overlay -> hide -> show
@@ -8073,6 +8499,26 @@ static void ToggleTrimEmptyMargins(MainWindow* win) {
     }
     ScrollState state = dm->GetScrollState();
     dm->SetTrimEmptyMargins(!dm->GetTrimEmptyMargins());
+    dm->SetScrollState(state);
+}
+
+static void ToggleTrimTopBottom(MainWindow* win) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm) {
+        return;
+    }
+    ScrollState state = dm->GetScrollState();
+    dm->SetTrimTopBottom(!dm->GetTrimTopBottom());
+    dm->SetScrollState(state);
+}
+
+static void ToggleTrimHeadersFooters(MainWindow* win) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm) {
+        return;
+    }
+    ScrollState state = dm->GetScrollState();
+    dm->SetTrimHeadersFooters(!dm->GetTrimHeadersFooters());
     dm->SetScrollState(state);
 }
 
@@ -8154,6 +8600,17 @@ static Point GetSmartZoomPos(MainWindow* win, Point suggestdPoint) {
     if (IsPointOnPage(dm, suggestdPoint)) {
         return suggestdPoint;
     }
+    if (dm && dm->HasAutomaticRows()) {
+        // the center of the window is some page of the row; the zoom can leave
+        // only one, so stay at the page being read
+        if (PageInfo* pi = dm->GetPageInfo(dm->AutomaticAnchorPage())) {
+            Rect r = pi->pageOnScreen;
+            pt = Point(r.x + (r.dx / 2), r.y + (r.dy / 2));
+            if (IsPointOnPage(dm, pt)) {
+                return pt;
+            }
+        }
+    }
     // or towards the top-left-most part of the first visible page
     // TODO: something better, like center of the screen?
     if (gZoomAroundCenterCanvas) {
@@ -8208,6 +8665,10 @@ static void ChangeZoomLevel(MainWindow* win, float newZoom, bool pagesContinuous
     if (mode != newMode || zoom != newZoom) {
         float prevZoom = win->CurrentTab()->prevZoomVirtual;
         DisplayMode prevMode = win->CurrentTab()->prevDisplayMode;
+        // SwitchToDisplayMode() to a single page mode resets the columns
+        DisplayModel* dm = win->AsFixed();
+        int columns = dm ? dm->GetColumns() : 0;
+        bool automaticColumns = dm && dm->GetAutomaticColumns();
 
         if (mode != newMode) {
             SwitchToDisplayMode(win, newMode);
@@ -8218,6 +8679,8 @@ static void ChangeZoomLevel(MainWindow* win, float newZoom, bool pagesContinuous
         if (kInvalidZoom == prevZoom) {
             win->CurrentTab()->prevZoomVirtual = zoom;
             win->CurrentTab()->prevDisplayMode = mode;
+            win->CurrentTab()->prevColumns = columns;
+            win->CurrentTab()->prevAutomaticColumns = automaticColumns;
         } else {
             // keep the rememberd values when toggling between the two toolbar buttons
             win->CurrentTab()->prevZoomVirtual = prevZoom;
@@ -8225,7 +8688,8 @@ static void ChangeZoomLevel(MainWindow* win, float newZoom, bool pagesContinuous
         }
     } else if (win->CurrentTab()->prevZoomVirtual != kInvalidZoom) {
         float prevZoom = win->CurrentTab()->prevZoomVirtual;
-        SwitchToDisplayMode(win, win->CurrentTab()->prevDisplayMode);
+        WindowTab* tab = win->CurrentTab();
+        SwitchPageLayout(win, tab->prevDisplayMode, tab->prevColumns, tab->prevAutomaticColumns);
         SmartZoom(win, prevZoom, nullptr, true);
     }
 }
@@ -8461,13 +8925,7 @@ void ExitFullScreen(MainWindow* win) {
     }
     // destroy any fullscreen menu rebar before restoring normal menu
     DestroyMenuBarRebar(win);
-    if (IsMenubarVisible()) {
-        if (win->tabsInTitlebar) {
-            CreateMenuBarRebar(win);
-        } else {
-            SetMenu(win->hwndFrame, win->menu);
-        }
-    }
+    ApplyMenuBarVisibility(win);
 
     // restore DWM rounded corners and border
     SetWindowRoundedCorners(win->hwndFrame, true);
@@ -8602,6 +9060,316 @@ static Annotation* GetAnnotionUnderCursor(WindowTab* tab, Annotation* annot, LPA
     return annot;
 }
 
+// Single-slot notification group for Ctrl+J → JabRef push. Lets the in-flight
+// "Sending…" notification be replaced by the result notification.
+static Kind kNotifJabRefPush = "jabRefPush";
+
+static NotificationWnd* ShowJabRefPushNotification(HWND hwndCanvas, Str msg, int timeoutMs) {
+    RemoveNotificationsForGroup(hwndCanvas, kNotifJabRefPush);
+    NotificationCreateArgs args;
+    args.hwndParent = hwndCanvas;
+    args.groupId = kNotifJabRefPush;
+    args.msg = msg;
+    args.timeoutMs = timeoutMs;
+    return ShowNotification(args);
+}
+
+struct PushToJabRefAsyncData {
+    HWND hwndCanvas;
+    char* entryText;         // owned, freed by PushToJabRefAsync
+    char* parserCacheKey;    // owned, may be null when hover-time lookup hadn't returned
+    RefHoverState* refHover; // for status-badge update on UI thread; lives as long as the window
+    // Captured at Ctrl+J time from refHover->pending so the in-PDF marker
+    // dot can be placed even if the user hovers a different citation while
+    // the async push is in flight (which would overwrite pending.srcRect).
+    WindowTab* tab; // not owned; validated on UI thread before use
+    int srcPage;
+    RectF srcRect;
+};
+
+struct PushToJabRefUITaskData {
+    HWND hwndCanvas;
+    RefHoverState* refHover;
+    RefHoverPushResult res;
+    int httpStatus;  // raw status from JabRef (0 = no response / TCP error)
+    char* respBody;  // owned; JabRef's exception message on 4xx/5xx
+    char* entryText; // owned; needed on Sent to record the local "pushed" hash
+    WindowTab* tab;
+    int srcPage;
+    RectF srcRect;
+};
+
+// JabRef's exception messages include stack traces and a final "Caused by: …"
+// line that's the actual error. Plus they're often multi-line. Notifications
+// are best kept to one line, so we extract the most informative single line
+// (last non-empty line, capped at 200 chars) for display.
+static TempStr FormatJabRefErrorSnippet(const char* respBody) {
+    if (!respBody || !*respBody) {
+        return {};
+    }
+    // Walk the response, keep the last non-empty line.
+    const char* bestStart = nullptr;
+    const char* bestEnd = nullptr;
+    const char* p = respBody;
+    while (*p) {
+        while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        const char* lineStart = p;
+        while (*p && *p != '\r' && *p != '\n') {
+            p++;
+        }
+        const char* lineEnd = p;
+        if (lineEnd > lineStart) {
+            bestStart = lineStart;
+            bestEnd = lineEnd;
+        }
+    }
+    if (!bestStart) {
+        return {};
+    }
+    constexpr size_t kMaxSnippetLen = 200;
+    size_t len = (size_t)(bestEnd - bestStart);
+    if (len > kMaxSnippetLen) {
+        len = kMaxSnippetLen;
+    }
+    return str::DupTemp(Str(bestStart, (int)len));
+}
+
+// One pushed-markers file per document, under <appdata>/jabrefPushed/, named
+// by the lowercased path's hash. Format: one marker per line,
+// "page x y dx dy hashHi hashLo status".
+static TempStr PushedMarkersPathTemp(WindowTab* tab) {
+    if (!tab || len(tab->filePath) == 0) {
+        return {};
+    }
+    TempStr dataDir = GetAppDataDirTemp();
+    if (len(dataDir) == 0) {
+        return {};
+    }
+    TempStr dir = path::JoinTemp(dataDir, StrL("jabrefPushed"));
+    Str lower = str::ToLowerInPlace(str::DupTemp(tab->filePath));
+    u64 h = RefHoverHashEntryText(lower.s);
+    TempStr name = fmt("%u-%u.txt", (u32)(h >> 32), (u32)h);
+    return path::JoinTemp(dir, name);
+}
+
+// The document's version stamp. A recompile (Overleaf, latexmk) shifts
+// content, so saved marker positions only fit the exact file they were
+// taken from; the entry hashes stay valid across versions.
+static TempStr DocStampLineTemp(WindowTab* tab) {
+    u64 t = FileTimeToU64(file::GetModificationTime(tab->filePath));
+    u64 sz = (u64)file::GetSize(tab->filePath);
+    return fmt("doc %u %u %u %u\n", (u32)(t >> 32), (u32)t, (u32)(sz >> 32), (u32)sz);
+}
+
+void RefHoverSaveMarkers(WindowTab* tab) {
+    TempStr path = PushedMarkersPathTemp(tab);
+    if (len(path) == 0) {
+        return;
+    }
+    dir::CreateAll(path::GetDirTemp(path));
+    str::Builder sb;
+    sb.Append(DocStampLineTemp(tab));
+    if (tab->pushedCitations) {
+        for (int i = 0; i < tab->pushedCitations->len; i++) {
+            const PushedCitation& pc = tab->pushedCitations->operator[](i);
+            sb.Append(fmt("%d %.2f %.2f %.2f %.2f %u %u %d\n", pc.srcPage, pc.srcRect.x, pc.srcRect.y, pc.srcRect.dx,
+                          pc.srcRect.dy, (u32)(pc.entryTextHash >> 32), (u32)pc.entryTextHash, (int)pc.status));
+        }
+    }
+    Str out = sb.TakeStr();
+    file::WriteFile(path, out);
+    str::Free(out);
+}
+
+// Restore this document's marker dots (lazy, once per tab). Hashes are also
+// fed into the known-entries cache so hover and auto-scan see them as known.
+void RefHoverLoadMarkers(WindowTab* tab) {
+    if (!tab || tab->pushedCitationsLoaded) {
+        return;
+    }
+    tab->pushedCitationsLoaded = true;
+    TempStr path = PushedMarkersPathTemp(tab);
+    if (len(path) == 0) {
+        return;
+    }
+    Str data = file::ReadFile(path);
+    if (len(data) == 0) {
+        return;
+    }
+    // Positions saved for another version of the document point at whatever
+    // content is there now; keep only the hashes and let the auto-scan put
+    // the dots back at the entries' current positions.
+    bool samePdf = str::StartsWith(data, Str(DocStampLineTemp(tab)));
+    char* p = data.s;
+    while (p && *p) {
+        int page = 0, status = 0;
+        float x, y, dx, dy;
+        u32 hi = 0, lo = 0;
+        if (sscanf(p, "%d %f %f %f %f %u %u %d", &page, &x, &y, &dx, &dy, &hi, &lo, &status) == 8 && page > 0) {
+            u64 hash = ((u64)hi << 32) | lo;
+            RefHoverKnownAdd(hash, (RefHoverPushStatus)status);
+            if (samePdf) {
+                if (!tab->pushedCitations) {
+                    tab->pushedCitations = new Vec<PushedCitation>();
+                }
+                PushedCitation pc;
+                pc.srcPage = page;
+                pc.srcRect = RectF(x, y, dx, dy);
+                pc.entryTextHash = hash;
+                pc.status = (RefHoverPushStatus)status;
+                VecAppend(*tab->pushedCitations, pc);
+            }
+        }
+        p = strchr(p, '\n');
+        if (p) {
+            p++;
+        }
+    }
+    str::Free(data);
+}
+
+// Let the bibliography auto-scan visit the page again. The repaint makes the
+// canvas see it. The tab may have been closed since its scan was queued.
+void RefHoverForgetScannedPage(WindowTab* tab, int pageNo) {
+    MainWindow* win = FindMainWindowByTab(tab);
+    if (!win) {
+        return;
+    }
+    VecRemove(tab->bibScanPages, pageNo);
+    ScheduleRepaint(win, 0);
+}
+
+// Append an in-PDF marker entry to the tab so Canvas WM_PAINT can paint the
+// dot. Markers arrive from async pushes and existence checks, so the tab
+// pointer is re-validated via the window list — if the user closed the tab or
+// switched to another one in the meantime, skip. An existing marker for the
+// same entry is promoted olive -> mint on an actual push, never downgraded.
+void RefHoverAddMarker(HWND hwndCanvas, WindowTab* tab, int srcPage, RectF srcRect, const char* entryText,
+                       RefHoverPushStatus status) {
+    MainWindow* win = FindMainWindowByHwnd(hwndCanvas);
+    if (!win || !tab || win->CurrentTab() != tab || srcPage <= 0) {
+        return;
+    }
+    if (!tab->pushedCitations) {
+        tab->pushedCitations = new Vec<PushedCitation>();
+    }
+    u64 hash = RefHoverHashEntryText(entryText);
+    for (int i = 0; i < tab->pushedCitations->len; i++) {
+        PushedCitation& pc = tab->pushedCitations->operator[](i);
+        if (pc.srcPage != srcPage || pc.entryTextHash != hash) {
+            continue;
+        }
+        if (status == RefHoverPushStatus::Sent && pc.status != status) {
+            pc.status = status;
+            RefHoverSaveMarkers(tab);
+            ScheduleRepaint(win, 0);
+        }
+        return;
+    }
+    PushedCitation pc;
+    pc.srcPage = srcPage;
+    pc.srcRect = srcRect;
+    pc.entryTextHash = hash;
+    pc.status = status;
+    VecAppend(*tab->pushedCitations, pc);
+    RefHoverSaveMarkers(tab);
+    // Repaint the page so the new dot appears immediately.
+    ScheduleRepaint(win, 0);
+}
+
+static void PushToJabRefUI(PushToJabRefUITaskData* t) {
+    if (t->res == RefHoverPushResult::Sent) {
+        // Record locally so subsequent hovers of the same citation show the
+        // mint badge without depending on a server-side lookup that may
+        // flake (rate-limited LLM, JabRef restart, etc.).
+        RefHoverMarkPushed(t->refHover, t->entryText);
+        RefHoverAddMarker(t->hwndCanvas, t->tab, t->srcPage, t->srcRect, t->entryText, RefHoverPushStatus::Sent);
+    }
+    RefHoverSetPushStatus(t->refHover,
+                          t->res == RefHoverPushResult::Sent ? RefHoverPushStatus::Sent : RefHoverPushStatus::Failed);
+    TempStr msg;
+    if (t->res == RefHoverPushResult::Sent) {
+        msg = Tr("Reference sent to JabRef");
+    } else if (t->httpStatus == 0) {
+        msg = Tr("Could not reach JabRef. Enable its HTTP server (port 23119).");
+    } else {
+        TempStr snippet = FormatJabRefErrorSnippet(t->respBody);
+        if (snippet) {
+            msg = fmt(Tr("JabRef returned HTTP %d: %s").s, t->httpStatus, snippet);
+        } else if (t->httpStatus == 400) {
+            // 400 = parser failed to extract a BibEntry from the plain
+            // citation. Server reachable; entryText just isn't parseable.
+            msg = Tr("JabRef rejected the citation (HTTP 400 — parser couldn't extract a BibTeX entry).");
+        } else {
+            msg = fmt(Tr("JabRef returned HTTP %d.").s, t->httpStatus);
+        }
+    }
+    // Errors carry server detail the user may want to copy out — give them
+    // longer to read before auto-dismiss. Success stays at the standard 5s.
+    int timeoutMs = (t->res == RefHoverPushResult::Sent) ? kNotif5SecsTimeOut : 15 * 1000;
+    ShowJabRefPushNotification(t->hwndCanvas, msg, timeoutMs);
+    str::Free(Str(t->respBody));
+    str::Free(Str(t->entryText));
+    delete t;
+}
+
+static void PushToJabRefAsync(PushToJabRefAsyncData* d) {
+    int httpStatus = 0;
+    char* respBody = nullptr;
+    RefHoverPushResult res = RefHoverPushToJabRef(d->entryText, d->parserCacheKey, &httpStatus, &respBody);
+    // entryText ownership transfers to the UI task — needed for the local
+    // pushed-set update on Sent. Async-side frees only the cache key.
+    auto* t = new PushToJabRefUITaskData{d->hwndCanvas, d->refHover, res,        httpStatus, respBody,
+                                         d->entryText,  d->tab,      d->srcPage, d->srcRect};
+    str::Free(Str(d->parserCacheKey));
+    delete d;
+    auto fn = MkFunc0<PushToJabRefUITaskData>(PushToJabRefUI, t);
+    uitask::Post(fn, "PushToJabRefResult");
+}
+
+// Ctrl+J body, extracted so accelerator dispatch (CmdRefHoverPushToJabRef) and
+// the in-canvas keydown handler share the same code path. Returns true when
+// the keystroke is consumed.
+static bool PushReferenceToJabRefFromHover(MainWindow* win) {
+    if (!win || !win->IsDocLoaded()) {
+        return false;
+    }
+    char* entryText = win->refHover ? RefHoverDupEntryTextIfPushable(win->refHover) : nullptr;
+    if (!entryText) {
+        ShowTemporaryNotification(win->hwndCanvas, Tr("No bibliography entry under cursor. Hover a citation first."));
+        return true;
+    }
+    // Already-in-library skip: any positive answer (Ctrl+J earlier in this
+    // session OR a Sent badge from a server-side existence check) means a
+    // push now would just create a duplicate. JabRef's plain-citation add
+    // endpoint has no dedup, so blocking the request here is the cheapest
+    // way to enforce one-citation-one-entry.
+    if (RefHoverWasPushed(win->refHover, entryText)) {
+        ShowJabRefPushNotification(win->hwndCanvas, Tr("Citation is already in the JabRef library."),
+                                   kNotif5SecsTimeOut);
+        str::Free(Str(entryText));
+        return true;
+    }
+    char* parserCacheKey = win->refHover ? RefHoverDupParserCacheKey(win->refHover) : nullptr;
+    // Snapshot source location now: the in-PDF marker dot needs to be placed
+    // at the in-text reference even if the user hovers elsewhere while the
+    // async POST is pending (pending.* would otherwise be overwritten).
+    int srcPage = win->refHover ? win->refHover->pending.srcPage : -1;
+    RectF srcRect = win->refHover ? win->refHover->pending.srcRect : RectF{};
+    ShowJabRefPushNotification(win->hwndCanvas, Tr("Sending reference to JabRef…"), kNotifNoTimeout);
+    RefHoverSetPushStatus(win->refHover, RefHoverPushStatus::Sending);
+    auto* asyncData = new PushToJabRefAsyncData{win->hwndCanvas,   entryText, parserCacheKey, win->refHover,
+                                                win->CurrentTab(), srcPage,   srcRect};
+    auto fn = MkFunc0<PushToJabRefAsyncData>(PushToJabRefAsync, asyncData);
+    RunAsync(fn, StrL("PushToJabRef"));
+    return true;
+}
+
 // The annotation a command acts on before the selected one: the right-clicked
 // one (context menu), the one under the caret in keyboard selection mode
 // (#6579), else the one under the mouse.
@@ -8610,6 +9378,8 @@ static Annotation* PointerAnnotation(WindowTab* tab, LPARAM lp) {
     return annot ? annot : GetAnnotionUnderCursor(tab, nullptr, lp);
 }
 
+// Map a Windows virtual key to a portable selection extend (unit, delta).
+// Returns false if the key is not a selection-extend key.
 // Shift+arrows extend an existing text selection instead of scrolling (#5814).
 static bool TryExtendTextSelectionFromKey(MainWindow* win, WPARAM key) {
     if (!win || !IsShiftPressed() || IsCtrlPressed() || IsAltPressed()) {
@@ -8630,6 +9400,22 @@ static bool TryExtendTextSelectionFromKey(MainWindow* win, WPARAM key) {
     UpdateTextSelection(win, false);
     ScheduleRepaint(win, 0);
     return true;
+}
+
+static void CancelDragOnEsc(MainWindow* win) {
+    // a hovered comment's card doesn't take the focus, so its Esc is here
+    if (IsAnnotationTextPopupFromHover(win)) {
+        Annotation* annot = AnnotationTextPopupAnnot(win);
+        HideAnnotationTextPopup(win);
+        CommentHoverDismissed(win, annot);
+        return;
+    }
+    CancelDrag(win);
+    // and leave a selected annotation's edit mode (issue #5933)
+    WindowTab* tabEsc = win->CurrentTab();
+    if (tabEsc && tabEsc->selectedAnnotation) {
+        SetSelectedAnnotation(tabEsc, nullptr);
+    }
 }
 
 static bool FrameOnKeydown(MainWindow* win, WPARAM key, LPARAM lp) {
@@ -8659,12 +9445,7 @@ static bool FrameOnKeydown(MainWindow* win, WPARAM key, LPARAM lp) {
     }
 
     if (VK_ESCAPE == key) {
-        CancelDrag(win);
-        // and leave a selected annotation's edit mode (issue #5933)
-        WindowTab* tabEsc = win->CurrentTab();
-        if (tabEsc && tabEsc->selectedAnnotation) {
-            SetSelectedAnnotation(tabEsc, nullptr);
-        }
+        CancelDragOnEsc(win);
         return true;
     }
 
@@ -8675,6 +9456,15 @@ static bool FrameOnKeydown(MainWindow* win, WPARAM key, LPARAM lp) {
     }
 
     DisplayModel* dm = win->AsFixed();
+
+    // Ctrl+J: push the bibliography reference shown in the citation-hover
+    // popup to a running JabRef instance. The accelerator routes through
+    // CmdRefHoverPushToJabRef in OnCommand so the keystroke is also caught
+    // when focus is on the toolbar / sidebar / search edit (a common case
+    // after alt-tabbing back to the window).
+    if (isCtrl && (key == 'J')) {
+        return PushReferenceToJabRefFromHover(win);
+    }
 
     // some of the chm key bindings are different than the rest and we
     // need to make sure we don't break them
@@ -8728,7 +9518,7 @@ static void OnFrameKeyEsc(MainWindow* win) {
         CloseWindow(win, true, false);
         return;
     }
-    if (win->toolbarVirt && win->toolbarVirt->hoverHost) {
+    if (win->toolbarVirt && win->toolbarVirt->hoverCmdId) {
         HideToolbarHoverDropdown(win);
         return;
     }
@@ -8944,7 +9734,7 @@ static void OnSidebarSplitterMove(VirtSplitter::MoveEvent* ev) {
     Point pcur = HwndGetCursorPos(win->hwndFrame);
     Rect rFrame = HwndClientRect(win->hwndFrame);
     int sidebarDx = pcur.x; // without splitter
-    if (SidebarOnRightLayout()) {
+    if (SidebarOnOppositeSide()) {
         sidebarDx = rFrame.dx - pcur.x;
     }
 
@@ -9074,7 +9864,7 @@ static void AdjustFrameForSidebar(MainWindow* win, bool show) {
     HWND hwnd = win->hwndFrame;
     Rect wr = HwndWindowRect(hwnd);
     Rect work = GetWorkAreaRect(wr, hwnd);
-    bool onRight = SidebarOnRightLayout();
+    bool onRight = IsUIRtl() != SidebarOnOppositeSide(); // screen coordinates
 
     if (show) {
         if (win->sidebarGrewFrameDx > 0) {
@@ -9187,6 +9977,10 @@ void SetSidebarVisibility(MainWindow* win, bool topVisible, bool bottomVisible, 
 
     // TODO: make this a per-window setting as well?
     gSettings->showFavorites = requestedBottom;
+
+    if (win->sidebarHidden) {
+        topVisible = middleVisible = bottomVisible = false;
+    }
 
     // a panel going away takes the focus with it
     bool topFocused = SidebarPanelHasFocus(top);
@@ -9500,13 +10294,6 @@ static bool IsChmTab(WindowTab* tab) {
     return dm && dm->GetEngineType() == kindEngineChm;
 }
 
-static bool IsMarkdownTab(WindowTab* tab) {
-    if (!tab || !tab->IsDocLoaded()) {
-        return false;
-    }
-    return tab->AsMarkdown() != nullptr;
-}
-
 // collect file paths from all windows, closing all but the last
 // returns the surviving window (with no documents)
 static MainWindow* CollectPathsAndCloseWindows(StrVec& paths) {
@@ -9539,24 +10326,7 @@ static MainWindow* CollectPathsAndCloseWindows(StrVec& paths) {
     return nullptr;
 }
 
-// defined below; used by UseTabs transitions
-static void ApplyMenuBarVisibility(MainWindow* win);
-
-enum class TitlebarTabs {
-    Off,
-    On
-};
-
-// Switches win between tabs-in-titlebar and classic chrome (menu, toolbar, tabs).
-static void ApplyTitlebarChrome(MainWindow* win, TitlebarTabs mode) {
-    bool on = mode == TitlebarTabs::On;
-    if (on) {
-        // drop native menu before switching to tabs-in-titlebar (menu becomes rebar)
-        SetMenu(win->hwndFrame, nullptr);
-    } else {
-        DestroyMenuBarRebar(win);
-    }
-    SetTabsInTitlebar(win, on);
+static void ApplyTitlebarChrome(MainWindow* win) {
     ApplyMenuBarVisibility(win);
     ShowOrHideToolbar(win);
     ScheduleUiUpdate(win, kUiForceRelayout | kUiToolbarDirty | kUiTabsDirty);
@@ -9580,7 +10350,7 @@ static void TransitionToNoTabs() {
     }
     if (!hasFiles) {
         for (MainWindow* w : gWindows) {
-            ApplyTitlebarChrome(w, TitlebarTabs::Off);
+            ApplyTitlebarChrome(w);
             w->RedrawAllIncludingNonClient();
         }
         return;
@@ -9594,7 +10364,7 @@ static void TransitionToNoTabs() {
         MainWindow* win;
         if (i == 0 && surviving) {
             win = surviving;
-            ApplyTitlebarChrome(win, TitlebarTabs::Off);
+            ApplyTitlebarChrome(win);
         } else {
             win = CreateAndShowMainWindow(nullptr);
             if (!win) {
@@ -9627,7 +10397,7 @@ static void TransitionToTabs() {
     }
     if (!hasFiles) {
         for (MainWindow* w : gWindows) {
-            ApplyTitlebarChrome(w, TitlebarTabs::On);
+            ApplyTitlebarChrome(w);
             w->RedrawAllIncludingNonClient();
         }
         return;
@@ -9643,8 +10413,6 @@ static void TransitionToTabs() {
             return;
         }
     }
-    SetMenu(win->hwndFrame, nullptr);
-    SetTabsInTitlebar(win, true);
     ApplyMenuBarVisibility(win);
     for (int i = 0; i < len(paths); i++) {
         Str path = paths[i];
@@ -9660,11 +10428,21 @@ static void TransitionToTabs() {
 // set a window's menu bar visibility to match the current showMenubar pref
 // (unlike ToggleMenuBar, which flips the pref). No-op in fullscreen /
 // presentation, where the menu bar is governed by that mode.
-static void ApplyMenuBarVisibility(MainWindow* win) {
-    if (!win->menu || win->IsFullScreenOrPresentation()) {
+void ApplyMenuBarVisibility(MainWindow* win) {
+    if (!win->menu || win->IsFullScreenOrPresentation() || win->isQuickLook || gPluginMode || gMyWindowWasEmbedded) {
         return;
     }
-    bool visible = IsMenubarVisible();
+    bool custom = UseCustomCaption();
+    if (custom != win->tabsInTitlebar) {
+        SetMenu(win->hwndFrame, nullptr);
+        if (!custom) {
+            DestroyMenuBarRebar(win);
+        }
+        SetTabsInTitlebar(win, custom);
+        UpdateTabWidth(win);
+        ScheduleUiUpdate(win, kUiForceRelayout | kUiTabsDirty);
+    }
+    bool visible = gSettings->showMenubar;
     if (win->tabsInTitlebar) {
         bool showing = IsShowingMenuBarRebar(win);
         if (visible && !showing) {
@@ -9701,22 +10479,7 @@ void ApplyChangedSettingsAndRelayout(const SettingsApplyState& before) {
             }
         }
     }
-    if (before.markdownUseFixedPageUI != p->markdownUI.useFixedPageUI ||
-        before.markdownPreserveLineBreaks != p->markdownUI.preserveLineBreaks) {
-        for (MainWindow* w : gWindows) {
-            if (IsMarkdownTab(w->CurrentTab())) {
-                ReloadDocument(w, false);
-            }
-        }
-    }
-
-    bool menubarChanged =
-        (before.showMenubar != p->showMenubar) || (before.showMenubarWithTabs != p->showMenubarWithTabs);
-    if (menubarChanged) {
-        for (MainWindow* w : gWindows) {
-            ApplyMenuBarVisibility(w);
-        }
-    }
+    ReloadWebDocLayouts(before.markdownLayout, before.htmlLayout);
 
     if (before.explorerQuickLook != p->explorerQuickLook) {
         ExplorerQuickLookApplyFromSettings();
@@ -9908,6 +10671,7 @@ static void DebugCorruptMemory() {
     free(s);
 }
 #endif
+#endif
 
 // a VirtImage doesn't own the Pixmap it shows, so a notification that
 // generates one needs a wnd that frees it when the tree goes away
@@ -9951,7 +10715,6 @@ static ILayout* MakeDebugPixmapNotifContent(HWND hwnd) {
     box->AddChild(new VirtText(StrL("a VirtCtrl-drawn Pixmap"), font));
     return box;
 }
-#endif
 
 constexpr const WCHAR* kManualVirtualHostW = L"https://sumatrapdf.manual/";
 
@@ -10366,6 +11129,42 @@ static TempStr PickImageFilePathTemp(HWND hwnd) {
     return ToUtf8Temp(pathW);
 }
 
+static TempStr PickPdfFilePathTemp(HWND hwnd) {
+    WCHAR pathW[MAX_PATH + 1]{};
+    TempStr filter = fmt("%s\1*.pdf\1%s\1*.*\1", Tr("PDF documents"), Tr("All files"));
+    str::TransCharsInPlace(filter, StrL("\1"), StrL("\0"));
+    OPENFILENAME ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFile = pathW;
+    ofn.nMaxFile = dimofi(pathW);
+    ofn.lpstrFilter = CWStrTemp(filter);
+    ofn.nFilterIndex = 1;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn)) {
+        return {};
+    }
+    return ToUtf8Temp(pathW);
+}
+
+// Insert Pages from PDF...: the PDF comes from the command's argument or a
+// file dialog
+static void InsertPdfPagesCmd(MainWindow* win, CustomCommand* cmd) {
+    WindowTab* tab = win->CurrentTab();
+    if (!tab || !tab->AsFixed() || !CanAccessDisk()) {
+        return;
+    }
+    Str path = GetCommandStringArg(cmd, kCmdArgFilePath, {});
+    if (len(path) == 0) {
+        path = PickPdfFilePathTemp(win->hwndFrame);
+        // the dialog's message loop can reload or close the document
+        if (!IsMainWindowValidAndNotClosing(win) || win->CurrentTab() != tab) {
+            return;
+        }
+    }
+    InsertPdfPagesInTab(tab, path);
+}
+
 //--- replacing an image embedded in a PDF (the image's context menu)
 
 // Replace Image...: asks for the image file to draw in place of the image
@@ -10422,6 +11221,9 @@ static void PasteImageFromClipboard(MainWindow* win) {
 // toggle command states that need this app's UI (see ToggleCmdState)
 bool AppToggleCmdState(MainWindow* win, int cmdId, bool& on) {
     switch (cmdId) {
+        case CmdToggleSidebar:
+            on = IsSidebarVisible(win);
+            return true;
         case CmdToggleBookmarks:
         case CmdToggleTableOfContents:
             on = IsSidebarViewShown(win, SidebarView::Bookmarks);
@@ -10532,7 +11334,7 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
     if (cmd != nullptr) {
         cmdId = cmd->origId;
     }
-    if (ToggleCmdIsNoOp(win, cmd, cmdId)) {
+    if (CommandChangesEnforcedSetting(cmdId) || ToggleCmdIsNoOp(win, cmd, cmdId)) {
         return 0;
     }
 
@@ -10551,6 +11353,11 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
         return 0;
     }
 
+    if (cmdId == CmdInsertPdfPages) {
+        InsertPdfPagesCmd(win, cmd);
+        return 0;
+    }
+
     if (StripGroupCmd(win, tab, invokedCmdId)) {
         return 0;
     }
@@ -10560,17 +11367,16 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
         return 0;
     }
 
-    // going on again while the end-of-document hint offers the next file
-    if (GoOnToNextFile(win, cmdId)) {
-        return 0;
-    }
-
     auto* ctrl = win->ctrl;
     DisplayModel* dm = win->AsFixed();
 
     Annotation* lastCreatedAnnot = nullptr;
 
     AnnotationType annotType = CmdIdToAnnotationType(cmdId);
+    // Add Comment on a text selection: a highlight with its comment editor,
+    // in Edit PDF only while the editor is open
+    bool addComment = cmdId == CmdAddComment;
+    bool editPdfWasOn = win && win->pdfAnnotationsToolbarEnabled;
 
     // most of them require a win, the few exceptions are no-ops
     switch (cmdId) {
@@ -10852,6 +11658,10 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             RunCommandPalette(win, Str(kPalettePrefixFileHistory), 0);
             break;
 
+        case CmdNavigateAnnotations:
+            RunCommandPalette(win, Str(kPalettePrefixAnnotations), 0);
+            break;
+
         case CmdQuickEditSettings:
             RunCommandPalette(win, Str(kPalettePrefixBoolSettings), 0);
             break;
@@ -10873,6 +11683,10 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
 
         case CmdAIChatWithCustomAPI:
             OnAIChatToggle(win, (int)AIChatBackend::CustomAPI);
+            break;
+
+        case CmdToggleAIChat:
+            OnAIChatToggleCurrent(win);
             break;
 
         case CmdAIChatWithAntiGravity:
@@ -11024,6 +11838,15 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             CloseCollectedTabs(win, toClose);
         } break;
 
+        case CmdDefaultEsc:
+            // An accelerator consumes both WM_KEYDOWN and the resulting WM_CHAR.
+            if (win->InBlankPresentation()) {
+                win->ChangePresentationMode(WindowMode::Presentation);
+            } else if (!(win->IsCurrentTabAbout() && HomePageClearSelection(win))) {
+                CancelDragOnEsc(win);
+                OnFrameKeyEsc(win);
+            }
+            return 0;
         case CmdExit:
             OnMenuExit();
             break;
@@ -11073,6 +11896,7 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
         case CmdZoomFitHeight:
         case CmdZoomFitByOrientation:
         case CmdZoomFitContent:
+        case CmdZoomFitVisible:
         case CmdZoomShrinkToFit:
         case CmdZoomActualSize:
             OnMenuZoom(win, cmdId);
@@ -11092,17 +11916,35 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             break;
 
         case CmdSinglePageView:
-            SwitchToDisplayMode(win, DisplayMode::SinglePage, true);
+            SetPageColumns(win, 1);
             ShowViewModeNotification(win, cmdId);
             break;
 
         case CmdFacingView:
-            SwitchToDisplayMode(win, DisplayMode::Facing, true);
+            SetPageColumns(win, 2);
             ShowViewModeNotification(win, cmdId);
             break;
 
         case CmdBookView:
             SwitchToDisplayMode(win, DisplayMode::BookView, true);
+            ShowViewModeNotification(win, cmdId);
+            break;
+
+        case CmdSetColumns: {
+            int columns = GetCommandIntArg(cmd, kCmdArgN, 0);
+            if (columns >= 1) {
+                SetPageColumns(win, columns);
+                ShowViewModeNotification(win, cmdId);
+            }
+            break;
+        }
+
+        case CmdConfigureView:
+            ShowConfigureViewDialog(win);
+            break;
+
+        case CmdToggleAutomaticColumns:
+            ToggleAutomaticColumns(win);
             ShowViewModeNotification(win, cmdId);
             break;
 
@@ -11126,8 +11968,35 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             ToggleTrimEmptyMargins(win);
             break;
 
+        case CmdToggleTrimTopBottom:
+            ToggleTrimTopBottom(win);
+            break;
+
+        case CmdToggleTrimHeadersFooters:
+            ToggleTrimHeadersFooters(win);
+            break;
+
+        case CmdTrimHeadersFootersDialog:
+            ShowTrimHeadersFootersDialog(win);
+            break;
+
         case CmdTrimPagesToSelection:
             TrimPagesToSelection(win);
+            break;
+        case CmdBatchCropPages:
+            CropPagesToSelection(win, CropSelectionScope::Batch);
+            break;
+        case CmdAddPdfBookmark:
+            RunPdfBookmarkCommand(win, nullptr, cmdId);
+            break;
+        case CmdCropCurrentPage:
+            CropPagesToSelection(win, CropSelectionScope::CurrentPage);
+            break;
+        case CmdLockSelectionRatio:
+            win->lockSelectionRatio = !win->lockSelectionRatio;
+            break;
+        case CmdToggleCropPreview:
+            ToggleCropPreview(win);
             break;
 
         case CmdShowWholePages:
@@ -11238,7 +12107,7 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
                 break;
             }
 
-            if (TtsIsSpeaking()) {
+            if (ReadAloudIsPlaying()) {
                 ReadAloudStopRememberPos();
                 ToolbarUpdateStateForWindow(win, true);
             } else if (CanContinueReadAloud(tab)) {
@@ -11256,7 +12125,7 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
         }
 
         case CmdContinueReadAloud: {
-            if (!TtsIsSpeaking()) {
+            if (!ReadAloudIsPlaying()) {
                 ReadAloudContinueInTab(tab);
             }
             break;
@@ -11380,6 +12249,18 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
 
         case CmdChangeLanguage:
             ShowChangeLanguageDialog(win);
+            break;
+
+        case CmdCustomizeToolbar:
+            ShowCustomizeToolbarDialog(win);
+            break;
+
+        case CmdManageStamps:
+            ShowManageStampsDialog(win);
+            break;
+
+        case CmdToggleSidebar:
+            ToggleSidebar(win);
             break;
 
         case CmdToggleBookmarks:
@@ -11706,6 +12587,10 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
         case CmdHelpVisitWebsite:
             SumatraLaunchBrowser(Str(kWebsiteURL));
             break;
+        case CmdReportBug:
+        case CmdRequestFeature:
+            ShowIssueReportDialog(win, cmdId == CmdReportBug ? IssueReportKind::Bug : IssueReportKind::Feature);
+            break;
 
         case CmdHelpOpenManual:
             ToggleDocumentationWindow();
@@ -11764,8 +12649,26 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             ShowAdvancedSettingsDialog(win);
             break;
 
+        case CmdInstallPortable:
+            if (CanInstallPortable()) {
+                OnMenuExit();
+                if (len(gWindows) == 0 && !LaunchPortableInstaller()) {
+                    MsgBox(nullptr, Tr("The installer could not be started."), Tr("Install SumatraPDF"),
+                           MB_OK | MB_ICONERROR);
+                }
+            }
+            break;
+
+        case CmdFileAssociations:
+            ShowFileAssociations(win);
+            break;
+
         case CmdRunPDFScript:
             ShowPDFScriptDialog(win);
+            break;
+
+        case CmdConfigureEnforcedSettings:
+            ShowAdvancedSettingsDialog(win, true);
             break;
 
         case CmdConfigureRestrictedUse:
@@ -11810,7 +12713,8 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
                 // GetErrorsTextTemp is the engine's internal buffer; ShowTextInWindow
                 // copies it before returning, so it must not be kept past this frame.
                 TempStr text = engine->GetErrorsTextTemp();
-                ShowTextInWindow(StrL("Errors"), text);
+                TextWindowOption opt = DocErrorsWindowOption();
+                ShowTextInWindow(StrL("Errors"), text, nullptr, &opt);
             }
             break;
         }
@@ -11822,15 +12726,14 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
                 } else if (tab->filePath && CouldBePDFDoc(tab)) {
                     TempStr outline = EngineMupdfGetPdfOutline(tab->filePath);
                     if (outline) {
-                        tab->hwndPDFOutline = ShowTextInWindow(StrL("Document Outline"), outline, &tab->hwndPDFOutline);
+                        tab->hwndPDFOutline = ShowTextInWindow(Tr("Document Outline"), outline, &tab->hwndPDFOutline);
                     }
                 } else {
                     TocTree* tocTree = tab->ctrl->GetToc();
                     if (tocTree && tocTree->root) {
                         str::Builder s;
                         TocItemToText(s, tocTree->root, 0);
-                        tab->hwndPDFOutline =
-                            ShowTextInWindow(StrL("Document Outline"), ToStr(s), &tab->hwndPDFOutline);
+                        tab->hwndPDFOutline = ShowTextInWindow(Tr("Document Outline"), ToStr(s), &tab->hwndPDFOutline);
                     }
                 }
             }
@@ -11859,6 +12762,14 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
 
         case CmdPdfCompress:
             ShowPdfCompressDialog(win);
+            break;
+
+        case CmdAdjustPdfPages:
+            ShowPdfAdjustDialog(win);
+            break;
+
+        case CmdSaveSearchablePdf:
+            ShowSearchablePdfDialog(win);
             break;
 
         case CmdPdfWatermark:
@@ -11897,6 +12808,10 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             ShowPdfDecryptDialog(win);
             break;
 
+        case CmdPdfRemovePermissions:
+            ShowPdfRemovePermissionsDialog(win);
+            break;
+
         case CmdDocumentExtractText:
             ShowPdfExtractTextDialog(win);
             break;
@@ -11919,6 +12834,10 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
 
         case CmdTranslateSelection:
             ShowSelectionTranslateDialog(tab, TranslateEngine::Default);
+            break;
+
+        case CmdTranslateSelectionTooltip:
+            ShowTranslateTip(tab);
             break;
 
         case CmdTranslateSelectionWithGoogle:
@@ -11971,6 +12890,45 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             ShowSaveSelectionAsImageDialog(win);
             break;
 
+        case CmdCopyTextFromScannedRegion:
+            CopyScannedRegionText(win, GetCommandStringArg(cmd, kCmdArgOcrLanguage, {}));
+            break;
+        case CmdRecognizeTextOnPage:
+            RecognizeTextOnPage(win, GetCommandStringArg(cmd, kCmdArgOcrLanguage, {}));
+            break;
+        case CmdRedoPageOcr:
+            RedoPageOcr(win, GetCommandStringArg(cmd, kCmdArgOcrPages, {}),
+                        GetCommandStringArg(cmd, kCmdArgOcrLanguage, {}));
+            break;
+        case CmdRecognizeTextRange:
+            RecognizeTextRange(win, GetCommandStringArg(cmd, kCmdArgOcrPages, {}),
+                               GetCommandStringArg(cmd, kCmdArgOcrLanguage, {}));
+            break;
+        case CmdToggleAutoOcr:
+            ToggleAutoOcr(win);
+            break;
+        case CmdSearchScannedPages:
+            SearchScannedPages(win);
+            break;
+        case CmdChooseOcrLanguage:
+            ShowOcrLanguageDialog(win);
+            break;
+        case CmdChooseOcrEngine:
+            ShowOcrEngineDialog(win);
+            break;
+        case CmdOcrLanguageSetup:
+            ShowOcrLanguageSetup(win, GetCommandStringArg(cmd, kCmdArgOcrLanguage, {}));
+            break;
+        case CmdCancelPageOcr:
+            CancelPageOcr(win);
+            break;
+        case CmdShowOcrResults:
+            ShowOcrResultsDialog(win);
+            break;
+        case CmdShowScannedRegionText:
+            ShowScannedRegionText(win);
+            break;
+
         case CmdNavigateThumbnail:
             RunCommandPalette(win, Str(kPalettePrefixThumbnails), 0);
             break;
@@ -11987,9 +12945,17 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             LaunchBrowserWithSelection(tab, StrL("https://scholar.google.com/scholar?q=${selection}"));
             break;
 
-        case CmdCopySelection:
+        case CmdCopySelection: {
+            // while the translation tip is up, Ctrl+C copies the translation
+            Str tipText;
+            Rect tipAnchor;
+            if (TranslateTipFor(win, tipText, tipAnchor)) {
+                CopyTextToClipboard(tipText);
+                break;
+            }
             CopySelectionInTabToClipboard(tab);
             break;
+        }
 
         case CmdCopyAnnotation:
             CopyOrCutAnnotationInTab(tab, lp, /* cut */ false);
@@ -12176,7 +13142,9 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             f.stressTestMax = 25;
             StartStressTest(&f, win);
         } break;
+#endif
 
+        // the Debug menu is also in pre-release builds
         case CmdDebugShowNotif: {
             {
                 NotificationCreateArgs args;
@@ -12221,6 +13189,7 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             ShowCustomNotification(win->hwndCanvas, MakeDebugPixmapNotifContent(win->hwndCanvas));
         } break;
 
+#if IS_DEBUG
         case CmdDebugCrashMe:
             CrashMe();
             break;
@@ -12290,6 +13259,12 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             UpdateDocumentColors();
             break;
         }
+        case CmdToggleNightLight:
+            gSettings->fixedPageUI.nightLight = !gSettings->fixedPageUI.nightLight;
+            UpdateDocumentColors();
+            ScheduleSaveSettings();
+            break;
+
         case CmdToggleGrayscale: {
             gSettings->fixedPageUI.grayscale = !gSettings->fixedPageUI.grayscale;
             UpdateDocumentColors();
@@ -12297,6 +13272,9 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             break;
         }
 
+        case CmdRefHoverPushToJabRef:
+            PushReferenceToJabRefFromHover(win);
+            return 0;
         case CmdToggleLineWeights:
             ToggleLineWeights();
             break;
@@ -12320,6 +13298,14 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             if (!RunDocColorsFollowThemeCmd(cmd)) {
                 ShowSetDocumentColorsFollowThemeDialog(win);
             }
+            break;
+
+        case CmdSetMouseMode:
+            RunSetMouseModeCmd(win, cmd);
+            break;
+
+        case CmdSetToolbarMode:
+            RunSetToolbarModeCmd(win, cmd);
             break;
 
         case CmdNavigateBack:
@@ -12453,6 +13439,24 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             return 0;
         }
 
+        case CmdInkEraser:
+            if (win) {
+                StartAnnotationPlacement(win, invokedCmdId);
+            }
+            return 0;
+
+        case CmdInsertBlankPage:
+            InsertBlankPageInTab(tab);
+            return 0;
+
+        case CmdRotatePdfPageLeft:
+            RotatePageInTab(tab, -90);
+            return 0;
+
+        case CmdRotatePdfPageRight:
+            RotatePageInTab(tab, 90);
+            return 0;
+
         case CmdAnnotationHighlightBrush: {
             // The highlighter is a mode: every text selection finished while
             // it's on is highlighted (the placement commit), until Esc. Text
@@ -12480,6 +13484,19 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             }
             return 0;
         }
+
+        case CmdAddComment: {
+            if (!win || !tab) {
+                return 0;
+            }
+            if (!tab->selectionOnPage) {
+                AddCommentToAnnotation(win, tab->selectedAnnotation);
+                return 0;
+            }
+            AnnotCreateArgs args{AnnotationType::Highlight};
+            SetCommentHighlightArgs(args, cmd);
+            lastCreatedAnnot = MakeAnnotationsFromSelection(tab, &args);
+        } break;
 
         case CmdCreateAnnotHighlight:
             [[fallthrough]];
@@ -12573,9 +13590,10 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             lastCreatedAnnot = EngineMupdfCreateAnnotation(engine, pageNoUnderCursor, ptOnPage, &args);
         } break;
 
-        case CmdInsertTextSnippet: {
-            // a free text box with the snippet's text, at the context menu
-            // point (lp) or else the cursor
+        case CmdInsertTextSnippet:
+        case CmdInsertTextStamp: {
+            // a free text box with the snippet's text, or a custom text stamp,
+            // at the context menu point (lp) or else the cursor
             if (!win || !tab || !dm || !cmd) {
                 return 0;
             }
@@ -12592,12 +13610,13 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
                 return 0;
             }
             PointF ptOnPage = dm->CvtFromScreen(pt, pageNo);
-            AnnotCreateArgs args{AnnotationType::FreeText};
-            SetAnnotCreateArgs(args, cmd);
-            args.content = GetCommandStringArg(cmd, kCmdArgText, {});
-            SizeF sz = FreeTextPlacementPageSize(args);
-            args.hasRect = true;
-            args.rect = {ptOnPage.x, ptOnPage.y, sz.dx, sz.dy};
+            AnnotCreateArgs args;
+            SetInsertTextCreateArgs(args, cmd);
+            if (args.annotType == AnnotationType::FreeText) {
+                SizeF sz = FreeTextPlacementPageSize(args);
+                args.hasRect = true;
+                args.rect = {ptOnPage.x, ptOnPage.y, sz.dx, sz.dy};
+            }
             lastCreatedAnnot = EngineMupdfCreateAnnotation(engine, pageNo, ptOnPage, &args);
         } break;
 
@@ -12626,7 +13645,7 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             if (!engine || !EngineSupportsAnnotations(engine)) {
                 return 0;
             }
-            // Sign With Image stamps Annotations.SignatureImage without asking
+            // Sign with Image stamps Annotations.SignatureImage without asking
             TempStr path{};
             Str sigPath = gSettings->annotations.signatureImage;
             if (cmdId == CmdSignWithImage && len(sigPath) > 0 && file::Exists(sigPath)) {
@@ -12667,10 +13686,19 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             TogglePdfAnnotationsToolbar(win);
             break;
 
+        case CmdToggleEditContent:
+            ToggleContentEdit(win);
+            break;
+
         case CmdFindAnnotation:
             // the list belongs with the annotation tools, so bring those up too
             EnablePdfAnnotationsToolbar(win);
             ToggleFloatingAnnotList(win);
+            break;
+
+        case CmdGoToNextAnnotation:
+        case CmdGoToPrevAnnotation:
+            GoToAdjacentAnnotation(win, cmdId == CmdGoToNextAnnotation);
             break;
 
         case CmdToggleInverseSearch:
@@ -12686,7 +13714,7 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
     if (!lastCreatedAnnot) {
         return 0;
     }
-    bool openEdit = GetCommandBoolArg(cmd, kCmdArgOpenEdit, false);
+    bool openEdit = addComment || GetCommandBoolArg(cmd, kCmdArgOpenEdit, false);
     // CmdCreateAnnot* turns on Edit PDF only when the command has `openedit`
     // (Shift+A / Shift+U). Paste and insert-image still enter the mode.
     bool enterEditPdf = true;
@@ -12721,6 +13749,8 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
     // brings the text it was copied from.
     if (cmdId == CmdCreateAnnotFreeText && lastCreatedAnnot->type == AnnotationType::FreeText) {
         StartFreeTextInPlaceEdit(win, lastCreatedAnnot);
+    } else if (addComment) {
+        PostCommentEdit(win, !editPdfWasOn);
     } else if (openEdit) {
         // in fullscreen too: Contents used to never open there (issue #6111)
         PostForWindow(win, StartSelectedAnnotContentsEdit, "StartAnnotContentsEdit");
@@ -12810,11 +13840,11 @@ static void RepaintButton(HWND hwnd, int btnIdx, MainWindow* win) {
     HwndInvalidate(hwnd);
 }
 
-static void ClearAllHighlights(MainWindow* win) {
+static void ClearCaptionHover(MainWindow* win) {
+    // Keep the press until button-up or capture loss. The frame still owns capture when the overlay gets mouse-leave.
     for (int i = CB_BTN_FIRST; i < CB_BTN_COUNT; i++) {
-        if (win->captionBtn[i].highlighted || win->captionBtn[i].pressed) {
+        if (win->captionBtn[i].highlighted) {
             win->captionBtn[i].highlighted = false;
-            win->captionBtn[i].pressed = false;
             RepaintButton(win->hwndFrame, i, win);
         }
     }
@@ -13153,15 +14183,28 @@ static void DrawCaptionSysButtonGlyph(HDC hdc, CaptionSysButtonKind kind, Rect r
     if (iconPx < 1) {
         return;
     }
+    int left = rc.x + (rc.dx - iconPx) / 2;
+    int top = rc.y + (rc.dy - iconPx) / 2;
+    if (iconPx % kCaptionGlyphDip == 0 &&
+        (kind == CaptionSysButtonKind::Minimize || kind == CaptionSysButtonKind::Maximize)) {
+        int stroke = iconPx / kCaptionGlyphDip;
+        if (kind == CaptionSysButtonKind::Minimize) {
+            HdcFillRect(hdc, {left, top + (iconPx - stroke) / 2, iconPx, stroke}, iconCol);
+        } else {
+            HdcFillRect(hdc, {left, top, iconPx, stroke}, iconCol);
+            HdcFillRect(hdc, {left, top + iconPx - stroke, iconPx, stroke}, iconCol);
+            HdcFillRect(hdc, {left, top + stroke, stroke, iconPx - 2 * stroke}, iconCol);
+            HdcFillRect(hdc, {left + iconPx - stroke, top + stroke, stroke, iconPx - 2 * stroke}, iconCol);
+        }
+        return;
+    }
+
     Gdiplus::GraphicsPath path(Gdiplus::FillModeAlternate);
     BuildCaptionSysButtonPath(kind, &path);
 
     float scale = (float)iconPx / kCaptionGlyphEm;
-    float ox = (float)rc.x + (((float)rc.dx - (float)iconPx) / 2.0f);
-    float oy = (float)rc.y + (((float)rc.dy + (float)iconPx) / 2.0f);
-
     Gdiplus::Matrix m;
-    m.Translate(ox, oy);
+    m.Translate((float)left, (float)(top + iconPx));
     m.Scale(scale, -scale);
     path.Transform(&m);
 
@@ -13182,10 +14225,8 @@ static void DrawCaptionButton(MainWindow* win, HDC hdc, ButtonInfo* bi) {
     bool isSysButton = (button == CB_MINIMIZE || button == CB_MAXIMIZE || button == CB_RESTORE || button == CB_CLOSE);
 
     int stateId;
-    if (bi->pressed) {
-        stateId = CBS_PUSHED;
-    } else if (bi->highlighted) {
-        stateId = CBS_HOT;
+    if (bi->highlighted) {
+        stateId = bi->pressed ? CBS_PUSHED : CBS_HOT;
     } else if (bi->inactive) {
         stateId = kCbsInactive;
     } else {
@@ -13298,14 +14339,124 @@ static void DrawCaptionButton(MainWindow* win, HDC hdc, ButtonInfo* bi) {
     }
 }
 
+// DWM draws the frame border in the non-client area we keep on the sides and
+// at the bottom. Windows 10 has none along the top, where any non-client area
+// makes it draw a whole native caption (#6608), so we paint that edge in the
+// client row RelayoutFrame leaves free. Windows 11 draws its border by itself.
+// The colors are those of Windows 10's DWM, as worked out by Chromium.
+constexpr Color kDwmBorderNeutral = MkGray(0xd9);
+constexpr Color kDwmBorderActive = MkGray(0x26);
+constexpr u8 kDwmBorderActiveAlpha = 0xa8;
+constexpr Color kDwmBorderInactive = MkGray(0x55);
+constexpr u8 kDwmBorderInactiveAlpha = 0x80;
+constexpr DWORD kDwmColorBalanceMax = 100;
+constexpr DWORD kDwmColorBalanceDefault = 80;
+
+// tests paint the edge on any Windows
+static bool gForceFrameTopEdge = false;
+
+static bool FrameDrawsTopEdge(MainWindow* win) {
+    if (!win->tabsInTitlebar || IsZoomed(win->hwndFrame) || win->IsFullScreenOrPresentation()) {
+        return false;
+    }
+    if (gForceFrameTopEdge) {
+        return true;
+    }
+    OSVERSIONINFOEX ver{};
+    return GetOsVersion(ver) && ver.dwMajorVersion == 10 && ver.dwBuildNumber < kWin11Build;
+}
+
+static Color FrameTopEdgeColor(MainWindow* win) {
+    Color bg = ThemeControlBackgroundColor();
+    if (win->captionBtn[CB_CLOSE].inactive) {
+        return BlendOver(kDwmBorderInactive, bg, kDwmBorderInactiveAlpha);
+    }
+
+    // "Show accent color on title bars and window borders"
+    HKEY root = HKEY_CURRENT_USER;
+    Str key = StrL("SOFTWARE\\Microsoft\\Windows\\DWM");
+    DWORD prevalence = 0;
+    DWORD accent = 0;
+    DWORD balance = 0;
+    bool useAccent = ReadRegDWORD(root, key, StrL("ColorPrevalence"), prevalence) && prevalence == 1;
+    useAccent = useAccent && ReadRegDWORD(root, key, StrL("ColorizationColor"), accent);
+    useAccent = useAccent && ReadRegDWORD(root, key, StrL("ColorizationColorBalance"), balance);
+    if (!useAccent) {
+        return BlendOver(kDwmBorderActive, bg, kDwmBorderActiveAlpha);
+    }
+
+    // some builds store a balance that is not a percentage
+    if (balance > kDwmColorBalanceMax) {
+        balance = kDwmColorBalanceDefault;
+    }
+    // ColorizationColor is 0xXXRRGGBB and its high byte is not an alpha
+    Color col = MkRgb((u8)(accent >> 16), (u8)(accent >> 8), (u8)accent);
+    return BlendOver(col, kDwmBorderNeutral, (u8)(balance * 255 / kDwmColorBalanceMax));
+}
+
+// The top frame edge we paint, in client coordinates. False if DWM draws it or there is none.
+bool GetFrameTopEdge(MainWindow* win, Rect& rc, Color& col) {
+    if (!FrameDrawsTopEdge(win)) {
+        return false;
+    }
+    rc = {0, 0, HwndClientRect(win->hwndFrame).dx, kFrameBorderSize};
+    col = FrameTopEdgeColor(win);
+    return true;
+}
+
+static void PaintFrameTopEdge(MainWindow* win, HDC hdc) {
+    Rect rc;
+    Color col = 0;
+    if (GetFrameTopEdge(win, rc, col)) {
+        HdcFillRect(hdc, rc, col);
+    }
+}
+
+static void InvalidateFrameTopEdge(MainWindow* win) {
+    Rect rc;
+    Color col = 0;
+    if (GetFrameTopEdge(win, rc, col)) {
+        HwndInvalidateRect(win->hwndFrame, rc, false);
+    }
+}
+
+void ForceFrameTopEdge(MainWindow* win) {
+    gForceFrameTopEdge = true;
+    InvalidateFrameTopEdge(win);
+    UpdateWindow(win->hwndFrame);
+}
+
 static WCHAR gMenuAccelPressed = 0;
+
+static bool HasBottomAutoHideTaskbar(HMONITOR monitor, const RECT& bounds) {
+    // The SDK exposes ABM_GETAUTOHIDEBAREX for Windows 8 and later targets.
+    constexpr DWORD kGetAutoHideBarEx = 0x0b;
+    APPBARDATA appBar{};
+    appBar.cbSize = sizeof(appBar);
+    appBar.uEdge = ABE_BOTTOM;
+    appBar.rc = bounds;
+    if (SHAppBarMessage(kGetAutoHideBarEx, &appBar)) {
+        return true;
+    }
+
+    // The older query finds the bar on the primary taskbar's monitor.
+    HWND bar = (HWND)SHAppBarMessage(ABM_GETAUTOHIDEBAR, &appBar);
+    return bar && MonitorFromWindow(bar, MONITOR_DEFAULTTONULL) == monitor;
+}
 
 static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, bool* callDef, MainWindow* win) {
     switch (msg) {
+        case WM_SETTEXT:
+            if (!SettingsUseTabs() && !win->captionRect.IsEmpty()) {
+                HwndInvalidateRect(hwnd, win->captionRect, false);
+            }
+            break;
         case WM_SETTINGCHANGE:
             if (wp == SPI_SETNONCLIENTMETRICS) {
                 RelayoutCaption(win);
             }
+            // turning the accent color of window borders on or off arrives here
+            InvalidateFrameTopEdge(win);
             break;
 
         case WM_NCPAINT: {
@@ -13345,6 +14496,23 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             for (int i = CB_BTN_FIRST; i < CB_BTN_COUNT; i++) {
                 DrawCaptionButton(win, memDC, &win->captionBtn[i]);
             }
+            if (!SettingsUseTabs() && gSettings->showCaption && !win->tabsVisible && !IsShowingMenuBarRebar(win)) {
+                // Use the unoccupied tab slot so the title remains draggable.
+                Rect title = win->capTabsRow1->lastBounds;
+                int pad = DpiScale(6);
+                title.x += pad;
+                title.dx -= 2 * pad;
+                if (!title.IsEmpty()) {
+                    SetBkMode(memDC, TRANSPARENT);
+                    SetTextColor(memDC, ThemeWindowTextColor());
+                    uint flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+                    if (isRtl) {
+                        flags |= DT_RIGHT | DT_RTLREADING;
+                    }
+                    HdcDrawText(memDC, HwndGetTextWTemp(hwnd), title, flags, GetAppFont()->GetHFont());
+                }
+            }
+            PaintFrameTopEdge(win, memDC);
             if (isRtl) {
                 SetLayout(hdc, 0);
             }
@@ -13356,13 +14524,15 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 RECT rcCaption = ToRECT(captionArea);
                 ExcludeClipRect(hdc, rcCaption.left, rcCaption.top, rcCaption.right, rcCaption.bottom);
                 HBRUSH brBorder = CreateSolidBrush(ThemeControlBackgroundColor());
-                HdcFillRect(hdc, ToRect(ps.rcPaint), brBorder);
+                HdcFillRect(hdc, HwndMirrorRtlRect(hwnd, ToRect(ps.rcPaint)), brBorder);
                 DeleteObject(brBorder);
+                // a hidden caption leaves the edge's row out of the buffer above
+                PaintFrameTopEdge(win, hdc);
             }
             // the splitters are virtual controls of this window
             if (win->frameRoot) {
                 GfxHdc gfx(hdc);
-                win->frameRoot->Paint(&gfx, ToRect(ps.rcPaint));
+                win->frameRoot->Paint(&gfx, HwndMirrorRtlRect(hwnd, ToRect(ps.rcPaint)));
             }
 
             EndPaint(hwnd, &ps);
@@ -13370,20 +14540,41 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             return 0;
         }
 
-        case WM_NCACTIVATE:
+        case WM_NCACTIVATE: {
             for (int i = CB_BTN_FIRST; i < CB_BTN_COUNT; i++) {
                 win->captionBtn[i].inactive = wp == FALSE;
             }
-            if (!IsIconic(hwnd)) {
-                RECT rc = ToRECT(win->captionRect);
-                if (IsCurrentThemeDefault()) {
-                    rc.bottom += kNonClientBand;
-                }
-                uint flags = RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW;
-                RedrawWindow(hwnd, &rc, nullptr, flags);
-                *callDef = false;
-                return TRUE;
+            if (IsIconic(hwnd)) {
+                break;
             }
+            LRESULT result = TRUE;
+            if (!IsZoomed(hwnd) && !win->IsFullScreenOrPresentation()) {
+                // Let Windows update the accent on the native frame before repainting our caption.
+                // Without composition (Windows 7 Basic or Classic theme) it would also paint
+                // a classic title bar over our caption, which is client area: -1 tells it
+                // not to paint, and the borders are repainted in WM_NCPAINT instead (#6676)
+                BOOL composited = FALSE;
+                bool noComposition = FAILED(DwmIsCompositionEnabled(&composited)) || !composited;
+                result = DefWindowProcW(hwnd, msg, wp, noComposition ? -1 : lp);
+                if (noComposition) {
+                    RedrawWindow(hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+                }
+            }
+            RECT rc = ToRECT(win->captionRect);
+            if (IsCurrentThemeDefault()) {
+                rc.bottom += kNonClientBand;
+            }
+            // the edge above the caption changes color with the activation
+            InvalidateFrameTopEdge(win);
+            // the tab bar is a child window in the caption
+            uint flags = RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN;
+            RedrawWindow(hwnd, &rc, nullptr, flags);
+            *callDef = false;
+            return result;
+        }
+
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            InvalidateFrameTopEdge(win);
             break;
 
         case WM_TIMER:
@@ -13410,14 +14601,16 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 // system metrics can still describe the old monitor during a
                 // cross-DPI move, leaving an unpainted strip at the screen edge.
                 // The proposed rect identifies the destination monitor reliably.
-                // Client fills the full work area — do not shrink by kNonClientBand
-                // at the bottom (that left an unpainted 1px gap above the taskbar
-                // with tabs-in-titlebar; issue #5851).
                 HMONITOR monitor = MonitorFromRect(r, MONITOR_DEFAULTTONEAREST);
                 MONITORINFO mi{};
                 mi.cbSize = sizeof(mi);
                 if (monitor && GetMonitorInfoW(monitor, &mi)) {
                     *r = mi.rcWork;
+                    if (r->bottom == mi.rcMonitor.bottom && HasBottomAutoHideTaskbar(monitor, mi.rcMonitor)) {
+                        // Keep one physical pixel outside the client so the shell
+                        // can reveal the auto-hide taskbar (#6654).
+                        --r->bottom;
+                    }
                 } else {
                     int frameX = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
                     int frameY = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
@@ -13427,14 +14620,16 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                     r->bottom -= frameY;
                 }
             } else if (!isFullScreen) {
-                // keep the standard side / bottom borders, DWM draws them as invisible
-                // resize borders; the caption is ours
+                // Keep the native resize borders. The top stays free of non-client area,
+                // for which Windows 10 draws a whole native caption above ours (#6608).
                 int top = r->top;
                 DefWindowProcW(hwnd, msg, wp, lp);
                 r->top = top;
             }
             *callDef = false;
-            return 0;
+            // 0 keeps the old client pixels in the upper left. During the first
+            // maximize the restored-size frame has none worth keeping.
+            return wp == TRUE && gIsStartup ? WVR_REDRAW : 0;
         }
 
         case WM_NCHITTEST: {
@@ -13540,7 +14735,7 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         } break;
 
         case WM_NCMOUSELEAVE:
-            ClearAllHighlights(win);
+            ClearCaptionHover(win);
             break;
 
         case WM_MOUSEMOVE: {
@@ -13566,12 +14761,15 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 }
             }
             if (btnIdx >= 0) {
-                TrackMouseLeave(hwnd);
+                // the revealed caption forwards its moves here, but the cursor is
+                // over it, not the frame: tracking the frame got an immediate
+                // WM_MOUSELEAVE, toggling the highlight on every move (#6587)
+                TrackMouseLeave(win->captionOverlayShown ? win->hwndCaptionOverlay : hwnd);
             }
         } break;
 
         case WM_MOUSELEAVE:
-            ClearAllHighlights(win);
+            ClearCaptionHover(win);
             break;
 
         case WM_LBUTTONDOWN: {
@@ -13579,6 +14777,7 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             int btnIdx = CaptionButtonAt(win, ptd);
             if (btnIdx >= 0) {
                 win->captionBtn[btnIdx].pressed = true;
+                win->captionBtn[btnIdx].highlighted = true;
                 win->captionPressPt = ptd;
                 RepaintButton(hwnd, btnIdx, win);
                 SetCapture(hwnd);
@@ -13664,6 +14863,9 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                     return 0;
                 }
                 gMenuAccelPressed = (WCHAR)lp;
+                if (gMenuAccelPressed && ' ' != gMenuAccelPressed) {
+                    gMenuAccelPressed = MenuKeyLetter(gMenuAccelPressed);
+                }
                 if (' ' == gMenuAccelPressed) {
                     Str after;
                     if (str::CutChar(Tr("&Window"), '&', nullptr, &after) && after.len > 0) {
@@ -13717,23 +14919,41 @@ static LRESULT CALLBACK CaptionOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     if (msg == WM_MOUSEACTIVATE) {
         return MA_NOACTIVATE;
     }
+    if (msg == WM_ERASEBKGND) {
+        return 1; // WM_PAINT covers the whole window
+    }
     if (msg == WM_PAINT) {
+        // double-buffered like the frame's caption: painting the background and
+        // then the buttons straight to the screen flickered on every hover (#6587)
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
+        Rect rc = HwndClientRect(hwnd);
+        DoubleBuffer buffer(hwnd, rc);
+        HDC memDC = buffer.GetDC();
         HBRUSH bg = CreateSolidBrush(ThemeControlBackgroundColor());
-        HdcFillRect(hdc, HwndClientRect(hwnd), bg);
+        HdcFillRect(memDC, rc, bg);
         DeleteObject(bg);
         for (int i = CB_BTN_FIRST; i < CB_BTN_COUNT; i++) {
-            DrawCaptionButton(win, hdc, &win->captionBtn[i]);
+            DrawCaptionButton(win, memDC, &win->captionBtn[i]);
         }
+        // the overlay covers the frame's top row
+        PaintFrameTopEdge(win, memDC);
+        buffer.Flush(hdc);
         EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_MOUSELEAVE) {
+        ClearCaptionHover(win);
         return 0;
     }
     if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
         Point pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (CaptionButtonAt(win, pt) < 0) {
-            return SendMessageW(win->hwndFrame, msg == WM_LBUTTONDBLCLK ? WM_NCLBUTTONDBLCLK : WM_NCLBUTTONDOWN,
-                                HTCAPTION, 0);
+            // the overlay holds the button capture, and lParam is a screen point
+            Point screen = HwndClientToScreen(hwnd, pt);
+            ReleaseCapture();
+            UINT nc = msg == WM_LBUTTONDBLCLK ? WM_NCLBUTTONDBLCLK : WM_NCLBUTTONDOWN;
+            return SendMessageW(win->hwndFrame, nc, HTCAPTION, MAKELPARAM(screen.x, screen.y));
         }
     }
     if (msg == WM_RBUTTONUP) {
@@ -13769,6 +14989,10 @@ static void PlaceChromeForCaption(MainWindow* win, bool shown) {
         win->toolbarYBeforeCaption = -1;
     }
     PositionOverlayToolbar(win);
+    // The caption can appear over a stationary pointer in the reveal strip.
+    if (shown && win->toolbarOverlayShown) {
+        UpdateOverlayToolbarForMouse(win);
+    }
 
     int inset = 0;
     if (shown && win->hwndCanvas) {
@@ -13776,6 +15000,8 @@ static void PlaceChromeForCaption(MainWindow* win, bool shown) {
         inset = std::max(0, capBottom - canvasY);
     }
     OverlayScrollbarSetTopInset(win->overlayScrollV, inset);
+    // top notifications move below the revealed caption and back (#6683)
+    RelayoutNotifications(win->hwndCanvas);
 }
 
 static void UpdateCaptionOverlay(MainWindow* win, CaptionUpdate update) {
@@ -13899,11 +15125,11 @@ static void PlaceSidebarOverlay(MainWindow* win) {
         ShowWindow(edge, SW_HIDE);
     } else {
         int edgeDx = std::min(DpiScale(1), col.dx);
-        int edgeX = SidebarOnRightLayout() ? col.x : col.x + col.dx - edgeDx;
+        int edgeX = SidebarOnOppositeSide() ? col.x : col.x + col.dx - edgeDx;
         SetWindowPos(edge, HWND_TOP, edgeX, col.y, edgeDx, col.dy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         HwndInvalidate(edge);
         col.dx -= edgeDx;
-        if (SidebarOnRightLayout()) {
+        if (SidebarOnOppositeSide()) {
             col.x += edgeDx;
         }
     }
@@ -13962,6 +15188,10 @@ void UpdateSidebarOverlay(MainWindow* win, SidebarOverlayUpdate update) {
     if (!SidebarFloats(win)) {
         KillTimer(win->hwndCanvas, kSidebarOverlayTimerID);
         win->sidebarOverlayShown = false;
+        // the relayout hides the panels, not the separator line (#6588)
+        if (win->hwndSidebarOverlayEdge) {
+            ShowWindow(win->hwndSidebarOverlayEdge, SW_HIDE);
+        }
         return;
     }
     if (update == SidebarOverlayUpdate::Layout) {
@@ -13979,7 +15209,7 @@ void UpdateSidebarOverlay(MainWindow* win, SidebarOverlayUpdate update) {
     Rect col = win->sidebarOverlayRc;
     Rect strip = col;
     strip.dx = std::min(DpiScale(kRevealDx), col.dx);
-    if (SidebarOnRightLayout()) {
+    if (SidebarOnOppositeSide()) {
         strip.x = col.x + col.dx - strip.dx;
     }
     GUITHREADINFO gui{sizeof(gui)};
@@ -14039,7 +15269,7 @@ static void ApplyEmbeddedWindowChrome(MainWindow* win) {
 
 // Command a Shortcut binds to the mouse side button behind this WM_APPCOMMAND,
 // e.g. "Ctrl + XButton1"; 0 if none, so the button keeps going back / forward.
-static int MouseSideButtonCmd(LPARAM lp) {
+static int MouseSideButtonCmd(MainWindow* win, LPARAM lp) {
     if (GET_DEVICE_LPARAM(lp) != FAPPCOMMAND_MOUSE) {
         return 0;
     }
@@ -14058,7 +15288,19 @@ static int MouseSideButtonCmd(LPARAM lp) {
     bool ctrl = keys & MK_CONTROL;
     bool shift = keys & MK_SHIFT;
     bool alt = IsAltPressed();
-    return AcceleratorCmd(vk, ctrl, shift, alt);
+    int cmd = AcceleratorCmd(vk, ctrl, shift, alt);
+    return ResolveMarkupShortcut(cmd, GetMarkupSelection(win));
+}
+
+// Windows shows the underlines of access keys from an Alt press on, a native
+// menu bar until its menu is closed. The toolbar used as one with tabs has to
+// be told both (#6705), unless the system shows them always.
+static void HideMenuBarAccessKeys(MainWindow* win) {
+    BOOL always = FALSE;
+    SystemParametersInfoW(SPI_GETKEYBOARDCUES, 0, &always, 0);
+    if (!always) {
+        SendMessageW(win->hwndFrame, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEACCEL), 0);
+    }
 }
 
 static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -14102,8 +15344,10 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             // splitters on top (the custom-caption path paints its own)
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
+            // their bounds are measured from the physical left edge
+            SetLayout(hdc, 0);
             GfxHdc gfx(hdc);
-            win->frameRoot->Paint(&gfx, ToRect(ps.rcPaint));
+            win->frameRoot->Paint(&gfx, HwndMirrorRtlRect(hwnd, ToRect(ps.rcPaint)));
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -14219,7 +15463,8 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             break;
 
         case WM_ACTIVATE:
-            if (wp != WA_INACTIVE) {
+            // the high word is set when the window is minimized
+            if (LOWORD(wp) != WA_INACTIVE) {
                 gLastActiveFrameHwnd = hwnd;
                 GlobalHotkeysOnActivate(hwnd);
                 // restore home-page keyboard-selection tooltip if applicable
@@ -14227,6 +15472,10 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
                     HomePageOnWindowActivate(win, true);
                 }
             } else if (win) {
+                // Alt + Tab shows them and goes away before Alt is let go
+                if (IsShowingMenuBarRebar(win)) {
+                    HideMenuBarAccessKeys(win);
+                }
                 // hide the topmost citation-hover popup when switching to
                 // another application (no WM_MOUSELEAVE is generated then)
                 RefHoverHide(win->refHover, win->hwndCanvas);
@@ -14240,6 +15489,13 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             // another app takes over; WM_ACTIVATE also fires for the drop-down
             if (!wp && win) {
                 HideToolbarHoverDropdown(win);
+                // the link tip is a topmost track-mode tooltip that only the
+                // canvas's WM_SETCURSOR hides, so it would stay on top (#6687)
+                win->DeleteToolTip();
+            }
+            // the toolbar / tab tip under the mouse would stay on top of the other app
+            if (!wp) {
+                HideAllVirtTooltips();
             }
             break;
 
@@ -14247,7 +15503,7 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             // both keyboard and mouse drivers should produce WM_APPCOMMAND
             // messages for their special keys, so handle these here and return
             // TRUE so as to not make them bubble up further
-            int cmd = MouseSideButtonCmd(lp);
+            int cmd = MouseSideButtonCmd(win, lp);
             if (cmd) {
                 HwndSendCommand(hwnd, cmd);
                 return TRUE;
@@ -14284,13 +15540,40 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             }
             break;
 
-        case WM_SYSKEYUP:
+        case WM_SYSKEYDOWN:
+            // Windows hides the underlines of access keys until the keyboard is
+            // used. A native menu bar shows them on Alt by itself, the toolbar
+            // used as one with tabs has to be told (#6705).
+            if ((wp == VK_MENU || wp == VK_F10) && IsShowingMenuBarRebar(win)) {
+                SendMessageW(hwnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEACCEL), 0);
+            }
+            return DefWindowProc(hwnd, msg, wp, lp);
+
+        case WM_SYSKEYUP: {
             // pressing and releasing the Alt key focuses the menu even if
             // the wheel has been used for scrolling horizontally, so we
             // have to suppress that effect explicitly in this situation
+            LRESULT keyRes = 0;
             if (VK_MENU == wp && gSupressNextAltMenuTrigger) {
                 gSupressNextAltMenuTrigger = false;
-                return 0;
+            } else {
+                // opens the menu and returns once it is closed
+                keyRes = DefWindowProc(hwnd, msg, wp, lp);
+            }
+            if ((wp == VK_MENU || wp == VK_F10) && win && IsShowingMenuBarRebar(win)) {
+                HideMenuBarAccessKeys(win);
+            }
+            return keyRes;
+        }
+
+        case WM_MENUCHAR:
+            // the native menu bar matches the typed character, which is not a
+            // Latin letter on e.g. a Russian keyboard (#6705)
+            if (win && win->menu && (HMENU)lp == win->menu && !(HIWORD(wp) & MF_SYSMENU)) {
+                int idx = MenuBarTitleIndexForKey(win->menu, LOWORD(wp));
+                if (idx >= 0) {
+                    return MAKELRESULT(idx, MNC_EXECUTE);
+                }
             }
             return DefWindowProc(hwnd, msg, wp, lp);
 
@@ -14308,7 +15591,7 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
 
         case WM_SYSCOMMAND:
             // temporarily show the menu bar if it has been hidden
-            if (wp == SC_KEYMENU && win && !IsMenubarVisible()) {
+            if (wp == SC_KEYMENU && win && !gSettings->showMenubar) {
                 ToggleMenuBar(win, true);
             }
             return DefWindowProc(hwnd, msg, wp, lp);
@@ -14320,7 +15603,7 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
         case WM_EXITMENULOOP:
             gOverlayScrollbarSuppressThick = false;
             // hide the menu bar again if it was shown only temporarily
-            if (!wp && win && !IsMenubarVisible()) {
+            if (!wp && win && !gSettings->showMenubar) {
                 SetMenu(hwnd, nullptr);
             }
             return DefWindowProc(hwnd, msg, wp, lp);
@@ -14349,6 +15632,7 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             return 0;
 
         case WM_SETTINGCHANGE:
+            logf("WM_SETTINGCHANGE: wp=0x%x lp='%s'\n", (int)wp, lp ? ToUtf8Temp((const WCHAR*)lp) : Str());
             // Windows switched between light and dark mode: re-resolve the
             // System theme (no-op unless Theme = System)
             if (lp && str::EqI(ToUtf8Temp((const WCHAR*)lp), StrL("ImmersiveColorSet"))) {
@@ -14424,6 +15708,14 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             }
         } break;
 
+        case WM_NCDESTROY:
+            // a host process that was killed (e.g. Total Commander) takes our
+            // embedded window with it, without WM_DESTROY
+            if (win) {
+                CloseWindow(win, true, true);
+            }
+            return DefWindowProc(hwnd, msg, wp, lp);
+
         case WM_QUERYENDSESSION: {
             // block logoff/shutdown while a print job runs. The reason shows
             // in the shutdown UI, where the user can wait or force it.
@@ -14437,12 +15729,16 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
         }
 
         case WM_ENDSESSION:
+            if (wp == TRUE) {
+                MarkAllDocumentsClosed();
+            }
             // the forced CloseWindow below aborts any print job still running
             ScheduleSaveSettings();
             FlushScheduledSaveSettings();
             // wp is FALSE when the session end was cancelled: we keep running
             if (wp == TRUE) {
                 gDontSaveSettings = true;
+                gAppQuitting = true;
                 CloseWindow(win, true, true);
             }
             return 0;
@@ -14778,7 +16074,8 @@ static void MaybeStartSearch(MainWindow* win, Str searchTerm) {
 // -view, -zoom and -scroll for the document the command line opened
 static void ApplyStartupView(MainWindow* win, const Flags& flags) {
     if (flags.startView != DisplayMode::Automatic) {
-        SwitchToDisplayMode(win, flags.startView);
+        // facing means two pages, not the columns remembered for the file
+        SwitchPageLayout(win, flags.startView, 0, false);
     }
     if (flags.startZoom != kInvalidZoom) {
         SmartZoom(win, flags.startZoom, nullptr, false);
@@ -14837,68 +16134,6 @@ static MainWindow* LoadOnStartup(Str filePath, const Flags& flags, bool isFirstW
     return win;
 }
 
-static void SetTabState(WindowTab* tab, TabState* state) {
-    if (!tab || !tab->ctrl) {
-        return;
-    }
-
-    auto* win = tab->win;
-    DocController* ctrl = tab->ctrl;
-    DisplayModel* dm = tab->AsFixed();
-
-    // validate page number from session state
-    // TODO: figure out how this happens in the first place i.e.
-    // why TabState->pageNo etc. gets saved as 0
-    if (ctrl->HasChapters()) {
-        MigrateStoredPagePos(ctrl, &state->pageNo);
-    }
-    StoredPagePos storedPos = ParseStoredPagePos(state->pageNo);
-    int pageNo = PageNoFromStoredPagePos(ctrl, state->pageNo);
-    if (pageNo < 1) {
-        pageNo = 1;
-        state->scrollPos = {-1, -1};
-    } else {
-        // PageNoFromStoredPagePos() already synced dm (for a bookmark, via
-        // LookupBookmark -> PageNoFromLocation), so this count is fresh
-        int nPages = ctrl->PageCount();
-        if (pageNo > nPages) {
-            pageNo = nPages;
-            state->scrollPos = {-1, -1};
-        }
-    }
-
-    tab->tocState = *state->tocState;
-    tab->sidebarView = SidebarViewFromStr(state->sidebarView, SidebarView::Bookmarks);
-    SetTocVisibility(win, state->showToc);
-
-    DisplayMode displayMode = DisplayModeFromString(state->displayMode, DisplayMode::Automatic);
-    if (displayMode != DisplayMode::Automatic) {
-        SwitchToDisplayMode(win, displayMode);
-    }
-
-    // zoom first: Relayout keeps the current pixel Y, so doing it after
-    // SetScrollState lands on the wrong page if the load used a different zoom
-    float zoom = ZoomFromString(state->zoom, kInvalidZoom);
-    if (zoom != kInvalidZoom) {
-        if (dm) {
-            dm->Relayout(zoom, state->rotation);
-        } else {
-            ctrl->SetZoomVirtual(zoom, nullptr);
-        }
-    }
-
-    if (dm) {
-        ScrollState scrollState = {pageNo, state->scrollPos.x, state->scrollPos.y};
-        if (storedPos.bookmark) {
-            // legacy plain int stays flat by design; only a bookmark restores by Location
-            scrollState.loc = ctrl->LocationFromPageNo(pageNo);
-        }
-        dm->SetScrollState(scrollState);
-    } else {
-        ctrl->GoToPage(pageNo, true);
-    }
-}
-
 static void RestoreMissingTabOnStartup(MainWindow* win, TabState* state, bool deferTabUpdate) {
     if (WindowTab* tab = NewMissingSessionTab(win, state)) {
         AddTabToWindow(win, tab, deferTabUpdate);
@@ -14910,7 +16145,9 @@ static void RestoreTabOnStartup(MainWindow* win, TabState* state, bool lazyLoad,
     // a lazy tab touches its file only when selected: checking every file here
     // woke each sleeping drive of the session
     bool lazyTab = lazyLoad && SettingsUseTabs();
-    if (!lazyTab && !DocumentPathExists(state->filePath)) {
+    // except for a temporary file: one that's gone loses its tab (#6618)
+    bool missing = lazyTab ? IsMissingTemporaryFile(state->filePath) : !DocumentPathExists(state->filePath);
+    if (missing) {
         RestoreMissingTabOnStartup(win, state, deferTabUpdate);
         return;
     }
@@ -14937,6 +16174,9 @@ static void RestoreTabOnStartup(MainWindow* win, TabState* state, bool lazyLoad,
 // talk to the previous instance (e.g. it runs elevated and we don't), so the
 // caller opens files in this process instead of sending DDE messages that the
 // elevated process would never receive.
+// a previous instance older than this without a window is not starting up
+constexpr i64 kMaxStartingProcessAgeMs = 10 * 1000;
+
 static HWND FindExistingSumatraProcessHwnd(HANDLE* hMutex, bool* openInNewWindow) {
     *openInNewWindow = false;
     // create a unique identifier for this executable and appdata combination
@@ -14946,7 +16186,8 @@ static HWND FindExistingSumatraProcessHwnd(HANDLE* hMutex, bool* openInNewWindow
     u32 hash = MurmurHash2(combinedPath);
     TempStr mapId = fmt("SumatraPDF-%08x", hash);
 
-    int retriesLeft = 3;
+    // ~6s, see the retry below
+    int retriesLeft = 60;
     HANDLE hMap = nullptr;
     HWND hwnd = nullptr;
     DWORD prevProcId = 0;
@@ -15016,7 +16257,15 @@ Retry:
         }
     }
 
-    // process is alive but its window isn't ready yet (startup race): retry
+    // process is alive but its window isn't ready yet (startup race): retry.
+    // Opening several files from Explorer in quick succession starts a process
+    // for each; the first can take seconds (session restore) to show its
+    // window, and giving up early leaves each file in a process of its own.
+    // An owner that has been running a while without a window (-print-to,
+    // closing down) won't get one, so don't wait for it.
+    if (ProcessAgeMs(prevProcId) > kMaxStartingProcessAgeMs) {
+        retriesLeft = std::min(retriesLeft, 3);
+    }
 Error:
     if (--retriesLeft < 0) {
         return nullptr;
@@ -15031,11 +16280,6 @@ static HACCEL FindAcceleratorsForHwnd(HWND hwnd, HWND* hwndAccel, bool* forwardS
     if (forwardSysKeys) {
         *forwardSysKeys = false;
     }
-    HACCEL* accTables = GetAcceleratorTables();
-
-    HACCEL accTable = accTables[0];
-    HACCEL editAccTable = accTables[1];
-    HACCEL treeViewAccTable = accTables[2];
     // Only the properties window and its children use the edit table.
     // FindPropertyWindowByHwnd() also matches the owner frame (so we can
     // find the dialog for that document); treating the frame as an edit
@@ -15043,7 +16287,7 @@ static HACCEL FindAcceleratorsForHwnd(HWND hwnd, HWND* hwndAccel, bool* forwardS
     // (issue #5971).
     if (IsHwndInPropertiesWindow(hwnd)) {
         *hwndAccel = hwnd;
-        return editAccTable;
+        return GetAcceleratorTables(MarkupSelection::None)[1];
     }
 
     if (IsHwndInMergePdfWindow(hwnd)) {
@@ -15053,13 +16297,17 @@ static HACCEL FindAcceleratorsForHwnd(HWND hwnd, HWND* hwndAccel, bool* forwardS
     HWND hwndCP = CommandPaletteHwndForAccelerator(hwnd);
     if (hwndCP) {
         *hwndAccel = hwndCP;
-        return editAccTable;
+        return GetAcceleratorTables(MarkupSelection::None)[1];
     }
 
     MainWindow* win = FindMainWindowByHwnd(hwnd);
     if (!win) {
         return nullptr;
     }
+    HACCEL* accTables = GetAcceleratorTables(GetMarkupSelection(win));
+    HACCEL accTable = accTables[0];
+    HACCEL editAccTable = accTables[1];
+    HACCEL treeViewAccTable = accTables[2];
     *hwndAccel = win->hwndFrame;
     // Find bar/window are owned popups, not children of the frame. Their chrome,
     // ComboBox and inner Edit must use the edit table: F on the main table is
@@ -15125,6 +16373,7 @@ static bool MaybeTranslateAccelerator(MSG& msg) {
             SelectTextWithKeyboardOnKeyUp(FindMainWindowByHwnd(msg.hwnd), (int)msg.wParam);
         }
     } else if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+        AcceleratorsOnKeyDown((int)msg.wParam);
         if (gIgnoreRepeatKey && msg.wParam == gIgnoreRepeatKey) {
             // bit 30: key was already down (auto-repeat), not a new press
             bool repeat = (msg.lParam & (1L << 30)) != 0;
@@ -15182,6 +16431,18 @@ static bool MaybeTranslateAccelerator(MSG& msg) {
         }
     }
 
+    // Edit Page Content: Delete, arrows, Enter, F2 and Esc go to the mode, not
+    // to the shortcuts. Only for the canvas / frame: the retype box is an edit
+    // control with keys of its own.
+    if (msg.message == WM_KEYDOWN) {
+        MainWindow* win = FindMainWindowByHwnd(msg.hwnd);
+        bool isFrameOrCanvas = win && (msg.hwnd == win->hwndFrame || msg.hwnd == win->hwndCanvas);
+        if (isFrameOrCanvas && ContentEditWantsKey(win, (int)msg.wParam, IsCtrlPressed(), IsAltPressed()) &&
+            ContentEditOnKey(win, (int)msg.wParam, IsShiftPressed())) {
+            return true;
+        }
+    }
+
     // Vimium-style link hints: letter keys type the hint, so skip letter
     // accelerators ('a' = highlight, 'n' = next page, …). Ctrl/Alt/Shift
     // shortcuts still work (Shift+F toggles the mode off). Issue #6019.
@@ -15226,6 +16487,15 @@ static bool MaybeTranslateAccelerator(MSG& msg) {
     // an edit control, so it keeps its own keys.
     if (msg.message == WM_KEYDOWN && !IsCtrlPressed() && !IsShiftPressed() && !IsAltPressed()) {
         WPARAM key = msg.wParam;
+        if (key == VK_ESCAPE) {
+            MainWindow* win = FindMainWindowByHwnd(msg.hwnd);
+            // Child controls and owned windows handle their own Esc (e.g. the
+            // bookmark filter). Keep explicit shortcut overrides working there.
+            if ((!win || (msg.hwnd != win->hwndFrame && msg.hwnd != win->hwndCanvas)) &&
+                AcceleratorCmd(VK_ESCAPE, false, false, false) == CmdDefaultEsc) {
+                return false;
+            }
+        }
         bool isNavKey =
             key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN || key == VK_RETURN || key == VK_DELETE;
         if (isNavKey) {
@@ -15255,6 +16525,10 @@ static bool MaybeTranslateAccelerator(MSG& msg) {
             msg.hwnd = win->hwndCanvas;
             return false;
         }
+    }
+
+    if (msg.message == WM_CHAR && IsKeypadMultiplyChar((u32)msg.wParam)) {
+        return false;
     }
 
     HWND hwndAccel;
@@ -15319,6 +16593,9 @@ static int RunMessageLoop() {
     MSG msg;
 
     while (GetMessage(&msg, nullptr, 0, 0)) {
+        if (TranslateTipPreTranslate(msg)) {
+            continue;
+        }
         if (PreTranslateMessage(msg)) {
             continue;
         }
@@ -15397,6 +16674,18 @@ static i64 GetEmbeddedLibsumatrapdfSize() {
 
 static bool HasEmbeddedLibsumatrapdf() {
     return GetEmbeddedLibsumatrapdfSize() >= 0;
+}
+
+bool CanInstallPortable() {
+    return CanConvertPortable() && HasEmbeddedLibsumatrapdf();
+}
+
+bool CanConfigureFileAssociations() {
+    if (gPluginMode || gIsStoreBuild || !HasPermission(Perm::DiskAccess | Perm::RegistryAccess)) {
+        return false;
+    }
+    TempStr dir = GetExistingInstallationDirTemp();
+    return len(dir) > 0 && path::IsSame(GetSelfExePathTemp(), path::JoinTemp(dir, Str(kExeName)));
 }
 
 static bool IsInstallerAndNamedAsSuch() {
@@ -15530,6 +16819,44 @@ static void LogLibsumatrapdfFileStateAfterLoadFail(Str path, DWORD err) {
 // embedded/installer copy). Skips mismatched leftover DLLs from other builds.
 // useLoadLibraryEx: LoadLibraryExW with LOAD_WITH_ALTERED_SEARCH_PATH (helps
 // when AV hooks plain LoadLibrary, and for dependency search next to the DLL).
+// Third-party shell property handlers that crash inside our process. The file
+// dialogs load them on a shell thread for the files of the folder they show.
+static const struct {
+    const char* ext;
+    const char* dllName;
+} gCrashingPropertyHandlers[] = {
+    // Cuminas DjVu Shell Extension Pack (2017): heap corruption (crash 2026-11-26-19-15-b1fd)
+    {".djvu", "djvupropstr.dll"},
+    {".djv", "djvupropstr.dll"},
+};
+
+static void BlockCrashingShellExtensions() {
+    for (auto& h : gCrashingPropertyHandlers) {
+        TempStr key = str::JoinTemp(
+            StrL("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PropertySystem\\PropertyHandlers\\"), Str(h.ext));
+        TempStr clsidStr = ReadRegStrTemp(HKEY_LOCAL_MACHINE, key, {});
+        if (len(clsidStr) == 0) {
+            continue;
+        }
+        key = str::JoinTemp(StrL("CLSID\\"), clsidStr, StrL("\\InprocServer32"));
+        TempStr dll = ReadRegStrTemp(HKEY_CLASSES_ROOT, key, {});
+        // the path can be quoted
+        if (str::EndsWith(dll, StrL("\""))) {
+            dll.len--;
+        }
+        TempStr suffix = str::JoinTemp(StrL("\\"), Str(h.dllName));
+        if (!str::EqI(dll, Str(h.dllName)) && !str::EndsWithI(dll, suffix)) {
+            continue;
+        }
+        CLSID clsid;
+        if (FAILED(CLSIDFromString(CWStrTemp(clsidStr), &clsid))) {
+            continue;
+        }
+        bool ok = BlockComClass(clsid);
+        logf("BlockCrashingShellExtensions: '%s' for %s, blocked: %d\n", dll, Str(h.ext), (int)ok);
+    }
+}
+
 static bool LoadLibsumatrapdfFromFile(Str path, i64 expectedSize, bool useLoadLibraryEx = false) {
     i64 realSize = file::GetSize(path);
     if (realSize != expectedSize) {
@@ -15577,7 +16904,20 @@ static bool LoadLibsumatrapdfFromFile(Str path, i64 expectedSize, bool useLoadLi
 // when the DLL is not next to the exe (issue #5849).
 static bool LoadLibsumatrapdfFromFileRobust(Str path, i64 expectedSize, bool justWritten = false) {
     i64 realSize = file::GetSize(path);
+    // a just-written file can read as size 0 for a moment (AV / a file system
+    // filter still has it): seen right after a successful write
+    static const int kSizeWaitMs[] = {500, 1000, 2000};
+    for (int i = 0; justWritten && realSize != expectedSize && i < dimofi(kSizeWaitMs); i++) {
+        logf("LoadLibsumatrapdfFromFileRobust: just written '%s' has size %lld, expected %lld, waiting %dms\n", path,
+             (long long)realSize, (long long)expectedSize, kSizeWaitMs[i]);
+        Sleep(kSizeWaitMs[i]);
+        realSize = file::GetSize(path);
+    }
     if (realSize != expectedSize) {
+        if (justWritten || realSize >= 0) {
+            logf("LoadLibsumatrapdfFromFileRobust: not loading '%s': size %lld, expected %lld (lastError=%u)\n", path,
+                 (long long)realSize, (long long)expectedSize, GetLastError());
+        }
         return false;
     }
 
@@ -15643,9 +16983,16 @@ static bool ExtractAndLoadLibsumatrapdfRobust(Str dir, bool extract) {
         }
         if (!ExtractLibsumatrapdfToDir(dir)) {
             logf("ExtractAndLoadLibsumatrapdfRobust: ExtractLibsumatrapdfToDir failed for '%s'\n", dir);
-            return false;
+            // the size check above can fail for a moment while the dll is there and
+            // loaded by other instances, which then makes the write fail
+            realSize = file::GetSize(path);
+            if (realSize != expectedSize) {
+                return false;
+            }
+            logf("ExtractAndLoadLibsumatrapdfRobust: '%s' has the expected size, loading it\n", path);
+        } else {
+            justWritten = true;
         }
-        justWritten = true;
     }
     return LoadLibsumatrapdfFromFileRobust(path, expectedSize, justWritten);
 }
@@ -15955,6 +17302,10 @@ static i64 FileTimeAgeSec(FILETIME ft, const ULARGE_INTEGER& now) {
     if (t.QuadPart == 0) {
         return -1;
     }
+    // in the future (clock skew, copied from another machine): just written
+    if (t.QuadPart > now.QuadPart) {
+        return 0;
+    }
     return (i64)((now.QuadPart - t.QuadPart) / 10000000ULL);
 }
 
@@ -16061,6 +17412,7 @@ static void DeleteStaleFilesAsync() {
     now.LowPart = nowFt.dwLowDateTime;
     now.HighPart = nowFt.dwHighDateTime;
     constexpr i64 kMaxAgeSec = 14LL * 24 * 60 * 60;
+    TempStr ownBuildDir = GetSumatraBuildSpecificDirTemp();
 
     DirIter di{dataDir};
     di.includeFiles = false;
@@ -16075,6 +17427,10 @@ static void DeleteStaleFilesAsync() {
         bool isBuildDir = IsBuildDirName(name);
         if (!isLegacy && !isBuildDir) {
             logf("DeleteStaleFilesAsync: skipping '%s'\n", name);
+            continue;
+        }
+        // the running build's dir holds its log and crash info
+        if (isBuildDir && str::EqI(de->filePath, ownBuildDir)) {
             continue;
         }
 
@@ -16101,6 +17457,7 @@ static void DeleteStaleFilesAsync() {
 }
 
 static void LayoutAndFocusOnStartup(MainWindow* win) {
+    LogStartupTime(StrL("startup-ui-task-enter"));
     if (!win || !IsWindow(win->hwndFrame)) {
         NotifySessionRestoreFinished();
         return;
@@ -16108,6 +17465,113 @@ static void LayoutAndFocusOnStartup(MainWindow* win) {
     ScheduleUiUpdate(win);
     win->Focus();
     NotifySessionRestoreFinished();
+}
+
+static WCHAR* gToolCmdLine = nullptr;
+
+// the command line to act on: the tool's args when driven by it
+static WCHAR* AppCommandLine() {
+    return gToolCmdLine ? gToolCmdLine : GetCommandLineW();
+}
+
+static HANDLE OpenToolPipe(WStr base, const WCHAR* suffix, DWORD access) {
+    TempWStr name = ToWStrTemp(fmt("%s%s", base, WStr(suffix)));
+    return CreateFileW(name.s, access, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+}
+
+static bool ReadPipeExact(HANDLE h, void* buf, DWORD n) {
+    char* p = (char*)buf;
+    while (n > 0) {
+        DWORD got = 0;
+        if (!ReadFile(h, p, n, &got, nullptr) || got == 0) {
+            return false;
+        }
+        p += got;
+        n -= got;
+    }
+    return true;
+}
+
+// points the CRT stream and the std handle at h, so printf / fwrite / fgets and
+// the mupdf tools use the tool's streams. Text mode, as in a console app; mupdf
+// switches stdout to binary itself when it writes binary data.
+static bool BindStdStream(FILE* f, DWORD stdId, HANDLE h) {
+    bool isInput = stdId == STD_INPUT_HANDLE;
+    int fd = _open_osfhandle((intptr_t)h, _O_TEXT | (isInput ? _O_RDONLY : 0));
+    if (fd < 0) {
+        CloseHandle(h);
+        return false;
+    }
+    // a GUI app's std streams have no file descriptor until reopened
+    FILE* tmp = nullptr;
+    freopen_s(&tmp, "NUL", isInput ? "r" : "w", f);
+    bool ok = _dup2(fd, _fileno(f)) == 0;
+    _close(fd);
+    if (!ok) {
+        return false;
+    }
+    setvbuf(f, nullptr, _IONBF, 0);
+    SetStdHandle(stdId, (HANDLE)_get_osfhandle(_fileno(f)));
+    return true;
+}
+
+// Called first: with -tool-pipe <name>, reads the command line from the tool
+// and sends stdout / stderr to it; every other arg on our real command line is
+// ignored. False if driven but the pipes don't work.
+static bool ConnectToTool() {
+    int argc = 0;
+    WCHAR** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) {
+        return true;
+    }
+    defer {
+        LocalFree((void*)argv);
+    };
+    if (argc < 3 || !wstr::Eq(WStr(argv[1]), WStrL(kToolPipeFlag))) {
+        return true;
+    }
+    gDrivenByTool = true;
+    WStr base = WStr(argv[2]);
+
+    HANDLE hArgs = OpenToolPipe(base, kToolPipeArgsSuffix, GENERIC_READ);
+    if (hArgs == INVALID_HANDLE_VALUE) {
+        logf("ConnectToTool: can't open '%s'\n", base);
+        return false;
+    }
+    DWORD size = 0;
+    bool ok = ReadPipeExact(hArgs, &size, sizeof(size)) && size <= kToolPipeMaxArgsBytes;
+    char* payload = ok ? AllocArray<char>(size + 1) : nullptr;
+    ok = ok && payload && ReadPipeExact(hArgs, payload, size);
+    CloseHandle(hArgs);
+    if (!ok) {
+        logf("ConnectToTool: reading the args failed\n");
+        return false;
+    }
+
+    // "<our exe>" "arg1" "arg2"..., parsed by CommandLineToArgvW like a real one
+    str::Builder cmdLine;
+    cmdLine.Append(QuoteCmdLineArgTemp(GetSelfExePathTemp()));
+    for (DWORD i = 0; i < size;) {
+        Str arg = Str(payload + i);
+        cmdLine.AppendChar(' ');
+        cmdLine.Append(QuoteCmdLineArgTemp(arg));
+        i += (DWORD)len(arg) + 1;
+    }
+    free(payload);
+    gToolCmdLine = ToWStr(ToStr(cmdLine), GetPermArena()).s;
+
+    HANDLE hOut = OpenToolPipe(base, kToolPipeOutSuffix, GENERIC_WRITE);
+    HANDLE hErr = OpenToolPipe(base, kToolPipeErrSuffix, GENERIC_WRITE);
+    if (hOut == INVALID_HANDLE_VALUE || hErr == INVALID_HANDLE_VALUE) {
+        logf("ConnectToTool: can't open the output pipes\n");
+        return false;
+    }
+    if (!BindStdStream(stdout, STD_OUTPUT_HANDLE, hOut) || !BindStdStream(stderr, STD_ERROR_HANDLE, hErr)) {
+        return false;
+    }
+    // only when the tool's stdin is a file or a pipe; a console one we attach to
+    HANDLE hIn = OpenToolPipe(base, kToolPipeInSuffix, GENERIC_READ);
+    return hIn == INVALID_HANDLE_VALUE || BindStdStream(stdin, STD_INPUT_HANDLE, hIn);
 }
 
 // in mupdf_load_system_font.c
@@ -16134,7 +17598,6 @@ int pdfbake_main(int argc, char* argv[]);
 int mubar_main(int argc, char* argv[]);
 int mugrep_main(int argc, char* argv[]);
 
-int cmapdump_main(int argc, char* argv[]);
 int pdfaudit_main(int argc, char* argv[]);
 
 char** fz_argv_from_wargv(int argc, wchar_t** wargv);
@@ -16201,7 +17664,7 @@ constexpr int kNoMutool = -1234321; // arbitrary negative value that won't colli
 // on the command line (absolute, relative, short, just the name via PATH).
 static int ToolIdxFromCmdLine() {
     int argc = 0;
-    WCHAR** wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    WCHAR** wargv = CommandLineToArgvW(AppCommandLine(), &argc);
     if (!wargv) {
         return -1;
     }
@@ -16222,7 +17685,7 @@ static bool IsRunningTool() {
     }
 
     int argc = 0;
-    WCHAR** wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    WCHAR** wargv = CommandLineToArgvW(AppCommandLine(), &argc);
     if (!wargv) {
         return false;
     }
@@ -16270,14 +17733,15 @@ static WStr SkipFirstArg(WStr cmdLine) {
 // When this is SumatraPDF-dll.exe (carries embedded installer resources) and is
 // properly installed - libsumatrapdf.dll and sumatrapdf-tool.exe sit next to it - run
 // the requested tool by launching the console sumatrapdf-tool.exe instead of
-// running it in-process. This is a GUI (Windows subsystem) exe and interacts
+// running it in-process; it runs us again, driven over a pipe. This is a GUI (Windows subsystem) exe and interacts
 // poorly with cmd.exe / PowerShell; the console exe doesn't. The child inherits
 // our standard handles, so console output and redirection (`> out.txt`, `| more`)
 // keep working. Returns the child's exit code, or kNoMutool when delegation
 // doesn't apply (the caller then runs the tool in-process). The static
 // SumatraPDF.exe (no embedded resources) always runs the tool in-process.
 static int MaybeDelegateToToolExe() {
-    if (!HasEmbeddedLibsumatrapdf()) {
+    // the tool runs us: delegating back to it would loop
+    if (gDrivenByTool || !HasEmbeddedLibsumatrapdf()) {
         return kNoMutool;
     }
     TempStr toolExe = GetPathInExeDirTemp(StrL("sumatrapdf-tool.exe"));
@@ -16306,7 +17770,7 @@ static int MaybeDelegateToToolExe() {
         hErr = GetStdHandle(STD_ERROR_HANDLE);
     }
 
-    WStr rest = SkipFirstArg(WStr(GetCommandLineW()));
+    WStr rest = SkipFirstArg(WStr(AppCommandLine()));
     TempStr cmd = fmt("\"%s\" %s", toolExe, ToUtf8Temp(rest));
     WCHAR* cmdW = CWStrTemp(cmd);
     WCHAR* toolExeW = CWStrTemp(toolExe);
@@ -16337,7 +17801,7 @@ static int MaybeRunMutool() {
     char** argv = nullptr;
     int res = kNoMutool;
 
-    WCHAR** wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    WCHAR** wargv = CommandLineToArgvW(AppCommandLine(), &argc);
     if (!wargv) {
         // Very rare – allocation failure or severely malformed command line
         log(StrL("CommandLineToArgvW() failed\n"));
@@ -16382,9 +17846,8 @@ Run the command from cmd.exe instead, e.g.:
                 goto Exit;
             }
             // in the installed dll build, hand off to the console
-            // sumatrapdf-tool.exe (which interacts properly with the console).
-            // Not cli: it needs the app's engines, which that exe doesn't link.
-            int delegated = isCli ? kNoMutool : MaybeDelegateToToolExe();
+            // sumatrapdf-tool.exe (which interacts properly with the console)
+            int delegated = MaybeDelegateToToolExe();
             if (delegated != kNoMutool) {
                 res = delegated;
                 goto Exit;
@@ -16418,8 +17881,8 @@ static void ApplyHtmlBackendFlag(Str name) {
 }
 
 static void LogCommandLine() {
-    TempStr s = ToUtf8Temp(GetCommandLineW());
-    logf("'%s'\n  ver %s\n", Str(s), StrL(UPDATE_CHECK_VERA));
+    TempStr s = ToUtf8Temp(AppCommandLine());
+    logf("'%s'\n  ver %s\n", CommandLineForLog(s), StrL(UPDATE_CHECK_VERA));
     LogParentProcessChain();
 }
 
@@ -16482,8 +17945,8 @@ static void GetProgramInfo(str::Builder& b) {
     }
     b.Append(StrL("\n"));
 
-    if (gitCommidId) {
-        b.Append(fmt("Git: %s (https://github.com/sumatrapdfreader/sumatrapdf/commit/%s)\n", gitCommidId, gitCommidId));
+    if (gitCommitId) {
+        b.Append(fmt("Git: %s (https://github.com/sumatrapdfreader/sumatrapdf/commit/%s)\n", gitCommitId, gitCommitId));
     }
 }
 
@@ -16581,30 +18044,6 @@ static Str GetCrashComment(Arena* a, Str condStr, Str fileLine, bool isCrash) {
     return ToStr(b);
 }
 
-// FileStates are the largest part and we don't need them in a crash report
-static void CaptureSettings() {
-    // installer/uninstaller don't use app settings; reading them here would
-    // trigger GetAppDataDirTemp() before installation is complete
-    if (IsInstallerOrUninstallerExe()) {
-        return;
-    }
-    TempStr path = GetSettingsPathTemp();
-    // can be empty on first run but that's fine because then we know it has default values
-    Str prefsData = file::ReadFile(path);
-    if (len(prefsData) == 0) {
-        return;
-    }
-    Settings* gp = NewSettings(prefsData);
-    DeleteFileStates(gp->fileStates);
-    gp->fileStates = new Vec<FileState*>();
-    // TODO: also sessionData?
-    Str d = SerializeSettings(gp, {}, SerializeOpt::NoSecrets);
-    CrashHandlerSetSettings(d);
-    str::Free(d);
-    DeleteSettings(gp);
-    str::Free(prefsData);
-}
-
 // the client info is the same as for the update check and doesn't change while
 // we run, so build the url now rather than at crash time
 static TempStr BuildSubmitUrlTemp() {
@@ -16627,13 +18066,15 @@ static void InstallSumatraCrashHandler(bool localOnly) {
         return;
     }
 
-    TempStr crashInfoDir = GetCrashInfoDirTemp();
+    bool testCrashUpload = gIsDebugBuild && gForTesting && gCli && gCli->sendMeAFileUrl && CanUploadCrashFiles();
+    TempStr crashInfoDir =
+        testCrashUpload ? path::JoinTemp(GetAppDataDirTemp(), StrL("crashinfo")) : GetCrashInfoDirTemp();
 
     CrashHandlerConfig cfg{};
     cfg.crashDumpPath = path::JoinTemp(crashInfoDir, StrL("sumatrapdfcrash.dmp"));
     cfg.submitUrl = BuildSubmitUrlTemp();
     cfg.fullDumpEnvVar = StrL("SUMATRAPDF_FULLDUMP");
-    cfg.localOnly = localOnly;
+    cfg.localOnly = localOnly && !testCrashUpload;
     cfg.forTesting = gForTesting;
     // a debug build submits to a local test server (see kMinidumpSubmitUrl), so
     // it uploads too, otherwise that path would never be exercised
@@ -16647,23 +18088,44 @@ static void InstallSumatraCrashHandler(bool localOnly) {
     }
     // a policy without internet access still gets a local .dmp to attach to
     // an issue; must run after InitializePolicies()
-    if (!HasPermission(Perm::InternetAccess)) {
-        log(StrL("InstallSumatraCrashHandler: no Perm::InternetAccess, not uploading\n"));
+    if (!HasPermission(Perm::InternetAccess | Perm::CrashReports)) {
+        log(StrL("InstallSumatraCrashHandler: upload disabled by policy\n"));
         cfg.submitUrl = {};
         cfg.uploadCrashes = false;
         cfg.uploadDebugReports = false;
     }
     cfg.getCrashComment = GetCrashComment;
     cfg.onCrashBegin = OnCrashBegin;
-    cfg.showCrashMessage = ShowCrashHandlerMessage;
+    cfg.showCrashMessage = testCrashUpload ? nullptr : ShowCrashHandlerMessage;
     cfg.canEndCrashedThread = TtsOnEngineCrash;
+    if (gCli && !gCli->hwndPluginParent && !cfg.localOnly && cfg.uploadCrashes && CanUploadCrashFiles()) {
+        str::Builder args(GetTempArena());
+        if (gForTesting) {
+            args.Append(StrL("-for-testing"));
+        }
+        if (gCli->appdataDir) {
+            args.Append(fmt(" -appdata %s", QuoteCmdLineArgTemp(gCli->appdataDir)));
+        }
+        if (gCli->lang) {
+            args.Append(fmt(" -lang %s", QuoteCmdLineArgTemp(gCli->lang)));
+        }
+        if (gCli->sendMeAFileUrl) {
+            args.Append(fmt(" -sendmeafile-url %s", QuoteCmdLineArgTemp(gCli->sendMeAFileUrl)));
+        }
+        if (gCli->sendMeAFileApiKey) {
+            args.Append(fmt(" -sendmeafile-api-key %s", QuoteCmdLineArgTemp(gCli->sendMeAFileApiKey)));
+        }
+        SetupCrashFileLauncher(ToStr(args));
+        cfg.onCrashUploaded = LaunchCrashFileDialog;
+    }
 
-    InstallCrashHandler(cfg);
-    CaptureSettings();
+    auto source = IsInstallerOrUninstallerExe() ? CrashSettingsSource::Defaults : CrashSettingsSource::File;
+    InstallConfiguredCrashHandler(cfg, source);
 }
 
 int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevInstance*/, _In_ LPSTR /*lpCmdLine*/,
                      _In_ int /*nCmdShow*/) {
+    InitStartupTiming();
     int exitCode = 1; // by default it's error
     int nWithDde = 0;
     MainWindow* win = nullptr;
@@ -16680,6 +18142,9 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     bool logFileBecauseDebug = false;
 
     supressThrowFromNew();
+    if (!ConnectToTool()) {
+        return 1;
+    }
 
     InitDynCalls();
     InitPerfLog();
@@ -16693,12 +18158,13 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     // that are not mounted (e.g. a: drive without floppy or cd rom drive
     // without a cd).
     SetErrorMode(SEM_NOOPENFILEERRORBOX | SEM_FAILCRITICALERRORS);
+    SetDefaultWindowIcon(LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(GetAppIconID())));
 
     srand((unsigned int)time(nullptr));
 
     LogCommandLine();
     LogOsInfo();
-    logf("elevated: %d\n", (int)IsProcessRunningElevated());
+    logf("elevated: %d, admin: %d\n", (int)IsProcessRunningElevated(), (int)IsProcessAdmin());
 
     if (gIsAsanBuild) {
         TempStr asanOpts = GetEnvVariableTemp(StrL("ASAN_OPTIONS"));
@@ -16710,9 +18176,11 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     // task (see the guard in uitask::Post). Only needs a message queue, so it can
     // run this early - ahead of Ole/common controls/GDI+/mui.
     uitask::Initialize();
+    PdfScriptEventsInit();
 
     Flags flags;
     if (ExeHasNameOfStoreInstaller()) {
+        InitializePolicies(false);
         InstallSumatraCrashHandler(false);
         logf("Running store installer\n");
         flags.install = true;
@@ -16724,9 +18192,13 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
         return ret;
     }
 
-    ParseFlags(GetPermArena(), GetCommandLineW(), flags, Str(gToolNames));
+    ParseFlags(GetPermArena(), AppCommandLine(), flags, Str(gToolNames));
     gCli = &flags;
+    SetSendMeAFileOverrides(flags.sendMeAFileUrl, flags.sendMeAFileApiKey);
     gForTesting = flags.forTesting;
+    if (gDrivenByTool) {
+        gDontSaveSettings = true;
+    }
     if (flags.perfLogFile) {
         SetPerfLogPath(flags.perfLogFile);
     }
@@ -16734,10 +18206,25 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
         StartPerfLog();
     }
     ApplyHtmlBackendFlag(flags.htmlBackend);
+    if (flags.appdataDir) {
+        // a path we can't create (e.g. pasted with a stray quote) falls back to the default
+        Str dir = path::NormalizeTemp(flags.appdataDir);
+        if (dir::Exists(dir) || dir::CreateAll(dir)) {
+            SetAppDataDir(dir);
+        } else {
+            logf("-appdata: can't create '%s', using the default\n", dir);
+            LogLastError();
+        }
+    }
     // must precede InstallSumatraCrashHandler(): it needs to know whether we're
     // allowed to send the report at all
     InitializePolicies(flags.restrictedUse);
-    InstallSumatraCrashHandler(flags.forTesting || flags.controlPipeName);
+    if (len(flags.applyShellOptions) > 0) {
+        return ApplyShellOptions(flags.applyShellOptions) ? 0 : 1;
+    }
+    if (len(flags.crashFiles) == 0) {
+        InstallSumatraCrashHandler(flags.forTesting || flags.controlPipeName);
+    }
 
     AutoOleUninitialize ole;
     if (FAILED(ole.hr)) {
@@ -16746,13 +18233,24 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
         // dialog hangs inside PrintDlgExW instead of returning
         logf("WinMain: OleInitialize() failed with 0x%08x\n", (uint)ole.hr);
     }
+    BlockCrashingShellExtensions();
     InitAllCommonControls();
     AutoGdiPlusShutdown gdiPlus(true);
+    if (len(flags.crashFiles) > 0) {
+        if (flags.logFile) {
+            StartLogToFile(flags.logFile, true);
+        }
+        trans::SetCurrentLangByCode(flags.lang ? flags.lang : trans::DetectUserLang());
+        int res = RunCrashFileDialog(flags.crashFiles);
+        uitask::Destroy();
+        return res;
+    }
 
     // when running a command-line tool (e.g. `info file.pdf`), keep logging off
     // the console so it doesn't contaminate the tool's stdout (issue #5677)
     bool isTool = IsRunningTool();
-    if (!IsDebuggerPresent() && !isTool) {
+    // driven by sumatrapdf-tool, stdout is the tool's
+    if (!IsDebuggerPresent() && !isTool && !gDrivenByTool) {
         // VSCode shows both debugger output and console out which doubles the logging
         // TODO: only if AttachConsole() succeeds?
         gLogToConsole = true;
@@ -16806,7 +18304,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
             StartLogToFile(logFilePath, true);
             LogCommandLine();
             LogOsInfo();
-            logf("elevated: %d\n", (int)IsProcessRunningElevated());
+            logf("elevated: %d, admin: %d\n", (int)IsProcessRunningElevated(), (int)IsProcessAdmin());
         }
         // gRedrawLog = true;
     }
@@ -16837,18 +18335,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     if (flags.deleteFile) {
         logf(" flags.deleteFile: '%s'\n", flags.deleteFile);
         RedirectIOToExistingConsole();
-        // sleeping for a bit to make sure that the program that launched us
-        // had time to exit so that we can overwrite it
-        if (flags.sleepMs > 0) {
-            ::Sleep(flags.sleepMs);
-        }
-        // TODO: retry if file busy?
-        bool ok = file::Delete(flags.deleteFile);
-        if (ok) {
-            logf("Deleted '%s'\n", flags.deleteFile);
-        } else {
-            logf("Failed to delete '%s'\n", flags.deleteFile);
-        }
+        DeleteFileAfterDelay(flags.deleteFile, flags.sleepMs);
         if (flags.exitWhenDone) {
             HandleRedirectedConsoleOnShutdown();
             ::ExitProcess(0);
@@ -16941,9 +18428,11 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     // if we let the delay-load helper do it and it fails, it raises a fatal
     // exception. this must remain after the installer / -x checks above because
     // during installation or extract libsumatrapdf.dll need not be loaded yet
+    LogStartupTime(StrL("dll-load-begin"));
     if (!LoadLibsumatrapdf(!flags.silent)) {
         ::ExitProcess(1);
     }
+    LogStartupTime(StrL("dll-load-end"));
 
 #if IS_DEBUG
     if (flags.testExtractPage) {
@@ -16959,22 +18448,11 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
         return 0;
     }
 
-    if (flags.appdataDir) {
-        // a path we can't create (e.g. pasted with a stray quote) falls back to the default
-        Str dir = path::NormalizeTemp(flags.appdataDir);
-        if (dir::Exists(dir) || dir::CreateAll(dir)) {
-            SetAppDataDir(dir);
-        } else {
-            logf("-appdata: can't create '%s', using the default\n", dir);
-            LogLastError();
-        }
-    }
-
 #if IS_DEBUG
     if (flags.testPlugin) {
         // in TestPlugin.cpp
         extern void TestPlugin(WStr cmdLine);
-        TestPlugin(WStr(GetCommandLineW()));
+        TestPlugin(WStr(AppCommandLine()));
         return 0;
     }
 #endif
@@ -17000,11 +18478,14 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     // TODO: for reasons I don't understand, this must be called before LoadSettings()
     DarkModeInit();
 
+    LogStartupTime(StrL("settings-load-begin"));
     LoadSettings();
     UpdateSettings(flags);
+    LogStartupTime(StrL("settings-load-end"));
 
     // UpdateDocumentColors() keeps it in sync after this
     AtomicBoolSet(&gRenderCache->grayscalePageColors, gSettings->fixedPageUI.grayscale);
+    AtomicIntSet(&gRenderCache->nightLight, NightLightStrength());
 
     SetCurrentLang(flags.lang ? flags.lang : gSettings->uiLanguage);
     if (flags.showPrintersDialog) {
@@ -17095,7 +18576,9 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     }
 
     // only call FindExistingSumatraProcessHwnd() once
-    existingInstanceHwnd = FindExistingSumatraProcessHwnd(&hMutex, &openInNewWindow);
+    if (!gDrivenByTool) {
+        existingInstanceHwnd = FindExistingSumatraProcessHwnd(&hMutex, &openInNewWindow);
+    }
 
     if (flags.quickLook && existingInstanceHwnd && !gForTesting) {
         bool ok = false;
@@ -17109,7 +18592,9 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
         }
     }
 
-    if (flags.printDialog || flags.stressTestPath || flags.configureRestrictedUse || gPluginMode || gForTesting) {
+    // driven by sumatrapdf-tool: a fresh instance, unless -dde asks for the running one
+    if (flags.printDialog || flags.stressTestPath || flags.configureRestrictedUse || gPluginMode || gForTesting ||
+        (gDrivenByTool && len(flags.dde) == 0)) {
         // TODO: pass print request through to previous instance?
     } else if (flags.reuseDdeInstance || flags.dde) {
         existingHwnd = FindWindowW(kFrameClassName, nullptr);
@@ -17123,8 +18608,24 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
         goto Exit;
     }
 
+    // every command-line operation has run by now; the rest opens a window,
+    // which sumatrapdf-tool (a console front end) doesn't do
+    if (gDrivenByTool) {
+        fprintf(stderr, "sumatrapdf-tool: not a command-line operation, it would open a window\n");
+        fprintf(stderr, "run SumatraPDF.exe to view documents. Operations: the mupdf tools (draw, info, ...),\n");
+        fprintf(stderr, "cli <command>, -print-to, -dump-exif, ... (see SumatraPDF's command-line arguments)\n");
+        goto Exit;
+    }
+
     if (existingHwnd) {
         int nFiles = len(flags.fileNames);
+        // the running instance keeps its settings: hand it ours first
+        bool sentSettings = false;
+        if (HasSettingsFlags(flags)) {
+            WCHAR* cmdLine = AppCommandLine();
+            COPYDATASTRUCT cds = {kCopyDataSettings, (DWORD)((wcslen(cmdLine) + 1) * sizeof(WCHAR)), cmdLine};
+            sentSettings = SendMessageW(existingHwnd, WM_COPYDATA, 0, (LPARAM)&cds) != 0;
+        }
         // reusing an instance whose windows are all on other virtual desktops:
         // open the first file in a new window so it lands on the current desktop
         // (#5630). Subsequent files then open into that (now current) window.
@@ -17163,6 +18664,10 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
             // even if there are no files to open
             if (flags.inNewWindow || flags.inNewWindowTabs) {
                 goto ContinueOpenWindow;
+            } else if (sentSettings) {
+                // e.g. an editor's setup running SumatraPDF -inverse-search "..."
+                // to configure it: applying the options is all that was asked
+                goto Exit;
             } else {
                 // https://github.com/sumatrapdfreader/sumatrapdf/issues/3386
                 // e.g. when shift-click in taskbar, open a new window
@@ -17174,6 +18679,9 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     }
 
 ContinueOpenWindow:
+    if (!gPluginMode && !flags.quickLook) {
+        StartOcrDiscovery();
+    }
     // keep this data alive until the end of program and ensure it's not
     // over-written by re-loading settings file while we're using it
     // and also to keep TabState forever for lazy loading of tabs
@@ -17200,13 +18708,23 @@ ContinueOpenWindow:
     }
 
     if (restoreSession) {
+        LogStartupTime(
+            fmt("session-restore-begin windows=%d lazy=%d", len(*gInitialSessionData), (int)gSettings->lazyLoading));
         // each window goes back to the virtual desktop it was on (#6271)
         ISumatraVirtualDesktopManager* vdm = CreateVirtualDesktopManager();
+        // before any window shows: focus changes can switch the desktop
+        TempStr startDesktopId = GetCurrentDesktopIdTemp(vdm);
         MainWindow* winOnCurrentDesktop = nullptr;
         int sessionGen = gInitialSessionDataGen;
+        bool firstWindow = true;
         for (SessionData* data : *gInitialSessionData) {
             // create window hidden to avoid flashing the about page
             win = CreateAndShowMainWindow(data, false);
+            if (!win) {
+                // CreateWindowEx failed; the code below creates a window or exits
+                logf("WinMain: CreateAndShowMainWindow() failed while restoring the session, stopping\n");
+                break;
+            }
             int nRestore = 0;
             for (TabState* state : *data->tabStates) {
                 if (len(state->filePath) != 0) {
@@ -17280,11 +18798,18 @@ ContinueOpenWindow:
             int windowState = data->windowState;
             TempStr desktopId = str::DupTemp(data->virtualDesktopId);
             HWND hwndFrame = win->hwndFrame;
+            if (firstWindow) {
+                LogStartupTime(fmt("first-window-tabs-restored attempted=%d", nRestore));
+            }
             ShowMainWindow(win, windowState);
             // COM calls to the shell dispatch incoming sent messages: a DDE
             // [CmdExit] can close win and re-save (free) the session data
             MoveWindowToVirtualDesktop(vdm, hwndFrame, desktopId);
             bool onCurrentDesktop = IsWindowOnCurrentDesktop(vdm, hwndFrame);
+            if (firstWindow) {
+                LogStartupTime(StrL("first-window-virtual-desktop-checked"));
+                firstWindow = false;
+            }
             if (!IsMainWindowValid(win) || sessionGen != gInitialSessionDataGen) {
                 logf("WinMain: window closed or session re-saved while restoring, stopping\n");
                 if (!IsMainWindowValid(win)) {
@@ -17305,6 +18830,17 @@ ContinueOpenWindow:
                 win->UpdateCanvasSize();
             }
         }
+        // all windows went to other desktops: keep the user on the launch
+        // desktop with an empty window instead of following the last one
+        if (!winOnCurrentDesktop && win) {
+            MainWindow* emptyWin = CreateAndShowMainWindow(nullptr);
+            if (emptyWin) {
+                MoveWindowToVirtualDesktop(vdm, emptyWin->hwndFrame, startDesktopId);
+                SetForegroundWindow(emptyWin->hwndFrame);
+                winOnCurrentDesktop = emptyWin;
+                win = emptyWin;
+            }
+        }
         if (vdm) {
             vdm->Release();
         }
@@ -17314,6 +18850,7 @@ ContinueOpenWindow:
             win = winOnCurrentDesktop;
             SetForegroundWindow(win->hwndFrame);
         }
+        LogStartupTime(StrL("session-restore-end"));
     }
 
     for (Str path : flags.fileNames) {
@@ -17410,6 +18947,15 @@ ContinueOpenWindow:
             goto Exit;
         }
     }
+    // showing a window can dispatch incoming sent messages: a DDE [CmdExit]
+    // handled there closes and frees it
+    if (!IsMainWindowValid(win)) {
+        logf("WinMain: window closed during startup, windows left: %d\n", len(gWindows));
+        if (len(gWindows) == 0) {
+            goto Exit;
+        }
+        win = gWindows[0];
+    }
     if (flags.configureRestrictedUse) {
         ShowConfigureRestrictedUseDialog(win);
     }
@@ -17485,18 +19031,21 @@ ContinueOpenWindow:
         }
     }
 
-    // on by default in debug builds; release builds can opt in by calling
-    // StartUiHangDetector() themselves
-    if (gIsDebugBuild) {
-        StartUiHangDetector();
+    {
+        bool detectInPreview = gIsPreReleaseBuild && gSettings->debugDetectBlockedUI;
+        if (gIsDebugBuild || detectInPreview) {
+            StartUiHangDetector(detectInPreview ? GetLogFilePathTemp() : Str{});
+        }
     }
 
+    LogStartupTime(StrL("message-loop-enter"));
     exitCode = RunMessageLoop();
     StopUiHangDetector();
     SafeCloseHandle(&hMutex);
     CleanUpThumbnailCache();
 
 Exit:
+    StopOcrDiscovery();
     SavePerfLog();
     // logf("Exiting with exit code: %d\n", exitCode);
     UnregisterSettingsForFileChanges();
@@ -17612,6 +19161,7 @@ Exit:
     FreeAnnotationClipboard();
     DeleteSyncTempFiles();
     ShutdownWin11Printing();
+    DeleteAIChatWebViewDataDirs();
 
     ShutdownCleanup();
     EngineEbookCleanup();

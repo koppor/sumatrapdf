@@ -308,7 +308,7 @@ bool FindWindowWnd::Create(MainWindow* mainWin) {
         c->font = platformFont;
         c->onDrawItem = MkMethod1<FindWindowWnd, VirtListBox::DrawItemEvent*, &FindWindowWnd::DrawResultItem>(this);
         c->onSelectionChanged = MkMethod0<FindWindowWnd, &FindWindowWnd::OnResultSelected>(this);
-        c->onDoubleClick = MkMethod0<FindWindowWnd, &FindWindowWnd::OnResultSelected>(this);
+        c->onDoubleClick = MkFunc1(+[](FindWindowWnd* w, Point) { w->OnResultSelected(); }, this);
         c->SetModel(new FindResultsModel(win));
         results = c;
     }
@@ -335,6 +335,7 @@ void FindWindowWnd::BuildLayout() {
     auto* tools = new HBox();
     toolsLayout = tools;
     tools->alignCross = CrossAxisAlign::CrossCenter;
+    tools->rtl = IsUIRtl();
     tools->gap = status->font->averageCharWidth;
     statusBox = new MinDxBox(status, FindStatusDx(status->font, 0, false));
     tools->AddChild(statusBox);
@@ -347,11 +348,13 @@ void FindWindowWnd::BuildLayout() {
     header->alignCross = CrossAxisAlign::CrossCenter;
     header->colGap = gap;
     header->rowGap = gap;
+    header->rtl = IsUIRtl();
     header->AddChild(edit, 1);
     header->AddChild(tools);
 
     auto* pagesRow = new HBox();
     pagesRow->alignCross = CrossAxisAlign::CrossCenter;
+    pagesRow->rtl = IsUIRtl();
     pagesRow->AddChild(pagesLabel);
     pagesLabelGap = new Spacer(gap, 0);
     pagesRow->AddChild(pagesLabelGap);
@@ -526,7 +529,7 @@ void FindWindowWnd::DrawResultItem(VirtListBox::DrawItemEvent* ev) {
     // instead of fighting a per-row measured width (#5692 / #5796).
     const FindMatch& fm = win->findMatches[ev->itemIndex];
     // ctrl is null between closing a document and loading the next one in the tab
-    TempStr pageStr = win->ctrl ? fmt("%s", win->ctrl->GetPageLabeTemp(fm.startPage)) : TempStr{};
+    TempStr pageStr = win->ctrl ? fmt("%s", win->ctrl->GetPageLabelTemp(fm.startPage)) : TempStr{};
     int pageGap = DpiScale(10);
     int pageColDx = DpiScale(40);
     Size pageSize = gfx->MeasureText(pageStr, lb->font);
@@ -795,7 +798,13 @@ void FindWindowWnd::OnKeyDown(KeyEvent* ev) {
             break;
         }
         case VK_F3: {
-            FindNextOrPrev(!ev->isShift);
+            // only when it is bound to them: Shortcuts can bind it to another
+            // command, which its accelerator runs (#6722)
+            int cmd = SafeAcceleratorCmd(VK_F3, ev->isCtrl, ev->isShift, ev->isAlt, false, GetMarkupSelection(win));
+            if (cmd != CmdFindNext && cmd != CmdFindPrev) {
+                break;
+            }
+            FindNextOrPrev(cmd == CmdFindNext);
             ev->didHandle = true;
             break;
         }
@@ -1036,6 +1045,39 @@ void FindWindowSetMatchCaseChecked(MainWindow* win, bool checked) {
 
 void FindWindowSetMatchWholeWordChecked(MainWindow* win, bool checked) {
     FindWindowSetBtnChecked(win, kBtnMatchWholeWord, checked);
+}
+
+bool FindWindowLanguageMatches(MainWindow* win) {
+    auto* w = win->findWindow;
+    if (!w) {
+        return true;
+    }
+    WCHAR cue[256]{};
+    SendMessageW(w->edit->hwnd, CB_GETCUEBANNER, (WPARAM)cue, dimof(cue));
+    if (!str::Eq(ToUtf8Temp(cue), Tr("Find")) || !str::Eq(HwndGetTextTemp(w->hwnd), Tr("Find"))) {
+        return false;
+    }
+    for (auto* b : w->btns) {
+        if (!str::Eq(b->tooltip, FindWindowButtonTooltip(b->id))) {
+            return false;
+        }
+    }
+    int n = win->ctrl ? std::max(win->ctrl->PageCount(), 1) : 1;
+    return str::Eq(w->pagesLabel->s, fmt(Tr("Limit to pages 1-%d:").s, n));
+}
+
+void FindWindowLanguageChanged(MainWindow* win) {
+    auto* w = win->findWindow;
+    if (!w) {
+        return;
+    }
+    CbSetCueBanner(w->edit, Tr("Find"));
+    for (auto* b : w->btns) {
+        b->SetTooltip(FindWindowButtonTooltip(b->id));
+    }
+    HwndSetText(w->hwnd, Tr("Find"));
+    WindowSetRtl(w, IsUIRtl());
+    FindWindowUpdatePagesLabel(win);
 }
 
 // repopulate the results list from win->findMatches (no-op if not visible).

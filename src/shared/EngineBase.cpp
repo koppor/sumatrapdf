@@ -148,6 +148,11 @@ static bool ParseJsQuotedString(const char*& p, const char* end, str::Builder& b
 // popUpMenu('A', ['Sub', 'B', 'C']) => A(0) Sub(0) B(1) C(1)
 static void ParseJsMenuEntries(const char*& p, const char* end, char close, int level, StrVec& items,
                                Vec<int>& levels) {
+    constexpr int kMaxJsMenuDepth = 32;
+    if (level > kMaxJsMenuDepth) {
+        p = end;
+        return;
+    }
     while (p < end) {
         SkipJsWs(p, end);
         if (p >= end) {
@@ -701,7 +706,7 @@ static TempStr CleanupTreeViewControlStringTemp(Str s) {
     TempWStr ws = ToWStrTemp(s);
     // soft hyphen (U+00AD): an invisible line-break hint, but rendered as a
     // visible hyphen by some fonts
-    wstr::RemoveCharsInPlace(ws, L"\x00ad");
+    ws.len -= wstr::RemoveCharsInPlace(ws, L"\x00ad");
     // control chars (incl. embedded newlines/tabs) and the Unicode line and
     // paragraph separators render as boxes in a single-line label
     for (int i = 0; i < ws.len; i++) {
@@ -711,7 +716,7 @@ static TempStr CleanupTreeViewControlStringTemp(Str s) {
         }
     }
     // collapse the runs of whitespace we just introduced (and trim)
-    wstr::NormalizeWSInPlace(ws);
+    ws.len -= wstr::NormalizeWSInPlace(ws);
     return ToUtf8Temp(ws);
 }
 
@@ -777,7 +782,7 @@ TocItem* TocItem::ChildAt(int n) {
         return currChild;
     }
     auto* node = child;
-    while (n > 0) {
+    while (n > 0 && node) {
         n--;
         node = node->next;
     }
@@ -877,7 +882,9 @@ enum class TextExtractionState {
 
 struct TextCacheEntry {
     PageText data;
+    PageText ocrSource; // points into retired text while OCR is cached
     TextExtractionState state = TextExtractionState::NotExtracted;
+    bool recognized = false;
 
     // Consume text; a concurrent extraction may have filled this slot.
     void StoreText(PageText text) {
@@ -903,6 +910,8 @@ struct ChapterTextCache {
 };
 
 struct PageTextCache {
+    u64 revision = 0;
+    int recognizedPages = 0;
     Vec<ChapterTextCache*> chapters; // index = chapter - 1; entries lazily created
     // invalidated text: callers may still hold its pointers, so it lives as long as the engine
     Vec<PageText> retired;
@@ -958,6 +967,8 @@ bool EngineBase::Release() {
 }
 
 EngineBase::EngineBase() {
+    static AtomicInt nextId = 0;
+    instanceId = AtomicIntInc(&nextId);
     arena = ArenaNew();
     pageTextCache = new PageTextCache();
 }
@@ -1322,6 +1333,14 @@ bool EngineBase::HasTextForPage(int pageNo) {
     return page && (bool)page->data.text;
 }
 
+bool EngineBase::CanSelectPageText() {
+    if (!isImageCollection) {
+        return true;
+    }
+    ScopedMutex scope(&textCacheLock);
+    return pageTextCache->recognizedPages > 0;
+}
+
 void EngineBase::RequestTextExtraction(int pageNo) {
     Location loc = TextLocation(pageNo);
     if (!loc.IsValid()) {
@@ -1387,7 +1406,7 @@ static Str ReturnPageText(const PageText& pt, int* lenOut, Rect** coordsOut, Qua
         *quadsOut = pt.quads;
     }
     // str::Builder-backed buffers reserve a NUL slot at .len
-    if (pt.text.s && len(pt.text) >= 0) {
+    if (pt.text.s && len(pt.text) >= 0 && pt.text.s[len(pt.text)] != 0) {
         pt.text.s[len(pt.text)] = 0;
     }
     return pt.text;
@@ -1445,6 +1464,59 @@ Str EngineBase::GetTextForPage(int pageNo, int* lenOut, Rect** coordsOut, QuadF*
     return text;
 }
 
+u64 EngineBase::TextCacheRevision() {
+    ScopedMutex scope(&textCacheLock);
+    return pageTextCache->revision;
+}
+
+bool EngineBase::HasOcrText(int pageNo) {
+    Location loc = TextLocation(pageNo);
+    ScopedMutex scope(&textCacheLock);
+    auto* entry = pageTextCache->Peek(loc);
+    return entry && entry->recognized;
+}
+
+PageText EngineBase::OcrSourceText(int pageNo) {
+    GetTextForPage(pageNo);
+    Location loc = TextLocation(pageNo);
+    ScopedMutex scope(&textCacheLock);
+    const auto* entry = pageTextCache->Peek(loc);
+    return entry ? (entry->recognized ? entry->ocrSource : entry->data) : PageText{};
+}
+
+// Store the combined text only while it still corresponds to the original page.
+bool EngineBase::CacheOcrPageText(int pageNo, u64 revision, const PageText& source, PageText* text, OcrPageMode mode) {
+    Location loc = TextLocation(pageNo);
+    if (!loc.IsValid() || !text->nCodepoints) {
+        return false;
+    }
+    int count = ChapterPageCount(loc.chapter);
+    ScopedMutex scope(&textCacheLock);
+    if (revision != pageTextCache->revision) {
+        return false;
+    }
+    auto* entry = pageTextCache->Ensure(loc, count);
+    if (entry->recognized && mode != OcrPageMode::Redo) {
+        return false;
+    }
+    const auto& original = entry->recognized ? entry->ocrSource : entry->data;
+    if (source.text.s != original.text.s || source.coords != original.coords) {
+        return false;
+    }
+    if (entry->data.text.s || entry->data.coords || entry->data.quads) {
+        VecAppend(pageTextCache->retired, entry->data);
+    }
+    if (!entry->recognized) {
+        entry->ocrSource = entry->data;
+        entry->recognized = true;
+        pageTextCache->recognizedPages++;
+    }
+    entry->data = *text;
+    entry->state = TextExtractionState::Finished;
+    *text = {};
+    return true;
+}
+
 void EngineBase::InvalidateTextForPage(int pageNo) {
     if (pageNo < 1 || pageNo > pageCount) {
         return;
@@ -1454,6 +1526,7 @@ void EngineBase::InvalidateTextForPage(int pageNo) {
         return;
     }
     ScopedMutex scope(&textCacheLock);
+    pageTextCache->revision++;
     TextCacheEntry* page = pageTextCache->Peek(loc);
     if (!page) {
         return;
@@ -1461,8 +1534,8 @@ void EngineBase::InvalidateTextForPage(int pageNo) {
     if (page->data.text || page->data.coords || page->data.quads) {
         VecAppend(pageTextCache->retired, page->data);
     }
-    page->data = {};
-    page->state = TextExtractionState::NotExtracted;
+    pageTextCache->recognizedPages -= page->recognized ? 1 : 0;
+    *page = {};
 }
 
 // number of pages the loaded document contains. Comes from the chapter table
@@ -1477,6 +1550,10 @@ int EngineBase::PageCount() {
 // (used for auto-cropping in Fit Content mode, can be PageMediabox)
 RectF EngineBase::PageContentBox(int pageNo, RenderTarget /*target*/) {
     return PageMediabox(pageNo);
+}
+
+RectF EngineBase::PageContentBoxWithin(int pageNo, RectF region) {
+    return PageContentBox(pageNo).Intersect(region);
 }
 
 const char* PdfPageBoxName(PdfPageBoxKind kind) {
@@ -1536,7 +1613,7 @@ int EngineBase::LogicalPageCount() {
 
 // returns a label to be displayed instead of the page number
 // caller must free() the result
-TempStr EngineBase::GetPageLabeTemp(int pageNo) const {
+TempStr EngineBase::GetPageLabelTemp(int pageNo) const {
     return fmt("%d", pageNo);
 }
 
@@ -1638,6 +1715,10 @@ RectF EnginePdfProxy::PageContentBox(int pageNo, RenderTarget target) {
     return pdfEngine->PageContentBox(pageNo, target);
 }
 
+RectF EnginePdfProxy::PageContentBoxWithin(int pageNo, RectF region) {
+    return pdfEngine->PageContentBoxWithin(pageNo, region);
+}
+
 Pixmap* EnginePdfProxy::RenderPage(RenderPageArgs& args) {
     return pdfEngine->RenderPage(args);
 }
@@ -1716,8 +1797,8 @@ Location EnginePdfProxy::ResolveDest(IPageDestination* dest) {
     return pdfEngine->ResolveDest(dest);
 }
 
-TempStr EnginePdfProxy::GetPageLabeTemp(int pageNo) const {
-    return pdfEngine->GetPageLabeTemp(pageNo);
+TempStr EnginePdfProxy::GetPageLabelTemp(int pageNo) const {
+    return pdfEngine->GetPageLabelTemp(pageNo);
 }
 
 int EnginePdfProxy::GetPageByLabel(Str label) const {

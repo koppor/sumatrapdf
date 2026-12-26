@@ -166,6 +166,7 @@ HWND Edit::Create(const CreateArgs& args) {
     cargs.parent = args.parent;
     cargs.font = args.font;
     cargs.isRtl = args.isRtl;
+    cargs.visible = args.visible;
     cargs.style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
     cargs.style |= args.alignRight ? ES_RIGHT : ES_LEFT;
     if (args.numbersOnly) {
@@ -203,7 +204,10 @@ HWND Edit::Create(const CreateArgs& args) {
     if (!hwnd) {
         return nullptr;
     }
-    if (args.noTheme || createdWithFrame) {
+    // an unthemed scrollbar is painted at the system DPI, so on a monitor scaled
+    // differently it doesn't fill its strip: keep the theme when there is one
+    bool hasScrollBar = bit::IsMaskSet(cargs.style, (DWORD)WS_VSCROLL);
+    if ((args.noTheme || createdWithFrame) && !hasScrollBar) {
         // strip the Win11 CFD/fluent style so it cannot draw a blue accent
         SetWindowTheme(hwnd, L"", L"");
     }
@@ -252,6 +256,28 @@ void Edit::ApplyTextPadding() {
         return;
     }
     SendMessageW(hwnd, EM_SETRECTNP, 0, (LPARAM)&rc);
+}
+
+// A single-line edit scrolls horizontally to keep the caret visible but never
+// scrolls back when it gets wider. Text set while the edit was still narrow (before
+// layout) would otherwise stay cut off with the space after it empty (#6702).
+// Re-scroll from the start and restore the selection; that scrolls only as much
+// as the new width requires.
+void Edit::ScrollToFitAfterResize() {
+    if (!hwnd || bit::IsMaskSet(GetWindowLong(hwnd, GWL_STYLE), (long)ES_MULTILINE)) {
+        return;
+    }
+    RECT rc;
+    SendMessageW(hwnd, EM_GETRECT, 0, (LPARAM)&rc);
+    LPARAM pt = MAKELPARAM(rc.left + 1, (rc.top + rc.bottom) / 2);
+    int firstVisible = LOWORD(SendMessageW(hwnd, EM_CHARFROMPOS, 0, pt));
+    if (firstVisible <= 0) {
+        return;
+    }
+    DWORD selStart = 0, selEnd = 0;
+    SendMessageW(hwnd, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    SendMessageW(hwnd, EM_SETSEL, 0, 0);
+    SendMessageW(hwnd, EM_SETSEL, selStart, selEnd);
 }
 
 // the brush the control's client is painted with: whatever the parent answers
@@ -328,6 +354,7 @@ void Edit::WndProc(ControlBase::WndProcEvent* ev) {
         case WM_SIZE: {
             LRESULT res = WndProcDefault(hwnd, msg, wp, lp);
             ApplyTextPadding();
+            ScrollToFitAfterResize();
             ev->result = res;
             ev->didHandle = true;
             return;
@@ -482,7 +509,7 @@ void Edit::WndProc(ControlBase::WndProcEvent* ev) {
                     HBRUSH br = CreateSolidBrush(col);
                     FrameRect(hdc, &fr, br);
                     DeleteObject(br);
-                } else {
+                } else if (createdWithBottomBorder) {
                     HPEN pen = CreatePen(PS_SOLID, 1, col);
                     HGDIOBJ old = SelectObject(hdc, pen);
                     MoveToEx(hdc, 0, h - 1, nullptr);

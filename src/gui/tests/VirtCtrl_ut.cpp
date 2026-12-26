@@ -2,8 +2,10 @@
    License: Simplified BSD (see COPYING.BSD) */
 
 #include "base/Base.h"
+#include "base/Win.h"
 
 #include "gui/UIModels.h"
+#include "gui/Dpi.h"
 #include "gui/Layout.h"
 #include "gui/PlatformFont.h"
 #include "gui/Gfx.h"
@@ -18,6 +20,25 @@
 
 static bool VirtCtrlRectEq(const Rect& r, int x, int y, int dx, int dy) {
     return r.x == x && r.y == y && r.dx == dx && r.dy == dy;
+}
+
+static void SetWorkerLayoutDpi() {
+    DpiSet(192, 192);
+}
+
+static void LayoutDpiThreadTest() {
+    DpiScope scope(144, 168);
+    {
+        DpiScope nested(120, 120);
+        utassert(DpiGet() == 120);
+    }
+    utassert(DpiGet() == 144);
+    ThreadHandle worker = StartThread(MkFunc0Void(SetWorkerLayoutDpi), StrL("layout-dpi-test"));
+    utassert(JoinThread(&worker, 5000));
+    utassert(DpiGet() == 144);
+    int x = 96, y = 96;
+    DpiScale(x, y);
+    utassert(x == 144 && y == 168);
 }
 
 static void Table_TestGrid() {
@@ -246,6 +267,7 @@ static void TipLinkUnderlines_Test() {
         utassert(i < dimofi(pos));
         w->x = pos[i][0];
         w->y = pos[i][1];
+        w->line = pos[i][1] / 20;
         w->dx = 25;
         w->dy = 16;
     }
@@ -256,10 +278,10 @@ static void TipLinkUnderlines_Test() {
     Vec<Rect> lines;
     TipLinkUnderlines(link, lines);
     utassert(len(lines) == 3);
-    // underline sits 3px above the word's bottom
-    utassert(VirtCtrlRectEq(lines[0], 60, 13, 25, 0));
-    utassert(VirtCtrlRectEq(lines[1], 0, 33, 85, 0));
-    utassert(VirtCtrlRectEq(lines[2], 0, 53, 25, 0));
+    // underline sits 1px above the word's bottom
+    utassert(VirtCtrlRectEq(lines[0], 60, 15, 25, 0));
+    utassert(VirtCtrlRectEq(lines[1], 0, 35, 85, 0));
+    utassert(VirtCtrlRectEq(lines[2], 0, 55, 25, 0));
     delete tip;
 }
 
@@ -280,7 +302,133 @@ static void Slider_HaloFitsTest() {
     delete s;
 }
 
+namespace {
+struct RtlHits {
+    int wheel = 0;
+    int menu = 0;
+};
+} // namespace
+
+static void OnRtlWheel(RtlHits* h, VirtMouseEvent* ev) {
+    h->wheel++;
+    ev->didHandle = true;
+}
+
+static void OnRtlMenu(RtlHits* h, VirtMouseEvent* ev) {
+    h->menu++;
+    ev->didHandle = true;
+}
+
+// wheel and context menu carry screen coordinates; in an RTL window they must
+// hit the control under the cursor, as clicks do, not the mirrored one
+static void RtlScreenCoords_Test() {
+    constexpr int kDx = 200;
+    constexpr int kDy = 100;
+    HWND hwnd = CreateWindowExW(WS_EX_LAYOUTRTL, L"STATIC", nullptr, WS_POPUP, 100, 100, kDx, kDy, nullptr, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
+    utassert(hwnd != nullptr);
+    if (!hwnd) {
+        return;
+    }
+    Rect rc = HwndClientRect(hwnd);
+
+    auto* box = new HBox();
+    auto* left = new VirtSpacer(50, rc.dy);
+    auto* right = new VirtSpacer(50, rc.dy);
+    left->SetFlag(vwfNoHitTest, false);
+    right->SetFlag(vwfNoHitTest, false);
+    box->AddChild(left);
+    box->AddChild(new Spacer(rc.dx - 100, rc.dy), 1);
+    box->AddChild(right);
+    box->Layout(Tight({rc.dx, rc.dy}));
+    box->SetBounds({0, 0, rc.dx, rc.dy});
+
+    RtlHits hitsLeft;
+    RtlHits hitsRight;
+    left->onMouseWheel = MkFunc1(OnRtlWheel, &hitsLeft);
+    left->onContextMenu = MkFunc1(OnRtlMenu, &hitsLeft);
+    right->onMouseWheel = MkFunc1(OnRtlWheel, &hitsRight);
+    right->onContextMenu = MkFunc1(OnRtlMenu, &hitsRight);
+
+    VirtRoot root(hwnd);
+    root.bounds = {0, 0, rc.dx, rc.dy};
+    Vec<VirtCtrl*> tops;
+    CollectVirtCtrls(box, tops);
+    root.SetTops(tops);
+
+    // the left control as a click sees it: mirrored client x, then on screen
+    Point pt = {10, rc.dy / 2};
+    UnmirrorRtl(hwnd, pt);
+    Point scr = HwndClientToScreen(hwnd, pt);
+    LPARAM lp = MAKELPARAM(scr.x, scr.y);
+    LRESULT res = 0;
+    root.OnMessage(WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), lp, res);
+    root.OnMessage(WM_CONTEXTMENU, (WPARAM)hwnd, lp, res);
+    utassert(hitsLeft.wheel == 1 && hitsRight.wheel == 0);
+    utassert(hitsLeft.menu == 1 && hitsRight.menu == 0);
+
+    root.SetTops(Vec<VirtCtrl*>());
+    delete box;
+    DestroyWindow(hwnd);
+}
+
+// #6785: controls are laid out in left-to-right coordinates, so the rect to
+// repaint in an RTL window is the mirrored one
+static void RtlInvalidate_Test() {
+    HWND hwnd = CreateWindowExW(WS_EX_LAYOUTRTL, L"STATIC", nullptr, WS_POPUP, 100, 100, 200, 100, nullptr, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
+    utassert(hwnd != nullptr);
+    if (!hwnd) {
+        return;
+    }
+    utassert(HwndMirrorRtlRect(hwnd, {10, 5, 30, 20}) == Rect(160, 5, 30, 20));
+    HwndSetRtl(hwnd, false);
+    utassert(HwndMirrorRtlRect(hwnd, {10, 5, 30, 20}) == Rect(10, 5, 30, 20));
+    DestroyWindow(hwnd);
+}
+
+// #6785: an edit replaces the layout style with styles of its own, which used
+// to stay after a switch back to a left-to-right language
+static void RtlEditStyles_Test() {
+    HWND parent = CreateWindowExW(0, L"STATIC", nullptr, WS_POPUP, 0, 0, 200, 100, nullptr, nullptr,
+                                  GetModuleHandleW(nullptr), nullptr);
+    HWND edit = CreateWindowExW(0, L"EDIT", nullptr, WS_CHILD | ES_AUTOHSCROLL, 0, 0, 100, 20, parent, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
+    utassert(edit != nullptr);
+    LONG style = GetWindowLongW(edit, GWL_STYLE);
+    LONG exStyle = GetWindowLongW(edit, GWL_EXSTYLE);
+    HwndSetRtl(edit, true);
+    utassert(GetWindowLongW(edit, GWL_EXSTYLE) != exStyle);
+    HwndSetRtl(edit, false);
+    utassert(GetWindowLongW(edit, GWL_STYLE) == style);
+    utassert(GetWindowLongW(edit, GWL_EXSTYLE) == exStyle);
+    DestroyWindow(parent);
+}
+
+// #6785
+static void TableRtl_Test() {
+    auto* t = new Table();
+    t->SetSize(1, 2);
+    t->colGap = 10;
+    auto* label = new VirtSpacer(40, 20);
+    auto* value = new VirtSpacer(60, 20);
+    t->SetCell(0, 0, label);
+    t->SetCell(0, 1, value);
+    LayoutSetRtl(t, true);
+    Size sz = t->Layout(ExpandInf());
+    utassert(sz.dx == 110);
+    t->SetBounds({0, 0, sz.dx, sz.dy});
+    utassert(label->lastBounds.x == 70);
+    utassert(value->lastBounds.x == 0);
+    delete t;
+}
+
 void VirtCtrl_UnitTests() {
+    LayoutDpiThreadTest();
+    RtlScreenCoords_Test();
+    RtlInvalidate_Test();
+    RtlEditStyles_Test();
+    TableRtl_Test();
     Slider_HaloFitsTest();
     TipLinkUnderlines_Test();
     Table_TestGrid();

@@ -25,6 +25,11 @@ constexpr u8 kCmd = KeyShortcut::kCmdKey;
 // https://grok.com/share/bGVnYWN5_d83c2956-4ce2-4c74-ba4d-9794d1760ccb?rid=746312cc-7d0f-4479-abec-25c394652cac
 // NOLINTBEGIN(modernize-use-designated-initializers)
 static Accel gBuiltInAccelerators[] = {
+    // Citation push to JabRef (Ctrl+J) registered as accelerator so it fires
+    // regardless of which child holds focus — alt-tabbing back to SumatraPDF
+    // can leave focus on toolbar / sidebar / search edit, where canvas-level
+    // WM_KEYDOWN never gets the key.
+    {{kCtrl | kVirt, 'J'}, CmdRefHoverPushToJabRef},
     {{kVirt, 'K'}, CmdScrollUp},
     {{kVirt, 'J'}, CmdScrollDown},
     {{kVirt, 'H'}, CmdScrollLeft},
@@ -103,10 +108,12 @@ static Accel gBuiltInAccelerators[] = {
     {{0, '$'}, CmdNavigateFavorites},
     {{0, '%'}, CmdNavigateTableOfContents},
     {{0, '&'}, CmdNavigateThumbnail},
+    {{0, '*'}, CmdNavigateAnnotations},
     {{0, '='}, CmdQuickEditSettings},
     {{kShift | kCtrl | kVirt, 'S'}, CmdSaveAnnotations},
     {{kCtrl | kVirt, 'P'}, CmdPrint},
     {{kCtrl | kVirt, 'Q'}, CmdExit},
+    {{kVirt, VK_ESCAPE}, CmdDefaultEsc},
     {{kCtrl | kVirt, 'Y'}, CmdZoomCustom},
     {{kCtrl | kVirt, '0'}, CmdZoomFitPage},
     {{kCtrl | kVirt, VK_NUMPAD0}, CmdZoomFitPage},
@@ -152,6 +159,7 @@ static Accel gBuiltInAccelerators[] = {
     {{kShift | kCtrl | kVirt, VK_OEM_MINUS}, CmdRotateLeft},
     {{kShift | kCtrl | kVirt, 'T'}, CmdReopenLastClosedFile},
     {{kCtrl | kVirt, 'T'}, CmdNewTab},
+    {{kAlt | kVirt, 'T'}, CmdTranslateSelectionTooltip},
     {{kCtrl | kVirt, VK_NEXT}, CmdNextTab},
     {{kCtrl | kVirt, VK_PRIOR}, CmdPrevTab},
     {{kCtrl | kShift | kVirt, VK_NEXT}, CmdMoveTabRight},
@@ -285,7 +293,7 @@ static int gAccelsCount = 0;
 static AccelStroke* gAccelStrokes = nullptr;
 static int gAccelStrokesCount = 0;
 #if OS_WIN
-static HACCEL gAccelTables[3]{};
+static HACCEL gAccelTables[(int)MarkupSelection::Count][3]{};
 #endif
 
 // Custom Shortcuts clone a unique command id, so the accelerator is stored
@@ -301,6 +309,24 @@ static bool AccelIsForCmd(const Accel& a, int cmdId) {
     }
     CustomCommand* cmd = FindCustomCommand(a.cmd);
     return cmd && cmd->origId == cmdId;
+}
+
+static int ResolveAccel(const Accel& a, MarkupSelection selection) {
+    if (a.markup == MarkupSelection::None || selection == MarkupSelection::Text || a.markup == selection) {
+        return a.cmd;
+    }
+    return a.fallbackCmd;
+}
+
+int ResolveMarkupShortcut(int cmd, MarkupSelection selection) {
+    if (cmd >= (int)CmdFirstCustom && selection != MarkupSelection::Text) {
+        for (int i = 0; i < gAccelsCount; i++) {
+            if (gAccels[i].cmd == cmd) {
+                return ResolveAccel(gAccels[i], selection);
+            }
+        }
+    }
+    return cmd;
 }
 
 #if OS_WASM
@@ -329,7 +355,7 @@ bool IsBrowserReservedShortcut(const KeyShortcut& sc) {
 
 // The command bound to a key, or 0. ch is the character the key types, for
 // shortcuts given as a character ('?', '+').
-int WasmAcceleratorCmd(u16 vk, u32 ch, bool ctrl, bool shift, bool alt) {
+int WasmAcceleratorCmd(u16 vk, u32 ch, bool ctrl, bool shift, bool alt, MarkupSelection selection) {
     int n = 0;
     const Accel* accels = GetAcceleratorTable(n);
     for (int i = 0; i < n; i++) {
@@ -339,7 +365,7 @@ int WasmAcceleratorCmd(u16 vk, u32 ch, bool ctrl, bool shift, bool alt) {
         }
         bool match = sc.isVirt ? (sc.vk == vk && sc.shift == shift) : (ch != 0 && sc.vk == ch);
         if (match && !IsBrowserReservedShortcut(sc)) {
-            return accels[i].cmd;
+            return ResolveAccel(accels[i], selection);
         }
     }
     return 0;
@@ -485,7 +511,7 @@ bool IsSafeAccel(const Accel& a) {
 // document shown in the WebView2, but an edit control uses those keys to select
 // by word. So it's safe everywhere except the edit table: after clicking a link
 // in a .md / .html file the arrows stopped browsing the folder (issue #6089).
-static bool isSafeOutsideEditAccel(const Accel& a) {
+static bool isSafeOutsideEditAccel(const Accel& a, int cmd) {
     if (IsSafeAccel(a)) {
         return true;
     }
@@ -494,8 +520,8 @@ static bool isSafeOutsideEditAccel(const Accel& a) {
     if (!isChord) {
         return false;
     }
-    return a.cmd == CmdOpenNextFileInFolder || a.cmd == CmdOpenPrevFileInFolder || a.cmd == CmdNavigateFilesInFolder ||
-           a.cmd == CmdFindHistory;
+    return cmd == CmdOpenNextFileInFolder || cmd == CmdOpenPrevFileInFolder || cmd == CmdNavigateFilesInFolder ||
+           cmd == CmdFindHistory;
 }
 
 // keys the tree uses to move / activate; those stay with the control even
@@ -519,7 +545,7 @@ bool IsSafeTreeAccel(const Accel& a) {
 // process while a custom control (edit / tree / WebView2-hosted CHM) has focus.
 // Returns the command id, or 0 if none. Used to forward app shortcuts that a
 // focused control would otherwise swallow.
-int SafeAcceleratorCmd(u16 vk, bool ctrl, bool shift, bool alt, bool cmd) {
+int SafeAcceleratorCmd(u16 vk, bool ctrl, bool shift, bool alt, bool cmd, MarkupSelection selection) {
     u8 mods = kVirt;
     if (cmd) {
         mods |= kCmd;
@@ -535,8 +561,9 @@ int SafeAcceleratorCmd(u16 vk, bool ctrl, bool shift, bool alt, bool cmd) {
     }
     for (int i = 0; i < gAccelsCount; i++) {
         const Accel& a = gAccels[i];
-        if (a.sc.vk == vk && a.sc.Mods() == mods && isSafeOutsideEditAccel(a)) {
-            return a.cmd;
+        if (a.sc.vk == vk && a.sc.Mods() == mods) {
+            int resolved = ResolveAccel(a, selection);
+            return isSafeOutsideEditAccel(a, resolved) ? resolved : 0;
         }
     }
     return 0;
@@ -559,30 +586,53 @@ int AcceleratorCmd(u16 vk, bool ctrl, bool shift, bool alt, bool cmd) {
     return 0;
 }
 
+// The keypad's * rotates the page, so the '*' it types must not also run the
+// ASCII accelerator (#6760). The character comes after the key, in an event of
+// its own, so remember the last key pressed.
+static bool gLastKeyIsKeypadMultiply = false;
+
+void AcceleratorsOnKeyDown(int vk) {
+    gLastKeyIsKeypadMultiply = vk == VK_MULTIPLY;
+}
+
+bool IsKeypadMultiplyChar(u32 ch) {
+    return ch == '*' && gLastKeyIsKeypadMultiply;
+}
+
 // the command of an ASCII accelerator ({0, ch}, no modifiers): it matches
 // the typed character, so it works on any keyboard layout
-int AsciiAcceleratorCmd(u32 ch) {
+int AsciiAcceleratorCmd(u32 ch, MarkupSelection selection) {
     for (int i = 0; i < gAccelsCount; i++) {
         const Accel& a = gAccels[i];
         if (!a.sc.isVirt && a.sc.Mods() == 0 && a.sc.vk == ch) {
-            return a.cmd;
+            return ResolveAccel(a, selection);
         }
     }
     return 0;
 }
 
 namespace {
+enum class AccelSource {
+    Custom,
+    BuiltIn
+};
+
 struct AccelTablesBuilder {
     Accel* accels = nullptr;
     int nAccels = 0;
 
-    void Add(Accel accel);
+    void Add(Accel accel, AccelSource source = AccelSource::Custom);
 };
 } // namespace
 
-void AccelTablesBuilder::Add(Accel accel) {
+void AccelTablesBuilder::Add(Accel accel, AccelSource source) {
     for (int i = 0; i < nAccels; i++) {
         if (sameAccelKey(accels[i], accel)) {
+            Accel& existing = accels[i];
+            if (source == AccelSource::BuiltIn && existing.markup != MarkupSelection::None &&
+                existing.fallbackCmd == 0) {
+                existing.fallbackCmd = accel.cmd;
+            }
             return;
         }
     }
@@ -612,6 +662,16 @@ static void AddCustomShortcuts(AccelTablesBuilder& b) {
         }
         Accel accel{};
         accel.cmd = curr->id;
+        switch (curr->origId) {
+            case CmdCreateAnnotHighlight:
+                accel.markup = MarkupSelection::Rectangle;
+                break;
+            case CmdCreateAnnotUnderline:
+            case CmdCreateAnnotStrikeOut:
+            case CmdCreateAnnotSquiggly:
+                accel.markup = MarkupSelection::Text;
+                break;
+        }
         if (ParseAccelShortcutString(curr->key, accel.sc)) {
             b.Add(accel);
         }
@@ -665,13 +725,11 @@ static bool StrokeDup(int cmd, Str stroke) {
     return false;
 }
 
-static void AddAccelStroke(int cmd, Str stroke) {
-    if (len(stroke) == 0 || StrokeDup(cmd, stroke)) {
+static void AddAccelStroke(const Accel& accel, Str stroke) {
+    if (len(stroke) == 0 || StrokeDup(accel.cmd, stroke)) {
         return;
     }
-    gAccelStrokes[gAccelStrokesCount].stroke = str::Dup(stroke);
-    gAccelStrokes[gAccelStrokesCount].cmd = cmd;
-    gAccelStrokesCount++;
+    gAccelStrokes[gAccelStrokesCount++] = {str::Dup(stroke), accel.cmd, accel.markup};
 }
 
 static void BuildAcceleratorStrokes() {
@@ -688,41 +746,39 @@ static void BuildAcceleratorStrokes() {
             logf("BuildAcceleratorStrokes: no gpui key name for vk 0x%x\n", gAccels[i].sc.vk);
             continue;
         }
-        AddAccelStroke(gAccels[i].cmd, stroke);
+        AddAccelStroke(gAccels[i], stroke);
     }
 }
 
 #if OS_WIN
-static ACCEL ToWinAccel(const Accel& a) {
-    ACCEL res{};
-    res.fVirt = a.sc.Mods();
-    res.key = a.sc.vk;
-    res.cmd = (WORD)a.cmd;
-    return res;
-}
-
-static void BuildWinAcceleratorTables() {
+static void BuildWinAcceleratorTables(HACCEL* tables, MarkupSelection selection) {
     ACCEL* all = AllocArrayTemp<ACCEL>(gAccelsCount);
     ACCEL* edit = AllocArrayTemp<ACCEL>(gAccelsCount);
     ACCEL* tree = AllocArrayTemp<ACCEL>(gAccelsCount);
+    int nAll = 0;
     int nEdit = 0;
     int nTree = 0;
 
     for (int i = 0; i < gAccelsCount; i++) {
         const Accel& a = gAccels[i];
-        all[i] = ToWinAccel(a);
+        int cmd = ResolveAccel(a, selection);
+        if (!cmd) {
+            continue;
+        }
+        ACCEL native{a.sc.Mods(), a.sc.vk, (WORD)cmd};
+        all[nAll++] = native;
         if (IsSafeAccel(a)) {
-            edit[nEdit++] = all[i];
+            edit[nEdit++] = native;
         }
         if (IsSafeTreeAccel(a)) {
-            tree[nTree++] = all[i];
+            tree[nTree++] = native;
         }
     }
 
-    gAccelTables[0] = CreateAcceleratorTableW(all, gAccelsCount);
-    gAccelTables[1] = CreateAcceleratorTableW(edit, nEdit);
-    gAccelTables[2] = CreateAcceleratorTableW(tree, nTree);
-    ReportIf(!gAccelTables[0] || !gAccelTables[1] || !gAccelTables[2]);
+    tables[0] = CreateAcceleratorTableW(all, nAll);
+    tables[1] = CreateAcceleratorTableW(edit, nEdit);
+    tables[2] = CreateAcceleratorTableW(tree, nTree);
+    ReportIf(!tables[0] || !tables[1] || !tables[2]);
 }
 #endif
 
@@ -744,7 +800,7 @@ void CreateSumatraAcceleratorTable() {
     // add built-in but only if the shortcut doesn't conflict with custom shortcut
     for (Accel accel : gPlatformAccelerators) {
         if (accel.cmd != 0) {
-            b.Add(accel);
+            b.Add(accel, AccelSource::BuiltIn);
         }
     }
     for (Accel accel : gBuiltInAccelerators) {
@@ -752,7 +808,7 @@ void CreateSumatraAcceleratorTable() {
             continue;
         }
         accel.sc = ToPlatformShortcut(accel.sc);
-        b.Add(accel);
+        b.Add(accel, AccelSource::BuiltIn);
     }
 
     gAccels = b.accels;
@@ -761,9 +817,13 @@ void CreateSumatraAcceleratorTable() {
 
 void FreeAcceleratorTables() {
 #if OS_WIN
-    for (HACCEL& table : gAccelTables) {
-        DestroyAcceleratorTable(table);
-        table = nullptr;
+    for (auto& tables : gAccelTables) {
+        for (HACCEL& table : tables) {
+            if (table) {
+                DestroyAcceleratorTable(table);
+                table = nullptr;
+            }
+        }
     }
 #endif
     for (int i = 0; i < gAccelStrokesCount; i++) {
@@ -797,14 +857,15 @@ const AccelStroke* GetAcceleratorStrokes(int& nOut) {
 }
 
 #if OS_WIN
-HACCEL* GetAcceleratorTables() {
+HACCEL* GetAcceleratorTables(MarkupSelection selection) {
     if (!gAccels) {
         CreateSumatraAcceleratorTable();
     }
-    if (!gAccelTables[0]) {
-        BuildWinAcceleratorTables();
+    HACCEL* tables = gAccelTables[(int)selection];
+    if (!tables[0]) {
+        BuildWinAcceleratorTables(tables, selection);
     }
-    return gAccelTables;
+    return tables;
 }
 #endif
 

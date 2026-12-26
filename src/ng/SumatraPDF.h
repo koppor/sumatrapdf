@@ -30,6 +30,7 @@ void UpdateTabFileDisplayStateForTab(WindowTab* tab);
 void RememberDefaultWindowPosition(MainWindow* win);
 TempStr WindowStateDuringLoadResultTemp(int* exitCodeOut = nullptr);
 TempStr RenameFileResultTemp(Str dstPath, int* exitCodeOut);
+TempStr SaveFileAsResultTemp(Str dstPath, int* exitCodeOut);
 Str CliPassword();
 
 // orig re-arms a WM_TIMER on the canvas; the shell's tick counts this down
@@ -85,6 +86,10 @@ void RerenderTabPage(WindowTab*, int pageNo);
 struct AnnotCreateArgs;
 struct CustomCommand;
 void SetAnnotCreateArgs(AnnotCreateArgs&, CustomCommand*);
+// how warm the night light makes pages, 0 when it is off
+int NightLightStrength();
+void SetInsertTextCreateArgs(AnnotCreateArgs&, CustomCommand*);
+void SetCommentHighlightArgs(AnnotCreateArgs&, CustomCommand*);
 struct Annotation;
 void DeleteSelectedAnnotation(MainWindow* win);
 void SaveEmbeddedFileAs(MainWindow* win, Annotation* annot, Str fileName);
@@ -137,7 +142,10 @@ void StartLazyTabLoad(WindowTab* tab);
 WindowTab* StartLoadDocument(MainWindow* win, Str path, LoadPrefs prefs = LoadPrefs::Save,
                              LoadReuse reuse = LoadReuse::NewTab, const Func1<bool>& onFinished = {});
 void LoadPendingTab(WindowTab* tab);
-void LoadDocumentWithEngine(MainWindow* win, Str path, EngineBase* engine);
+// puts an already-open engine on screen (takes over the reference): replaces the
+// current tab by default, a new tab for a tab moved to another window
+void LoadDocumentWithEngine(MainWindow* win, Str path, EngineBase* engine, LoadPrefs prefs = LoadPrefs::DontSave,
+                            LoadReuse reuse = LoadReuse::CurrentTab);
 extern AtomicInt gTestLoadDelayMs;
 bool ForwardBrowserMsg(MainWindow* win, UINT msg, WPARAM wp, LPARAM lp);
 bool ScrollBrowserDocKey(MainWindow* win, int vk);
@@ -173,21 +181,25 @@ StrVec* GetNextPrevFilesReady(Str path);
 void CloseCurrentTab(MainWindow* win, bool quitIfLast);
 void CloseTab(WindowTab* tab, bool quitIfLast);
 void RequestCloseWindow(MainWindow* win, bool quitIfLast);
-void CloseWindow(MainWindow* win, bool quitIfLast, bool forceClose);
+void CloseWindow(MainWindow* win, bool quitIfLast);
 void CloseWindowIfCan(MainWindow* win, bool quitIfLast);
 void OnMenuExit();
 void CopyFilePath(WindowTab* tab);
 void ShowFileInFolder(MainWindow* win, Str path);
+void DeleteFilesFromHomePage(MainWindow* win, const StrVec& paths);
 enum class DisplayMode;
 void SwitchToDisplayMode(MainWindow* win, DisplayMode displayMode, bool keepContinuous = false);
+void SwitchPageLayout(MainWindow* win, DisplayMode mode, int columns, bool automatic);
 
 // if pt is given (a point on the canvas) that point stays put across the zoom
 void SmartZoom(MainWindow* win, float factor, Point* pt, bool smartZoom);
+void RefreshEbookLayoutForDde(MainWindow* win, DisplayMode oldMode, float oldZoom);
 
 bool SettingsUseTabs();
 bool SettingsRememberOpenedFiles();
 
-void CrashHandlerSetSettings(Str settings);
+struct Settings;
+void CrashHandlerSetSettings(const Settings* settings);
 
 void InitializePolicies(bool restrict);
 bool HasPermission(Perm permission);
@@ -198,6 +210,11 @@ bool AnnotationsAreDisabled();
 bool IsUIRtl();
 
 void SetCurrentLanguageAndRefreshUI(Str langCode);
+void RefreshUIForLanguage();
+#if OS_WIN
+// SumatraPDFCommon.cpp: a reused instance gets the launch's settings options
+void ApplySettingsFlagsFromCmdLine(WStr cmdLine);
+#endif
 void SetCurrentLang(Str langCode);
 void UpdateDocumentColors();
 void MaybeRedrawHomePage();
@@ -211,14 +228,13 @@ void UpdateFixedPageScrollbarsVisibility();
 struct SettingsApplyState {
     bool useTabs = false;
     bool showMenubar = false;
-    bool showMenubarWithTabs = false;
     bool disableAntiAlias = false;
     bool chmUseFixedPageUI = false;
-    bool markdownUseFixedPageUI = false;
-    bool markdownPreserveLineBreaks = false;
     bool explorerQuickLook = false;
     // owned copy of the ebook layout inputs; ApplyChangedSettingsAndRelayout frees it
     Str ebookLayout;
+    Str markdownLayout;
+    Str htmlLayout;
     // owned copy of the AI chat look (AIChat section, BgColor); freed the same way
     Str aiChatStyle;
     // owned copy of ThumbnailsType; freed the same way
@@ -254,6 +270,13 @@ bool ToolbarModeIsHidden();
 void SetToolbarMode(int mode);
 int FullscreenToolbarModeFromPrefs();
 void SetFullscreenToolbarMode(int mode);
+void SyncLegacyToolbarSettings();
+// the modes in the order of the menu
+constexpr int kToolbarModesInMenu[] = {kToolbarShow, kToolbarOverlay, kToolbarHide};
+void CreateToolbarModeCommands();
+int ToolbarModeCmdId(int mode);
+Str ToolbarModeDisplayName(int mode);
+void RunSetToolbarModeCmd(MainWindow* win, CustomCommand* cmd);
 
 // fullscreen and presentation mode (step 19a)
 struct Flags;

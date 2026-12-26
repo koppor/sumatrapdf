@@ -41,11 +41,13 @@ Color ProgressBarRestColor();
 bool ProgressBarRects(MainWindow* win, Size canvas, int dpi, int bottomInset, Rect* doneOut, Rect* restOut);
 // implemented by each app: the bar in canvas coordinates; false when there is none
 bool ProgressBarCanvasRects(MainWindow* win, Rect* doneOut, Rect* restOut);
+enum class FileType : u8;
 bool ShouldUseBrowserView(FileType kind);
 struct CustomCommand;
 bool RunDocColorsFollowThemeCmd(CustomCommand* cmd);
 void ToggleCaption(CustomCommand* cmd);
 void ToggleSidebarAutoHide(CustomCommand* cmd);
+TextWindowOption DocErrorsWindowOption();
 bool showTocByDefault(Str path, EngineBase* engine);
 bool IsEbookFileType(FileType ft);
 DisplayMode DisplayModeForNewDocument(Str path, EngineBase* engine);
@@ -89,15 +91,19 @@ void ClearPendingNextPrevNav();
 void DeferNextPrevNav(MainWindow* win, WindowTab* tab, bool forward, Str pathToDelete);
 void ReplayPendingNextPrevNav();
 bool IsAtDocumentBottom(MainWindow* win);
-bool GoOnToNextFile(MainWindow* win, int cmdId);
 void OnNextFileHintClosed(NotificationClosedEvent* ev);
 void ToggleMangaMode(MainWindow* win);
 void ToggleFacingStepOne(MainWindow* win);
+void SetPageColumns(MainWindow* win, int columns);
+void ToggleAutomaticColumns(MainWindow* win);
 void ToggleMirror(MainWindow* win);
 void CountWordsInDoc(MainWindow* win);
 TempStr WordCountNotifMsgTemp(MainWindow* win);
 void ShowSelectedText(MainWindow* win);
-TempStr SelectedTextNotifMsgTemp(MainWindow* win);
+// implemented by each app: the Show Selected Text window, opened or updated
+void ShowSelectedTextWindow(MainWindow* win, Str title, Str text);
+// what it shows, empty when it isn't open (for tests)
+TempStr SelectedTextWindowTextTemp();
 void ToggleAutoRotateWidePages();
 void OnMenuZoom(MainWindow* win, int menuId);
 void TogglePresentationMode(MainWindow* win);
@@ -105,6 +111,7 @@ int wrapIdx(int idx, int max);
 TempStr GetISO639LangCodeFromLangTemp(Str lang);
 Str EbookLayoutSnapshot();
 void ReloadEbookLayoutDocs();
+void ReloadWebDocLayouts(Str beforeMarkdown, Str beforeHtml);
 TempStr ZoomArgTemp(DocController* ctrl);
 void ManualOnJsNotify(void*, Str method, Str paramsJson);
 TempStr DocURIToLocalManualUrlTemp(Str docURI);
@@ -122,9 +129,17 @@ extern MeasurementUnit cursorPosUnit;
 extern Kind kNotifNextFileHint;
 void ToggleContinuousView(MainWindow* win);
 void ShowZoomNotification(MainWindow* win, float zoomLevel);
+// "Finding page margins (37%)" while the trim scan runs; done >= total removes it
+void ShowTrimScanProgress(MainWindow* win, int done, int total);
 void ShowViewModeNotification(MainWindow* win, int cmdId);
 void ZoomToSelection(MainWindow* win);
 void TrimPagesToSelection(MainWindow* win);
+enum class CropSelectionScope {
+    Batch,
+    CurrentPage
+};
+void CropPagesToSelection(MainWindow* win, CropSelectionScope);
+void ToggleCropPreview(MainWindow*);
 void ShowWholePages(MainWindow* win);
 bool CanSaveTrimmedPages(MainWindow* win);
 TempStr TrimmedPagesPathTemp(Str srcPath);
@@ -146,13 +161,13 @@ extern StrVec gNextPrevDirCache;
 void StealStrVec(StrVec& dst, StrVec& src);
 extern bool gNextPrevDirReady;
 extern bool gNextPrevDirScanning;
-void ScheduleReloadTab(WindowTab* tab);
-bool AutoReloadFileStillChanging(WindowTab* tab);
+struct WatchedFile;
+WatchedFile* WatchTabChanges(WindowTab* tab, Str path);
 void EnsureNextPrevDirScan(Str filePath);
 StrVec* GetNextPrevFilesReady(Str path);
 
 // implemented by each app
-void ReloadTab(WindowTab* tab);
+void ReloadTab(MainWindow* win, WindowTab* tab);
 void StartNextPrevDirScan(Str dir);
 void RemoveFailedFiles(StrVec& files);
 
@@ -169,6 +184,8 @@ struct CreateThumbnailFromFileData {
     FileEBookUI* fileEBookUI = nullptr;
     // the regenerate batch it came from, 0 for a single thumbnail
     int batchGen = 0;
+    // the page to render, 1 is the first (or the cover); see ThumbnailsShowLastRead
+    int pageNo = 1;
     ~CreateThumbnailFromFileData() {
         str::Free(filePath);
         SafeEngineRelease(&engine);
@@ -198,7 +215,17 @@ void DeleteCurrentFileAndOpenNext(MainWindow* win);
 void OnMenuViewShowHideToolbar(MainWindow* win);
 void DeleteCachedFiles(MainWindow* win);
 void UndoRedoInTab(WindowTab* tab, bool redo);
+void InsertBlankPageInTab(WindowTab* tab);
+void RotatePageInTab(WindowTab* tab, int degrees);
+void InsertPdfPagesInTab(WindowTab* tab, Str path);
 void UpdateSettings(const Flags& i);
+// FileStates' LastClosedTime, for HomePageSortBy = closed
+void MarkTabDocumentClosed(WindowTab* tab);
+void MarkAllDocumentsClosed();
+// -inverse-search, -bg-color, -lang, ...: options a reused instance must apply
+bool HasSettingsFlags(const Flags& flags);
+void SettingsFlagsToArgs(const Flags& flags, StrVec& args);
+void ApplySettingsFlagsFromArgs(const StrVec& args);
 void CancelDrag(MainWindow* win);
 
 Annotation* MakeAnnotationsFromSelection(WindowTab* tab, AnnotCreateArgs* args);
@@ -221,11 +248,11 @@ constexpr const char* kSumatraWindowTitle = "SumatraPDF";
 // Cap how many extension links we put in the bar
 constexpr int kMaxDefaultAppLinks = 8;
 
-static Kind kNotifPersistentWarning = "persistentWarning";
-static Kind kNotifDocErrors = "docErrors";
+extern Kind kNotifPersistentWarning;
+extern Kind kNotifDocErrors;
 // Kind used so only one default-app bar is shown at a time
-static Kind kNotifDefaultApp = "defaultApp";
-static Kind kNotifThumbnailProgress = "thumbnailProgress";
+extern Kind kNotifDefaultApp;
+extern Kind kNotifThumbnailProgress;
 int SidebarNativeDx(MainWindow* win);
 void ToggleLineWeights();
 

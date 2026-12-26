@@ -139,6 +139,7 @@ enum class PdfToolKind {
     ExtractPages,
     Encrypt,
     Decrypt,
+    RemovePermissions,
     ConvertToPdf,
     ConvertToImages,
     SaveSelectionAsImage,
@@ -147,7 +148,15 @@ enum class PdfToolKind {
     ConvertCajToPdf,
     Watermark,
     PageNumbers,
+    AdjustPages,
+    SearchablePdf,
+    RecognizePages,
+    OcrReport,
 };
+
+static bool IsInPlaceOcr(PdfToolKind kind) {
+    return kind == PdfToolKind::RecognizePages || kind == PdfToolKind::OcrReport;
+}
 
 // orig's three "Pages:" radios of the Convert PDF to Images dialog
 enum class PagesMode {
@@ -210,6 +219,9 @@ struct MergeThumb {
 
 struct MergeThumbCache {
     Vec<MergeThumb> thumbs;
+    Vec<int> adjusted;
+    Vec<int> reusable;
+    bool reclaimAdjusted = false;
     MainWindow* win = nullptr;
     BgJob job;
 };
@@ -226,10 +238,16 @@ struct MergeSourceDlg {
 struct MergePageDlg {
     int sourceNo = 0;
     int pageNo = 0;
-    // degrees clockwise: 0, 90, 180 or 270
-    int rotation = 0;
+    PdfPageAdjustment adjustment;
+    int adjustedThumb = -1;
     bool removed = false;
     bool selected = false;
+
+    int SourceIndex() const { return sourceNo; }
+    bool SamePage(const MergePageDlg& other) const {
+        return sourceNo == other.sourceNo && pageNo == other.pageNo && removed == other.removed &&
+               adjustment == other.adjustment;
+    }
 };
 
 // orig's InsertPosWnd: where Add PDF... puts the pages
@@ -264,8 +282,17 @@ struct PdfToolDlg {
     gpui::InputState* passwordEdit = nullptr;
     // Add Watermark's text, Add Page Numbers' format ({n}, {total})
     gpui::InputState* textEdit = nullptr;
+    Vec<gpui::InputState*> ocrReportEdits;
+    PdfOcrText ocrTextMode = PdfOcrText::Keep;
+    bool extractOcr = false;
     // Add Page Numbers: where on the page
     DialogSelect ddPosition;
+    DialogSelect ddFlip;
+    DialogSelect ddCorners;
+    int adjustCurrentPage = 1;
+    int adjustPreviewPage = 0;
+    PdfPageAdjustment previewAdjustment;
+    MergeThumb adjustPreview;
     // Compress PDF: what happens to the pictures (PdfCompressQuality)
     DialogSelect ddQuality;
     // Merge PDF as orig's window, where the platform can have one
@@ -282,6 +309,8 @@ struct PdfToolDlg {
     float winDx = 0;
     Vec<MergeSourceDlg> mergeSources;
     Vec<MergePageDlg> mergePages;
+    MergeEditHistory<MergePageDlg> mergeHistory;
+    Vec<int> mergeShownSources;
     MergeThumbCache* mergeThumbs = nullptr;
     // more pages than fit in the dialog
     float mergeScrollY = 0;
@@ -326,11 +355,15 @@ struct PdfToolDlg {
     StrVec mergeAskPaths;
     MergeInsertAt mergeAskAt = MergeInsertAt::End;
     gp::InputState* mergeAskEdit = nullptr;
+    bool mergeRangeOpen = false;
+    int mergeAdjustPage = -1;
     bool mergeAskFocus = false;
     // the pages last copied or cut; pasted while the system clipboard still
     // has the text copying them put there (orig: its sequence number)
     Vec<MergePageDlg> mergeClip;
     Str mergeClipText; // owned
+    // the tool running on a thread, if any
+    PdfToolJob* job = nullptr;
 };
 
 // Merge PDF (orig has one such window), and the single-purpose tool that is
@@ -400,11 +433,19 @@ struct PdfToolView {
     static void OnMergeSetRemoved(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t removed);
     static void OnMergeMenu(PdfToolView* self, gp::Ctx* cx, const gp::ActionEvent* ev);
     static void OnMergeSaveAs(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*);
+    static void OnMergeRangeEdit(PdfToolView*, gp::Ctx*, const gp::InputEvent*);
+    static void OnMergeRangeSelect(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
+    static void OnMergeRangeCancel(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
     static void OnMergeAskAt(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t at);
     static void OnMergeAskInput(PdfToolView* self, gp::Ctx* cx, const gp::InputEvent* ev);
     static void OnMergeAskOk(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnMergeAskCancel(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnInput(PdfToolView* self, gp::Ctx* cx, const gp::InputEvent* ev);
+    static void OnDetectSkew(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
+    static void OnReplaceOcr(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
+    static void OnExtractOcr(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
+    static void OnMergeAdjustApply(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
+    static void OnMergeAdjustCancel(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
 };
 
 static gp::Entity<PdfToolView> gToolView;
@@ -422,7 +463,7 @@ static Str ToolTitleFor(PdfToolKind kind) {
         case PdfToolKind::Bake:
             return Tr("Bake PDF");
         case PdfToolKind::ExtractText:
-            return Tr("Extract Text From PDF");
+            return Tr("Extract Text From Document");
         case PdfToolKind::ExportMarkdown:
             return Tr("Export as Markdown");
         case PdfToolKind::Compress:
@@ -437,6 +478,8 @@ static Str ToolTitleFor(PdfToolKind kind) {
             return Tr("Encrypt PDF");
         case PdfToolKind::Decrypt:
             return Tr("Decrypt PDF");
+        case PdfToolKind::RemovePermissions:
+            return Tr("Remove PDF Permissions");
         case PdfToolKind::ConvertToPdf:
             return Tr("Convert to PDF");
         case PdfToolKind::ConvertToImages:
@@ -453,6 +496,14 @@ static Str ToolTitleFor(PdfToolKind kind) {
             return Tr("Add Watermark");
         case PdfToolKind::PageNumbers:
             return Tr("Add Page Numbers");
+        case PdfToolKind::AdjustPages:
+            return Tr("Adjust PDF Pages");
+        case PdfToolKind::SearchablePdf:
+            return Tr("Save as Searchable PDF");
+        case PdfToolKind::RecognizePages:
+            return Tr("Recognize Text on Pages");
+        case PdfToolKind::OcrReport:
+            return Tr("OCR Results");
     }
     return {};
 }
@@ -488,6 +539,8 @@ static Str (*ToolTitleFn(PdfToolKind kind))() {
             return ToolTitleOf<PdfToolKind::Encrypt>;
         case PdfToolKind::Decrypt:
             return ToolTitleOf<PdfToolKind::Decrypt>;
+        case PdfToolKind::RemovePermissions:
+            return ToolTitleOf<PdfToolKind::RemovePermissions>;
         case PdfToolKind::ConvertToPdf:
             return ToolTitleOf<PdfToolKind::ConvertToPdf>;
         case PdfToolKind::ConvertToImages:
@@ -500,6 +553,14 @@ static Str (*ToolTitleFn(PdfToolKind kind))() {
             return ToolTitleOf<PdfToolKind::Watermark>;
         case PdfToolKind::PageNumbers:
             return ToolTitleOf<PdfToolKind::PageNumbers>;
+        case PdfToolKind::AdjustPages:
+            return ToolTitleOf<PdfToolKind::AdjustPages>;
+        case PdfToolKind::SearchablePdf:
+            return ToolTitleOf<PdfToolKind::SearchablePdf>;
+        case PdfToolKind::RecognizePages:
+            return ToolTitleOf<PdfToolKind::RecognizePages>;
+        case PdfToolKind::OcrReport:
+            return ToolTitleOf<PdfToolKind::OcrReport>;
         case PdfToolKind::ConvertCajToPdf:
             return ToolTitleOf<PdfToolKind::ConvertCajToPdf>;
         case PdfToolKind::Merge:
@@ -524,6 +585,13 @@ static Str ToolActionText() {
             return ExistingImageCount() > 0 ? Tr("Overwrite") : Tr("Convert");
         case PdfToolKind::SaveSelectionAsImage:
             return Tr("Save");
+        case PdfToolKind::AdjustPages:
+        case PdfToolKind::SearchablePdf:
+            return Tr("Save PDF");
+        case PdfToolKind::RecognizePages:
+            return Tr("Recognize Text");
+        case PdfToolKind::OcrReport:
+            return Tr("Retry OCR");
         case PdfToolKind::Merge:
             return Tr("Save");
         case PdfToolKind::ConvertEpubToPdf:
@@ -586,14 +654,18 @@ static void SyncFormatFromPath(gp::App* app, Str path) {
     gTool.ddFormat.SetSel(app, idx);
 }
 
+static void ClearMergeThumb(MergeThumb& thumb) {
+    FreePixmap(thumb.bitmap);
+    if (thumb.image) {
+        gp::RenderImageRelease(thumb.image);
+    }
+    thumb = {};
+}
+
 static void DeleteMergeThumbs(MergeThumbCache* cache) {
     for (MergeThumb& thumb : cache->thumbs) {
-        FreePixmap(thumb.bitmap);
-        if (thumb.image) {
-            gp::RenderImageRelease(thumb.image);
-        }
+        ClearMergeThumb(thumb);
     }
-    VecReset(cache->thumbs);
     delete cache;
 }
 
@@ -611,26 +683,38 @@ static void DetachMergeThumbs() {
 // `toolWin`: the tool's own window, which is closed a moment later
 static void FreeToolState(gp::Window* toolWin) {
     MainWindow* win = gTool.win;
+    // closed before its tool finished: the output isn't opened
+    if (gTool.job) {
+        if (gTool.job->canCancel) {
+            AtomicIntSet(&gTool.job->cancelled, 1);
+        }
+        gTool.job->owner = nullptr;
+        gTool.job = nullptr;
+    }
     // whichever of them has the focus: the window would keep a pointer to a
     // freed field (the page range of Delete Pages was left focused)
     gp::InputState* edits[] = {gTool.destEdit,     gTool.pagesEdit, gTool.passwordEdit,
                                gTool.mergeAskEdit, gTool.dpiEdit,   gTool.textEdit};
-    for (gp::InputState* e : edits) {
+    auto dropEdit = [&](gp::InputState* e) {
         if (e && win && win->gpuiWin && win->gpuiWin->input == e) {
             InputBlurWhereFocused(e, win->gpuiWin);
         }
         if (e && toolWin && toolWin->input == e) {
             gp::InputBlur(e, toolWin->app, toolWin);
         }
+        delete e;
+    };
+    for (auto* edit : edits) {
+        dropEdit(edit);
     }
-    delete gTool.destEdit;
-    delete gTool.pagesEdit;
-    delete gTool.passwordEdit;
-    delete gTool.textEdit;
-    delete gTool.mergeAskEdit;
-    delete gTool.dpiEdit;
+    for (auto* edit : gTool.ocrReportEdits) {
+        dropEdit(edit);
+    }
+    VecReset(gTool.ocrReportEdits);
     gTool.dpiEdit = nullptr;
     gTool.mergeAskEdit = nullptr;
+    gTool.mergeRangeOpen = false;
+    gTool.mergeAdjustPage = -1;
     gTool.mergeAskPaths.Reset();
     gTool.destEdit = nullptr;
     gTool.pagesEdit = nullptr;
@@ -638,6 +722,10 @@ static void FreeToolState(gp::Window* toolWin) {
     gTool.textEdit = nullptr;
     gTool.ddFormat.Free();
     gTool.ddPosition.Free();
+    gTool.ddFlip.Free();
+    gTool.ddCorners.Free();
+    ClearMergeThumb(gTool.adjustPreview);
+    gTool.adjustPreviewPage = 0;
     gTool.ddQuality.Free();
     gTool.ddDpi.Free();
     DetachMergeThumbs();
@@ -648,6 +736,8 @@ static void FreeToolState(gp::Window* toolWin) {
     }
     VecReset(gTool.mergeSources);
     VecReset(gTool.mergePages);
+    gTool.mergeHistory.Reset();
+    VecReset(gTool.mergeShownSources);
     VecReset(gTool.mergeClip);
     str::FreePtr(&gTool.mergeClipText);
     str::Free(gTool.srcPath);
@@ -675,11 +765,11 @@ void ClosePdfToolDialog() {
         gTool.win = nullptr;
     }
     MainWindow* win = gTool.win;
+    gp::Window* toolWin = ToolWindowGpui(gTool.tw ? gTool.tw : gTool.dlgTw);
     if (gTool.tw) {
         ToolWindowClose(gTool.tw);
         gTool.tw = nullptr;
     }
-    gp::Window* toolWin = ToolWindowGpui(gTool.dlgTw);
     FreeToolState(toolWin);
     DlgWindowClose(&gTool.dlgTw);
     AppShellInvalidate(win);
@@ -702,6 +792,91 @@ static void CloseAndLoad(Str destPath) {
     if (IsMainWindowValidAndNotClosing(win)) {
         LoadDocument(win, path);
     }
+}
+
+// the action button stays disabled (ActionEnabled) until FinishPdfToolJob
+static void RunToolJob(PdfToolJob* job) {
+    gTool.job = job;
+    job->owner = gCurTool;
+    AppShellInvalidate(gTool.win);
+    ToolWindowInvalidate(gTool.dlgTw);
+    ToolWindowInvalidate(gTool.tw);
+    StartPdfToolJob(job);
+}
+
+// the write failed: the next change of the file is a real one
+static void UnignoreReload(Str path) {
+    WindowTab* tab = FindTabByFilePath(path);
+    if (tab) {
+        tab->ignoreNextAutoReload = false;
+    }
+}
+
+static void MergeAfterSave(Str path);
+
+void FinishPdfToolJob(PdfToolJob* job) {
+    if (job->res != 0 && job->done == PdfToolDone::ReloadDest) {
+        UnignoreReload(job->destPath);
+    }
+    auto* tool = (PdfToolDlg*)job->owner;
+    if (!tool) {
+        return;
+    }
+    ToolScope scope(tool);
+    gTool.job = nullptr;
+    MainWindow* win = gTool.win;
+    AppShellInvalidate(win);
+    ToolWindowInvalidate(gTool.dlgTw);
+    ToolWindowInvalidate(gTool.tw);
+    if (job->res != 0 && job->fail == PdfToolFail::Notification) {
+        ShowWarningNotification(win, job->failMsg, kNotif5SecsTimeOut);
+        return;
+    }
+    if (job->res != 0) {
+        MessageBoxWarning(win, job->failMsg, job->failTitle);
+        return;
+    }
+    if (job->done == PdfToolDone::ShowDest) {
+        TempStr path = str::DupTemp(job->destPath);
+        ClosePdfToolDialog();
+        ShowFileInFolder(win, path);
+        return;
+    }
+    if (job->done == PdfToolDone::ReloadDest) {
+        MergeAfterSave(job->destPath);
+        return;
+    }
+    if (job->done == PdfToolDone::LoadDest) {
+        CloseAndLoad(job->destPath);
+    }
+    Str warning = job->CompressionWarning();
+    if (len(warning) > 0 && IsMainWindowValidAndNotClosing(win)) {
+        ShowWarningNotification(win, warning, kNotif5SecsTimeOut);
+    }
+#if OS_WASM
+    if (job->done == PdfToolDone::KeepOpen) {
+        WasmDownloadFile(job->destPath);
+    }
+#endif
+}
+
+// the footer's hint says which page is being converted
+void PdfToolJobProgress(PdfToolJob* job) {
+    auto* tool = (PdfToolDlg*)job->owner;
+    if (!tool) {
+        return;
+    }
+    ToolScope scope(tool);
+    AppShellInvalidate(gTool.win);
+    ToolWindowInvalidate(gTool.dlgTw);
+}
+
+static TempStr JobProgressTemp() {
+    PdfToolJob* job = gTool.job;
+    if (!job || job->nTotal == 0) {
+        return {};
+    }
+    return fmt(Tr("Page %d of %d").s, AtomicIntGet(&job->nDone) + 1, job->nTotal);
 }
 
 // the tab the dialog was opened for; the user may have switched tabs since
@@ -741,20 +916,10 @@ static void PdfBakeDoIt() {
     // build argv for pdfbake_main: "bake" input output
     char* argv[] = {(char*)"bake", (char*)"-p", PdfToolPasswordTemp(win, gTool.srcPath), CStrTemp(inputPath),
                     CStrTemp(destPath)};
-    int argc = dimofi(argv);
-
-    fz_set_optind(0);
-    int res = pdfbake_main(argc, argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfBakeDoIt: baked successfully\n");
-        CloseAndLoad(destPath);
-        return;
-    }
-    logf("PdfBakeDoIt: pdfbake_main failed with %d\n", res);
-    MessageBoxWarning(win, Tr("Failed to bake PDF file."), Tr("Bake PDF"));
+    auto* job =
+        NewPdfToolJob(pdfbake_main, StrL("PdfBakeDoIt"), destPath, Tr("Failed to bake PDF file."), Tr("Bake PDF"));
+    SetPdfToolJobArgs(job, argv, dimofi(argv), tmpPath);
+    RunToolJob(job);
 }
 
 static void PdfExtractTextDoIt() {
@@ -770,21 +935,28 @@ static void PdfExtractTextDoIt() {
 
     logf("PdfExtractTextDoIt: extracting text from '%s' to '%s', pages: %s\n", gTool.srcPath, destPath, pages);
 
-    bool ok = false;
     WindowTab* tab = ToolSrcTab();
+    if (gTool.extractOcr) {
+        if (auto* job = NewOcrTextJob(tab, pages, destPath)) {
+            RunToolJob(job);
+        }
+        return;
+    }
     bool isPdf = tab && IsPdfDoc(tab);
     if (isPdf) {
         // use muconvert for PDF
         char* argv[] = {(char*)"convert", (char*)"-p",        PdfToolPasswordTemp(win, gTool.srcPath),
                         (char*)"-o",      CStrTemp(destPath), CStrTemp(gTool.srcPath),
                         CStrTemp(pages)};
-        int argc = dimofi(argv);
-        fz_set_optind(0);
-        ok = muconvert_main(argc, argv) == 0;
-    } else {
-        // use engine text extraction for other formats (DjVu, etc.)
-        ok = ExtractTextViaEngine(tab, destPath, pages);
+        auto* job = NewPdfToolJob(muconvert_main, StrL("PdfExtractTextDoIt"), destPath, Tr("Failed to extract text."),
+                                  Tr("Extract Text"));
+        SetPdfToolJobArgs(job, argv, dimofi(argv), {});
+        job->done = PdfToolDone::ShowDest;
+        RunToolJob(job);
+        return;
     }
+    // use engine text extraction for other formats (DjVu, etc.)
+    bool ok = ExtractTextViaEngine(tab, destPath, pages);
 
     if (ok) {
         logf("PdfExtractTextDoIt: extracted successfully\n");
@@ -839,7 +1011,7 @@ static void PdfCleanDoIt(bool decompress) {
     }
     logf("PdfCleanDoIt: %s '%s' to '%s'\n", what, inputPath, destPath);
 
-    // compress is: clean -gggg -e 100 -f -i -t -Z [picture options] input output
+    // compress is: clean -gggg -e 100 -z -f -i -t -Z [picture options] input output
     // decompress is: clean -d input output
     Vec<char*> argv;
     VecAppend(argv, (char*)"clean");
@@ -853,18 +1025,12 @@ static void PdfCleanDoIt(bool decompress) {
     VecAppend(argv, CStrTemp(inputPath));
     VecAppend(argv, CStrTemp(destPath));
 
-    fz_set_optind(0);
-    int res = pdfclean_main(len(argv), argv.els);
-    if (tmpPath) {
-        file::Delete(tmpPath);
+    auto* job = NewPdfToolJob(pdfclean_main, StrL("PdfCleanDoIt"), destPath, msg, title);
+    if (!decompress) {
+        job->compressionInputBytes = file::GetSize(inputPath);
     }
-    if (res == 0) {
-        logf("PdfCleanDoIt: %sed successfully\n", what);
-        CloseAndLoad(destPath);
-        return;
-    }
-    logf("PdfCleanDoIt: pdfclean_main failed with %d\n", res);
-    MessageBoxWarning(win, msg, title);
+    SetPdfToolJobArgs(job, argv.els, len(argv), tmpPath);
+    RunToolJob(job);
 }
 
 static void PdfDeletePageDoIt() {
@@ -936,22 +1102,11 @@ static void PdfDeletePageDoIt() {
                     (char*)"-f",        (char*)"-i",         (char*)"-t",
                     (char*)"-Z",        CStrTemp(inputPath), CStrTemp(destPath),
                     CStrTemp(pageRange)};
-    int argc = dimofi(argv);
-
-    fz_set_optind(0);
-    int res = pdfclean_main(argc, argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfDeletePageDoIt: %s pages successfully\n", op);
-        CloseAndLoad(destPath);
-        return;
-    }
-    logf("PdfDeletePageDoIt: pdfclean_main failed with %d for %s\n", res, op);
     Str msg = isExtract ? Tr("Failed to extract pages from PDF file.") : Tr("Failed to delete pages from PDF file.");
     Str title = isExtract ? Tr("Extract Pages From PDF") : Tr("Delete Pages From PDF");
-    MessageBoxWarning(win, msg, title);
+    auto* job = NewPdfToolJob(pdfclean_main, StrL("PdfDeletePageDoIt"), destPath, msg, title);
+    SetPdfToolJobArgs(job, argv, dimofi(argv), tmpPath);
+    RunToolJob(job);
 }
 
 static void PdfEncryptDoIt() {
@@ -979,40 +1134,23 @@ static void PdfEncryptDoIt() {
     char* argv[] = {(char*)"clean", (char*)"-E", (char*)"aes-256",    (char*)"-U",       pwdZ,
                     (char*)"-O",    pwdZ,        CStrTemp(inputPath), CStrTemp(destPath)};
 
-    fz_set_optind(0);
-    int res = pdfclean_main(dimofi(argv), argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfEncryptDoIt: encrypted successfully\n");
-        CloseAndLoad(destPath);
-        return;
-    }
-    logf("PdfEncryptDoIt: pdfclean_main failed with %d\n", res);
-    MessageBoxWarning(win, Tr("Failed to encrypt PDF file."), Tr("Encrypt PDF"));
+    auto* job = NewPdfToolJob(pdfclean_main, StrL("PdfEncryptDoIt"), destPath, Tr("Failed to encrypt PDF file."),
+                              Tr("Encrypt PDF"));
+    SetPdfToolJobArgs(job, argv, dimofi(argv), tmpPath);
+    RunToolJob(job);
 }
 
 static void PdfStampDoIt() {
     TempStr destPath = DestPathTemp();
-    MainWindow* win = gTool.win;
     WindowTab* tab = ToolSrcTab();
     EngineBase* engine = tab ? tab->GetEngine() : nullptr;
     Vec<int> pages;
     if (len(destPath) == 0 || !engine || !ParseDeletePages(InputTextTemp(gTool.pagesEdit), gTool.pageCount, pages)) {
         return;
     }
-    Vec<PdfStamp> stamps;
-    DialogStamps(gTool.kind == PdfToolKind::Watermark, InputTextTemp(gTool.textEdit), pages, gTool.ddPosition.sel,
-                 stamps);
-    logf("PdfStampDoIt: %d pages of '%s' to '%s'\n", len(stamps), gTool.srcPath, destPath);
-    Str err;
-    if (StampPdfToFile(engine, stamps, destPath, &err)) {
-        CloseAndLoad(destPath);
-        return;
-    }
-    logf("PdfStampDoIt: failed: %s\n", err);
-    MessageBoxWarning(win, err, ToolTitle());
+    bool watermark = gTool.kind == PdfToolKind::Watermark;
+    logf("PdfStampDoIt: %d pages of '%s' to '%s'\n", len(pages), gTool.srcPath, destPath);
+    RunToolJob(NewStampJob(engine, watermark, InputTextTemp(gTool.textEdit), pages, gTool.ddPosition.sel, destPath));
 }
 
 static void PdfDecryptDoIt() {
@@ -1022,10 +1160,12 @@ static void PdfDecryptDoIt() {
     }
     MainWindow* win = gTool.win;
     WindowTab* tab = ToolSrcTab();
+    bool removePermissions = gTool.kind == PdfToolKind::RemovePermissions;
+    Str failMsg = removePermissions ? Tr("Failed to remove PDF permissions.") : Tr("Failed to decrypt PDF file.");
     TempStr tmpPath;
     TempStr inputPath = PdfToolInputTemp(tab ? tab->GetEngine() : nullptr, gTool.srcPath, &tmpPath);
     if (len(inputPath) == 0) {
-        ShowWarningNotification(win, Tr("Failed to decrypt PDF file."), kNotif5SecsTimeOut);
+        ShowWarningNotification(win, failMsg, kNotif5SecsTimeOut);
         return;
     }
 
@@ -1035,18 +1175,10 @@ static void PdfDecryptDoIt() {
     char* argv[] = {(char*)"clean", (char*)"-p",         PdfToolPasswordTemp(win, gTool.srcPath),
                     (char*)"-D",    CStrTemp(inputPath), CStrTemp(destPath)};
 
-    fz_set_optind(0);
-    int res = pdfclean_main(dimofi(argv), argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfDecryptDoIt: decrypted successfully\n");
-        CloseAndLoad(destPath);
-        return;
-    }
-    logf("PdfDecryptDoIt: failed, src: '%s'\n", gTool.srcPath);
-    ShowWarningNotification(win, Tr("Failed to decrypt PDF file."), kNotif5SecsTimeOut);
+    auto* job = NewPdfToolJob(pdfclean_main, StrL("PdfDecryptDoIt"), destPath, failMsg, ToolTitleFor(gTool.kind));
+    SetPdfToolJobArgs(job, argv, dimofi(argv), tmpPath);
+    job->fail = PdfToolFail::Notification;
+    RunToolJob(job);
 }
 
 // orig's ConvertEpubToPdfDialog::DoIt: ddFormat holds the page size and the
@@ -1068,13 +1200,7 @@ static void ConvertEpubToPdfDoIt() {
     }
     const EbookPdfPageSize& ps = kEbookPdfPageSizes[idx];
     logf("ConvertEpubToPdf: '%s' -> '%s', %s, %d pt\n", gTool.srcPath, destPath, ps.label, fontSize);
-    int nPages = EngineMupdfEbookToPdf(gTool.srcPath, destPath, ps.dx, ps.dy, (float)fontSize);
-    if (nPages == 0) {
-        MessageBoxWarning(win, Tr("Failed to save a file"), Tr("Convert EPUB to PDF"));
-        return;
-    }
-    logf("ConvertEpubToPdf: wrote %d pages\n", nPages);
-    CloseAndLoad(destPath);
+    RunToolJob(NewEpubToPdfJob(gTool.srcPath, destPath, ps, fontSize));
 }
 
 // orig's ConvertCajToPdfDialog::DoIt
@@ -1084,11 +1210,7 @@ static void ConvertCajToPdfDoIt() {
         return;
     }
     logf("ConvertCajToPdf: '%s' -> '%s'\n", gTool.srcPath, destPath);
-    if (!ConvertCajToPdf(gTool.srcPath, destPath)) {
-        MessageBoxWarning(gTool.win, CajErrorReasonTemp(gTool.srcPath), Tr("Convert CAJ to PDF"));
-        return;
-    }
-    CloseAndLoad(destPath);
+    RunToolJob(NewCajToPdfJob(gTool.srcPath, destPath));
 }
 
 static void ConvertToPdfDoIt() {
@@ -1109,15 +1231,7 @@ static void ConvertToPdfDoIt() {
     }
 
     logf("ConvertToPdf: converting '%s' to '%s'\n", gTool.srcPath, destPath);
-    // OFD keeps its text and vector paths; image collections become one image per page
-    bool ok = isOfd ? EngineMupdfSaveAsPdf(engine, destPath) : ConvertImageCollectionToPdf(engine, destPath);
-    if (ok) {
-        logf("ConvertToPdf: converted successfully\n");
-        CloseAndLoad(destPath);
-        return;
-    }
-    logf("ConvertToPdf: SaveImageCollectionAsPdf failed\n");
-    MessageBoxWarning(win, Tr("Failed to save a file"), Tr("Convert to PDF"));
+    RunToolJob(NewConvertToPdfJob(engine, destPath));
 }
 
 // the pages the mode picks; false for a custom range that doesn't parse
@@ -1184,20 +1298,7 @@ static void ConvertPdfToImagesDoIt() {
     }
 
     logf("ConvertPdfToImages: '%s' -> '%s', %d page(s), %d DPI\n", gTool.srcPath, destPath, len(pages), dpi);
-
-    Str firstPath;
-    int nOk = ConvertPagesToImages(engine, dm->GetRotation(), destPath, pages, dpi, &firstPath);
-
-    if (nOk == 0) {
-        str::Free(firstPath);
-        MessageBoxWarning(win, Tr("Failed to convert to images."), Tr("Convert to Images"));
-        return;
-    }
-    logf("ConvertPdfToImages: wrote %d of %d file(s)\n", nOk, len(pages));
-    TempStr openPath = str::DupTemp(firstPath);
-    str::Free(firstPath);
-    ClosePdfToolDialog();
-    ShowFileInFolder(win, openPath);
+    RunToolJob(NewImagesJob(engine, dm->GetRotation(), destPath, pages, dpi));
 }
 
 static void SaveSelectionAsImageDoIt() {
@@ -1245,7 +1346,7 @@ static void SaveSelectionAsImageDoIt() {
 struct MergeThumbWorkItem {
     int sourceNo = 0;
     int pageNo = 0;
-    int rotation = 0;
+    PdfPageAdjustment adjustment;
     int thumbIdx = 0;
 };
 
@@ -1262,11 +1363,65 @@ struct MergeThumbResult {
 };
 
 static int MergeThumbIdx(const MergePageDlg& page) {
+    if (page.adjustedThumb >= 0) {
+        return page.adjustedThumb;
+    }
     const MergeSourceDlg& source = gTool.mergeSources[page.sourceNo];
-    return source.thumbStart + ((page.pageNo - 1) * kMergeRotations) + (page.rotation / 90);
+    return source.thumbStart + (page.pageNo - 1) * kMergeRotations + PdfAdjustmentQuarter(page.adjustment);
 }
 
-static Pixmap* RenderMergeThumb(EngineBase* engine, int pageNo, int rotation) {
+static void SetMergeThumbIndex(MergePageDlg& page) {
+    auto* cache = gTool.mergeThumbs;
+    cache->reclaimAdjusted |= page.adjustedThumb >= 0;
+    page.adjustedThumb = -1;
+    if (PdfAdjustmentQuarter(page.adjustment) >= 0) {
+        return;
+    }
+    if (len(cache->reusable)) {
+        page.adjustedThumb = VecPop(cache->reusable);
+        return;
+    }
+    page.adjustedThumb = len(cache->thumbs);
+    VecAppend(cache->thumbs, MergeThumb{});
+    VecAppend(cache->adjusted, page.adjustedThumb);
+}
+
+static void SetMergeAdjustment(MergePageDlg& page, PdfPageAdjustment adjustment) {
+    if (page.adjustment != adjustment) {
+        page.adjustment = adjustment;
+        SetMergeThumbIndex(page);
+    }
+}
+
+static void ReclaimAdjustedThumbs(MergeThumbCache* cache) {
+    if (!cache->reclaimAdjusted) {
+        return;
+    }
+    cache->reclaimAdjusted = false;
+    Vec<u8> used;
+    VecAppendBlanks(used, len(cache->thumbs));
+    for (const Vec<MergePageDlg>* pages : {&gTool.mergePages, &gTool.mergeClip}) {
+        for (const auto& page : *pages) {
+            if (page.adjustedThumb >= 0) {
+                used[page.adjustedThumb] = 1;
+            }
+        }
+    }
+    VecClear(cache->reusable);
+    for (int idx : cache->adjusted) {
+        if (!used[idx]) {
+            ClearMergeThumb(cache->thumbs[idx]);
+            VecAppend(cache->reusable, idx);
+        }
+    }
+}
+
+static Pixmap* RenderMergeThumb(EngineBase* engine, int pageNo, PdfPageAdjustment adjustment) {
+    int quarter = PdfAdjustmentQuarter(adjustment);
+    if (quarter < 0) {
+        return RenderPdfAdjustment(engine, pageNo, adjustment, kMergeThumbDy);
+    }
+    int rotation = quarter * 90;
     RectF pageRect = engine->PageMediabox(pageNo);
     if (pageRect.IsEmpty()) {
         return nullptr;
@@ -1282,9 +1437,11 @@ static void FinishMergeThumb(MergeThumbResult* result) {
     MergeThumbCache* cache = result->cache;
     if (!cache->job.IsDetached() && result->thumbIdx >= 0 && result->thumbIdx < len(cache->thumbs)) {
         MergeThumb& thumb = cache->thumbs[result->thumbIdx];
-        thumb.bitmap = result->bitmap;
-        result->bitmap = nullptr;
-        thumb.failed = !thumb.bitmap;
+        if (!thumb.bitmap) {
+            thumb.bitmap = result->bitmap;
+            result->bitmap = nullptr;
+            thumb.failed = !thumb.bitmap;
+        }
         AppShellInvalidate(cache->win);
     }
     FreePixmap(result->bitmap);
@@ -1317,7 +1474,7 @@ static void RenderMergeThumbs(MergeThumbWorker* worker) {
         result->cache = worker->cache;
         result->thumbIdx = item.thumbIdx;
         EngineBase* engine = engines[item.sourceNo];
-        result->bitmap = engine ? RenderMergeThumb(engine, item.pageNo, item.rotation) : nullptr;
+        result->bitmap = engine ? RenderMergeThumb(engine, item.pageNo, item.adjustment) : nullptr;
         uitask::Post(MkFunc0<MergeThumbResult>(FinishMergeThumb, result));
     }
     for (EngineBase* engine : engines) {
@@ -1332,6 +1489,7 @@ static void StartMergeThumbs() {
     if (!cache || cache->job.IsRunning()) {
         return;
     }
+    ReclaimAdjustedThumbs(cache);
     auto* worker = new MergeThumbWorker;
     worker->cache = cache;
     for (MergeSourceDlg& source : gTool.mergeSources) {
@@ -1343,7 +1501,7 @@ static void StartMergeThumbs() {
         int idx = MergeThumbIdx(page);
         const MergeThumb& thumb = cache->thumbs[idx];
         if (!thumb.bitmap && !thumb.failed) {
-            VecAppend(worker->items, MergeThumbWorkItem{page.sourceNo, page.pageNo, page.rotation, idx});
+            VecAppend(worker->items, MergeThumbWorkItem{page.sourceNo, page.pageNo, page.adjustment, idx});
         }
     }
     if (len(worker->items) == 0) {
@@ -1587,7 +1745,44 @@ static void MergeSelectAll() {
     }
 }
 
+static bool MergeSelectByRange(Str range) {
+    int first = SelectMergeRange(gTool.mergePages, range);
+    if (first < 0) {
+        return false;
+    }
+    gTool.mergeAnchorIdx = first;
+    gTool.mergeFocusIdx = first;
+    MergeEnsureVisible(first / std::max(1, gTool.mergeCols));
+    return true;
+}
+
 // the selected pages go together in front of item `before` and stay selected
+static MergeEditState<MergePageDlg> CaptureMergeEdit() {
+    return {gTool.mergePages, gTool.mergeFocusIdx, gTool.mergeAnchorIdx};
+}
+
+static void RefreshMergeSources() {
+    VecClear(gTool.mergeShownSources);
+    MergeSourceIndices(gTool.mergePages, len(gTool.mergeSources), gTool.mergeShownSources);
+}
+
+static void StepMergeHistory(MergeHistoryStep step) {
+    if (!gTool.mergeHistory.Step(step, gTool.mergePages, gTool.mergeFocusIdx, gTool.mergeAnchorIdx)) {
+        return;
+    }
+    MergeEndPress();
+    gTool.mergeHoverIdx = -1;
+    gTool.mergeThumbs->reclaimAdjusted = true;
+    // History retains the adjustments. Cached slots may have been reused.
+    for (auto& page : gTool.mergePages) {
+        SetMergeThumbIndex(page);
+    }
+    RefreshMergeSources();
+    MergeEnsureVisible(gTool.mergeFocusIdx / std::max(1, gTool.mergeCols));
+    StartMergeThumbs();
+    AppShellInvalidate(gTool.win);
+}
+
 static void MergeMoveSelected(int before) {
     Vec<MergePageDlg>& items = gTool.mergePages;
     Vec<MergePageDlg> moved;
@@ -1606,6 +1801,7 @@ static void MergeMoveSelected(int before) {
     if (len(moved) == 0) {
         return;
     }
+    auto beforeEdit = CaptureMergeEdit();
     at = limitValue(at, 0, len(rest));
     VecReset(items);
     for (int i = 0; i < at; i++) {
@@ -1619,23 +1815,41 @@ static void MergeMoveSelected(int before) {
     }
     gTool.mergeFocusIdx = at;
     gTool.mergeAnchorIdx = at;
+    gTool.mergeHistory.Record(beforeEdit, items);
 }
 
 static void MergeSetRemoved(bool removed) {
+    auto before = CaptureMergeEdit();
     for (MergePageDlg& it : gTool.mergePages) {
         if (it.selected) {
             it.removed = removed;
         }
     }
+    gTool.mergeHistory.Record(before, gTool.mergePages);
 }
 
 // degrees: 90 turns the selected pages clockwise, -90 counterclockwise
 static void MergeRotate(int degrees) {
+    auto before = CaptureMergeEdit();
     for (MergePageDlg& it : gTool.mergePages) {
         if (it.selected) {
-            it.rotation = (((it.rotation + degrees) % 360) + 360) % 360;
+            auto adjustment = it.adjustment;
+            adjustment.angle = RotatePdfAngle(adjustment.angle, degrees);
+            SetMergeAdjustment(it, adjustment);
         }
     }
+    gTool.mergeHistory.Record(before, gTool.mergePages);
+    StartMergeThumbs();
+}
+
+static void AdjustMergeSelection(PdfPageAdjustment adjustment) {
+    auto before = CaptureMergeEdit();
+    for (MergePageDlg& page : gTool.mergePages) {
+        if (page.selected) {
+            SetMergeAdjustment(page, adjustment);
+        }
+    }
+    gTool.mergeHistory.Record(before, gTool.mergePages);
     StartMergeThumbs();
 }
 
@@ -1661,6 +1875,7 @@ static void MergeInsertPages(int sourceNo, int at) {
 // orig's MergeGrid::CopySelected: the selected pages to our clipboard, their
 // names to the system one
 static void MergeCopySelected() {
+    gTool.mergeThumbs->reclaimAdjusted |= len(gTool.mergeThumbs->adjusted) > 0;
     VecReset(gTool.mergeClip);
     str::Builder text;
     for (const MergePageDlg& it : gTool.mergePages) {
@@ -1686,6 +1901,7 @@ static void MergeCutSelected() {
     if (len(gTool.mergeClip) == 0) {
         return;
     }
+    auto before = CaptureMergeEdit();
     Vec<MergePageDlg>& items = gTool.mergePages;
     Vec<MergePageDlg> rest;
     int first = -1;
@@ -1702,10 +1918,13 @@ static void MergeCutSelected() {
     }
     gTool.mergeFocusIdx = limitValue(first, 0, std::max(0, len(items) - 1));
     gTool.mergeAnchorIdx = gTool.mergeFocusIdx;
+    gTool.mergeHistory.Record(before, items);
+    RefreshMergeSources();
 }
 
 // copies of the pages last copied or cut, selected, in front of item `at`
 static void MergePastePages(int at) {
+    auto before = CaptureMergeEdit();
     Vec<MergePageDlg>& items = gTool.mergePages;
     for (MergePageDlg& it : items) {
         it.selected = false;
@@ -1718,6 +1937,8 @@ static void MergePastePages(int at) {
     }
     gTool.mergeFocusIdx = at;
     gTool.mergeAnchorIdx = at;
+    gTool.mergeHistory.Record(before, items);
+    RefreshMergeSources();
     MergeEnsureVisible(at / std::max(1, gTool.mergeCols));
     StartMergeThumbs();
 }
@@ -1743,7 +1964,7 @@ static void MergePdfPathsFromClipboard(const gp::ClipboardItem& item, StrVec& ou
     }
 }
 
-static void AddMergeSourcesAt(const StrVec& paths, int at);
+static int AddMergeSourcesAt(const StrVec& paths, int at);
 
 // orig's MergePdfWnd::Paste: the pages last copied or cut, else PDF files
 // copied in a file manager; after the last selected page
@@ -1810,7 +2031,12 @@ static bool AddMergeSource(Str filePath, int at) {
 }
 
 // adds the files one after another from `at` on, saying which could not be opened
-static void AddMergeSourcesAt(const StrVec& paths, int at) {
+static int AddMergeSourcesAt(const StrVec& paths, int at) {
+    if (!len(paths)) {
+        return 0;
+    }
+    auto before = CaptureMergeEdit();
+    int added = 0;
     for (Str path : paths) {
         int n = len(gTool.mergePages);
         if (!AddMergeSource(path, at)) {
@@ -1818,7 +2044,11 @@ static void AddMergeSourcesAt(const StrVec& paths, int at) {
             continue;
         }
         at += len(gTool.mergePages) - n;
+        added++;
     }
+    gTool.mergeHistory.Record(before, gTool.mergePages);
+    RefreshMergeSources();
+    return added;
 }
 
 //   Insert 'b.pdf':
@@ -1828,8 +2058,20 @@ static void AddMergeSourcesAt(const StrVec& paths, int at) {
 //                     [OK] [Cancel]
 // ng: orig's AskInsertPosition runs a modal window and returns the answer;
 // here the question replaces the dialog until OK / Cancel
+static void InitMergeAskEdit(Str value) {
+    if (!gTool.mergeAskEdit) {
+        gTool.mergeAskEdit = new gp::InputState();
+        gTool.mergeAskEdit->focus = gp::FocusHandleNew(gTool.win->gpuiWin ? gTool.win->gpuiWin->app : nullptr);
+    }
+    gTool.mergeAskEdit->onChange = {};
+    gp::InputSetValue(gTool.mergeAskEdit, ToGpui(value));
+    gTool.mergeAskFocus = true;
+    AppShellInvalidate(gTool.win);
+    ToolWindowInvalidate(gTool.tw);
+}
+
 static void MergeAskInsertPosition(const StrVec& paths) {
-    if (len(paths) == 0 || !gTool.win) {
+    if (len(paths) == 0 || !gTool.win || gTool.mergeRangeOpen || gTool.mergeAdjustPage >= 0) {
         return;
     }
     int afterPage = MergeSelectedCount() > 0 ? MergeInsertPosition() : 0;
@@ -1839,13 +2081,24 @@ static void MergeAskInsertPosition(const StrVec& paths) {
         gTool.mergeAskPaths.Append(path);
     }
     gTool.mergeAskAt = hasPage ? MergeInsertAt::AfterPage : MergeInsertAt::End;
-    if (!gTool.mergeAskEdit) {
-        gTool.mergeAskEdit = new gp::InputState();
-        gTool.mergeAskEdit->focus = gp::FocusHandleNew(gTool.win->gpuiWin ? gTool.win->gpuiWin->app : nullptr);
+    InitMergeAskEdit(fmt("%d", hasPage ? afterPage : len(gTool.mergePages)));
+}
+
+static bool MergeRangeDone(bool apply) {
+    if (!gTool.mergeRangeOpen) {
+        return false;
     }
-    gp::InputSetValue(gTool.mergeAskEdit, ToGpui(fmt("%d", hasPage ? afterPage : len(gTool.mergePages))));
-    gTool.mergeAskFocus = true;
+    if (apply && !MergeSelectByRange(InputTextTemp(gTool.mergeAskEdit))) {
+        return false;
+    }
+    gp::Window* window = gTool.tw ? ToolWindowGpui(gTool.tw) : gTool.win->gpuiWin;
+    if (window) {
+        InputBlurWhereFocused(gTool.mergeAskEdit, window);
+    }
+    gTool.mergeRangeOpen = false;
     AppShellInvalidate(gTool.win);
+    ToolWindowInvalidate(gTool.tw);
+    return true;
 }
 
 static void MergeAskDone(bool ok) {
@@ -1893,7 +2146,7 @@ bool PdfToolDialogOnDragOver(MainWindow* win, const PointF* pt, bool hasPdf, boo
         return false;
     }
     int before = -1;
-    if (pt && hasPdf && len(gTool.mergeAskPaths) == 0) {
+    if (pt && hasPdf && !gTool.mergeRangeOpen && gTool.mergeAdjustPage < 0 && len(gTool.mergeAskPaths) == 0) {
         before = MergeDropPositionAt(pt->x - gTool.mergeView.x, pt->y - gTool.mergeView.y);
     }
     *accept = before >= 0;
@@ -1918,7 +2171,7 @@ bool PdfToolDialogOnDropFiles(MainWindow* win, const Str* paths, int n, const Po
             pdfs.Append(paths[i]);
         }
     }
-    if (len(pdfs) > 0 && len(gTool.mergeAskPaths) == 0) {
+    if (len(pdfs) > 0 && !gTool.mergeRangeOpen && gTool.mergeAdjustPage < 0 && len(gTool.mergeAskPaths) == 0) {
         int before = pt ? MergeDropPositionAt(pt->x - gTool.mergeView.x, pt->y - gTool.mergeView.y) : -1;
         if (before < 0) {
             before = MergeInsertPosition();
@@ -1930,20 +2183,23 @@ bool PdfToolDialogOnDropFiles(MainWindow* win, const Str* paths, int n, const Po
     return true;
 }
 
-// Writes the pages not removed to destPath, which may be one of the sources:
-// the result goes to a temp file first
-static bool MergeSaveTo(Str destPath) {
+// The merge of the pages not removed into destPath, which may be one of the
+// sources; nullptr if there's nothing to save
+static PdfToolJob* NewMergeSaveJob(Str destPath, MergeSavePages mode) {
     Vec<PdfMergeSource> sources;
     Vec<PdfMergePage> pages;
     for (const MergePageDlg& page : gTool.mergePages) {
-        if (!page.removed) {
-            VecAppend(pages, PdfMergePage{page.sourceNo, page.pageNo, page.rotation});
+        if (!page.removed && (mode == MergeSavePages::Included || page.selected)) {
+            VecAppend(pages, PdfMergePage{page.sourceNo, page.pageNo, 0, page.adjustment});
         }
     }
     if (len(destPath) == 0 || len(pages) == 0) {
-        return false;
+        return nullptr;
     }
     for (const MergeSourceDlg& source : gTool.mergeSources) {
+        if (mode == MergeSavePages::Selected && path::IsSame(source.path, destPath)) {
+            return nullptr;
+        }
         VecAppend(sources, PdfMergeSource{source.path, source.password});
     }
 
@@ -1953,30 +2209,26 @@ static bool MergeSaveTo(Str destPath) {
     if (docEngine && EngineHasUnsavedAnnotations(docEngine)) {
         sourceCopy = GetTempFilePathTemp(StrL("merge-source"));
         if (len(sourceCopy) == 0 || !EngineMupdfSaveCopy(docEngine, sourceCopy)) {
-            return false;
+            return nullptr;
         }
-        sources[0].path = sourceCopy;
     }
+    PdfToolJob* job = NewMergeJob(sources, pages, sourceCopy, destPath);
+    if (mode == MergeSavePages::Selected) {
+        job->done = PdfToolDone::KeepOpen;
+    } else if (WindowTab* tab = FindTabByFilePath(destPath)) {
+        // it's reloaded after; the file watcher needn't
+        BeginOwnSave(tab);
+    }
+    return job;
+}
 
-    TempStr tmpPath = GetTempFilePathTemp(StrL("merge"));
-    bool ok = len(tmpPath) > 0 && EngineMupdfMergePdfs(sources, pages, tmpPath);
-    if (ok) {
-        WindowTab* tab = FindTabByFilePath(destPath);
-        if (tab) {
-            // it's reloaded below; the file watcher needn't
-            tab->ignoreNextAutoReload = true;
-        }
-        Str data = file::ReadFile(tmpPath);
-        ok = len(data) > 0 && file::WriteFile(destPath, data);
-        str::Free(data);
+// saves now, for tests
+static bool MergeSaveTo(Str destPath, MergeSavePages mode) {
+    PdfToolJob* job = NewMergeSaveJob(destPath, mode);
+    bool ok = job && RunPdfToolJobNow(job) == 0;
+    if (!ok && mode == MergeSavePages::Included) {
+        UnignoreReload(destPath);
     }
-    if (len(tmpPath) > 0) {
-        file::Delete(tmpPath);
-    }
-    if (len(sourceCopy) > 0) {
-        file::Delete(sourceCopy);
-    }
-    logf("MergeSaveTo: %d pages from %d files to '%s', ok: %d\n", len(pages), len(sources), destPath, (int)ok);
     return ok;
 }
 
@@ -1988,6 +2240,7 @@ static void MergeAfterSave(Str path) {
     WindowTab* tab = FindTabByFilePath(savedPath);
     if (tab) {
         SelectTabInWindow(tab);
+        EndOwnSave(tab);
         ReloadDocument(tab->win, false);
         return;
     }
@@ -1996,27 +2249,37 @@ static void MergeAfterSave(Str path) {
     }
 }
 
-static void MergeSaveAndClose(Str destPath) {
+// closes the dialog once saved (FinishPdfToolJob)
+static void StartMergeSave(Str destPath, MergeSavePages mode) {
+    if (gTool.job) {
+        return;
+    }
     TempStr path = str::DupTemp(destPath);
-    if (!MergeSaveTo(path)) {
+    PdfToolJob* job = NewMergeSaveJob(path, mode);
+    if (!job) {
         MessageBoxWarning(gTool.win, fmt(Tr("Couldn't save '%s'").s, path), Tr("Merge PDF"));
         return;
     }
-    MergeAfterSave(path);
+    RunToolJob(job);
 }
 
 // Save: over the document itself
 static void MergePdfDoIt() {
-    MergeSaveAndClose(gTool.srcPath);
+    StartMergeSave(gTool.srcPath, MergeSavePages::Included);
 }
 
-static void OnMergeSaveAsPicked(SavePathArgs* args) {
+template <MergeSavePages mode>
+static void OnMergeSaveAsPicked(PdfToolDlg* tool, SavePathArgs* args) {
+    if (tool != &gMainTool && !IsWinTool(tool)) {
+        return;
+    }
+    ToolScope scope(tool);
     // the path is the dialog's (a temp string): copied, never freed
     TempStr picked = str::DupTemp(args->path);
     if (!gTool.visible || gTool.kind != PdfToolKind::Merge || len(picked) == 0) {
         return;
     }
-    MergeSaveAndClose(picked);
+    StartMergeSave(picked, mode);
 }
 
 // Drives the Merge PDF dialog and reports it. action: "open", "add" (arg: a
@@ -2059,10 +2322,11 @@ static void MergeAddPrompt() {
 }
 
 static TempStr MergeInfoTemp();
+static void OpenMergeAdjustment();
 
 // the legend's entries that fit in it, as of the last frame; reported to tests
 static int MergeLegendShownCount() {
-    if (len(gTool.mergeSources) < 2) {
+    if (len(gTool.mergeShownSources) < 2) {
         return 0;
     }
     const gp::Bounds& box = gTool.mergeLegendView;
@@ -2104,7 +2368,9 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
     };
     str::Builder out;
     if (str::Eq(action, StrL("add"))) {
-        out.Append(fmt("added=%d ", (int)AddMergeSource(arg, n < 0 ? MergeInsertPosition() : n)));
+        StrVec paths;
+        paths.Append(arg);
+        out.Append(fmt("added=%d ", AddMergeSourcesAt(paths, n < 0 ? MergeInsertPosition() : n)));
     } else if (str::Eq(action, StrL("addprompt"))) {
         MergeAddPrompt();
     } else if (str::Eq(action, StrL("askpos"))) {
@@ -2124,12 +2390,21 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
         MergeMoveSelected(n);
     } else if (str::Eq(action, StrL("select"))) {
         selectItems();
+    } else if (str::Eq(action, StrL("selectrange"))) {
+        out.Append(fmt("selected=%d ", (int)MergeSelectByRange(arg)));
+    } else if (str::Eq(action, StrL("saveselected"))) {
+        return finish(0, fmt("OK saved=%d", (int)MergeSaveTo(arg, MergeSavePages::Selected)));
     } else if (str::Eq(action, StrL("remove")) || str::Eq(action, StrL("restore"))) {
         selectItems();
         MergeSetRemoved(str::Eq(action, StrL("remove")));
     } else if (str::Eq(action, StrL("rotate"))) {
         selectItems();
         MergeRotate(n);
+    } else if (str::Eq(action, StrL("undo")) || str::Eq(action, StrL("redo"))) {
+        StepMergeHistory(str::Eq(action, StrL("undo")) ? MergeHistoryStep::Undo : MergeHistoryStep::Redo);
+    } else if (str::Eq(action, StrL("adjustdialog"))) {
+        selectItems();
+        OpenMergeAdjustment();
     } else if (str::Eq(action, StrL("copy"))) {
         selectItems();
         MergeCopySelected();
@@ -2141,13 +2416,33 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
         MergePaste();
     } else if (str::Eq(action, StrL("save")) || str::Eq(action, StrL("saveas"))) {
         TempStr path = str::DupTemp(str::Eq(action, StrL("save")) ? gTool.srcPath : arg);
-        bool ok = MergeSaveTo(path);
+        bool ok = MergeSaveTo(path, MergeSavePages::Included);
         TempStr res = fmt("OK saved=%d", (int)ok);
         if (ok) {
             MergeAfterSave(path);
         }
         return finish(0, res);
     } else if (str::Eq(action, StrL("close"))) {
+        ClosePdfToolDialog();
+        return finish(0, str::DupTemp(StrL("OK closed")));
+    } else if (str::Eq(action, StrL("closepaint"))) {
+        // free the files, paint while the window is still up, then close it
+        gp::Window* gw = ToolWindowGpui(gTool.tw);
+#if OS_WIN
+        HWND hwnd = ToolWindowHwnd(gTool.tw);
+        FreeToolState(gw);
+        if (hwnd) {
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            RECT rc{};
+            if (GetWindowRect(hwnd, &rc)) {
+                SetWindowPos(hwnd, nullptr, 0, 0, (rc.right - rc.left) + 40, rc.bottom - rc.top,
+                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        }
+#else
+        FreeToolState(gw);
+#endif
         ClosePdfToolDialog();
         return finish(0, str::DupTemp(StrL("OK closed")));
     } else if (str::Eq(action, StrL("key"))) {
@@ -2182,8 +2477,11 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
     for (int i = 0; i < len(items); i++) {
         const MergePageDlg& it = items[i];
         out.Append(fmt(i == 0 ? "%d:%d" : ",%d:%d", it.sourceNo, it.pageNo));
-        if (it.rotation != 0) {
-            out.Append(fmt("@%d", it.rotation));
+        int quarter = PdfAdjustmentQuarter(it.adjustment);
+        if (quarter > 0) {
+            out.Append(fmt("@%d", quarter * 90));
+        } else if (quarter < 0) {
+            out.Append(fmt("@%g", (double)it.adjustment.angle));
         }
         if (it.removed) {
             out.AppendChar('r');
@@ -2213,14 +2511,87 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
     }
     out.Append(fmt(" asking=%d ask=%s", (int)(len(gTool.mergeAskPaths) > 0), ask));
     out.Append(fmt(" info=\"%s\"", MergeInfoTemp()));
-    out.Append(
-        fmt(" legend=%d/%d", MergeLegendShownCount(), len(gTool.mergeSources) > 1 ? len(gTool.mergeSources) : 0));
+    out.Append(fmt(" legend=%d/%d", MergeLegendShownCount(),
+                   len(gTool.mergeShownSources) > 1 ? len(gTool.mergeShownSources) : 0));
     return finish(0, fmt("OK %s", ToStrTemp(out)));
+}
+
+static bool ReadPdfAdjustment(PdfPageAdjustment& adjustment) {
+    adjustment.flip = (PdfPageFlip)gTool.ddFlip.sel;
+    adjustment.trimCorners = gTool.ddCorners.sel == 1;
+    return ParsePdfAdjustAngle(InputTextTemp(gTool.textEdit), adjustment.angle);
+}
+
+static bool ReadPdfAdjustment(Vec<int>& pages, PdfPageAdjustment& adjustment) {
+    return ReadPdfAdjustment(adjustment) && ParseDeletePages(InputTextTemp(gTool.pagesEdit), gTool.pageCount, pages);
+}
+
+static bool MergeAdjustDone(bool apply) {
+    if (gTool.mergeAdjustPage < 0) {
+        return false;
+    }
+    PdfPageAdjustment adjustment;
+    if (apply && !ReadPdfAdjustment(adjustment)) {
+        return false;
+    }
+    gp::Window* window = gTool.tw ? ToolWindowGpui(gTool.tw) : gTool.win->gpuiWin;
+    if (window) {
+        InputBlurWhereFocused(gTool.textEdit, window);
+    }
+    gTool.mergeAdjustPage = -1;
+    gTool.adjustPreviewPage = 0;
+    if (apply) {
+        AdjustMergeSelection(adjustment);
+    }
+    AppShellInvalidate(gTool.win);
+    ToolWindowInvalidate(gTool.tw);
+    return true;
+}
+
+static void PdfAdjustDoIt() {
+    Vec<int> pages;
+    PdfPageAdjustment adjustment;
+    DisplayModel* dm = ToolSrcDm();
+    if (dm && ReadPdfAdjustment(pages, adjustment)) {
+        RunToolJob(NewPdfAdjustJob(dm->GetEngine(), pages, adjustment, DestPathTemp()));
+    }
+}
+
+static void PdfOcrDoIt() {
+    DisplayModel* dm = ToolSrcDm();
+    Vec<int> pages;
+    if (!dm || !ParseDeletePages(InputTextTemp(gTool.pagesEdit), gTool.pageCount, pages)) {
+        return;
+    }
+    if (IsInPlaceOcr(gTool.kind)) {
+        if (gTool.win->AsFixed() == dm) {
+            auto mode = gTool.kind == PdfToolKind::OcrReport ? OcrPageMode::Redo : OcrPageMode::Add;
+            RecognizeTextOnPages(gTool.win, pages, InputTextTemp(gTool.textEdit), mode);
+            ClosePdfToolDialog();
+        }
+        return;
+    }
+    if (auto* job =
+            NewPdfOcrJob(dm->GetEngine(), pages, InputTextTemp(gTool.textEdit), gTool.ocrTextMode, DestPathTemp())) {
+        RunToolJob(job);
+    }
 }
 
 // orig's UpdateButton(): what makes the action button clickable
 static bool ActionEnabled() {
-    if (len(DestPathTemp()) == 0) {
+    if (IsInPlaceOcr(gTool.kind)) {
+        Vec<int> pages;
+        return ToolSrcDm() == gTool.win->AsFixed() && CanRecognizePages(gTool.win->CurrentTab()) &&
+               !IsPageOcrRunning(gTool.win) &&
+               (gTool.kind != PdfToolKind::OcrReport || GetOcrBatchReport(gTool.win->CurrentTab())) &&
+               PdfOcrLanguageOk(InputTextTemp(gTool.textEdit)) &&
+               ParseDeletePages(InputTextTemp(gTool.pagesEdit), gTool.pageCount, pages);
+    }
+    if (gTool.job || len(DestPathTemp()) == 0) {
+        return false;
+    }
+    if (gTool.kind == PdfToolKind::ExtractText && gTool.extractOcr &&
+        (!CanRecognizePages(ToolSrcTab()) || path::IsSame(gTool.srcPath, DestPathTemp()))) {
         return false;
     }
     if (IsPageRangeTool() || gTool.kind == PdfToolKind::ExtractText || gTool.kind == PdfToolKind::ExportMarkdown) {
@@ -2236,6 +2607,18 @@ static bool ActionEnabled() {
         Vec<int> parsed;
         return len(InputTextTemp(gTool.textEdit)) > 0 &&
                ParseDeletePages(InputTextTemp(gTool.pagesEdit), gTool.pageCount, parsed);
+    }
+    if (gTool.kind == PdfToolKind::AdjustPages) {
+        Vec<int> pages;
+        PdfPageAdjustment adjustment;
+        return ToolSrcDm() && !str::Eq(gTool.srcPath, DestPathTemp()) && ReadPdfAdjustment(pages, adjustment) &&
+               (adjustment.angle != 0 || adjustment.flip != PdfPageFlip::None);
+    }
+    if (gTool.kind == PdfToolKind::SearchablePdf) {
+        Vec<int> pages;
+        return ToolSrcDm() && !str::Eq(gTool.srcPath, DestPathTemp()) &&
+               PdfOcrLanguageOk(InputTextTemp(gTool.textEdit)) &&
+               ParseDeletePages(InputTextTemp(gTool.pagesEdit), gTool.pageCount, pages);
     }
     if (gTool.kind == PdfToolKind::ConvertEpubToPdf) {
         return EbookPdfFontSizeFromText(InputTextTemp(gTool.dpiEdit)) > 0;
@@ -2304,6 +2687,7 @@ static void PdfToolDoIt() {
             PdfEncryptDoIt();
             break;
         case PdfToolKind::Decrypt:
+        case PdfToolKind::RemovePermissions:
             PdfDecryptDoIt();
             break;
         case PdfToolKind::ConvertToPdf:
@@ -2328,16 +2712,32 @@ static void PdfToolDoIt() {
         case PdfToolKind::PageNumbers:
             PdfStampDoIt();
             break;
+        case PdfToolKind::AdjustPages:
+            PdfAdjustDoIt();
+            break;
+        case PdfToolKind::SearchablePdf:
+        case PdfToolKind::RecognizePages:
+        case PdfToolKind::OcrReport:
+            PdfOcrDoIt();
+            break;
     }
 }
 
-static void MergeSaveAsPrompt();
+static void MergeSaveAsPrompt(MergeSavePages mode);
 
 static void ToolOnEnter() {
     // orig's Merge PDF window: Save As... is the default button
     if (gTool.kind == PdfToolKind::Merge) {
+        if (gTool.mergeAdjustPage >= 0) {
+            MergeAdjustDone(true);
+            return;
+        }
+        if (gTool.mergeRangeOpen) {
+            MergeRangeDone(true);
+            return;
+        }
         if (ActionEnabled()) {
-            MergeSaveAsPrompt();
+            MergeSaveAsPrompt(MergeSavePages::Included);
         }
         return;
     }
@@ -2368,11 +2768,62 @@ void PdfToolView::OnCancel(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
 
 void PdfToolView::OnInput(PdfToolView*, gp::Ctx* cx, const gp::InputEvent* ev) {
     ToolScope scope(ToolForCx(cx));
+    if (gTool.mergeAdjustPage >= 0) {
+        if (ev->kind == gp::InputEventKind::PressEnter) {
+            MergeAdjustDone(true);
+        }
+        gp::Notify(cx);
+        return;
+    }
+    if (gTool.kind == PdfToolKind::AdjustPages || gTool.kind == PdfToolKind::SearchablePdf ||
+        IsInPlaceOcr(gTool.kind)) {
+        gp::Notify(cx);
+    }
     if (ev->kind != gp::InputEventKind::PressEnter) {
         return;
     }
     gp::Notify(cx);
     PdfToolDoIt();
+}
+
+void PdfToolView::OnReplaceOcr(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    ToolScope scope(ToolForCx(cx));
+    gTool.ocrTextMode = gTool.ocrTextMode == PdfOcrText::Keep ? PdfOcrText::ReplaceInvisible : PdfOcrText::Keep;
+    gp::Notify(cx);
+}
+
+void PdfToolView::OnExtractOcr(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    ToolScope scope(ToolForCx(cx));
+    gTool.extractOcr = !gTool.extractOcr;
+    gp::Notify(cx);
+}
+
+void PdfToolView::OnDetectSkew(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    ToolScope scope(ToolForCx(cx));
+    EngineBase* engine = nullptr;
+    if (gTool.mergeAdjustPage >= 0) {
+        const auto& page = gTool.mergePages[gTool.mergeAdjustPage];
+        engine = gTool.mergeSources[page.sourceNo].engine;
+    } else if (DisplayModel* dm = ToolSrcDm()) {
+        engine = dm->GetEngine();
+    }
+    if (engine && gTool.adjustPreviewPage > 0) {
+        float angle = DetectPdfPageSkew(engine, gTool.adjustPreviewPage);
+        gp::InputSetValue(gTool.textEdit, ToGpui(fmt("%.1f", (double)angle)));
+        gp::Notify(cx);
+    }
+}
+
+void PdfToolView::OnMergeAdjustApply(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    ToolScope scope(ToolForCx(cx));
+    MergeAdjustDone(true);
+    gp::Notify(cx);
+}
+
+void PdfToolView::OnMergeAdjustCancel(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    ToolScope scope(ToolForCx(cx));
+    MergeAdjustDone(false);
+    gp::Notify(cx);
 }
 
 void PdfToolView::OnPagesMode(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*, int64_t mode) {
@@ -2558,7 +3009,9 @@ void PdfToolView::OnMergeGridUp(PdfToolView*, gp::Ctx* cx, const gp::MouseUpEven
     if (what == MergePress::CornerBtn) {
         // only if released over the button it went down on
         if (MergeItemAt(x, y) == idx && MergeCornerBtnRect(idx).Contains(PointF{x, y})) {
+            auto beforeEdit = CaptureMergeEdit();
             items[idx].removed = !items[idx].removed;
+            gTool.mergeHistory.Record(beforeEdit, items);
         }
     } else if (what == MergePress::Page) {
         if (wasDragging) {
@@ -2581,10 +3034,15 @@ void PdfToolView::OnMergeSetRemoved(PdfToolView*, gp::Ctx* cx, const gp::ClickEv
 
 enum {
     kMenuRemove = 1,
+    kMenuUndo,
+    kMenuRedo,
     kMenuRestore,
     kMenuRotateLeft,
     kMenuRotateRight,
+    kMenuAdjust,
     kMenuSelectAll,
+    kMenuSelectRange,
+    kMenuSaveSelected,
     kMenuCut,
     kMenuCopy,
     kMenuPaste,
@@ -2595,14 +3053,39 @@ static uint32_t ActMergeMenu() {
     return act;
 }
 
+static void InitAdjustControls(MainWindow*, PdfPageAdjustment);
+
+static void OpenMergeAdjustment() {
+    for (int i = 0; i < len(gTool.mergePages); i++) {
+        const auto& page = gTool.mergePages[i];
+        if (page.selected) {
+            gTool.mergeAdjustPage = i;
+            gTool.adjustPreviewPage = 0;
+            gTool.wantFocus = true;
+            InitAdjustControls(gTool.win, page.adjustment);
+            ToolWindowInvalidate(gTool.tw);
+            return;
+        }
+    }
+}
+
 void PdfToolView::OnMergeMenu(PdfToolView*, gp::Ctx* cx, const gp::ActionEvent* ev) {
     int cmd = (int)ev->arg;
-    if (cmd == kMenuRemove || cmd == kMenuRestore) {
+    if (cmd == kMenuUndo || cmd == kMenuRedo) {
+        StepMergeHistory(cmd == kMenuUndo ? MergeHistoryStep::Undo : MergeHistoryStep::Redo);
+    } else if (cmd == kMenuRemove || cmd == kMenuRestore) {
         MergeSetRemoved(cmd == kMenuRemove);
     } else if (cmd == kMenuRotateLeft || cmd == kMenuRotateRight) {
         MergeRotate(cmd == kMenuRotateRight ? 90 : -90);
+    } else if (cmd == kMenuAdjust) {
+        OpenMergeAdjustment();
     } else if (cmd == kMenuSelectAll) {
         MergeSelectAll();
+    } else if (cmd == kMenuSelectRange) {
+        gTool.mergeRangeOpen = true;
+        InitMergeAskEdit({});
+    } else if (cmd == kMenuSaveSelected) {
+        MergeSaveAsPrompt(MergeSavePages::Selected);
     } else if (cmd == kMenuCut) {
         MergeCutSelected();
     } else if (cmd == kMenuCopy) {
@@ -2616,18 +3099,45 @@ void PdfToolView::OnMergeMenu(PdfToolView*, gp::Ctx* cx, const gp::ActionEvent* 
 
 void PdfToolView::OnMergeSaveAs(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
     gp::Notify(cx);
-    MergeSaveAsPrompt();
+    MergeSaveAsPrompt(MergeSavePages::Included);
 }
 
-static void MergeSaveAsPrompt() {
+static void MergeSaveAsPrompt(MergeSavePages mode) {
+    if (gTool.job) {
+        return;
+    }
     auto* args = new SavePathArgs();
     args->win = gTool.win;
-    args->title = str::Dup(Tr("Save As"));
     args->initialPath = str::Dup(MakeUniqueFilePathTemp(gTool.srcPath));
     args->defExt = str::Dup(StrL(".pdf"));
     args->filter = str::Dup(StrL("PDF documents\1*.pdf\1"));
-    args->onDone = MkFunc1Void<SavePathArgs*>(OnMergeSaveAsPicked);
+    if (mode == MergeSavePages::Selected) {
+        args->title = str::Dup(Tr("Save Selected As..."));
+        args->nativeTitle = true;
+        args->pickOnly = true;
+        args->onDone = MkFunc1(OnMergeSaveAsPicked<MergeSavePages::Selected>, gCurTool);
+    } else {
+        args->title = str::Dup(Tr("Save As"));
+        args->onDone = MkFunc1(OnMergeSaveAsPicked<MergeSavePages::Included>, gCurTool);
+    }
     ShowSavePathDialog(args);
+}
+
+void PdfToolView::OnMergeRangeEdit(PdfToolView*, gp::Ctx* cx, const gp::InputEvent* ev) {
+    if (ev->kind == gp::InputEventKind::PressEnter) {
+        MergeRangeDone(true);
+    }
+    gp::Notify(cx);
+}
+
+void PdfToolView::OnMergeRangeSelect(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    MergeRangeDone(true);
+    gp::Notify(cx);
+}
+
+void PdfToolView::OnMergeRangeCancel(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    MergeRangeDone(false);
+    gp::Notify(cx);
 }
 
 void PdfToolView::OnMergeAskAt(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*, int64_t at) {
@@ -2669,7 +3179,8 @@ static bool MergeContextMenuFromKey(MainWindow* win, gp::Ctx* cx) {
     if (!gTool.visible || gTool.win != win || gTool.kind != PdfToolKind::Merge || !cx->win) {
         return false;
     }
-    if (len(gTool.mergeAskPaths) > 0 || len(gTool.mergePages) == 0) {
+    if (gTool.mergeAdjustPage >= 0 || gTool.mergeRangeOpen || len(gTool.mergeAskPaths) > 0 ||
+        len(gTool.mergePages) == 0) {
         return false;
     }
     const gpui::Bounds& b = gTool.mergePagesBounds;
@@ -2705,12 +3216,22 @@ static bool MergeOnKeyDown(MainWindow* win, int vk, bool ctrl, bool shift) {
     if (!gTool.visible || gTool.win != win || gTool.kind != PdfToolKind::Merge) {
         return false;
     }
+    if (gTool.mergeAdjustPage >= 0) {
+        return vk == VK_ESCAPE && MergeAdjustDone(false);
+    }
+    if (gTool.mergeRangeOpen) {
+        return vk == VK_ESCAPE && MergeRangeDone(false);
+    }
     if (len(gTool.mergeAskPaths) > 0) {
         if (vk == VK_ESCAPE) {
             MergeAskDone(false);
             return true;
         }
         return false;
+    }
+    if (ctrl && (vk == 'Z' || vk == 'Y')) {
+        StepMergeHistory(vk == 'Z' && !shift ? MergeHistoryStep::Undo : MergeHistoryStep::Redo);
+        return true;
     }
     // pasting works without pages too
     if (ctrl && vk == 'V') {
@@ -2956,6 +3477,8 @@ static const char* ToolWindowName(PdfToolKind kind) {
             return "pdfencrypt";
         case PdfToolKind::Decrypt:
             return "pdfdecrypt";
+        case PdfToolKind::RemovePermissions:
+            return "pdfremovepermissions";
         case PdfToolKind::ConvertToPdf:
             return "converttopdf";
         case PdfToolKind::ConvertEpubToPdf:
@@ -2970,6 +3493,14 @@ static const char* ToolWindowName(PdfToolKind kind) {
             return "pdfwatermark";
         case PdfToolKind::PageNumbers:
             return "pdfpagenumbers";
+        case PdfToolKind::AdjustPages:
+            return "pdfadjustpages";
+        case PdfToolKind::SearchablePdf:
+            return "pdfsearchable";
+        case PdfToolKind::RecognizePages:
+            return "pdfrecognizepages";
+        case PdfToolKind::OcrReport:
+            return "pdfocrreport";
         case PdfToolKind::Merge:
             break;
     }
@@ -3072,6 +3603,8 @@ void ShowPdfExtractTextDialog(MainWindow* win) {
     if (!StartToolDialog(win, PdfToolKind::ExtractText, MakeUniqueFilePathTemp(txtPath), StrL(".txt"))) {
         return;
     }
+    auto* engine = win->CurrentTab()->GetEngine();
+    gTool.extractOcr = engine && engine->isImageCollection;
     int pageCount = win->ctrl ? win->ctrl->PageCount() : 1;
     gTool.pagesEdit = NewInput(win, fmt("1-%d", pageCount));
     gTool.focusPages = true;
@@ -3197,6 +3730,7 @@ void ShowMergePdfDialog(MainWindow* win) {
     for (int pageNo = 1; pageNo <= source.pageCount; pageNo++) {
         VecAppend(gTool.mergePages, MergePageDlg{0, pageNo});
     }
+    RefreshMergeSources();
     // orig: the page the document is on is selected and in view
     DocController* ctrl = tab->ctrl;
     int currIdx = limitValue((ctrl ? ctrl->CurrentPageNo() : 1) - 1, 0, std::max(len(gTool.mergePages) - 1, 0));
@@ -3256,7 +3790,93 @@ void ShowPdfPageNumbersDialog(MainWindow* win) {
     ShowPdfStampDialog(win, PdfToolKind::PageNumbers);
 }
 
-void ShowPdfDecryptDialog(MainWindow* win) {
+static void InitAdjustControls(MainWindow* win, PdfPageAdjustment adjustment) {
+    TempStr angle = fmt("%g", (double)adjustment.angle);
+    auto* app = win->gpuiWin ? win->gpuiWin->app : nullptr;
+    if (gTool.textEdit) {
+        gp::InputSetValue(gTool.textEdit, ToGpui(angle));
+    } else {
+        gTool.textEdit = NewInput(win, angle);
+        gTool.ddFlip.Init(app);
+        gTool.ddCorners.Init(app);
+    }
+    StrVec flips;
+    PdfAdjustFlipLabels(flips);
+    gTool.ddFlip.SetItems(flips, (int)adjustment.flip);
+    StrVec corners;
+    PdfAdjustCornerLabels(corners);
+    gTool.ddCorners.SetItems(corners, adjustment.trimCorners ? 1 : 0);
+}
+
+void ShowPdfAdjustDialog(MainWindow* win) {
+    ToolScope scope;
+    if (!CanShowToolDialog(win, true)) {
+        return;
+    }
+    WindowTab* tab = win->CurrentTab();
+    if (!StartToolDialog(win, PdfToolKind::AdjustPages, MakeUniqueFilePathTemp(tab->filePath), StrL(".pdf"))) {
+        return;
+    }
+    gTool.adjustCurrentPage = win->ctrl->CurrentPageNo();
+    // a rotated or mirrored view is saved as shown (#6721)
+    PdfPageAdjustment fromView = PdfAdjustmentFromView(tab->AsFixed());
+    gTool.pagesEdit = NewInput(win, PdfAdjustPagesTemp(fromView, gTool.adjustCurrentPage, gTool.pageCount));
+    InitAdjustControls(win, fromView);
+    AppShellInvalidate(win);
+}
+
+void ShowSearchablePdfDialog(MainWindow* win) {
+    ToolScope scope;
+    if (OS_WASM || !CanShowToolDialog(win, false)) {
+        return;
+    }
+    WindowTab* tab = win->CurrentTab();
+    bool isPdf = IsPdfDoc(tab);
+    if (!isPdf && !CanRecognizePages(tab)) {
+        return;
+    }
+    TempStr dest = isPdf ? MakeUniqueFilePathTemp(tab->filePath) : ImagesToPdfDestTemp(tab->filePath);
+    if (!StartToolDialog(win, PdfToolKind::SearchablePdf, dest, StrL(".pdf"))) {
+        return;
+    }
+    gTool.pagesEdit = NewInput(win, fmt("1-%d", gTool.pageCount));
+    gTool.textEdit = NewInput(win, DefaultOcrLanguage());
+    gTool.ocrTextMode = PdfOcrText::Keep;
+    AppShellInvalidate(win);
+}
+
+void ShowRecognizeRangeDialog(MainWindow* win) {
+    ToolScope scope;
+    if (!CanShowToolDialog(win, false) || !CanRecognizePages(win->CurrentTab()) ||
+        !StartToolDialog(win, PdfToolKind::RecognizePages, {}, {})) {
+        return;
+    }
+    gTool.pagesEdit = NewInput(win, fmt("1-%d", gTool.pageCount));
+    gTool.textEdit = NewInput(win, DefaultOcrLanguage());
+    gTool.focusPages = true;
+    AppShellInvalidate(win);
+}
+
+void ShowOcrResultsDialog(MainWindow* win) {
+    ToolScope scope;
+    auto* tab = win ? win->CurrentTab() : nullptr;
+    auto* report = GetOcrBatchReport(tab);
+    if (!report || !CanRecognizePages(tab) || !CanShowToolDialog(win, false) ||
+        !StartToolDialog(win, PdfToolKind::OcrReport, {}, {})) {
+        return;
+    }
+    for (int i = (int)OcrPageStatus::Recognized; i < (int)OcrPageStatus::Count; ++i) {
+        auto status = (OcrPageStatus)i;
+        Str range = OcrReportRangeTemp(*report, status);
+        VecAppend(gTool.ocrReportEdits, NewInput(win, len(range) ? range : Tr("None")));
+    }
+    gTool.pagesEdit = NewInput(win, OcrRetryRangeTemp(*report));
+    gTool.textEdit = NewInput(win, DefaultOcrLanguage());
+    gTool.focusPages = true;
+    AppShellInvalidate(win);
+}
+
+static void ShowDecryptDialog(MainWindow* win, PdfToolKind kind) {
     ToolScope scope;
     if (!CanShowToolDialog(win, true)) {
         return;
@@ -3268,10 +3888,18 @@ void ShowPdfDecryptDialog(MainWindow* win) {
         return;
     }
     logf("ShowPdfDecryptDialog: opening for '%s'\n", tab->filePath);
-    if (!StartToolDialog(win, PdfToolKind::Decrypt, MakeUniqueFilePathTemp(tab->filePath), StrL(".pdf"))) {
+    if (!StartToolDialog(win, kind, MakeUniqueFilePathTemp(tab->filePath), StrL(".pdf"))) {
         return;
     }
     AppShellInvalidate(win);
+}
+
+void ShowPdfDecryptDialog(MainWindow* win) {
+    ShowDecryptDialog(win, PdfToolKind::Decrypt);
+}
+
+void ShowPdfRemovePermissionsDialog(MainWindow* win) {
+    ShowDecryptDialog(win, PdfToolKind::RemovePermissions);
 }
 
 void ShowConvertToPdfDialog(MainWindow* win) {
@@ -3503,7 +4131,7 @@ static gp::El* MergeGridEl(gp::Ctx* cx, float viewDx, float viewDy) {
         res.a = a;
         return res;
     };
-    bool multipleSources = len(gTool.mergeSources) > 1;
+    bool multipleSources = len(gTool.mergeShownSources) > 1;
     int firstRow = std::max(0, (int)(scrollY / MergeItemDy()) - 1);
     int lastRow = (int)((scrollY + viewDy) / MergeItemDy()) + 1;
     int first = firstRow * cols;
@@ -3770,12 +4398,54 @@ static gp::El* MergeAskDialogBuild(gp::Ctx* cx) {
     return dlg;
 }
 
+static gp::El* MergeRangeDialogBuild(gp::Ctx* cx) {
+    gp::InputState* edit = gTool.mergeAskEdit;
+    edit->onChange = gp::ListenTo(gToolView, &PdfToolView::OnMergeRangeEdit);
+    Vec<int> pages;
+    bool valid = ParseDeletePages(InputTextTemp(edit), len(gTool.mergePages), pages);
+    auto cancel = gp::ListenTo(gToolView, &PdfToolView::OnMergeRangeCancel);
+    gp::El* body = gp::Div(cx->a)->FlexCol()->W(gp::kFill)->Gap(kToolDlgGapDx);
+    body->Child(gp::TextEl(cx->a, GpuiDup(cx->a, fmt(Tr("Thumbnail positions (1-%d)").s, len(gTool.mergePages)))));
+    body->Child(DlgUnderlineInput(cx, GStrL("merge-range-input"), edit, kToolDlgTextFontPx, ThemeEdgeColor()));
+    body->Child(gp::TextEl(cx->a, ToGpui(PageRangeHint()))->Fg(ToGpui(ThemeWindowTextDisabledColor())));
+    gp::El* footer = gp::Div(cx->a)->FlexRow()->ItemsCenter()->W(gp::kFill)->Gap(kToolDlgGapDx);
+    footer->Child(gp::Div(cx->a)->Flex1());
+    footer->Child(gpc::Button::New(cx, GStrL("merge-range-cancel"))
+                      ->Label(ToGpui(Tr("Cancel")))
+                      ->Outline()
+                      ->WithSize(gp::UiSize::Small)
+                      ->OnClick(cancel)
+                      ->IntoEl());
+    footer->Child(DlgFilledButton(cx, GStrL("merge-range-select"), Tr("Select"),
+                                  gp::ListenTo(gToolView, &PdfToolView::OnMergeRangeSelect), !valid));
+    gp::El* dlg = gpc::Dialog::New(cx)
+                      ->Open(true)
+                      ->Title(ToGpui(Tr("Select by Range")))
+                      ->Body(body)
+                      ->Footer(footer)
+                      ->W(kMergeAskDx)
+                      ->OnClose(cancel)
+                      ->IntoEl(gp::WindowSize(cx->win));
+    if (gTool.mergeAskFocus) {
+        gTool.mergeAskFocus = false;
+        gp::InputFocus(edit, cx->app, cx->win);
+    }
+    return dlg;
+}
+
 // the page grid with its context menu
 static gp::El* MergePagesEl(gp::Ctx* cx, float viewDx, float viewDy) {
     gp::El* pages = MergeGridEl(cx, viewDx, viewDy);
     int nSel = MergeSelectedCount();
     int nSelRemoved = MergeSelectedRemovedCount();
     gpc::PopupMenu* menu = gpc::PopupMenu::New(cx, GStrL("merge-ctx-menu"))->MinW(200);
+    menu->MenuWithAction(ToGpui(Tr("Undo")), ActMergeMenu(), (intptr_t)kMenuUndo);
+    menu->Disabled(!gTool.mergeHistory.CanStep(MergeHistoryStep::Undo));
+    menu->Kbd(OS_DARWIN ? GStrL("⌘Z") : GStrL("Ctrl+Z"));
+    menu->MenuWithAction(ToGpui(Tr("Redo")), ActMergeMenu(), (intptr_t)kMenuRedo);
+    menu->Disabled(!gTool.mergeHistory.CanStep(MergeHistoryStep::Redo));
+    menu->Kbd(OS_DARWIN ? GStrL("⇧⌘Z") : GStrL("Ctrl+Y"));
+    menu->Separator();
     menu->MenuWithAction(GpuiDup(cx->a, ParseMenuAccelTextTemp(Tr("&Remove")).display), ActMergeMenu(),
                          (intptr_t)kMenuRemove);
     menu->Disabled(nSel <= nSelRemoved);
@@ -3791,6 +4461,8 @@ static gp::El* MergePagesEl(gp::Ctx* cx, float viewDx, float viewDy) {
                          (intptr_t)kMenuRotateRight);
     menu->Disabled(nSel == 0);
     menu->Kbd(GStrL("]"));
+    menu->MenuWithAction(ToGpui(Tr("Adjust Selected Pages...")), ActMergeMenu(), (intptr_t)kMenuAdjust);
+    menu->Disabled(nSel == 0);
     menu->Separator();
     menu->MenuWithAction(GpuiDup(cx->a, ParseMenuAccelTextTemp(Tr("Cu&t")).display), ActMergeMenu(),
                          (intptr_t)kMenuCut);
@@ -3808,12 +4480,16 @@ static gp::El* MergePagesEl(gp::Ctx* cx, float viewDx, float viewDy) {
     menu->MenuWithAction(GpuiDup(cx->a, ParseMenuAccelTextTemp(Tr("Select &All")).display), ActMergeMenu(),
                          (intptr_t)kMenuSelectAll);
     menu->Kbd(GStrL("Ctrl+A"));
+    menu->MenuWithAction(ToGpui(Tr("Select by Range...")), ActMergeMenu(), (intptr_t)kMenuSelectRange);
+    menu->Disabled(len(gTool.mergePages) == 0);
+    menu->MenuWithAction(ToGpui(Tr("Save Selected As...")), ActMergeMenu(), (intptr_t)kMenuSaveSelected);
+    menu->Disabled(nSel <= nSelRemoved || gTool.job);
     // ContextMenu::IntoEl() puts its own click path and mouse-down on the
     // child it is given, so the grid goes inside a wrapper
     gp::El* pagesWrap = gp::Div(cx->a)->W(gp::kFill)->BoundsOut(&gTool.mergePagesBounds)->Child(pages);
     gTool.mergePopup = menu->state;
     gp::El* pagesWithMenu =
-        gpc::ContextMenu::New(cx, GStrL("merge-ctx"))->Child(pagesWrap)->Menu(TrackPopup(cx, menu))->IntoEl();
+        BuildContextMenu(gpc::ContextMenu::New(cx, GStrL("merge-ctx"))->Child(pagesWrap)->Menu(TrackPopup(cx, menu)));
     pagesWithMenu->OnAction(ActMergeMenu(), gp::ListenTo(gToolView, &PdfToolView::OnMergeMenu));
     return pagesWithMenu;
 }
@@ -3864,14 +4540,15 @@ static gp::El* MergeInfoEl(gp::Ctx* cx) {
 // at dx, so every file is named (issue #6397). Relative to the legend
 static void MergeLegendRects(gp::Ctx* cx, float dx, Vec<RectF>& out) {
     VecReset(out);
-    if (len(gTool.mergeSources) < 2) {
+    if (len(gTool.mergeShownSources) < 2) {
         return;
     }
     gp::PaintCtx* paint = cx->win ? &cx->win->paint : nullptr;
     float lineDy = ceilf(gp::MeasureText(paint, GStrL("M"), kToolDlgMetaFontPx, 0).h);
     float x = 0;
     float y = kToolDlgFootPadDy;
-    for (const MergeSourceDlg& source : gTool.mergeSources) {
+    for (int index : gTool.mergeShownSources) {
+        const auto& source = gTool.mergeSources[index];
         Str name = path::GetBaseNameTemp(source.path);
         float nameDx = ceilf(gp::MeasureText(paint, ToGpui(name), kToolDlgMetaFontPx, 0).w);
         RectF r{0, 0, (2 * kMergeDotDx) + nameDx, lineDy};
@@ -3911,7 +4588,7 @@ static gp::El* MergeLegendEl(gp::Ctx* cx, float dx) {
     float dy = len(rects) > 0 ? VecLast(rects).Bottom() : 0;
     gp::El* box = gp::Div(cx->a)->W(gp::kFill)->H(dy)->BoundsOut(&gTool.mergeLegendView);
     for (int i = 0; i < len(rects); i++) {
-        const MergeSourceDlg& source = gTool.mergeSources[i];
+        const MergeSourceDlg& source = gTool.mergeSources[gTool.mergeShownSources[i]];
         RectF r = rects[i];
         gp::El* file = gp::Div(cx->a)
                            ->Absolute()
@@ -3985,6 +4662,8 @@ static float MergeFooterDy() {
     return 2 * kToolDlgFootPadDy + kDlgBtnDy;
 }
 
+static gp::El* MergeAdjustDialogBuild(gp::Ctx*);
+
 static gp::El* MergeToolBuild(MainWindow* win, gp::Ctx* cx) {
     if (!gTool.visible || !gTool.tw || gTool.win != win || gTool.kind != PdfToolKind::Merge) {
         return nullptr;
@@ -3995,6 +4674,12 @@ static gp::El* MergeToolBuild(MainWindow* win, gp::Ctx* cx) {
     gp::WinSize ws = gp::WindowSize(cx->win);
     float viewDy = std::max(100.f, ws.dipH - MergeFooterDy() - MergeLegendDy(cx, MergeLegendDx(ws.dipW)));
     gp::El* col = gp::Div(cx->a)->FlexCol()->W(gp::kFill)->Flex1()->MinH(0)->Child(MergeColumn(cx, ws.dipW, viewDy));
+    if (gTool.mergeAdjustPage >= 0) {
+        return col->Child(MergeAdjustDialogBuild(cx));
+    }
+    if (gTool.mergeRangeOpen) {
+        return col->Child(MergeRangeDialogBuild(cx));
+    }
     if (len(gTool.mergeAskPaths) == 0) {
         return col;
     }
@@ -4010,6 +4695,26 @@ static bool MergeToolOnKey(MainWindow* win, gp::Ctx* cx, const gp::KeyEvent* ev)
         return false;
     }
     bool editFocused = cx->win->input && cx->win->input->focused;
+    if (gTool.mergeAdjustPage >= 0) {
+        if (ev->vk == VK_ESCAPE) {
+            return MergeAdjustDone(false);
+        }
+        if (ev->vk == VK_RETURN && !editFocused) {
+            MergeAdjustDone(true);
+            return true;
+        }
+        return false;
+    }
+    if (gTool.mergeRangeOpen) {
+        if (ev->vk == VK_ESCAPE) {
+            return MergeRangeDone(false);
+        }
+        if (ev->vk == VK_RETURN && !editFocused) {
+            MergeRangeDone(true);
+            return true;
+        }
+        return false;
+    }
     if (len(gTool.mergeAskPaths) > 0) {
         if (ev->vk == VK_ESCAPE) {
             MergeAskDone(false);
@@ -4145,8 +4850,8 @@ static gp::El* ToolDpiCombo(gp::Ctx* cx) {
         ->Child(gTool.ddDpi.BuildCombo(cx, StrL("pdftool-dpi"), gTool.dpiEdit, kToolDlgComboDx));
 }
 
-static gp::El* ToolPagesLine(gp::Ctx* cx, bool isExtract) {
-    gp::El* line = ToolLine(cx, Tr("Pages"));
+static gp::El* ToolPagesLine(gp::Ctx* cx, bool isExtract, Str label = {}) {
+    gp::El* line = ToolLine(cx, len(label) ? label : Tr("Pages"));
     line->Child(ToolLineInput(cx, GStrL("pdftool-pages"), gTool.pagesEdit));
     TempStr pages = InputTextTemp(gTool.pagesEdit);
     Vec<int> parsed;
@@ -4199,9 +4904,14 @@ static gp::El* ToolFilesBlock(gp::Ctx* cx) {
     gp::El* from = row(Tr("From"));
     Str name = path::GetBaseNameTemp(gTool.srcPath);
     Str dir = Str(gTool.srcPath.s, len(gTool.srcPath) - len(name));
-    gp::El* path = gp::Div(cx->a)->FlexRow()->ItemsCenter()->Flex1()->MinW(0)->PadL(kToolDlgInputPadDx);
-    path->Child(ToolText(cx, dir, kToolDlgTextFontPx, colMuted)->Truncate()->MinW(0));
-    path->Child(ToolText(cx, name, kToolDlgTextFontPx, colText)->Shrink0());
+    gp::El* path = gp::Div(cx->a)->FlexRowDir(cx->app)->ItemsCenter()->Flex1()->MinW(0);
+    path->PadS(kToolDlgInputPadDx, cx->app);
+    gp::El* dirEl = ToolText(cx, dir, kToolDlgTextFontPx, colMuted)->Truncate()->MinW(0);
+    gp::El* nameEl = ToolText(cx, name, kToolDlgTextFontPx, colText)->Shrink0();
+    // a path reads left-to-right in a right-to-left UI too
+    bool isRtl = IsUIRtl();
+    path->Child(isRtl ? nameEl : dirEl);
+    path->Child(isRtl ? dirEl : nameEl);
     from->Child(path);
 
     gp::El* save = row(Tr("Save as"));
@@ -4231,7 +4941,10 @@ static gp::El* ToolDlgFooter(gp::Ctx* cx, Str hint) {
                       ->Gap(kToolDlgGapDx);
     // files Convert would overwrite replace the hint (#6439)
     int nExisting = ExistingImageCount();
-    if (nExisting > 0) {
+    TempStr progress = JobProgressTemp();
+    if (len(progress) > 0) {
+        row->Child(ToolText(cx, progress, kToolDlgMetaFontPx, ThemeWindowTextDisabledColor()));
+    } else if (nExisting > 0) {
         row->Child(ToolText(cx, ExistingImagesTextTemp(nExisting), kToolDlgMetaFontPx, ThemeWindowTextColor()));
         row->Child(DlgGhostButton(cx, GStrL("pdftool-newnames"), Tr("Use New Names"),
                                   gp::ListenTo(gToolView, &PdfToolView::OnUseNewNames)));
@@ -4250,12 +4963,97 @@ static gp::El* ToolDlgFooter(gp::Ctx* cx, Str hint) {
     return row;
 }
 
+static gp::El* PdfAdjustPreview(gp::Ctx* cx, EngineBase* engine, int page, PdfPageAdjustment adjustment,
+                                float height = kPdfAdjustPreviewSize) {
+    auto* preview = gp::Div(cx->a)->W(gp::kFill)->H(height);
+    if (engine && page > 0) {
+        if (page != gTool.adjustPreviewPage || adjustment != gTool.previewAdjustment) {
+            ClearMergeThumb(gTool.adjustPreview);
+            gTool.adjustPreview.bitmap = RenderPdfAdjustment(engine, page, adjustment, kPdfAdjustPreviewSize);
+            gTool.adjustPreviewPage = page;
+            gTool.previewAdjustment = adjustment;
+        }
+    }
+    if (gTool.adjustPreview.bitmap) {
+        auto source = gp::ImageSource::FromCustom(MergeThumbLoad, &gTool.adjustPreview);
+        preview->Child(gp::ImageEl(cx->a, source)->SizeFull()->ObjectFitMode(gp::ObjectFit::Contain));
+    }
+    return preview;
+}
+
+static void AddAdjustControls(gp::El* col, gp::Ctx* cx) {
+    auto* angle = ToolLine(cx, Tr("Angle (°)"));
+    angle->Child(ToolLineInput(cx, GStrL("pdftool-angle"), gTool.textEdit));
+    angle->Child(DlgGhostButton(cx, GStrL("pdftool-detect-skew"), Tr("Detect Skew"),
+                                gp::ListenTo(gToolView, &PdfToolView::OnDetectSkew)));
+    col->Child(angle);
+    constexpr int kAdjustmentComboWidth = 160;
+    col->Child(ToolLine(cx, Tr("Flip"))->Child(gTool.ddFlip.Build(cx, StrL("pdftool-flip"), kAdjustmentComboWidth)));
+    col->Child(
+        ToolLine(cx, Tr("Corners"))->Child(gTool.ddCorners.Build(cx, StrL("pdftool-corners"), kAdjustmentComboWidth)));
+}
+
+static gp::El* MergeAdjustDialogBuild(gp::Ctx* cx) {
+    gTool.textEdit->onChange = gp::ListenTo(gToolView, &PdfToolView::OnInput);
+    gTool.ddFlip.PollChanged(cx->app);
+    gTool.ddCorners.PollChanged(cx->app);
+    auto* body = gp::Div(cx->a)->FlexCol()->W(gp::kFill);
+    AddAdjustControls(body, cx);
+    const auto& page = gTool.mergePages[gTool.mergeAdjustPage];
+    auto* engine = gTool.mergeSources[page.sourceNo].engine;
+    PdfPageAdjustment adjustment;
+    bool valid = ReadPdfAdjustment(adjustment);
+    gp::WinSize size = gp::WindowSize(cx->win);
+    constexpr float kDialogChromeDy = 104;
+    float previewHeight =
+        std::clamp(size.dipH - 3 * kToolDlgLineDy - kDialogChromeDy, 48.f, (float)kPdfAdjustPreviewSize);
+    body->Child(PdfAdjustPreview(cx, engine, valid ? page.pageNo : 0, adjustment, previewHeight));
+    auto cancel = gp::ListenTo(gToolView, &PdfToolView::OnMergeAdjustCancel);
+    auto* footer = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->Gap(kToolDlgGapDx);
+    footer->Child(gp::Div(cx->a)->Flex1());
+    footer->Child(gpc::Button::New(cx, GStrL("merge-adjust-cancel"))
+                      ->Label(ToGpui(Tr("Cancel")))
+                      ->Outline()
+                      ->WithSize(gp::UiSize::Small)
+                      ->OnClick(cancel)
+                      ->IntoEl());
+    footer->Child(DlgFilledButton(cx, GStrL("merge-adjust-apply"), Tr("Apply"),
+                                  gp::ListenTo(gToolView, &PdfToolView::OnMergeAdjustApply), !valid));
+    auto* dlg = gpc::Dialog::New(cx)
+                    ->Open(true)
+                    ->Title(ToGpui(Tr("Adjust Selected Pages")))
+                    ->Body(body)
+                    ->Footer(footer)
+                    ->W(std::min((float)kToolDlgMinDx, size.dipW - 2 * kToolDlgPadDx))
+                    ->OnClose(cancel)
+                    ->IntoEl(size);
+    if (gTool.wantFocus) {
+        gTool.wantFocus = false;
+        gp::InputFocus(gTool.textEdit, cx->app, cx->win);
+        gp::InputSelectAll(gTool.textEdit, cx->app, cx->win);
+    }
+    return dlg;
+}
+
 static gp::El* PdfToolColumn(MainWindow* win, gp::Ctx* cx) {
     gp::El* col = gp::Div(cx->a)->FlexCol()->W(gp::kFill)->Shrink0();
     Str hint;
     int nLines = 0;
     switch (gTool.kind) {
         case PdfToolKind::ExtractText:
+            col->Child(ToolPagesLine(cx, true));
+            nLines++;
+            if (CanRecognizePages(ToolSrcTab())) {
+                col->Child(ToolLine(cx, {})->Child(gpc::Checkbox::New(cx, GStrL("pdftool-extract-ocr"))
+                                                       ->Label(ToGpui(Tr("Recognize scanned text (OCR)")))
+                                                       ->Checked(gTool.extractOcr)
+                                                       ->Disabled(gTool.job != nullptr)
+                                                       ->OnClick(gp::ListenTo(gToolView, &PdfToolView::OnExtractOcr))
+                                                       ->IntoEl()));
+                nLines++;
+            }
+            hint = PageRangeHint();
+            break;
         case PdfToolKind::ExportMarkdown:
         case PdfToolKind::DeletePages:
         case PdfToolKind::ExtractPages:
@@ -4302,6 +5100,62 @@ static gp::El* PdfToolColumn(MainWindow* win, gp::Ctx* cx) {
                 nLines++;
             }
             break;
+        case PdfToolKind::OcrReport:
+            for (int i = 0; i < len(gTool.ocrReportEdits); ++i) {
+                auto status = (OcrPageStatus)(i + (int)OcrPageStatus::Recognized);
+                Str label = OcrPageStatusLabel(status);
+                auto id = GpuiDup(cx->a, fmt("pdftool-ocr-result-%d", i));
+                auto* field = gpc::Input::New(cx, id, gTool.ocrReportEdits[i])
+                                  ->Appearance(false)
+                                  ->Readonly()
+                                  ->AriaLabel(ToGpui(label))
+                                  ->W(gp::kFill)
+                                  ->IntoEl();
+                col->Child(ToolLine(cx, label)->Child(gp::Div(cx->a)->Flex1()->MinW(0)->Child(field)));
+            }
+            col->Child(ToolPagesLine(cx, true, Tr("Retry pages")));
+            col->Child(
+                ToolLine(cx, Tr("OCR language"))->Child(ToolLineInput(cx, GStrL("pdftool-language"), gTool.textEdit)));
+            nLines += len(gTool.ocrReportEdits) + 2;
+            if (const auto* report = GetOcrBatchReport(ToolSrcTab())) {
+                hint = report->message;
+            }
+            break;
+        case PdfToolKind::SearchablePdf:
+        case PdfToolKind::RecognizePages:
+            col->Child(ToolPagesLine(cx, true));
+            col->Child(
+                ToolLine(cx, Tr("OCR language"))->Child(ToolLineInput(cx, GStrL("pdftool-language"), gTool.textEdit)));
+            nLines += 2;
+            hint = Tr("Scanned areas are recognized. Existing text is preserved.");
+            if (gTool.kind == PdfToolKind::SearchablePdf && IsPdfDoc(ToolSrcTab())) {
+                bool replace = gTool.ocrTextMode == PdfOcrText::ReplaceInvisible;
+                col->Child(ToolLine(cx, {})->Child(gpc::Checkbox::New(cx, GStrL("pdftool-replace-ocr"))
+                                                       ->Label(ToGpui(Tr("Replace existing OCR text")))
+                                                       ->Checked(replace)
+                                                       ->OnClick(gp::ListenTo(gToolView, &PdfToolView::OnReplaceOcr))
+                                                       ->IntoEl()));
+                nLines++;
+                if (replace) {
+                    hint = Tr("Existing invisible OCR text will be replaced.");
+                }
+            }
+            break;
+        case PdfToolKind::AdjustPages: {
+            col->Child(ToolPagesLine(cx, true));
+            AddAdjustControls(col, cx);
+            DisplayModel* dm = ToolSrcDm();
+            Vec<int> pages;
+            PdfPageAdjustment adjustment;
+            int page = 0;
+            if (ReadPdfAdjustment(pages, adjustment)) {
+                int current = gTool.adjustCurrentPage;
+                page = VecContains(pages, current) ? current : pages[0];
+            }
+            col->Child(PdfAdjustPreview(cx, dm ? dm->GetEngine() : nullptr, page, adjustment));
+            nLines += 4;
+            break;
+        }
         case PdfToolKind::ConvertToImages:
             col->Child(ToolPagesModeLine(cx));
             col->Child(ToolLine(cx, Tr("Resolution (DPI)"))->Child(ToolDpiCombo(cx)));
@@ -4330,7 +5184,9 @@ static gp::El* PdfToolColumn(MainWindow* win, gp::Ctx* cx) {
     if (nLines > 0) {
         col->Child(DlgHairline(cx));
     }
-    col->Child(ToolFilesBlock(cx));
+    if (!IsInPlaceOcr(gTool.kind)) {
+        col->Child(ToolFilesBlock(cx));
+    }
     col->Child(ToolDlgFooter(cx, hint));
     return col;
 }
@@ -4345,7 +5201,7 @@ static void PdfToolFocusFirst(gp::Ctx* cx) {
     if (gTool.kind == PdfToolKind::Encrypt) {
         focusOn = gTool.passwordEdit;
     }
-    if (gTool.textEdit) {
+    if (gTool.textEdit && !IsInPlaceOcr(gTool.kind)) {
         focusOn = gTool.textEdit;
     }
     gp::InputFocus(focusOn, cx->app, cx->win);
@@ -4366,6 +5222,12 @@ static gp::El* PdfToolBuildCurrent(MainWindow* win, gp::Ctx* cx) {
     if (gTool.kind == PdfToolKind::Merge && len(gTool.mergeAskPaths) > 0) {
         return MergeAskDialogBuild(cx);
     }
+    if (gTool.kind == PdfToolKind::Merge && gTool.mergeRangeOpen) {
+        return MergeRangeDialogBuild(cx);
+    }
+    if (gTool.kind == PdfToolKind::Merge && gTool.mergeAdjustPage >= 0) {
+        return MergeAdjustDialogBuild(cx);
+    }
     if (HasFormatDropDown() && gTool.ddFormat.PollChanged(cx->app)) {
         SetDestExtFromFormat();
     }
@@ -4374,6 +5236,10 @@ static gp::El* PdfToolBuildCurrent(MainWindow* win, gp::Ctx* cx) {
     }
     if (gTool.kind == PdfToolKind::PageNumbers) {
         gTool.ddPosition.PollChanged(cx->app);
+    }
+    if (gTool.kind == PdfToolKind::AdjustPages) {
+        gTool.ddFlip.PollChanged(cx->app);
+        gTool.ddCorners.PollChanged(cx->app);
     }
     if (gTool.kind == PdfToolKind::Compress) {
         gTool.ddQuality.PollChanged(cx->app);

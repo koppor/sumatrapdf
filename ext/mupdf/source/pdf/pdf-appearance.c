@@ -1616,12 +1616,25 @@ pdf_write_stamp_appearance_image(fz_context *ctx, pdf_annot *annot, fz_buffer *b
 	*matrix = fz_identity;
 }
 
+/* SumatraPDF: a text stamp, see below */
+static int
+is_sumatra_text_stamp(fz_context *ctx, pdf_annot *annot)
+{
+	pdf_obj *name = pdf_dict_get(ctx, annot->obj, PDF_NAME(Name));
+	return pdf_is_name(ctx, name) && !strcmp(pdf_to_name(ctx, name), "SumatraText");
+}
+
+static int
+pdf_write_stamp_appearance_text(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_rect *rect, fz_rect *bbox, fz_matrix *matrix, pdf_obj **res);
+
 static void
 pdf_write_stamp_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_rect *rect, fz_rect *bbox, fz_matrix *matrix, pdf_obj **res)
 {
 	pdf_obj *img = pdf_annot_stamp_image_obj(ctx, annot);
 	if (img)
 		pdf_write_stamp_appearance_image(ctx, annot, buf, rect, bbox, matrix, res, img);
+	else if (pdf_write_stamp_appearance_text(ctx, annot, buf, rect, bbox, matrix, res))
+		;
 	else
 		pdf_write_stamp_appearance_rubber(ctx, annot, buf, rect, bbox, matrix, res);
 }
@@ -2548,46 +2561,64 @@ measure_rich_line(fz_context *ctx, const char *rc, const char *ds, float size)
 	return x1 > x0 ? x1 - x0 : 0;
 }
 
-static int text_needs_rich_layout(fz_context *ctx, const char *s)
+/* SumatraPDF: whether the simple writer can't draw text, so it needs the rich
+ * (HTML) layout. It accepted a character any 8-bit encoding had, but the
+ * writer picks the encoding by script, and a neutral character takes the
+ * script before it: "x ≈ 5" ('≈' only in KOI8) and "Привет ™" ('™' only in
+ * cp1252) came out with replacement characters. Now each character is checked
+ * against the encoding next_text_walk() picks for it. (Idea from Vira
+ * Reader's mupdf-appearance-cjk.patch.) */
+static int text_needs_rich_layout(fz_context *ctx, const char *s, fz_text_language lang)
 {
-	int c, script;
-	while (*s)
+	struct text_walk_state state;
+	init_text_walk(ctx, &state, lang, NULL, s, NULL);
+	while (next_text_walk(ctx, &state))
 	{
-		s += fz_chartorune(&c, s);
+		int c = state.u, encoded;
+		const char *cmap_name;
 
-		// base 14 fonts
-		if (fz_windows_1252_from_unicode(c) > 0)
-			continue;
-		/* SumatraPDF: Central European Latin (Č, Ň, ...) is handled by the
-		 * base appearance path via ENC_LATIN2, so it does not need (and must
-		 * not take) the rich/HTML layout path which renders it blank (#5404) */
-		if (fz_windows_1250_from_unicode(c) > 0)
-			continue;
-		if (fz_iso8859_7_from_unicode(c) > 0)
-			continue;
-		if (fz_koi8u_from_unicode(c) > 0)
-			continue;
+		/* the simple writer writes BMP code points, not surrogate pairs */
+		if (c > 0xffff)
+			return 1;
 
-		// cjk fonts
-		script = ucdn_get_script(c);
-		if (
-			script == UCDN_SCRIPT_HANGUL ||
-			script == UCDN_SCRIPT_HIRAGANA ||
-			script == UCDN_SCRIPT_KATAKANA ||
-			script == UCDN_SCRIPT_BOPOMOFO ||
-			script == UCDN_SCRIPT_HAN
-		)
+		if (state.enc < ENC_KOREAN)
+		{
+			switch (state.enc)
+			{
+			case ENC_LATIN: encoded = fz_windows_1252_from_unicode(c); break;
+			/* Central European Latin (Č, Ň, ...) (#5404) */
+			case ENC_LATIN2: encoded = fz_windows_1250_from_unicode(c); break;
+			case ENC_GREEK: encoded = fz_iso8859_7_from_unicode(c); break;
+			case ENC_CYRILLIC: encoded = fz_koi8u_from_unicode(c); break;
+			default: return 1;
+			}
+			/* next_text_walk() swaps an unencodable character for REPLACEMENT */
+			if (encoded < 0 || state.c != encoded)
+				return 1;
 			continue;
+		}
 
-		// halfwidth and fullwidth forms
-		if (c >= 0xff01 && c <= 0xffee)
-			continue;
+		/* a neutral character after CJK text takes the CJK font: one that
+		 * isn't CJK punctuation or in any 8-bit encoding needs the rich path */
+		if (ucdn_get_script(c) == UCDN_SCRIPT_COMMON || ucdn_get_script(c) == UCDN_SCRIPT_INHERITED)
+		{
+			if (!(c >= 0xff01 && c <= 0xffee) && !(c >= 0x3000 && c <= 0x303f) &&
+				fz_windows_1252_from_unicode(c) < 0 && fz_iso8859_7_from_unicode(c) < 0 &&
+				fz_koi8u_from_unicode(c) < 0)
+				return 1;
+		}
 
-		// cjk symbols and punctuation
-		if (c >= 0x3000 && c <= 0x303f)
-			continue;
-
-		return 1;
+		/* the CJK font of the writer's encoding must have the character */
+		switch (state.enc)
+		{
+		case ENC_KOREAN: cmap_name = "UniKS-UTF16-H"; break;
+		case ENC_JAPANESE: cmap_name = "UniJIS-UTF16-H"; break;
+		case ENC_HANT: cmap_name = "UniCNS-UTF16-H"; break;
+		case ENC_HANS: cmap_name = "UniGB-UTF16-H"; break;
+		default: return 1;
+		}
+		if (pdf_lookup_cmap(pdf_load_system_cmap(ctx, cmap_name), c) < 0)
+			return 1;
 	}
 	return 0;
 }
@@ -2617,6 +2648,120 @@ static unsigned int hex_from_color(fz_context *ctx, int n, float color[4])
 		break;
 	}
 	return (r<<16) | (g<<8) | b;
+}
+
+/* SumatraPDF: a text stamp is a stamp with /Name /SumatraText. It draws its
+ * /Contents (lines split by \n) in bold, centered, in the annotation color, in a
+ * frame of that color, laid out like free text so any script and right-to-left
+ * text work. The text is sized to fill the rect. */
+#define SUMATRA_STAMP_FRAME 2.0f
+#define SUMATRA_STAMP_PAD 4.0f
+#define SUMATRA_STAMP_LINE_HEIGHT 1.2f
+
+static void
+sumatra_stamp_ds(char *ds, size_t n, float size, unsigned int rgb)
+{
+	fz_snprintf(ds, n, "font-family:Helvetica;font-weight:bold;font-size:%gpt;color:#%06x;text-align:center;vertical-align:middle", size, rgb);
+}
+
+/* the size a text stamp's rect needs to show text at font size `size` */
+fz_rect
+pdf_sumatra_text_stamp_size(fz_context *ctx, const char *text, float size)
+{
+	char ds[256];
+	char *rc = escape_text(ctx, text ? text : "");
+	float tw = 0;
+	int lines = 1;
+	const char *s;
+	float b = SUMATRA_STAMP_FRAME + SUMATRA_STAMP_PAD;
+	for (s = text ? text : ""; *s; s++)
+		if (*s == '\n')
+			lines++;
+	sumatra_stamp_ds(ds, sizeof ds, size, 0);
+	fz_try(ctx)
+		tw = measure_rich_line(ctx, rc, ds, size);
+	fz_always(ctx)
+		fz_free(ctx, rc);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+	/* a little to spare: the layout's own sums can wrap a line that just fits */
+	return fz_make_rect(0, 0, tw * 1.02f + 2 * b + size / 2, lines * size * SUMATRA_STAMP_LINE_HEIGHT + 2 * b);
+}
+
+static int
+pdf_write_stamp_appearance_text(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_rect *rect, fz_rect *bbox, fz_matrix *matrix, pdf_obj **res)
+{
+	const char *text;
+	char ds[256];
+	char *rc;
+	float color[4];
+	int n = 0;
+	unsigned int rgb = 0xd40000;
+	float w, h, b, size, room, tw;
+	int lines = 1;
+	const char *s;
+
+	if (!is_sumatra_text_stamp(ctx, annot))
+		return 0;
+	text = pdf_annot_contents(ctx, annot);
+	if (!text || !text[0])
+		return 0;
+
+	pdf_annot_color(ctx, annot, &n, color);
+	if (n > 0)
+		rgb = hex_from_color(ctx, n, color);
+
+	w = rect->x1 - rect->x0;
+	h = rect->y1 - rect->y0;
+	b = SUMATRA_STAMP_FRAME + SUMATRA_STAMP_PAD;
+	for (s = text; *s; s++)
+		if (*s == '\n')
+			lines++;
+
+	/* as big as the rect's height allows, then smaller if a line is too wide */
+	size = (h - 2 * b) / (lines * SUMATRA_STAMP_LINE_HEIGHT);
+	if (size < 1)
+		size = 1;
+	rc = escape_text(ctx, text);
+	fz_try(ctx)
+	{
+		sumatra_stamp_ds(ds, sizeof ds, size, rgb);
+		room = (w - 2 * b) * 0.98f;
+		tw = measure_rich_line(ctx, rc, ds, size);
+		if (tw > room && room > 0)
+		{
+			size = size * room / tw;
+			sumatra_stamp_ds(ds, sizeof ds, size, rgb);
+		}
+
+		pdf_write_opacity(ctx, annot, buf, res);
+		fz_append_printf(ctx, buf, "%g %g %g RG\n", ((rgb >> 16) & 0xff) / 255.0f, ((rgb >> 8) & 0xff) / 255.0f, (rgb & 0xff) / 255.0f);
+		fz_append_printf(ctx, buf, "%g w\n%g %g %g %g re\nS\n", SUMATRA_STAMP_FRAME,
+			SUMATRA_STAMP_FRAME / 2, SUMATRA_STAMP_FRAME / 2, w - SUMATRA_STAMP_FRAME, h - SUMATRA_STAMP_FRAME);
+		write_rich_content(ctx, annot, buf, res, rc, ds, size, w, h, b, 1);
+	}
+	fz_always(ctx)
+		fz_free(ctx, rc);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+
+	*bbox = fz_make_rect(0, 0, w, h);
+	*matrix = fz_identity;
+	return 1;
+}
+
+#else
+
+static int
+pdf_write_stamp_appearance_text(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_rect *rect, fz_rect *bbox, fz_matrix *matrix, pdf_obj **res)
+{
+	return 0;
+}
+
+fz_rect
+pdf_sumatra_text_stamp_size(fz_context *ctx, const char *text, float size)
+{
+	return fz_make_rect(0, 0, 190, 50);
 }
 
 #endif
@@ -2844,7 +2989,7 @@ pdf_write_free_text_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf
 #if FZ_ENABLE_HTML_ENGINE
 	ds = pdf_dict_get_text_string_opt(ctx, annot->obj, PDF_NAME(DS));
 	rc = pdf_dict_get_text_string_opt(ctx, annot->obj, PDF_NAME(RC));
-	if (!rc && (ds || text_needs_rich_layout(ctx, text)))
+	if (!rc && (ds || text_needs_rich_layout(ctx, text, lang)))
 	{
 		rc = free_rc = escape_text(ctx, text);
 		if (!ds)
@@ -2931,7 +3076,7 @@ pdf_write_tx_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf
 #if FZ_ENABLE_HTML_ENGINE
 	ds = pdf_dict_get_text_string_opt(ctx, annot->obj, PDF_NAME(DS));
 	rc = pdf_dict_get_text_string_opt(ctx, annot->obj, PDF_NAME(RV));
-	if (!rc && (ds || text_needs_rich_layout(ctx, text)))
+	if (!rc && (ds || text_needs_rich_layout(ctx, text, lang)))
 	{
 		rc = free_rc = escape_text(ctx, text);
 		if (!ds)
@@ -3080,9 +3225,23 @@ pdf_write_ch_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf
 	int ff = pdf_field_flags(ctx, annot->obj);
 	if (ff & PDF_CH_FIELD_IS_COMBO)
 	{
+		/* SumatraPDF: /V is the export value; show its option's display text
+		 * (an [export, display] pair), or /V itself for a typed-in value
+		 * (idea from Vira Reader). */
+		const char *value = pdf_field_value(ctx, annot->obj);
+		const char *display = value;
+		int i, n = pdf_choice_field_option_count(ctx, annot->obj);
+		for (i = 0; value && i < n; ++i)
+		{
+			const char *exportval = pdf_choice_field_option(ctx, annot->obj, 1, i);
+			if (exportval && !strcmp(value, exportval))
+			{
+				display = pdf_choice_field_option(ctx, annot->obj, 0, i);
+				break;
+			}
+		}
 		/* TODO: Pop-down arrow */
-		pdf_write_tx_widget_appearance(ctx, annot, buf, rect, bbox, matrix, res,
-			pdf_field_value(ctx, annot->obj), 0);
+		pdf_write_tx_widget_appearance(ctx, annot, buf, rect, bbox, matrix, res, display, 0);
 	}
 	else
 	{
@@ -3157,7 +3316,26 @@ pdf_write_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
 			text = pdf_field_value(ctx, annot->obj);
 		}
 		fz_try(ctx)
+		{
+			/* SumatraPDF: a password field's appearance stream is saved in
+			 * the file; write one '*' per character, never the text (idea
+			 * from Vira Reader). */
+			if ((ff & PDF_TX_FIELD_IS_PASSWORD) && text)
+			{
+				char *mask = fz_malloc(ctx, strlen(text) + 1);
+				const char *p = text;
+				int n = 0, c;
+				while (*p)
+				{
+					p += fz_chartorune(&c, p);
+					mask[n++] = '*';
+				}
+				mask[n] = 0;
+				fz_free(ctx, format);
+				text = format = mask;
+			}
 			pdf_write_tx_widget_appearance(ctx, annot, buf, rect, bbox, matrix, res, text, ff);
+		}
 		fz_always(ctx)
 			fz_free(ctx, format);
 		fz_catch(ctx)
@@ -4066,7 +4244,9 @@ retry_after_repair:
 				 * they already have an appearance. These usually have
 				 * custom images already set for their appearance.
 				 */
-				if (!pdf_annot_is_standard_stamp(ctx, annot) && ap_n)
+				/* SumatraPDF: a text stamp is drawn from its
+				 * /Contents, so it follows a new color, text or Rect */
+				if (!pdf_annot_is_standard_stamp(ctx, annot) && !is_sumatra_text_stamp(ctx, annot) && ap_n)
 				{
 					/* However, we allow changing the Rect even if we don't
 					 * resynthesize the appearance. This should also count

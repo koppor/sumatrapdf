@@ -94,6 +94,8 @@
 #include "gui/PlatformFont.h"
 #endif
 #include "SumatraDialogs.h"
+#include "SumatraConfig.h"
+#include "IssueReport.h"
 #include "PageGridDialogCommon.h"
 #include "DocumentProperties.h"
 #include "NavFilesInFolder.h"
@@ -116,6 +118,7 @@
 #include "ReadAloud.h"
 #include "ReadingAutoScroll.h"
 #include "ReadingBar.h"
+#include "OverlayScrollbar.h"
 #include "SumatraControl.h"
 #include "SumatraControlCommon.h"
 #include "StripGroups.h"
@@ -130,7 +133,7 @@
 // action: "add" | "goto" | "goto-fav" | "next" | "prev" | "page"
 // Adds a favorite without the name dialog.
 void AddFavoriteSilent(MainWindow* win, int pageNo) {
-    TempStr label = win->ctrl->GetPageLabeTemp(pageNo);
+    TempStr label = win->ctrl->GetPageLabelTemp(pageNo);
     ApplyAddFavorite(win, win->ctrl->GetFilePath(), pageNo, label, {});
 }
 
@@ -154,10 +157,10 @@ void ControlToggleFullScreen(MainWindow* win) {
 void GoToTocItem(MainWindow*, TocItem*);
 
 // orig's TocNavigateResultTemp: follow one outline dest and report the page
-// Drag-selects `word` on page 1 from its first glyph's outer edge to its last
+// Drag-selects `word` from its first glyph's outer edge to its last
 // glyph's (issue #6488): in right-to-left text the first glyph's outer edge is
 // its right one. Reports the selected text and the glyph range.
-TempStr SelectWordEdgesResultTemp(Str word, int* exitCodeOut) {
+TempStr SelectWordEdgesResultTemp(Str word, int pageNo, int* exitCodeOut) {
     str::Builder out;
     auto fail = [&](Str msg) -> Str {
         out.Append(msg);
@@ -175,7 +178,9 @@ TempStr SelectWordEdgesResultTemp(Str word, int* exitCodeOut) {
     if (!dm || !dm->textSelection) {
         return fail(StrL("NOTREADY no-doc"));
     }
-    const int pageNo = 1;
+    if (!dm->ValidPageNo(pageNo)) {
+        return fail(StrL("ERROR invalid page"));
+    }
     Rect* coords = nullptr;
     int textLen = 0;
     Str text = dm->GetEngine()->GetTextForPage(pageNo, &textLen, &coords);
@@ -391,6 +396,12 @@ static TempStr TripleClickLineResultTemp(Str pdfPath, Str clickWord, Str expecte
     return fmt("OK selected=%s\n", selected);
 }
 
+// The text engine answers before the first layout. Tests retry NOTREADY.
+static bool PageLaidOut(DisplayModel* dm, int pageNo) {
+    PageInfo* pi = dm ? dm->GetPageInfo(pageNo) : nullptr;
+    return pi && pi->isShown && !pi->pageOnScreen.IsEmpty();
+}
+
 // tests/issue-5881.ts: a click on empty page drops the text selection
 TempStr ClickClearsSelectionResultTemp(Str word, int* exitCodeOut) {
     str::Builder out;
@@ -418,6 +429,9 @@ TempStr ClickClearsSelectionResultTemp(Str word, int* exitCodeOut) {
     double wx = 0, wy = 0;
     if (!FindWordCenter(dm->GetEngine(), pageNo, word, &wx, &wy)) {
         return fail(StrL("ERROR word-not-found"));
+    }
+    if (!PageLaidOut(dm, pageNo)) {
+        return fail(StrL("NOTREADY no-layout"));
     }
 
     WindowTab* tab = win->CurrentTab();
@@ -480,6 +494,9 @@ TempStr RectSelectionDragResultTemp(Str word, int* exitCodeOut) {
     double wx = 0, wy = 0;
     if (!FindWordCenter(dm->GetEngine(), pageNo, word, &wx, &wy)) {
         return fail(StrL("ERROR word-not-found"));
+    }
+    if (!PageLaidOut(dm, pageNo)) {
+        return fail(StrL("NOTREADY no-layout"));
     }
     Point center = dm->CvtToScreen(pageNo, PointF((float)wx, (float)wy));
 
@@ -561,7 +578,7 @@ TempStr ResolveUnsavedChangesResultTemp(Str action, Str path, int* exitCodeOut) 
                 if (discard) {
                     tab->askedToSaveAnnotations = true;
                 } else {
-                    tab->ignoreNextAutoReload = true;
+                    BeginOwnSave(tab);
                     if (!EngineMupdfSaveUpdated(engine, {}, {})) {
                         return fail(fmt("ERROR save of '%s' failed", tab->filePath));
                     }
@@ -576,219 +593,6 @@ TempStr ResolveUnsavedChangesResultTemp(Str action, Str path, int* exitCodeOut) 
     out.Append(fmt("OK tabs=%d\n", nTabs));
     return ToStrTemp(out);
 }
-
-enum class ControlCmd : u16 {
-    // [word]: drag-selects word on page 1 from its first glyph's outer edge to its last's
-    TestSelectWordEdges = 153,
-    Ping = 1,
-    Quit = 2,
-    TestSynctex = 10,
-    TestSearch = 11,
-    TestDest = 12,
-    TestNamedDest = 13,
-    TestChm = 14,
-    TestSelectionTranslate = 15,
-    TestTripleClickLineSelect = 16,
-    TestContextMenuSelection = 17,
-    TestGoToFindMatch = 18,
-    // IDs 19-21 unused (reserved on the -dbg-control wire protocol; do not renumber).
-    // Assign new test commands starting at 23.
-    TestInverseSearch = 22,
-    TestImageResizeArrowKey = 23,
-    TestFindResultPageColumnClip = 24,
-    TestScrollToLink = 26,
-    TestPageInfoOverlay = 28,
-    TestGetToc = 29,
-    TestPageLinks = 30,
-    TestWindowStateDuringLoad = 31,
-    TestTocNavigate = 32,
-    TestMarkdownTocNavigate = 33,
-    TestFavoriteNav = 34,
-    TestToolbarButtons = 35,
-    TestKeyboardLinkFollow = 36,
-    TestFindResultsOrder = 37,
-    TestClickClearsSelection = 38,
-    TestRectSelectionDrag = 39,
-    TestSelectTextKeyboard = 40,
-    TestAIChat = 41,
-    TestAIChatReplay = 42,
-    TestMarkdownFollowLink = 43,
-    TestHomeListRows = 44,
-    TestPageComments = 45,
-    TestAdvSettingsRows = 46,
-    TestDestZoomNav = 47,
-    TestAnnotEditorLayout = 48,
-    TestDisplayMode = 49,
-    TestSidebarLayout = 50,
-    TestCadEnhanceColors = 51,
-    TestFindPageRange = 52,
-    TestDocumentFontList = 53,
-    WaitRenderIdle = 54,
-    SetNotificationsEnabled = 55,
-    TestHomeSelection = 56,
-    TestImageRenderEdges = 57,
-    TestInsertImage = 58,
-    TestRenderPageColors = 59,
-    TestListSigningCerts = 60,
-    TestSignDocument = 61,
-    TestGetPolicies = 62,
-    TestPageBoxes = 63,
-    TestDocumentSignatures = 64,
-    TestCommandPalette = 65,
-    TestFindHistory = 66,
-    TestImageResizeEdges = 67,
-    TestLinkDestHighlight = 68,
-    TestConvertToImages = 69,
-    TestLayout = 70,
-    TestDpi = 71,
-    TestSelectionVars = 72,
-    TestSelectionToolbar = 73,
-    TestMarkupAnnots = 74,
-    TestCmykImageSave = 75,
-    TestFindWindowContents = 77,
-    TestFindUiState = 78,
-    TestRenderViewPrint = 79,
-    TestReadAloudPlaybackBar = 80,
-    TestRotatedTextMouseDrag = 81,
-    TestChapterInfo = 82,
-    TestGoToLocation = 83,
-    TestTocSidebarNav = 84,
-    TestSelectionSurvivesRenumber = 85,
-    TestConvertToPdf = 86,
-    TestInvokeCommand = 87,
-    TestCurrentTab = 88,
-    TestCommandVisibility = 89,
-    TestExtractPages = 90,
-    TestAnnotFilter = 91,
-    TestCanvasFlags = 92,
-    CrashMe = 93,
-    TestDocumentProperties = 94,
-    TestHiddenTabGoToPage = 95,
-    TestSaveSelectionAsImage = 96,
-    TestReadingAutoScroll = 97,
-    TestReadingBar = 98,
-    TestSeedTextSelection = 99,
-    TestTtsEngineCrash = 100,
-    TestTtsPumpOnSpeak = 107,
-    TestRenderSelections = 108,
-    TestToggleFormButton = 109,
-    ResolveUnsavedChanges = 110,
-    // orig's. 105 is TestSaveFileAs.
-    TestImageOrientation = 106,
-    // orig's
-    StopPerfLog = 102,
-    // orig's. The session restore the tests wait on.
-    WaitSessionRestored = 103,
-    TestNavFiles = 104,
-    TestRefHover = 111,
-    // orig's. Page widths and bookmark targets.
-    TestPageInfo = 112,
-    // orig's. The thumbnail pane: hwnd, highlighted page, cell rects.
-    TestSidebarThumbnails = 113,
-    // orig's. Maximized, and the non-client strips WM_NCPAINT would fill.
-    TestFrameNcStrips = 114,
-    TestMergePdf = 115,
-    // orig's. A wheel while CloseWindow is in progress.
-    TestWheelWhileClosing = 116,
-    TestMainMenu = 117,
-    // 119 / 120: retired (StartPerfLog / StopPerfLog before they moved to orig's ids)
-    // ng: not orig's; gpui input with modifiers / hover / a held button, and
-    // one line of shell state to check it against
-    TestInput = 121,
-    TestUiState = 122,
-    // ng: not one of orig's; the tool windows (gui/ToolWindow.h) and input
-    // into one of them
-    TestToolWindow = 125,
-    // ng: the page context menu at a canvas point, same rows as TestMainMenu
-    TestContextMenuAt = 127,
-    // ng: DDE execute grammar ([GotoPageWord], [Open], ...). Orig receives
-    // these as WM_COPYDATA; macOS has no such message.
-    TestDdeExecute = 129,
-    // the installer's KillProcWithId on a process id (Windows only)
-    TestQuitProcess = 130,
-    // Rename File without its dialog
-    TestRenameFile = 131,
-    TestChapterLayoutHold = 133,
-    // ng: open a file the way a drop or a Finder open does
-    TestOpenFiles = 132,
-    // the path the next Save As takes, without its dialog
-    TestSaveFileName = 134,
-    // places the signature being placed at a canvas point (pixels), as a click does
-    TestPlaceSignature = 135,
-    // [brightness, contrast] applied to the current file as the Brightness /
-    // Contrast dialog's OK does; returns the current values
-    TestPageAdjust = 138,
-    // the current document: from a temporary folder?, its notification, its path
-    TestTemporaryFile = 140,
-    // [destPath, pageSizeIdx, fontSize]: Convert EPUB to PDF without its dialog
-    TestConvertEpubToPdf = 142,
-    // [path, pageNo]: image element rects of a page
-    TestPageImages = 143,
-    // the first window's page and scroll position
-    TestScrollState = 144,
-    TestDrawRectSelection = 145,
-    // the first window's tab widths, one "dx=<n> text=<title>" line per tab
-    // [panel | close | row <n> | open <n>]: the signature bar, the sidebar
-    // view, the mark and the dialog (SignatureUiStateTemp)
-    TestSignatureStatus = 148,
-    TestTabWidths = 149,
-    // [url, dir]: Open from URL as the dialog's Download starts it
-    TestOpenFromUrl = 150,
-    // [srcWin, tabIdx, dstWin]: move a tab as a drag does (-1 = new window);
-    // tabIdx < 0 only lists every window's tabs
-    TestMigrateTab = 151,
-    // [toggle <row> | show | colors]: the Layers pane's rows (see SidebarTestLayers)
-    TestLayers = 152,
-    // the word count notification's text
-    TestWordCount = 154,
-    // the page info tip's text
-    TestPageInfoText = 155,
-    // the page info bar: where it is, the canvas, its text
-    TestPageInfoBar = 156,
-    // the Show Selected Text notification's text
-    TestSelectedText = 157,
-    // the bookmarks tree's visible rows and their heights
-    TestTocRows = 158,
-    // [action, pageNo, x, y, length, unit]: drives the Measure tool
-    TestMeasurement = 159,
-    // [replace <path> | edit, pageNo, imageIdx]: an image embedded in a PDF
-    TestImageReplace = 160,
-    // ng: not one of orig's; the performance snapshot cmd/port-perf.ts reads
-    TestPerfStats = 161,
-    // ng: not one of orig's; the state of the six canvas overlays
-    TestOverlayState = 162,
-    // [definition]: does "CmdToggleX on" parse, and the command's on/off state
-    TestToggleCmd = 165,
-    // page 1 pixels a Clone() of the current document renders differently
-    TestCloneRender = 166,
-    // does the document have load errors, does the Errors notification show
-    TestDocErrors = 167,
-    // [pageNo, idx, value]: pick value in the idx-th combo / list box
-    TestSetFormChoice = 168,
-    // [action, a, b, c]: "drop" from to groupPos, "move" dir, "select" idx, or
-    // "" for the state; answers with the strip groups and tabs (StripGroupsStateTemp)
-    TestStripGroups = 169,
-    // ng only (macOS): [path, mode]: a PNG of the first window as drawn ("all": with its other windows)
-    TestCaptureWindow = 170,
-    // [ms]: every document open waits this long first, like a sleeping drive
-    TestLoadDelay = 171,
-    TestWindows = 172,
-    // [path, value]: sets a setting the way the palette's "= settings" rows do
-    TestSetSetting = 173,
-    // [action, word]: touch selection probe (TouchSelResultTemp)
-    TestTouchSel = 174,
-    // ["status"] or ["hooks", stallMs, delayMs, pathMatch, relistMs]: the
-    // content hashes of history files (ContentHashStatusTemp), or the test hooks
-    // of the hashing and of re-listing SumatraPDF Web files
-    TestContentHash = 175,
-    // [paths, a line each]: the files the next multi-file Open takes, without its dialog
-    TestOpenFileNames = 176,
-};
-
-static_assert((u16)ControlCmd::Quit == (u16)ControlFrameCmd::Quit);
-static_assert((u16)ControlCmd::WaitRenderIdle == (u16)ControlFrameCmd::WaitRenderIdle);
-static_assert((u16)ControlCmd::CrashMe == (u16)ControlFrameCmd::CrashMe);
-static_assert((u16)ControlCmd::WaitSessionRestored == (u16)ControlFrameCmd::WaitSessionRestored);
 
 bool ParseArg(PacketReader& r, ControlArg** argOut) {
     u16 typeRaw = 0;
@@ -874,11 +678,7 @@ static MainWindow* FirstWindow() {
 // test. The title is last, as it may have spaces.
 static TempStr TestWindowsListTemp() {
     str::Builder out;
-#if OS_WIN || OS_WASM
-    int pid = 0;
-#else
-    int pid = (int)getpid();
-#endif
+    int pid = (int)GetCurrProcessId();
     for (MainWindow* w : gWindows) {
         if (!w || w->isBeingClosed) {
             continue;
@@ -912,6 +712,8 @@ static Str MarkupTypeName(AnnotationType tp) {
             return StrL("Polygon");
         case AnnotationType::PolyLine:
             return StrL("PolyLine");
+        case AnnotationType::Line:
+            return StrL("Line");
         case AnnotationType::Ink:
             return StrL("Ink");
         case AnnotationType::Stamp:
@@ -927,7 +729,7 @@ static Str MarkupTypeName(AnnotationType tp) {
     }
 }
 
-TempStr RefHoverResultTemp(Str action, int x, int y, int* exitCodeOut);
+TempStr RefHoverResultTemp(Str action, int x, int y, int pageNo, int* exitCodeOut);
 
 // the inverse: a visibility probe hands back the frame point CanvasToFramePx reported
 static Point FramePointToCanvas(MainWindow* win, Point pt) {
@@ -1003,7 +805,7 @@ static TempStr MarkupAnnotsResultTemp(Str action, int x, int y, int* exitCodeOut
         bool isMarkup = tp == AnnotationType::Highlight || tp == AnnotationType::Underline ||
                         tp == AnnotationType::Squiggly || tp == AnnotationType::StrikeOut;
         bool isShape = tp == AnnotationType::Square || tp == AnnotationType::Circle || tp == AnnotationType::Polygon ||
-                       tp == AnnotationType::PolyLine || tp == AnnotationType::Ink;
+                       tp == AnnotationType::PolyLine || tp == AnnotationType::Ink || tp == AnnotationType::Line;
         bool isStamp = tp == AnnotationType::Stamp;
         bool isRedact = tp == AnnotationType::Redact;
         bool isFileAttachment = tp == AnnotationType::FileAttachment;
@@ -1179,7 +981,7 @@ static TempStr SidebarLayoutResultTemp(int* exitCodeOut) {
     if (!win) {
         return finish(StrL("NOTREADY no-window"), 2);
     }
-    bool pref = gSettings && gSettings->sidebarOnRight;
+    bool pref = gSettings && gSettings->sidebarOnOppositeSide;
     bool topVis = win->uiState.tocVisible;
     bool bottomVis = win->uiState.favVisible;
     WindowTab* tab = win->CurrentTab();
@@ -1189,7 +991,7 @@ static TempStr SidebarLayoutResultTemp(int* exitCodeOut) {
     int bottomX = -1;
     int canvasX = win->canvasRc.x;
     if (topVis || bottomVis) {
-        int sideX = pref ? canvasX + win->canvasRc.dx + kSplitterDx : AppShellFrameBorder(win);
+        int sideX = AppShellSidebarOnRight() ? canvasX + win->canvasRc.dx + kSplitterDx : AppShellFrameBorder(win);
         if (topVis) {
             topX = sideX;
         }
@@ -1280,6 +1082,10 @@ TempStr PageInfoResultTemp(int* exitCodeOut) {
     PageInfo* cur = dm->GetPageInfo(dm->CurrentPageNo());
     Rect onScreen = cur ? cur->pageOnScreen : Rect{};
     out.Append(fmt(" screen=%d,%d", onScreen.dx, onScreen.dy));
+    // where the top of the view is on the current page, in page coordinates
+    // (tests/issue-6678.ts)
+    PointF viewTop = dm->CvtFromScreen(Point(0, 0), dm->CurrentPageNo());
+    out.Append(fmt(" page=%d viewTop=%d", dm->CurrentPageNo(), (int)lroundf(viewTop.y)));
     if (exitCodeOut) {
         *exitCodeOut = 0;
     }
@@ -1318,25 +1124,15 @@ TempStr ImageOrientationResultTemp(Str pdfPath, int pageNo, int* exitCodeOut) {
         SafeEngineRelease(&engine);
         return fail(StrL("ERROR no-image-element"));
     }
-    Pixmap* px = nullptr;
     Str origData = engine->GetImageDataForPageElement(imgEl);
     int dataLen = len(origData);
     str::Free(origData);
-#if OS_WIN
-    RenderedBitmap* bmp = engine->GetImageForPageElement(imgEl);
-    SafeEngineRelease(&engine);
-    if (!bmp) {
-        return fail(StrL("ERROR no-image"));
-    }
-    px = PixmapToBgra(PixmapFromRenderedBitmap(bmp));
-#else
-    px = EngineMupdfPageImagePixmap(engine, imgEl);
+    Pixmap* px = PageElementImagePixmap(engine, imgEl);
     SafeEngineRelease(&engine);
     if (!px) {
         return fail(StrL("ERROR no-image"));
     }
-#endif
-    if (!px || !px->data) {
+    if (!px->data) {
         FreePixmap(px);
         return fail(StrL("ERROR no-pixmap"));
     }
@@ -1538,9 +1334,7 @@ static TempStr DpiResultTemp(Str action, int* exitCodeOut) {
     };
 
     if (str::Eq(action, StrL("hidden"))) {
-        int prevX = dpiX;
-        int prevY = dpiY;
-        DpiSet(240, 240);
+        DpiScope dpiScope(240, 240);
         HWND hwnd = CreateWindowExW(0, L"STATIC", L"DPI test", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
                                     GetModuleHandleW(nullptr), nullptr);
         int layoutDpi = DpiGet();
@@ -1549,7 +1343,6 @@ static TempStr DpiResultTemp(Str action, int* exitCodeOut) {
         if (hwnd) {
             DestroyWindow(hwnd);
         }
-        DpiSet(prevX, prevY);
         out.Append(fmt("layout=%d window=%d font=%d\n", layoutDpi, windowDpi, fontDy));
         return finish(layoutDpi == 240 && windowDpi == 240 && fontDy >= 24 ? 0 : 1);
     }
@@ -1559,7 +1352,7 @@ static TempStr DpiResultTemp(Str action, int* exitCodeOut) {
     if (str::StartsWith(action, StrL("override "))) {
         int pct = 0;
         str::Parse(Str(action.s + 9, len(action) - 9), "%d", &pct);
-        gDpiOverride = pct;
+        SetDpiOverride(pct);
         out.Append(fmt("override=%d\n", pct));
         return finish(0);
     }
@@ -1587,7 +1380,18 @@ static TempStr DpiResultTemp(Str action, int* exitCodeOut) {
 
 // Mouse-drag text selection of rotated glyphs (issue #4839). Finds `word`,
 // presses the first glyph and drags to the last.
-TempStr RotatedTextMouseDragResultTemp(Str word, int* exitCodeOut) {
+// what gpui does for a double-click: a press, and a second press counted
+// as a double-click. On macOS Command is the canvas's Ctrl (CanvasCtrlPressed).
+void TestDoubleClickAt(MainWindow* win, Point pt, bool ctrl) {
+    CanvasSetKeyModifiers(false, ctrl && !OS_DARWIN, ctrl && OS_DARWIN);
+    DocCanvasMouseDown(win, pt.x, pt.y);
+    DocCanvasMouseUp(win, pt.x, pt.y);
+    DocCanvasDoubleClick(win, pt.x, pt.y);
+    DocCanvasMouseUp(win, pt.x, pt.y);
+    CanvasSetKeyModifiers(false, false, false);
+}
+
+TempStr RotatedTextMouseDragResultTemp(Str word, int* exitCodeOut, bool anyText) {
     str::Builder out;
     auto fail = [&](Str msg) -> TempStr {
         out.Append(msg);
@@ -1689,8 +1493,8 @@ TempStr RotatedTextMouseDragResultTemp(Str word, int* exitCodeOut) {
     out.Append(fmt("actionDown=%d actionUp=%d isTextOnly=%d nrects=%d nQuads=%d nTilted=%d selected=%s\n", actionDown,
                    actionUp, isTextOnly ? 1 : 0, nrects, nQuads, nTilted, selected));
 
-    bool ok =
-        (actionDown == (int)MouseAction::SelectingText) && isTextOnly && nTilted > 0 && str::ContainsI(selected, word);
+    bool ok = (actionDown == (int)MouseAction::SelectingText) && isTextOnly && (anyText || nTilted > 0) &&
+              str::ContainsI(selected, word);
     if (!ok) {
         if (exitCodeOut) {
             *exitCodeOut = 1;
@@ -1735,6 +1539,18 @@ static void ExecuteControlRequest(ControlRequest* req) {
             }
             SetNotificationsEnabled(enabled != 0);
             AppendTestResult(req, 0, enabled ? StrL("OK enabled") : StrL("OK disabled"));
+            break;
+        }
+
+        case ControlCmd::TestSynctex: {
+            i32 line = 0;
+            Str pdf = StringArg(req, 0);
+            Str src = StringArg(req, 1);
+            if (len(pdf) == 0 || len(src) == 0 || !IntArg(req, 2, line)) {
+                AppendError(req, StrL("TestSynctex expects string pdf, string source, int line"));
+                break;
+            }
+            AppendTestResult(req, 0, SynctexResultTemp(pdf, src, line));
             break;
         }
 
@@ -1875,6 +1691,28 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestTrim: {
+            int exitCode = 0;
+            Str res = TrimTestResultTemp(StringArg(req, 0), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestTrimDialog: {
+            int exitCode = 0;
+            Str res = TrimDialogTestResultTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestContentEdit: {
+            int exitCode = 0;
+            Str res = ContentEditTestResultTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2),
+                                                StringArg(req, 3), StringArg(req, 4), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestFavoriteNav: {
             i32 pageNo = 0;
             IntArg(req, 1, pageNo);
@@ -1960,7 +1798,15 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 AppendTestResult(req, 2, StrL("NOTREADY no-window"));
                 break;
             }
-            AppendTestResult(req, 0, SelectTextKeyboardResultTemp(win));
+            // what holds the keys: a focused text field takes the caret keys
+            gp::Window* gw = win->gpuiWin;
+            int focusId = gw ? (int)gw->focusId : 0;
+            gp::InputState* in = gw && gw->input && gw->input->focused ? gw->input : nullptr;
+            Str label = in ? FromGpui(in->accessibilityLabel) : Str{};
+            Str placeholder = in ? FromGpui(in->accessibilityPlaceholder) : Str{};
+            AppendTestResult(req, 0,
+                             fmt("%s focusId=%d textFocused=%d textLabel=%s textPlaceholder=%s",
+                                 SelectTextKeyboardResultTemp(win), focusId, in ? 1 : 0, label, placeholder));
             break;
         }
 
@@ -2006,8 +1852,10 @@ static void ExecuteControlRequest(ControlRequest* req) {
         }
 
         case ControlCmd::TestSelectWordEdges: {
+            int pageNo = 1;
+            IntArg(req, 1, pageNo);
             int exitCode = 0;
-            Str res = SelectWordEdgesResultTemp(StringArg(req, 0), &exitCode);
+            Str res = SelectWordEdgesResultTemp(StringArg(req, 0), pageNo, &exitCode);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -2116,6 +1964,13 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestTocEditBookmark: {
+            int exitCode = 0;
+            Str res = TocEditBookmarkResultTemp(StringArg(req, 0), StringArg(req, 1), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestTocRows: {
             int exitCode = 0;
             Str res = TocRowsResultTemp(&exitCode);
@@ -2152,6 +2007,47 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 TabsSelect(win, a);
             }
             AppendTestResult(req, 0, StripGroupsStateTemp(win));
+            break;
+        }
+
+        case ControlCmd::TestIssueReport: {
+            Str res;
+            if (gForTesting) {
+                res = IssueReportDialogTestTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2),
+                                                StringArg(req, 3));
+            }
+            AppendTestResult(req, gForTesting ? 0 : 1, res);
+            break;
+        }
+
+        case ControlCmd::TestCustomizeToolbar: {
+            i32 arg = -1;
+            IntArg(req, 1, arg);
+            AppendTestResult(req, 0, CustomizeToolbarDialogTestTemp(StringArg(req, 0), arg));
+            break;
+        }
+
+        case ControlCmd::TestCommentEdit: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, CommentEditTestTemp(win, StringArg(req, 0), StringArg(req, 1)));
+            break;
+        }
+
+        case ControlCmd::TestCommentHover: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, CommentHoverTestTemp(win, StringArg(req, 0), StringArg(req, 1)));
+            break;
+        }
+
+        case ControlCmd::TestAnnotMark: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, AnnotMarkTestTemp(win, StringArg(req, 0)));
+            break;
+        }
+
+        case ControlCmd::TestManageStamps: {
+            AppendTestResult(req, 0,
+                             ManageStampsDialogTestTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2)));
             break;
         }
 
@@ -2368,6 +2264,20 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestAIChatSessions: {
+            int exitCode = 0;
+            Str res = AIChatSessionsTestTemp(&exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestPdfAdjustment:
+            TestPdfAdjustment(req);
+            break;
+        case ControlCmd::TestDocumentText:
+            SetTestDocumentText(StringArg(req, 0));
+            AppendTestResult(req, 0, StrL("OK"));
+            break;
         case ControlCmd::TestSaveFileName: {
 #if OS_WIN
             SetTestSaveFileName(StringArg(req, 0));
@@ -2948,8 +2858,8 @@ static void ExecuteControlRequest(ControlRequest* req) {
             Rect frame = win->frameRc;
             Rect canvas = win->canvasRc;
             bool captionHidden = win->tabsInTitlebar && !gSettings->showCaption && !win->captionOverlayShown;
-            int menuDy = (win->isMenuBarVisible && !AppShellNativeMenu() && !captionHidden) ? kMenuBarDy : 0;
-            int tabsDy = TabsAreVisible(win) ? kTabBarDy : 0;
+            int menuDy = (win->isMenuBarVisible && !AppShellNativeMenu() && !captionHidden) ? MenuBarDy() : 0;
+            int tabsDy = TabsAreVisible(win) ? TabBarDy() : 0;
             int toolbarDy = ToolbarDy(win);
             int sidebarDx = (win->uiState.tocVisible || win->uiState.favVisible) ? win->sidebarDx : 0;
             AppendLayoutRect(out, StrL("frame"), true, frame);
@@ -2970,7 +2880,7 @@ static void ExecuteControlRequest(ControlRequest* req) {
             AppendLayoutRect(out, StrL("favoritesTab"), favAsTab, favAsTab ? canvas : Rect{});
             SidebarContent topContent = tab ? tab->sidebarContent : SidebarContent::Bookmarks;
             int sideX = border;
-            if (sidebarDx > 0 && gSettings && gSettings->sidebarOnRight) {
+            if (sidebarDx > 0 && AppShellSidebarOnRight()) {
                 sideX = canvas.x + canvas.dx + kSplitterDx;
             }
             Rect sideRc{sideX, topDy, sidebarDx, canvas.dy};
@@ -2978,7 +2888,7 @@ static void ExecuteControlRequest(ControlRequest* req) {
             bool floats = AppShellSidebarFloats(win);
             bool sideShown = !floats || win->sidebarOverlayShown;
             if (floats) {
-                bool onRight = gSettings && gSettings->sidebarOnRight;
+                bool onRight = AppShellSidebarOnRight();
                 sideRc = {onRight ? canvas.x + canvas.dx - sidebarDx : canvas.x, canvas.y, sidebarDx, canvas.dy};
             }
             bool topShown = win->uiState.tocVisible && sideShown;
@@ -2997,8 +2907,10 @@ static void ExecuteControlRequest(ControlRequest* req) {
                            win->scrollV.nMax, win->scrollV.nPage));
             out.Append(fmt("scrollH pos=%d min=%d max=%d page=%d\n", win->scrollH.nPos, win->scrollH.nMin,
                            win->scrollH.nMax, win->scrollH.nPage));
+            out.Append(OverlayScrollbarFindMarkersReportTemp(win->overlayScrollV));
             DisplayModel* dm = win->AsFixed();
             if (dm) {
+                out.Append(fmt("renderScale=%.3f\n", (double)dm->renderScale));
                 out.Append(
                     fmt("pages count=%d spacing=%d,%d\n", dm->PageCount(), dm->pageSpacing.dx, dm->pageSpacing.dy));
                 int n = dm->PageCount() < 8 ? dm->PageCount() : 8;
@@ -3034,13 +2946,15 @@ static void ExecuteControlRequest(ControlRequest* req) {
             int wrapCount = 0;
             CanvasBmpWrapStats(wrapMs, wrapCount);
             int nEntries = 0;
-            i64 cacheBytes = gRenderCache ? gRenderCache->CacheBytes(nEntries) : 0;
+            i64 budget = 0;
+            i64 cacheBytes = gRenderCache ? gRenderCache->CacheBytes(nEntries, &budget) : 0;
             const char* shownWhy = "";
             AppendTestResult(req, 0,
-                             fmt("%s bmpWrapMs=%.0f bmpWrapCount=%d cacheEntries=%d/%d cacheKB=%d firstPaintMs=%.0f "
+                             fmt("%s bmpWrapMs=%.0f bmpWrapCount=%d cacheEntries=%d cacheKB=%lld cacheBudgetKB=%lld "
+                                 "firstPaintMs=%.0f "
                                  "windowShownMs=%.0f "
                                  "windowShownWhy=%s",
-                                 frames, wrapMs, wrapCount, nEntries, kMaxBitmapsCached, (int)(cacheBytes / 1024),
+                                 frames, wrapMs, wrapCount, nEntries, cacheBytes / 1024, budget / 1024,
                                  CanvasFirstPaintMs(), AppShellStartupShownMs(&shownWhy), Str(shownWhy)));
             break;
         }
@@ -3104,10 +3018,12 @@ static void ExecuteControlRequest(ControlRequest* req) {
             Str action = StringArg(req, 0);
             i32 x = 0;
             i32 y = 0;
+            i32 pageNo = 0;
             IntArg(req, 1, x);
             IntArg(req, 2, y);
+            IntArg(req, 3, pageNo);
             int exitCode = 0;
-            Str res = RefHoverResultTemp(action, x, y, &exitCode);
+            Str res = RefHoverResultTemp(action, x, y, pageNo, &exitCode);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -3149,6 +3065,27 @@ static void ExecuteControlRequest(ControlRequest* req) {
             Str cmd = StringArg(req, 0);
             bool ok = ExecuteDdeCmds(cmd);
             AppendTestResult(req, ok ? 0 : 1, ok ? StrL("1") : StrL("0"));
+            break;
+        }
+
+        case ControlCmd::TestSelectTab: {
+            MainWindow* win = FirstWindow();
+            if (!win) {
+                AppendTestResult(req, 2, StrL("NOTREADY no-window"));
+                break;
+            }
+            i32 idx = -1;
+            IntArg(req, 0, idx);
+            int nTabs = len(win->Tabs());
+            if (idx >= nTabs) {
+                AppendTestResult(req, 1, fmt("bad tab index %d, count=%d", idx, nTabs));
+                break;
+            }
+            if (idx >= 0) {
+                TabsSelect(win, idx);
+            }
+            int curr = win->CurrentTab() ? win->GetTabIdx(win->CurrentTab()) : -1;
+            AppendTestResult(req, 0, fmt("idx=%d count=%d", curr, nTabs));
             break;
         }
 
@@ -3237,7 +3174,8 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 AppendTestResult(req, 0, FileHistoryMenuIdsTemp(win));
                 break;
             }
-            AppendTestResult(req, 0, MainMenuResultTemp(win));
+            bool installed = str::EqI(StringArg(req, 0), StrL("installed"));
+            AppendTestResult(req, 0, MainMenuResultTemp(win, installed));
             break;
         }
 
@@ -3260,7 +3198,9 @@ static void ExecuteControlRequest(ControlRequest* req) {
             IntArg(req, 1, y);
             // a frame point, as TestMarkupAnnots' screen= reports it
             Point pt = FramePointToCanvas(win, Point{x, y});
-            AppendTestResult(req, 0, ContextMenuAtPointResultTemp(win, pt.x, pt.y));
+            Str name = StringArg(req, 2);
+            int invoke = name ? GetCommandIdByName(name) : 0;
+            AppendTestResult(req, 0, ContextMenuAtPointResultTemp(win, pt.x, pt.y, invoke));
             break;
         }
 
@@ -3272,6 +3212,10 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 res = PropertiesDialogButtonsTemp(&exitCode);
             } else if (str::Eq(action, StrL("text"))) {
                 res = PropertiesDialogTextTemp(&exitCode);
+            } else if (str::Eq(action, StrL("update-eutl"))) {
+                res = PropertiesDialogClickUpdateEutlTemp(&exitCode);
+            } else if (str::Eq(action, StrL("cancel-eutl"))) {
+                res = PropertiesDialogClickCancelEutlTemp(&exitCode);
             }
             AppendTestResult(req, exitCode, res);
             break;
@@ -3332,6 +3276,29 @@ static void ExecuteControlRequest(ControlRequest* req) {
             if (len(op) > 0) {
                 i32 arg = 0;
                 IntArg(req, 1, arg);
+                // notifications of the first window: 0 = count, 1 = show an ad-hoc one,
+                // 2 / 3 = show one of a test group tied to tab 0 / 1
+                if (str::Eq(op, StrL("notif"))) {
+                    MainWindow* win = FirstWindow();
+                    if (!win) {
+                        AppendTestResult(req, 2, StrL("NOTREADY no-window"));
+                        break;
+                    }
+                    static Kind kNotifTestGroup = "notifTestGroup";
+                    if (arg == 1) {
+                        ShowTemporaryNotification(win, StrL("ad-hoc"), 0);
+                    } else if (arg == 2 || arg == 3) {
+                        NotificationCreateArgs nargs;
+                        nargs.win = win;
+                        nargs.groupId = kNotifTestGroup;
+                        nargs.tab = win->GetTab(arg - 2);
+                        nargs.msg = StrL("grouped");
+                        nargs.plainText = true;
+                        ShowNotification(nargs);
+                    }
+                    AppendTestResult(req, 0, fmt("OK count=%d", NotificationCountForWindow(win)));
+                    break;
+                }
                 if (str::Eq(op, StrL("menubuilds"))) {
                     AppendTestResult(req, 0, fmt("OK builds=%d", MenuBuildCount()));
                     break;
@@ -3353,6 +3320,14 @@ static void ExecuteControlRequest(ControlRequest* req) {
                     AppendTestResult(req, 0, StrL("ok"));
                     break;
                 }
+#if OS_DARWIN
+                // arg: FullScreenTest (0 state, 1 toggle, 2 show / 3 hide the title bar, 4 close borderless)
+                if (str::Eq(op, StrL("macfullscreen"))) {
+                    AppShellTestFullScreen(FirstWindow(), (FullScreenTest)arg);
+                    AppendTestResult(req, 0, AppShellFullScreenStateTemp(FirstWindow()));
+                    break;
+                }
+#endif
                 // mac has no HWND to MoveWindow. x,y,dx,dy then the window index.
                 if (str::Eq(op, StrL("place"))) {
                     i32 y = 0, dx = 0, dy = 0, winIdx = 0;
@@ -3568,14 +3543,31 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestCtrlDoubleClickWords: {
+            int exitCode = 0;
+            Str res = CtrlDoubleClickWordsResultTemp(StringArg(req, 0), StringArg(req, 1), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestTranslateTip: {
+            int exitCode = 0;
+            Str res = TranslateTipTestResultTemp(StringArg(req, 0), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestRotatedTextMouseDrag: {
             Str word = StringArg(req, 0);
             if (len(word) == 0) {
                 AppendError(req, StrL("TestRotatedTextMouseDrag expects string word"));
                 break;
             }
+            // 1: any text, not only rotated
+            int anyText = 0;
+            IntArg(req, 1, anyText);
             int exitCode = 0;
-            Str res = RotatedTextMouseDragResultTemp(word, &exitCode);
+            Str res = RotatedTextMouseDragResultTemp(word, &exitCode, anyText != 0);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -3719,6 +3711,30 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestSaveFileAs: {
+            Str dstPath = StringArg(req, 0);
+            if (len(dstPath) == 0) {
+                AppendError(req, StrL("TestSaveFileAs expects string dstPath"));
+                break;
+            }
+            int exitCode = 0;
+            Str res = SaveFileAsResultTemp(dstPath, &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestScrollToLink: {
+            i32 minDelta = 50;
+            IntArg(req, 0, minDelta);
+            // optional zoom in percent; -1 for Fit Page
+            i32 zoom = 200;
+            IntArg(req, 1, zoom);
+            int exitCode = 0;
+            Str res = ScrollToLinkResultTemp(minDelta, &exitCode, zoom == -1 ? kZoomFitPage : (float)zoom);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         default:
             // ng: orig answers the rest through SumatraTest.cpp and the win32
             // layout probes; neither is in this port (step 18)
@@ -3763,6 +3779,15 @@ void SnapshotRenderIdle(ControlRequest* req) {
     }
 #endif
     uitask::DrainQueue();
+    // a drained task can swap the document (a background reload's finish),
+    // which frees the DisplayModel taken above
+    win = FirstWindow();
+    dm = win && win->IsDocLoaded() ? win->AsFixed() : nullptr;
+    if (!dm) {
+        str::BufSet(Str(req->idleInfo, dimofi(req->idleInfo)), StrL("doc-changed"));
+        req->done.Set();
+        return;
+    }
 
     float zoomV = dm->GetZoomVirtual(true);
     int pageNo = dm->FirstVisiblePageNo();
@@ -3988,7 +4013,27 @@ void SumatraControlThread(ControlThreadArg* arg) {
             logf("poll() failed for control socket, errno=%d\n", errno);
             break;
         }
-        if ((fds[0].revents & POLLIN) != 0) {
+        // Only the connections present at poll() have readiness results.
+        for (int i = nConns - 1; i >= 0 && !stop; i--) {
+            short rev = fds[i + 1].revents;
+            if ((rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) {
+                continue;
+            }
+            bool quit = false;
+            bool keep = (rev & POLLIN) != 0 && HandleControlRequest(conns[i], &quit);
+            if (quit) {
+                stop = true;
+            }
+            if (keep && !stop) {
+                continue;
+            }
+            // The client reads the reply before it sees the close.
+            shutdown(conns[i], SHUT_WR);
+            close(conns[i]);
+            nConns--;
+            conns[i] = conns[nConns];
+        }
+        if (!stop && (fds[0].revents & POLLIN) != 0) {
             int conn = accept(listener, nullptr, nullptr);
             if (conn >= 0) {
                 if (nConns < kMaxConns) {
@@ -4000,30 +4045,6 @@ void SumatraControlThread(ControlThreadArg* arg) {
                 logf("accept() failed for control socket, errno=%d\n", errno);
                 break;
             }
-        }
-        for (int i = 0; i < nConns;) {
-            short rev = fds[i + 1].revents;
-            if ((rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) {
-                i++;
-                continue;
-            }
-            bool quit = false;
-            bool keep = (rev & POLLIN) != 0 && HandleControlRequest(conns[i], &quit);
-            if (quit) {
-                stop = true;
-            }
-            if (keep && !stop) {
-                i++;
-                continue;
-            }
-            // the client reads the reply (to Quit, too) before it sees the close.
-            // fds[] still describes this slot, so the swapped connection waits
-            // for the next poll.
-            shutdown(conns[i], SHUT_WR);
-            close(conns[i]);
-            nConns--;
-            conns[i] = conns[nConns];
-            i++;
         }
     }
     for (int i = 0; i < nConns; i++) {

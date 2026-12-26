@@ -48,6 +48,8 @@ enum class Arg {
     DumpExif = 80, DumpChm = 81, Control = 82, UnitTests = 83,
     ForAi = 84, NewWindowTabs = 85, HtmlBackend = 86, NoDesktopShortcut = 87,
     StartPerfLog = 88, LogPerfFile = 89, ConfigureRestrictedUse = 90, WithThumbnails = 91,
+    SendMeAFileUrl = 92, SendMeAFileApiKey = 93, InstallFromPortable = 94, ApplyShellOptions = 95,
+    CrashFiles = 96,
 };
 
 static SeqStrings gArgNames =
@@ -73,7 +75,9 @@ static SeqStrings gArgNames =
     "for-testing\0" "quicklook\0" "quicklook-agent\0" "window-pos\0"
     "dump-exif\0" "dump-chm\0" "dbg-control\0" "unit-tests\0"
     "for-ai\0" "new-window-tabs\0" "html-backend\0" "no-desktop-shortcut\0"
-    "start-perf-log\0" "log-perf-file\0" "configure-restricted-use\0" "with-thumbnails\0";
+    "start-perf-log\0" "log-perf-file\0" "configure-restricted-use\0" "with-thumbnails\0"
+    "sendmeafile-url\0" "sendmeafile-api-key\0" "install-from-portable\0" "apply-shell-options\0"
+    "crash-files\0";
 // clang-format on
 // @gen-end flags
 
@@ -538,6 +542,11 @@ static void ParseFlagNodes(Arena* a, StrNode* firstArg, Flags& i, Str toolNames)
             i.install = true;
             continue;
         }
+        if (arg == Arg::InstallFromPortable) {
+            i.installFromPortable = true;
+            i.install = true;
+            continue;
+        }
         if (arg == Arg::FastInstall) {
             i.fastInstall = true;
             continue;
@@ -581,6 +590,13 @@ static void ParseFlagNodes(Arena* a, StrNode* firstArg, Flags& i, Str toolNames)
         }
         if (arg == Arg::ForTesting) {
             i.forTesting = true;
+            continue;
+        }
+        if (arg == Arg::SendMeAFileUrl || arg == Arg::SendMeAFileApiKey) {
+            if (AdditionalParam(nextArg)) {
+                Str& value = arg == Arg::SendMeAFileUrl ? i.sendMeAFileUrl : i.sendMeAFileApiKey;
+                value = str::Dup(a, EatParam(nextArg));
+            }
             continue;
         }
         if (arg == Arg::QuickLook) {
@@ -652,6 +668,12 @@ static void ParseFlagNodes(Arena* a, StrNode* firstArg, Flags& i, Str toolNames)
         if (arg == Arg::LogToFile) {
             i.logFile = str::Dup(a, param);
             i.log = true;
+            continue;
+        }
+
+        if (arg == Arg::ApplyShellOptions || arg == Arg::CrashFiles) {
+            Str& value = arg == Arg::CrashFiles ? i.crashFiles : i.applyShellOptions;
+            value = str::Dup(a, param);
             continue;
         }
 

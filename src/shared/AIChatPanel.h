@@ -19,17 +19,23 @@ constexpr char kAntiGravityDefaultModel[] = "gemini-3.8-flash-medium";
 AIChatProvider* GetAntiGravityProvider();
 
 AIChatProvider* GetAIChatProvider(int providerId);
+// implemented by each app
+void AIChatModelsChanged(AIChatProvider* p);
 
 void CreateAIChatPanel(MainWindow* win);
 void DestroyAIChatPanel(MainWindow* win);
+void DeleteAIChatWebViewDataDirs();
 void ShutdownAIChatForMainWindow(MainWindow* win);
 
 void OnAIChatToggle(MainWindow* win, int providerId);
-void AIChatPanelHideView(MainWindow* win);
+// CmdToggleAIChat: closes the current tab's chat or opens one
+void OnAIChatToggleCurrent(MainWindow* win);
 void OnAIChatTabChanged(MainWindow* win);
+void AIChatLanguageChanged(MainWindow* win);
 void UpdateAIChatTheme(MainWindow* win);
 void UpdateAIChatDpi(MainWindow* win, int dpi);
 void RelayoutAIChatPanel(MainWindow* win);
+void UpdateAIChatPanelRtl(MainWindow* win, bool rtl);
 
 gpui::El* AIChatPanelBuild(MainWindow* win, gpui::Ctx* cx);
 void AIChatTick(MainWindow* win, int elapsedMs);

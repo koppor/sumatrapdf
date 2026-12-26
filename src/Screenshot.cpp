@@ -302,7 +302,6 @@ bool SetHotkeyWnd::Create(HWND owner) {
         args.font = fontText;
         args.isRtl = isRtl;
         args.bgColor = colBg;
-        args.icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(GetAppIconID()));
         CreateCustom(args);
     }
     if (!hwnd) {
@@ -318,6 +317,7 @@ bool SetHotkeyWnd::Create(HWND owner) {
         // the combination, a key-cap a key, on a line of its own
         auto* t = new VirtRichText();
         t->font = fontText;
+        t->SetRtl(IsUIRtl());
         hotkeyDisplay = t;
         HBox* row = NewDlgRow();
         row->minDy = DpiScale(kToolDlgLineDy);

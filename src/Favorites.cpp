@@ -21,6 +21,7 @@
 #include "FileHistory.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "Toolbar.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "resource.h"
@@ -35,6 +36,7 @@
 #include "FilterHighlightDraw.h"
 #include "PagePosition.h"
 #include "SidebarPanel.h"
+#include "TableOfContents.h"
 #include "Favorites.h"
 #include "MenuDefs.h"
 
@@ -113,7 +115,7 @@ void AppendFavMenus(MenuRef m, Str currFilePath) {
         }
         AppendFavMenuItems(sub, f, favs, favIdx, combined, f == currFileFav);
         if (!combined) {
-            Str s = Tr("Current file");
+            Str s = Tr("Current File");
             if (f != currFileFav) {
                 s = MenuToSafeStringTemp(path::GetBaseNameTemp(filePath));
             }
@@ -329,6 +331,8 @@ void ToggleFavoritesTab(MainWindow* win) {
 }
 
 void UpdateFavoritesTree(MainWindow* win) {
+    RefreshTocFavorites(win);
+    ToolbarUpdateStateForWindow(win, false);
     TreeView* treeView = win->favTreeView;
     // rebuild (honors current search filter if any)
     ApplyFavFilter(win);
@@ -433,10 +437,10 @@ static void DrawFavItemText(TreeView::CustomDrawEvent* ev, MainWindow* win) {
     }
     bool hasFocus = (GetFocus() == tv->hwnd);
     Color bgCol, txtCol;
-    ResolveTreeFilterItemColors(hdc, itemRect, tv->bgColor, tv->textColor, isSelected, hasFocus, &bgCol, &txtCol);
+    ResolveTreeFilterItemColors(tv->bgColor, tv->textColor, isSelected, hasFocus, &bgCol, &txtCol);
     GfxHdc gfx(hdc);
-    DrawTreeItemFilterHighlight(&gfx, labelRect, fti->text, words, bgCol, txtCol, tv->GetFont(), fti->fileNameOffset,
-                                fti->fileNameLen);
+    DrawTreeItemFilterHighlight(&gfx, labelRect, fti->text, words, bgCol, txtCol, tv->GetFont(), true,
+                                fti->fileNameOffset, fti->fileNameLen);
     if ((cd->uItemState & CDIS_FOCUS) && isSelected && hasFocus) {
         gfx.DrawFocusRect(labelRect);
     }

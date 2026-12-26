@@ -544,6 +544,12 @@ fz_document *fz_open_document_with_stream(fz_context *ctx, const char *magic, fz
 fz_document *fz_open_document_with_stream_and_dir(fz_context *ctx, const char *magic, fz_stream *stream, fz_archive *dir);
 
 /**
+	Open Markdown from a stream, preserving soft line breaks as hard breaks.
+	The caller retains ownership of the stream and optional directory archive.
+*/
+fz_document *fz_open_markdown_with_hardbreaks(fz_context *ctx, fz_stream *stream, fz_archive *dir);
+
+/**
 	Open a document using a buffer rather than opening a file on disk.
 */
 fz_document *fz_open_document_with_buffer(fz_context *ctx, const char *magic, fz_buffer *buffer);
@@ -1136,5 +1142,12 @@ struct fz_document_handler
 	int wants_file;
 	fz_document_handler_fin_fn *fin;
 };
+
+/* SumatraPDF: access an EPUB's own archive and its laid-out narration targets. */
+fz_archive *fz_epub_narration_archive(fz_document *doc);
+int fz_epub_fragment_rects(fz_context *ctx, fz_document *doc, int chapter, const char *id,
+	int *pages, fz_rect *rects, int max);
+/* SumatraPDF: return the target paragraph's bounds on the destination page. */
+int fz_epub_link_paragraph(fz_context *ctx, fz_document *doc, int chapter, int page, const char *id, fz_rect *rect);
 
 #endif

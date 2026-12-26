@@ -1,8 +1,9 @@
 import { Socket, createConnection } from "node:net";
-import { IS_WIN } from "./host.ts";
+import { IS_MAC, IS_WIN } from "./host.ts";
 import { macControlRequest, registerControlPath } from "./mac-control.ts";
 import { ensureModifierKeysUp, killAndWait, testWindowPos } from "./winapi.ts";
-import { drainProcStderr, SLOW_BUILD_FACTOR } from "./util.ts";
+import { processReuseWanted } from "./process-reuse.ts";
+import { drainProcStderr, EXE, SLOW_BUILD_FACTOR } from "./util.ts";
 
 export enum ControlCommand {
   Ping = 1,
@@ -125,6 +126,8 @@ export enum ControlCommand {
   TestQuitProcess = 130,
   // Rename File (F2) to a path, without its dialog
   TestRenameFile = 131,
+  // ng only: open a file through the drop handler.
+  TestOpenFiles = 132,
   // holds background chapter layout (1) or lets it run (0)
   TestChapterLayoutHold = 133,
   // the path the next Save As takes, without its dialog
@@ -205,6 +208,31 @@ export enum ControlCommand {
   TestOpenFileNames = 176,
   // orig: the next "Unsaved changes" prompt fails as if TaskDialogIndirect had
   TestFailSavePrompt = 177,
+  // orig: ["closepaint"] closes the open tab groups dialog with a paint before its end
+  TestTabGroups = 178,
+  // "pending=<0|1> sel=<n>", then the AI chat session combo's items, a line each
+  TestAIChatSessions = 179,
+  // orig: ["force"] paints Windows 10's top frame edge on any Windows; "edge=<rows> color=<rrggbb>"
+  TestFrameTopEdge = 180,
+  TestDocumentText = 181,
+  TestPdfAdjustment = 182,
+  TestIssueReport = 183,
+  TestCustomizeToolbar = 184,
+  TestManageStamps = 195,
+  TestCommentEdit = 196,
+  TestCommentHover = 197,
+  TestAnnotMark = 198,
+  TestTocEditBookmark = 189,
+  TestCtrlDoubleClickWords = 199,
+  TestTranslateTip = 200,
+  // [op]: boxes | scan | wait: the trim modes' page boxes and the scan state
+  TestTrim = 201,
+  // [op, a, b]: the trim dialog: state | set top bottom | suggest | clear | ok | cancel
+  TestTrimDialog = 202,
+  // [op, page, idx, a, b]: the content editor: list page | move page idx dx dy |
+  // scale page idx sx sy | delete page idx | settext page idx utf8 | mode on|off |
+  // select page idx | selrect | state
+  TestContentEdit = 203,
 }
 
 export type ControlArg = number | string | Uint8Array | ControlArg[];
@@ -544,6 +572,9 @@ function cleanEnv(env: Record<string, string | undefined> | undefined): Record<s
 
 export class ControlClient {
   private nextId = 1;
+  // A shared process stays up. quit() releases its documents and drops the pipe.
+  detachOnQuit = false;
+  beforeDetach: (() => Promise<void>) | null = null;
 
   constructor(readonly socket: Socket) {
     socket.on("error", swallowSocketError);
@@ -569,7 +600,7 @@ export class ControlClient {
   async request(cmd: ControlCommand, args: ControlArg[] = []): Promise<ControlArg[]> {
     // The node socket's read loop spins on macOS once a second connection is
     // also talking. Window messages already use that connection; use it here too.
-    if (!IS_WIN) {
+    if (IS_MAC) {
       return macControlRequest(cmd, args);
     }
     if (this.socket.destroyed) {
@@ -609,6 +640,16 @@ export class ControlClient {
   // the "Unsaved changes" prompt. Call resolveUnsavedChanges("save") before
   // to keep them.
   async quit(): Promise<void> {
+    if (this.detachOnQuit) {
+      try {
+        if (this.beforeDetach) {
+          await this.beforeDetach();
+        }
+      } finally {
+        this.close();
+      }
+      return;
+    }
     try {
       await this.request(ControlCommand.Quit);
     } finally {
@@ -729,7 +770,7 @@ export class ControlClient {
     }
     const m =
       /OK sel=(-?\d+) entries=(\d+) searchFocus=(\d) searchBox=(\d) search=(-?\d+),(-?\d+),(-?\d+),(-?\d+) outline=(-?\d+),(-?\d+),(-?\d+),(-?\d+) outlineFull=(-?\d+),(-?\d+),(-?\d+),(-?\d+) path=(.*) listView=(\d) listIcon=(-?\d+),(-?\d+),(-?\d+),(-?\d+) thumbsArea=(-?\d+),(-?\d+),(-?\d+),(-?\d+) lastCaption=(-?\d+),(-?\d+),(-?\d+),(-?\d+) tip=(\d,-?\d+) tipRect=(-?\d+),(-?\d+),(-?\d+),(-?\d+) vbar=(\d) logo=(-?\d+),(-?\d+),(-?\d+),(-?\d+) open=(-?\d+),(-?\d+),(-?\d+),(-?\d+) views=(-?\d+),(-?\d+),(-?\d+),(-?\d+) tipText=(-?\d+),(-?\d+),(-?\d+),(-?\d+)$/.exec(
-        raw,
+        raw.split("\n", 1)[0]!,
       );
     if (!m) {
       throw new Error(`homeSelection: could not parse '${raw}'`);
@@ -989,6 +1030,56 @@ export function uniquePipeName(prefix = "sumatra-control"): string {
 // -for-testing run; must match kDebugReportTestExitCode in src/base/CrashHandler.cpp
 export const DEBUG_REPORT_EXIT_CODE = 105;
 
+// One process for the tests that only reopen a document. A launch that needs
+// its own process ends that session first.
+async function runReusedSumatra<T>(
+  fn: (client: ControlClient, proc: Bun.Subprocess) => Promise<T>,
+  extraArgs: string[],
+  options: { defaultWindowPos?: boolean },
+): Promise<T> {
+  const { launchControlled } = await import("./win-automation.ts");
+  const launched = await launchControlled(extraArgs, { defaultWindowPos: options.defaultWindowPos });
+  let result: T | undefined;
+  let fnErr: unknown;
+  let fnOk = false;
+  try {
+    result = await fn(launched.client, launched.proc);
+    fnOk = true;
+  } catch (e) {
+    fnErr = e;
+  } finally {
+    try {
+      await launched.client.quit();
+    } catch (e) {
+      if (!launched.client.detachOnQuit) {
+        await killAndWait(launched.proc);
+      } else {
+        console.error(`shared session release: ${(e as Error)?.message ?? e}`);
+      }
+    }
+  }
+  if (!fnOk) {
+    throw fnErr;
+  }
+  if (launched.client.detachOnQuit) {
+    return result as T;
+  }
+  const quitMs = 30_000 * SLOW_BUILD_FACTOR;
+  const exitCode = await Promise.race([
+    launched.proc.exited,
+    new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), quitMs)),
+  ]);
+  if (exitCode === "timeout") {
+    await killAndWait(launched.proc);
+    throw new Error(`SumatraPDF did not exit within ${quitMs / 1000}s of Quit`);
+  }
+  if (exitCode !== 0) {
+    const what = exitCode === DEBUG_REPORT_EXIT_CODE ? "debug report (ReportIf) fired" : `exit code ${exitCode}`;
+    throw new Error(`SumatraPDF: ${what}`);
+  }
+  return result as T;
+}
+
 // fn also gets the spawned process so a test can combine control commands with
 // real window messages (its pid is what finds the app's windows)
 export async function withControlledSumatra<T>(
@@ -1017,6 +1108,19 @@ export async function withControlledSumatra<T>(
   // immediately so a verbose ASan dump cannot fill the pipe and stall exit.
   // tests post keys and clicks directly; a held modifier would chord them
   await ensureModifierKeysUp();
+  if (processReuseWanted()) {
+    const { canReuseLaunch, endSharedControlledSession, hasSharedSession } = await import("./win-automation.ts");
+    const join =
+      !options.cwd &&
+      exe === EXE &&
+      canReuseLaunch(extraArgs, { defaultWindowPos: options.defaultWindowPos, env: options.env });
+    if (!join && hasSharedSession()) {
+      await endSharedControlledSession();
+    }
+    if (join) {
+      return await runReusedSumatra(fn, extraArgs, options);
+    }
+  }
   const proc = Bun.spawn([exe, "-for-testing", ...posArgs, "-dbg-control", pipeName, ...extraArgs], {
     stdout: "ignore",
     stderr: "pipe",

@@ -2,18 +2,23 @@
 
 DefaultDisplayMode = automatic
 DefaultZoom = fit page
+DefaultFacingStepOne = false
 DisableJavaScript = false
 AllowExternalImages = false
 EnableTeXEnhancements = false
 EscToExit = false
 FullPathInTitle = false
+DdeNotifyTopic = control
 LazyLoading = false
 MainWindowBackground = #80fff200
 NoHomeTab = false
 NoCaj2pdfConverterDownload = false
 HomePageSortByFrequentlyRead = false
+HomePageSortBy = opened
 HomePageViewMode = thumbnails
-ThumbnailsType = full
+ThumbnailsType = legacy
+FilePicker = os
+PrinterUI = auto
 ReloadModifiedDocuments = true
 ShowSignatureStatus = true
 TemporaryFileShowNotification = true
@@ -24,8 +29,7 @@ RestoreSession = true
 KeepMissingSessionTabs = true
 ReuseInstance = true
 OpenOnOtherDesktop = switch
-ShowMenubar = true
-ShowMenubarWithTabs = false
+ShowMenubar = false
 ShowPageNumberInTabs = false
 ShowHomePageReadingProgress = true
 ShowChaptersInEbooks = false
@@ -37,33 +41,38 @@ PageInfoLocation = notification
 ReadingProgressBarDy = 0
 SearchUIFloating = false
 ShowFavorites = false
+SidebarBottomView = favorites
 ShowSidebarMiddle = false
 SortFavoritesByName = false
 FavoritesManualOrder = false
 ShowToc = true
 AlwaysShowSidebar = false
 ShowThumbnailsIfNoToc = false
-SidebarOnRight = false
+SidebarOnOppositeSide = false
 SidebarAutoHide = false
+SidebarWindowSize = keep
 ShowLinks = false
 ShowDocumentErrors = true
 HighlightFormFields = true
 ClickEdgeToTurnPage = false
 DisableLinks = false
-DisableLeftDragPan = false
+MouseMode = default
 ExplorerQuickLook = false
 RememberViewOffsetOnPageTurn = false
+PreviousPageAtBottom = false
 MouseWheelTurnsPage = false
 InvertMouseWheel = false
 ScrollEdgeTurnsPage = true
 ShowDocumentFocusIndicator = false
 ShowAnnotationNotification = true
+ShowAnnotationWindowOnOpen = false
 ShowFileNavigateHint = true
 ShowAnnotationAuthorInTooltip = false
 ShowTocPageNumbers = true
 TocWrapText = false
 AutoGenerateTOC = false
 ShowStartPage = true
+DisableCrashReports = false
 SidebarDx = 0
 Scrollbars = windows
 ScrollbarInSinglePage = false
@@ -74,9 +83,13 @@ PaddingAfterLastPage = false
 ContinuousScrollFollowsRotation = false
 IgnoreDestinationZoom = false
 HighlightLinkDestination = false
-FlashFindMatch = true
+FlashFindMatch = 1
 CitationHoverDelay = -1
+OfficeUseExternalConverter = false
+OcrEngine = auto
+OcrLanguage = eng
 ReadAloudSpeed = 1
+ReadAloudUseEpubNarration = true
 ReadAloudSentenceColor = #3b82f6
 ReadAloudWordColor = #f59e0b
 ReadingAutoScrollSpeed = 40
@@ -112,10 +125,13 @@ TabsMru = false
 CtrlTabSimple = false
 ZoomLevels = 
 ZoomIncrement = 0
+ZoomWheelIncrement = 0
 FitWidthPercent = 100
 
 FixedPageUI [
 	Grayscale = false
+	NightLight = false
+	NightLightStrength = 50
 	TextColor = #000000
 	BackgroundColor = #ffffff
 	SelectionColor = #ffff00
@@ -164,11 +180,16 @@ ChmUI [
 ]
 
 MarkdownUI [
+	MaxContentWidth = 0
+	FontSize = 0
+	LineSpacing = 0
 	UseFixedPageUI = false
 	PreserveLineBreaks = false
 ]
 
 HtmlUI [
+	FontSize = 0
+	LineSpacing = 0
 	UseFixedPageUI = false
 ]
 
@@ -196,14 +217,16 @@ CodexBuild [
 AntiGravity [
 	Model = gemini-3.8-flash-medium
 	Effort = 1
-	AutoApprove = true
+	AutoApprove = false
 	BgColor = #ffffff
 ]
 
 CustomAI [
 	Name = Custom AI
+	AllowInsecureHTTP = false
 	ApiKeyEnv = CUSTOM_AI_API_KEY
-	IncludeCurrentPage = false
+	UseCredentialManager = false
+	Context = none
 	BgColor = #ffffff
 ]
 
@@ -216,6 +239,7 @@ AIChat [
 
 AIChatSidebarDx = 0
 
+TranslateClaudeModel = haiku
 
 Annotations [
 	HighlightColor = #ffff00
@@ -230,6 +254,8 @@ Annotations [
 	InkColor = #66ffff00
 	InkColors = #66ffff00 #668bf05d #6699defa #66f199d2 #66e24745
 	InkBorderWidth = 16
+	InkGroupDelay = 1000
+	TextIconType = note
 	PopupFontSize = 0
 ]
 
@@ -248,6 +274,7 @@ PrinterDefaults [
 	Collate = default
 	PrintDpi = 0
 	AutoRotate = true
+	PageAlign = center
 ]
 
 Fullscreen [
@@ -262,6 +289,9 @@ SelectionHandlers [
 TextSnippets [
 ]
 
+Stamps [
+]
+
 Shortcuts [
 ]
 
@@ -273,12 +303,18 @@ TabGroups [
 
 CustomScreenDPI = 0
 
+DebugDetectBlockedUI = false
+
 # You're not expected to change those manually
 WindowState = 1
 WindowPos = 0 0 0 0
 SearchUIWindowPos = 0 0 0 0
 AnnotationsWindowShowNote = false
+AnnotationsWindowExpanded = false
+AnnotationsWindowFollowPage = false
+AnnotationsWindowNoteLines = 6
 HelpWindowPos = 0 0 0 0
+AnnotationsWindowPos = 0 0 0 0
 FileStates [
 ]
 SessionData [

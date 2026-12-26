@@ -20,6 +20,7 @@
 #include "Translations.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "Notifications.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "Commands.h"
@@ -30,6 +31,8 @@
 #include "SvgIcons.h"
 #include "CommandPalette.h"
 #include "AnnotTextPopup.h"
+#include "AnnotPlacement.h"
+#include "AnnotPlacementCommon.h"
 #include "AnnotEditToolbar.h"
 #include "AnnotEditToolbarCommon.h"
 
@@ -95,6 +98,8 @@ Str KindName(AnnotEditKind kind) {
             return StrL("alignment");
         case AnnotEditKind::VAlign:
             return StrL("valign");
+        case AnnotEditKind::Cloud:
+            return StrL("cloud");
         case AnnotEditKind::Icon:
             return StrL("icon");
         case AnnotEditKind::Contents:
@@ -383,6 +388,8 @@ void AnnotChanged(WindowTab* tab) {
         return;
     }
     NotifyAnnotationsChanged(tab);
+    // a comment may have been added or removed under the pointer
+    CommentHoverForget(tab->win);
     ToolbarUpdateStateForWindow(tab->win, false);
     MainWindowRerender(tab->win);
     UpdateAnnotEditToolbar(tab->win);
@@ -456,6 +463,11 @@ static TempStr GetKnownColorNameTemp(PdfColor c) {
 }
 
 void NotifyAnnotationsChanged(WindowTab* tab) {
+    // what the pages draw changed: so did their margins
+    DisplayModel* dm = tab ? tab->AsFixed() : nullptr;
+    if (dm) {
+        dm->RestartTrimScanIfNeeded(false);
+    }
     if (tab && tab->win) {
         UpdateAnnotFilterToolbar(tab->win);
     }
@@ -613,6 +625,7 @@ void OnAnnotsProgress(WindowTab* tab) {
     }
     RefreshAnnotFilterAnnotations(tab->win);
     CommandPaletteOnAnnotationsChanged();
+    MaybeAutoOpenAnnotList(tab);
 }
 
 // Dump selected-annotation and loaded-annot count for tests (issue-5933, issue-6023).
@@ -774,6 +787,14 @@ void CollectItems(Annotation* annot, Vec<AnnotEditItem>& out) {
         it.kind = AnnotEditKind::InteriorColor;
         it.color = ColorWithOpacity(InteriorColor(annot), annot, colorCarriesOpacity);
         it.tooltip = Tr("Interior Color");
+        VecAppend(out, it);
+    }
+    // a revision cloud: clicking goes plain, small scallops, large scallops
+    if (AnnotationBorderInColorChip(type)) {
+        AnnotEditItem it;
+        it.kind = AnnotEditKind::Cloud;
+        it.number = BorderCloudiness(annot);
+        it.tooltip = Tr("Cloudy Border");
         VecAppend(out, it);
     }
     if (AnnotationSupportsOpacity(type) && !colorCarriesOpacity) {
@@ -966,16 +987,92 @@ void ChipOpacityPicked(AnnotEditToolbarBase* tb, int percent) {
     AnnotChanged(tab);
 }
 
+static Str FreeTextMeasureFamily(Str family) {
+#if OS_WIN
+    if (str::EqI(family, StrL("Courier"))) {
+        return StrL("Courier New");
+    }
+    if (str::EqI(family, StrL("Times")) || str::EqI(family, StrL("TimesRoman"))) {
+        return StrL("Times New Roman");
+    }
+    if (len(family) == 0 || str::EqI(family, StrL("Helvetica"))) {
+        return StrL("Arial");
+    }
+#else
+    if (len(family) == 0) {
+        return StrL("Helvetica");
+    }
+#endif
+    return family;
+}
+
+float MeasureFreeTextHeight(Annotation* annot, Str text, int textSize, float scale, int width) {
+    textSize = textSize > 0 ? textSize : 12;
+    int fontPx = std::max(6, (int)lroundf((float)textSize * scale));
+    int styleBits = FreeTextFontStyle(annot);
+    PlatformFontStyle style = PlatformFontStyle::Regular;
+    if (styleBits & kFreeTextBold) {
+        style = style | PlatformFontStyle::Bold;
+    }
+    if (styleBits & kFreeTextItalic) {
+        style = style | PlatformFontStyle::Italic;
+    }
+    float sizePt = (float)fontPx * 72.f / 96.f;
+    PlatformFont* font = GetPlatformFont(FreeTextMeasureFamily(FreeTextFontFamily(annot)), sizePt, style);
+
+    int border = BorderWidth(annot);
+    int textWidth = std::max(1, width - (int)ceilf(2.f * FreeTextPadding(border) * scale) - 2);
+    int lineDy = std::max(1, PlatformFontMeasureText(font, StrL("Ag")).dy);
+    int lines = 0;
+    int start = 0;
+    for (int i = 0; i <= len(text); i++) {
+        if (i < len(text) && text.s[i] != '\n') {
+            continue;
+        }
+        int n = i - start;
+        if (n > 0 && text.s[i - 1] == '\r') {
+            n--;
+        }
+        Size size = PlatformFontMeasureText(font, Str(text.s ? text.s + start : nullptr, n), textWidth);
+        int wrapped = (int)lroundf((float)size.dy / (float)lineDy);
+        // GDI may return an over-wide word even when measuring with wrapping.
+        int extra = size.dx > textWidth ? (size.dx - 1) / textWidth : 0;
+        lines += std::max(wrapped, 1) + extra;
+        start = i + 1;
+    }
+    return FreeTextWrappedHeight(lines, textSize, border);
+}
+
 void ChipTextSizePicked(AnnotEditToolbarBase* tb, int size) {
     WindowTab* tab = tb->tab;
     Annotation* annot = tab ? tab->selectedAnnotation : nullptr;
     if (!AnnotationIsLive(annot) || annot != tb->annot) {
         return;
     }
-    if (DefaultAppearanceTextSize(annot) == size) {
+    int oldSize = DefaultAppearanceTextSize(annot);
+    if (oldSize == size) {
         return;
     }
-    SetDefaultAppearanceTextSize(annot, size);
+    {
+        EngineBase* engine = tab->GetEngine();
+        EngineMupdfBeginOperation(engine, "Change text size");
+        defer {
+            EngineMupdfEndOperation(engine);
+        };
+        SetDefaultAppearanceTextSize(annot, size);
+        Str text = Contents(annot);
+        if (Type(annot) == AnnotationType::FreeText && text && size > (oldSize > 0 ? oldSize : 12)) {
+            RectF box = GetRect(annot);
+            // Measure at a fixed scale so the page height does not depend on zoom.
+            constexpr float pixelsPerPoint = 4.f;
+            int width = (int)ceilf(box.dx * pixelsPerPoint);
+            float height = MeasureFreeTextHeight(annot, text, size, pixelsPerPoint, width);
+            if (height > box.dy) {
+                box.dy = height;
+                SetRect(annot, box);
+            }
+        }
+    }
     AnnotChanged(tab);
 }
 
@@ -1011,8 +1108,7 @@ void DeleteAnnotationAndUpdateUI(WindowTab* tab, Annotation* annot) {
         CancelDrag(win);
     }
 
-    DetachAnnotationFromUI(annot);
-    DeleteAnnotation(annot);
+    DeleteAnnotationFromUI(annot);
     RefreshAnnotationLists(tab);
     SetSelectedAnnotation(tab, keepSelected);
     if (IsMainWindowValidAndNotClosing(tab->win)) {
@@ -1049,13 +1145,66 @@ void ShowSelectedAnnotationView(WindowTab* tab) {
     ToolbarUpdateStateForWindow(win, false);
 }
 
+void GoToAdjacentAnnotation(MainWindow* win, bool next) {
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    DisplayModel* dm = tab ? tab->AsFixed() : nullptr;
+    EngineBase* engine = dm ? dm->GetEngine() : nullptr;
+    if (!EngineSupportsAnnotations(engine)) {
+        return;
+    }
+    // continue from the selected annotation, unless the user scrolled away from
+    // it. A posted ShowSelectedAnnotationView is still about to go to its page.
+    Annotation* sel = tab->selectedAnnotation;
+    if (!AnnotationIsLive(sel) || !(tab->pendingShowSelectedAnnotation || dm->PageVisible(sel->pageNo))) {
+        sel = nullptr;
+    }
+    int nPages = dm->PageCount();
+    int dir = next ? 1 : -1;
+    int pageNo = sel ? sel->pageNo : dm->CurrentPageNo();
+    if (pageNo < 1 || pageNo > nPages) {
+        pageNo = 1;
+    }
+    // with no annotation to continue from, "previous" is before this page
+    if (!sel && !next) {
+        pageNo = pageNo > 1 ? pageNo - 1 : nPages;
+    }
+    // Load pages one at a time, only as far as the next annotation. The last
+    // step is back on the first page, for the annotations on sel's other side.
+    Vec<Annotation*> annots;
+    for (int step = 0; step <= nPages; step++) {
+        EngineMupdfGetPageAnnotations(engine, pageNo, annots);
+        int n = len(annots);
+        int i = next ? 0 : n - 1;
+        if (step == 0 && sel) {
+            int selIdx = VecFind(annots, sel);
+            if (selIdx >= 0) {
+                i = selIdx + dir;
+            }
+        }
+        for (; i >= 0 && i < n; i += dir) {
+            if (AnnotationIsLive(annots[i])) {
+                // like picking it in the Annotations list: no property row over the text
+                SetSelectedAnnotation(tab, annots[i], true);
+                return;
+            }
+        }
+        pageNo += dir;
+        if (pageNo > nPages) {
+            pageNo = 1;
+        } else if (pageNo < 1) {
+            pageNo = nPages;
+        }
+    }
+    ShowTemporaryNotification(win, Tr("No annotations"));
+}
+
 void HideAnnotationTextPopupFor(MainWindow* win, Annotation* annot) {
     if (IsAnnotationTextPopupShownFor(win, annot)) {
         HideAnnotationTextPopup(win);
     }
 }
 
-void DetachAnnotationFromUI(Annotation* annot) {
+void DeleteAnnotationFromUI(Annotation* annot) {
     if (!annot) {
         return;
     }
@@ -1081,6 +1230,7 @@ void DetachAnnotationFromUI(Annotation* annot) {
             }
         }
     }
+    DeleteAnnotationWithoutUI(annot);
 }
 
 void RefreshAnnotationLists(WindowTab* tab) {
@@ -1153,8 +1303,11 @@ TempStr AnnotEditorLayoutResultTemp(int* exitCodeOut) {
 // a color from the drop-down of the chip that was clicked last; its alpha is
 // the annotation's opacity, kColorUnset means no color at all
 void ChipColorPicked(AnnotEditToolbarBase* tb, Color col) {
-    WindowTab* tab = tb->tab;
-    Annotation* annot = tab ? tab->selectedAnnotation : nullptr;
+    WindowTab* tab = tb ? tb->tab : nullptr;
+    if (!tab || !IsMainWindowValidAndNotClosing(tab->win) || !VecContains(tab->win->Tabs(), tab)) {
+        return;
+    }
+    Annotation* annot = tab->selectedAnnotation;
     if (!AnnotationIsLive(annot) || annot != tb->annot) {
         return;
     }
@@ -1201,11 +1354,616 @@ void PostedStartContentsEdit(MainWindow* win) {
     StartSelectedAnnotContentsEdit(win);
 }
 
-// How much committing a free text edit grows its box: only by what the new
-// text needs beyond both the box and what the old text needed. A box that fit
-// its text snugly, smaller than our padded estimate, keeps its size (#6551).
-Size FreeTextGrowth(Size box, Size fitOld, Size fitNew) {
-    int dx = fitNew.dx - std::max(box.dx, fitOld.dx);
-    int dy = fitNew.dy - std::max(box.dy, fitOld.dy);
-    return {std::max(dx, 0), std::max(dy, 0)};
+// --- the marker of text markup ----------------------------------------------
+
+// A highlight (underline, ...) marks runs of text. Its marker hugs them, the
+// outline of its per-line rects, instead of boxing its bounding rect:
+//
+//          +-------------+
+//   +------+ ... line 1  |      quads: [    ####]
+//   | line 2             |             [########]
+//   | line 3   +---------+             [####    ]
+//   +----------+
+
+// above this many lines the marker is a box per line, not one outline
+constexpr int kMaxMarkOutlineRects = 64;
+
+// the gap between two lines (their leading) closes, so the lines' outline is
+// one shape at any zoom
+static void CloseMarkLineGaps(Vec<RectF>& lines) {
+    int n = len(lines);
+    for (int i = 0; i < n; i++) {
+        RectF& r = lines[i];
+        float next = 0;
+        for (int j = 0; j < n; j++) {
+            RectF o = lines[j];
+            float gap = o.y - r.Bottom();
+            bool overlapsX = o.x < r.Right() && r.x < o.Right();
+            if (j == i || !overlapsX || gap <= 0 || gap > std::min(r.dy, o.dy) / 2) {
+                continue;
+            }
+            if (next == 0 || o.y < next) {
+                next = o.y;
+            }
+        }
+        if (next > 0) {
+            r.dy = next - r.y;
+        }
+    }
+}
+
+// Reading the quads takes the document lock, so the lines of the few
+// annotations being marked (hover, selection, context menu) are kept until
+// the annotation moves.
+struct MarkLinesCacheEntry {
+    Annotation* annot = nullptr;
+    int pageNo = 0;
+    RectF bounds;
+    Vec<RectF> lines;
+};
+static MarkLinesCacheEntry gMarkLinesCache[4];
+static int gMarkLinesCacheNext = 0;
+
+static const Vec<RectF>& MarkLinesOf(Annotation* annot) {
+    for (MarkLinesCacheEntry& e : gMarkLinesCache) {
+        if (e.annot == annot && e.pageNo == annot->pageNo && e.bounds == annot->bounds) {
+            return e.lines;
+        }
+    }
+    MarkLinesCacheEntry& e = gMarkLinesCache[gMarkLinesCacheNext];
+    gMarkLinesCacheNext = (gMarkLinesCacheNext + 1) % (int)dimof(gMarkLinesCache);
+    e.annot = annot;
+    e.pageNo = annot->pageNo;
+    e.bounds = annot->bounds;
+    e.lines = GetQuadPointsAsRect(annot);
+    CloseMarkLineGaps(e.lines);
+    return e.lines;
+}
+
+static bool MarkOverlapX(Rect a, Rect b) {
+    return a.x < b.Right() && b.x < a.Right();
+}
+
+static bool MarkOverlapY(Rect a, Rect b) {
+    return a.y < b.Bottom() && b.y < a.Bottom();
+}
+
+// Lines that meet (CloseMarkLineGaps closed the leading between them) stay
+// flush; only the outer sides are padded. Padding every line would push each
+// one's edge into the text of its neighbor. Rotated pages turn lines into
+// columns, so both axes are looked at.
+static void PadMarkLines(Vec<Rect>& rects, int pad) {
+    int n = len(rects);
+    // rounding to pixels can leave a 1 px seam or overlap: close it
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) {
+            Rect& a = rects[i];
+            Rect b = rects[j];
+            if (i == j) {
+                continue;
+            }
+            if (MarkOverlapX(a, b) && std::abs(a.Bottom() - b.y) <= 1) {
+                a.dy = b.y - a.y;
+            }
+            if (MarkOverlapY(a, b) && std::abs(a.Right() - b.x) <= 1) {
+                a.dx = b.x - a.x;
+            }
+        }
+    }
+    Vec<Rect> src = rects;
+    for (int i = 0; i < n; i++) {
+        Rect r = src[i];
+        bool top = false;
+        bool bottom = false;
+        bool left = false;
+        bool right = false;
+        for (int j = 0; j < n; j++) {
+            Rect o = src[j];
+            if (j == i) {
+                continue;
+            }
+            top = top || (MarkOverlapX(r, o) && o.Bottom() == r.y);
+            bottom = bottom || (MarkOverlapX(r, o) && o.y == r.Bottom());
+            left = left || (MarkOverlapY(r, o) && o.Right() == r.x);
+            right = right || (MarkOverlapY(r, o) && o.x == r.Right());
+        }
+        int padTop = top ? 0 : pad;
+        int padBottom = bottom ? 0 : pad;
+        int padLeft = left ? 0 : pad;
+        int padRight = right ? 0 : pad;
+        rects[i] = Rect(r.x - padLeft, r.y - padTop, r.dx + padLeft + padRight, r.dy + padTop + padBottom);
+    }
+}
+
+void AnnotMarkRects(DisplayModel* dm, Annotation* annot, Vec<Rect>& out) {
+    if (!dm || !AnnotationIsLive(annot)) {
+        return;
+    }
+    int pad = DisplayModel::kAnnotMarkPadding;
+    if (AnnotationIsTextMarkup(annot->type)) {
+        Vec<Rect> lines;
+        for (RectF line : MarkLinesOf(annot)) {
+            VecAppend(lines, dm->CvtToScreen(annot->pageNo, line));
+        }
+        PadMarkLines(lines, pad);
+        for (Rect r : lines) {
+            VecAppend(out, r);
+        }
+        if (len(out) > 0) {
+            return;
+        }
+    }
+    Rect r = dm->CvtToScreen(annot->pageNo, GetRect(annot));
+    r.Inflate(pad, pad);
+    VecAppend(out, r);
+}
+
+// sorted, without duplicates
+static void AddMarkCoord(Vec<int>& v, int c) {
+    int i = 0;
+    while (i < len(v) && v[i] < c) {
+        i++;
+    }
+    if (i < len(v) && v[i] == c) {
+        return;
+    }
+    VecInsertAt(v, i, c);
+}
+
+// The rects' edges cut the plane into a grid; an outline segment is where a
+// covered cell meets an uncovered one.
+bool AnnotMarkOutline(const Vec<Rect>& rects, Vec<Rect>& segs) {
+    int n = len(rects);
+    if (n <= 1 || n > kMaxMarkOutlineRects) {
+        return false;
+    }
+    Vec<int> xs;
+    Vec<int> ys;
+    for (Rect r : rects) {
+        AddMarkCoord(xs, r.x);
+        AddMarkCoord(xs, r.Right());
+        AddMarkCoord(ys, r.y);
+        AddMarkCoord(ys, r.Bottom());
+    }
+    int nx = len(xs) - 1;
+    int ny = len(ys) - 1;
+    if (nx <= 0 || ny <= 0) {
+        return false;
+    }
+    Vec<u8> covered;
+    u8* cells = VecAppendBlanks(covered, nx * ny);
+    if (!cells) {
+        return false;
+    }
+    memset(cells, 0, (size_t)nx * (size_t)ny);
+    for (Rect r : rects) {
+        int x0 = VecFind(xs, r.x);
+        int x1 = VecFind(xs, r.Right());
+        int y0 = VecFind(ys, r.y);
+        int y1 = VecFind(ys, r.Bottom());
+        for (int j = y0; j < y1; j++) {
+            for (int i = x0; i < x1; i++) {
+                covered[j * nx + i] = 1;
+            }
+        }
+    }
+    auto cov = [&](int i, int j) -> bool { return i >= 0 && j >= 0 && i < nx && j < ny && covered[j * nx + i]; };
+
+    // horizontal: between cell rows j - 1 and j, runs of differing cells
+    for (int j = 0; j <= ny; j++) {
+        int start = -1;
+        for (int i = 0; i <= nx; i++) {
+            bool edge = i < nx && cov(i, j - 1) != cov(i, j);
+            if (edge && start < 0) {
+                start = i;
+            }
+            if (!edge && start >= 0) {
+                VecAppend(segs, Rect(xs[start], ys[j], xs[i] - xs[start], 0));
+                start = -1;
+            }
+        }
+    }
+    // vertical: between cell columns i - 1 and i
+    for (int i = 0; i <= nx; i++) {
+        int start = -1;
+        for (int j = 0; j <= ny; j++) {
+            bool edge = j < ny && cov(i - 1, j) != cov(i, j);
+            if (edge && start < 0) {
+                start = j;
+            }
+            if (!edge && start >= 0) {
+                VecAppend(segs, Rect(xs[i], ys[start], 0, ys[j] - ys[start]));
+                start = -1;
+            }
+        }
+    }
+    return true;
+}
+
+// the right-clicked element is text markup's comment: its marker hugs the lines
+Annotation* ContextMenuMarkAnnot(Annotation* annot, RectF elRect, int elPageNo) {
+    if (!AnnotationIsLive(annot) || !AnnotationIsTextMarkup(annot->type) || annot->pageNo != elPageNo) {
+        return nullptr;
+    }
+    // the element is the annotation's own (a comment), not a link inside it
+    RectF ar = GetRect(annot);
+    bool same = elRect.Contains(PointF(ar.x + ar.dx / 2, ar.y + ar.dy / 2)) &&
+                ar.Contains(PointF(elRect.x + elRect.dx / 2, elRect.y + elRect.dy / 2));
+    return same ? annot : nullptr;
+}
+
+// -dbg-control TestAnnotMark: ["selected"] the selected annotation's marker
+// as painted: its rects and the outline segments
+TempStr AnnotMarkTestTemp(MainWindow* win, Str kind) {
+    DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    if (!dm || !tab) {
+        return str::DupTemp(StrL("no-document\n"));
+    }
+    Annotation* annot = nullptr;
+    if (str::Eq(kind, StrL("selected"))) {
+        annot = tab->selectedAnnotation;
+    } else if (str::Eq(kind, StrL("menu"))) {
+        annot = win->contextMenuHighlightAnnot;
+    }
+    Vec<Rect> rects;
+    Vec<Rect> segs;
+    if (annot && dm->PageVisible(annot->pageNo)) {
+        AnnotMarkRects(dm, annot, rects);
+    }
+    bool outline = AnnotMarkOutline(rects, segs);
+    str::Builder out;
+    out.Append(fmt("rects=%d outline=%d segs=%d\n", len(rects), outline ? 1 : 0, len(segs)));
+    for (Rect r : rects) {
+        out.Append(fmt("rect=%d,%d,%d,%d\n", r.x, r.y, r.dx, r.dy));
+    }
+    for (Rect r : segs) {
+        out.Append(fmt("seg=%d,%d,%d,%d\n", r.x, r.y, r.dx, r.dy));
+    }
+    return ToStrTemp(out);
+}
+
+// --- Add Comment ------------------------------------------------------------
+
+// the window whose posted comment edit should leave Edit PDF when it ends
+static MainWindow* gCommentLeavesEditPdf = nullptr;
+
+static void PostedLeaveEditPdf(MainWindow* win) {
+    if (!IsMainWindowValidAndNotClosing(win) || IsEditingAnnotContents(win)) {
+        return;
+    }
+    if (win->pdfAnnotationsToolbarEnabled) {
+        TogglePdfAnnotationsToolbar(win);
+    }
+}
+
+static void PostedStartCommentEdit(MainWindow* win) {
+    bool leave = gCommentLeavesEditPdf == win;
+    gCommentLeavesEditPdf = nullptr;
+    if (!IsMainWindowValidAndNotClosing(win)) {
+        return;
+    }
+    StartSelectedAnnotContentsEdit(win);
+    // free text is edited on the page, not in the comment editor: it stays
+    // in Edit PDF
+    win->leaveEditPdfAfterContentsEdit = leave && IsEditingAnnotContents(win);
+}
+
+// posted: the property row with the editor shows up once Edit PDF has laid out
+void PostCommentEdit(MainWindow* win, bool leaveEditPdf) {
+    if (!win) {
+        return;
+    }
+    gCommentLeavesEditPdf = leaveEditPdf ? win : nullptr;
+    PostForWindow(win, PostedStartCommentEdit, "StartCommentEdit");
+}
+
+// CmdAddComment on an annotation: its comment editor. Edit PDF comes up for it
+// and goes away again if it wasn't on.
+void AddCommentToAnnotation(MainWindow* win, Annotation* annot) {
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    if (!tab || !AnnotationIsLive(annot) || annot->type == AnnotationType::Widget) {
+        return;
+    }
+    bool wasOn = win->pdfAnnotationsToolbarEnabled;
+    EnablePdfAnnotationsToolbar(win);
+    SetSelectedAnnotation(tab, annot);
+    PostCommentEdit(win, !wasOn);
+}
+
+void AnnotContentsEditEnded(MainWindow* win) {
+    // the comment under the pointer may be new or gone
+    CommentHoverForget(win);
+    if (!win || !win->leaveEditPdfAfterContentsEdit) {
+        return;
+    }
+    win->leaveEditPdfAfterContentsEdit = false;
+    PostForWindow(win, PostedLeaveEditPdf, "LeaveEditPdf");
+}
+
+// --- the card of a hovered comment ----------------------------------------
+
+// a pause before the card shows, so sweeping across a page shows none, and a
+// grace after leaving, so the pointer can reach the card's buttons
+constexpr int kCommentHoverShowMs = 400;
+constexpr int kCommentHoverHideMs = 300;
+
+struct CommentHover {
+    // the hovered annotation waiting out kCommentHoverShowMs
+    Annotation* pending = nullptr;
+    int showMs = 0;
+    int hideMs = kCommentHoverHideMs;
+    // closed while hovered: not shown again until the pointer leaves it
+    Annotation* dismissed = nullptr;
+    // whether `checked` has a comment; reading it takes the document lock, so
+    // it is read once per hover rather than on every move or tick
+    Annotation* checked = nullptr;
+    bool checkedHasText = false;
+};
+
+// tests: the annotation the pointer pretends to rest on. Real (and synthetic)
+// mouse moves would overwrite annotationUnderCursor while a test waits.
+static bool gTestHoverPinned = false;
+static Annotation* gTestHoverAnnot = nullptr;
+
+static Annotation* HoveredAnnot(MainWindow* win) {
+    return gTestHoverPinned ? gTestHoverAnnot : win->annotationUnderCursor;
+}
+
+// the pointer is on the card: it stays. Not while a test pins the hover, as
+// the real cursor may be anywhere.
+static bool IsPointerOnCard(MainWindow* win) {
+    return !gTestHoverPinned && IsMouseOverAnnotationTextPopup(win);
+}
+
+static CommentHover* GetCommentHover(MainWindow* win) {
+    if (!win->commentHover) {
+        win->commentHover = new CommentHover();
+    }
+    return win->commentHover;
+}
+
+// Edit PDF: the selected annotation has its property row and comment editor,
+// so no card goes on top of them
+static bool IsCommentCardBlocked(MainWindow* win, Annotation* annot) {
+    if (win->mouseAction != MouseAction::None || win->InPresentation() || IsEditingAnnotContents(win)) {
+        return true;
+    }
+    WindowTab* tab = win->CurrentTab();
+    return win->pdfAnnotationsToolbarEnabled && tab && annot == tab->selectedAnnotation;
+}
+
+// text markup with a comment, in or out of Edit PDF (where it then gets this
+// card instead of the metadata card)
+bool IsCommentHoverTarget(MainWindow* win, Annotation* annot) {
+    if (!win || !annot || !win->AsFixed() || !AnnotationIsTextMarkup(annot->type) || !AnnotationIsLive(annot)) {
+        return false;
+    }
+    if (IsCommentCardBlocked(win, annot)) {
+        return false;
+    }
+    CommentHover* h = GetCommentHover(win);
+    if (h->checked != annot) {
+        h->checked = annot;
+        h->checkedHasText = AnnotationHasText(annot);
+    }
+    return h->checkedHasText;
+}
+
+// The annotation under the pointer shows its own card, so nothing else may pop
+// up there (the citation preview of the text below it).
+bool AnnotationTakesHover(MainWindow* win) {
+    return IsCommentHoverTarget(win, win->annotationUnderCursor) || IsAnnotationHoverOverlayVisible(win);
+}
+
+bool CommentHoverNeedsTick(MainWindow* win) {
+    if (!win) {
+        return false;
+    }
+    CommentHover* h = win->commentHover;
+    if (h && h->pending) {
+        return true;
+    }
+    return IsAnnotationTextPopupFromHover(win) || IsCommentHoverTarget(win, HoveredAnnot(win));
+}
+
+void CommentHoverTick(MainWindow* win, int elapsedMs) {
+    if (!win) {
+        return;
+    }
+    Annotation* hovered = HoveredAnnot(win);
+    Annotation* target = hovered;
+    CommentHover* h = win->commentHover;
+    if (!h && !target) {
+        return;
+    }
+    if (!IsCommentHoverTarget(win, target)) {
+        target = nullptr;
+    }
+    h = GetCommentHover(win);
+    if (h->checked != hovered) {
+        // left the markup: its comment is read again next time
+        h->checked = nullptr;
+    }
+    if (h->dismissed != target) {
+        h->dismissed = nullptr;
+    }
+    bool fromHover = IsAnnotationTextPopupFromHover(win);
+    if (target) {
+        h->hideMs = kCommentHoverHideMs;
+        if (IsAnnotationTextPopupShownFor(win, target) || h->dismissed == target) {
+            h->pending = nullptr;
+            return;
+        }
+        // a card opened by a click stays until it is dismissed
+        if (IsAnnotationTextPopupShown(win) && !fromHover) {
+            return;
+        }
+        if (h->pending != target) {
+            // from one hovered comment to the next: no second pause
+            h->pending = target;
+            h->showMs = fromHover ? 0 : kCommentHoverShowMs;
+        } else {
+            h->showMs -= elapsedMs;
+        }
+        if (h->showMs > 0) {
+            return;
+        }
+        h->pending = nullptr;
+        ShowAnnotationTextPopupFromHover(win, target);
+        return;
+    }
+    h->pending = nullptr;
+    if (!fromHover) {
+        return;
+    }
+    // a drag, a presentation or the selection's editing UI hides it at once
+    bool blocked = IsCommentCardBlocked(win, AnnotationTextPopupAnnot(win));
+    if (!blocked && IsPointerOnCard(win)) {
+        h->hideMs = kCommentHoverHideMs;
+        return;
+    }
+    h->hideMs -= elapsedMs;
+    if (!blocked && h->hideMs > 0) {
+        return;
+    }
+    HideAnnotationTextPopup(win);
+    // hidden by leaving, not by the user
+    h->dismissed = nullptr;
+}
+
+void CommentHoverDismissed(MainWindow* win, Annotation* annot) {
+    if (win && annot) {
+        GetCommentHover(win)->dismissed = annot;
+    }
+}
+
+void CommentHoverForget(MainWindow* win) {
+    CommentHover* h = win ? win->commentHover : nullptr;
+    if (h) {
+        h->checked = nullptr;
+        h->dismissed = nullptr;
+    }
+}
+
+void DeleteCommentHover(MainWindow* win) {
+    if (win) {
+        delete win->commentHover;
+        win->commentHover = nullptr;
+    }
+}
+
+bool AnnotTextPopupHasSwatches(MainWindow* win) {
+    Annotation* annot = AnnotationTextPopupAnnot(win);
+    return annot && AnnotationIsTextMarkup(annot->type);
+}
+
+// the card's Edit: the comment editor of Edit PDF on the card's annotation
+void AnnotTextPopupEdit(MainWindow* win) {
+    Annotation* annot = AnnotationTextPopupAnnot(win);
+    if (!AnnotationIsLive(annot)) {
+        return;
+    }
+    HideAnnotationTextPopup(win);
+    CommentHoverDismissed(win, annot);
+    AddCommentToAnnotation(win, annot);
+}
+
+// recolor the card's markup with a preset as one undo step; its opacity stays
+bool AnnotTextPopupSetColor(MainWindow* win, int presetIdx) {
+    Annotation* annot = AnnotationTextPopupAnnot(win);
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    if (!tab || !AnnotTextPopupHasSwatches(win) || !AnnotationIsLive(annot)) {
+        return false;
+    }
+    Vec<Color> colors;
+    AnnotPresetColors(CmdCreateAnnotHighlight, colors);
+    if (presetIdx < 0 || presetIdx >= len(colors)) {
+        return false;
+    }
+    PdfColor prev = GetColor(annot);
+    u8 alpha = (prev == (PdfColor)kColorUnset || prev == 0) ? 0xff : PdfColorAlpha(prev);
+    Color c = colors[presetIdx];
+    PdfColor col = MkPdfColor(GetRed(c), GetGreen(c), GetBlue(c), alpha);
+    EngineBase* engine = tab->GetEngine();
+    EngineMupdfBeginOperation(engine, "Set color");
+    bool changed = SetColor(annot, col);
+    EngineMupdfEndOperation(engine);
+    if (changed) {
+        AnnotChanged(tab);
+        AnnotTextPopupColorChanged(win);
+    }
+    return true;
+}
+
+// -dbg-control TestCommentHover: ["hover"] pretends the pointer rests on the
+// document's first commented text markup, ["leave"] that it left,
+// ["edit"], ["color", idx] and ["close"] use the card, ["unpin"] hands the
+// hover back to the real pointer; then the card's state
+TempStr CommentHoverTestTemp(MainWindow* win, Str action, Str arg) {
+    DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    if (!dm || !tab) {
+        return str::DupTemp(StrL("no-document\n"));
+    }
+    if (str::Eq(action, StrL("hover"))) {
+        Annotation* found = nullptr;
+        Vec<Annotation*> annots;
+        EngineGetAnnotations(tab->GetEngine(), annots);
+        for (Annotation* a : annots) {
+            if (AnnotationIsTextMarkup(a->type) && AnnotationHasText(a)) {
+                found = a;
+                break;
+            }
+        }
+        gTestHoverPinned = true;
+        gTestHoverAnnot = found;
+        CommentHoverArmTimer(win);
+    } else if (str::Eq(action, StrL("leave"))) {
+        gTestHoverPinned = true;
+        gTestHoverAnnot = nullptr;
+        CommentHoverArmTimer(win);
+    } else if (str::Eq(action, StrL("unpin"))) {
+        // the real pointer drives it again
+        gTestHoverPinned = false;
+        gTestHoverAnnot = nullptr;
+    } else if (str::Eq(action, StrL("edit"))) {
+        AnnotTextPopupEdit(win);
+    } else if (str::Eq(action, StrL("color"))) {
+        int idx = -1;
+        str::Parse(arg, "%d", &idx);
+        AnnotTextPopupSetColor(win, idx);
+    } else if (str::Eq(action, StrL("close"))) {
+        Annotation* annot = AnnotationTextPopupAnnot(win);
+        HideAnnotationTextPopup(win);
+        CommentHoverDismissed(win, annot);
+    }
+    Annotation* annot = AnnotationTextPopupAnnot(win);
+    bool live = AnnotationIsLive(annot);
+    Color col = live ? PdfToWinColor(GetColor(annot)) : 0;
+    return fmt("shown=%d hover=%d swatches=%d color=%02x%02x%02x editPdf=%d editing=%d overlay=%d contents=%s\n",
+               IsAnnotationTextPopupShown(win) ? 1 : 0, IsAnnotationTextPopupFromHover(win) ? 1 : 0,
+               AnnotTextPopupHasSwatches(win) ? 1 : 0, GetRed(col), GetGreen(col), GetBlue(col),
+               win->pdfAnnotationsToolbarEnabled ? 1 : 0, IsEditingAnnotContents(win) ? 1 : 0,
+               IsAnnotationHoverOverlayVisible(win) ? 1 : 0, live ? Contents(annot) : Str{});
+}
+
+// -dbg-control TestCommentEdit: ["state"], ["accept", text] (types it and
+// accepts) or ["cancel"], then the comment editor's state
+TempStr CommentEditTestTemp(MainWindow* win, Str action, Str text) {
+    if (!win) {
+        return str::DupTemp(StrL("no-window\n"));
+    }
+    if (str::Eq(action, StrL("accept")) && IsEditingAnnotContents(win)) {
+        SetAnnotContentsEditTextForTest(win, text);
+        EndAnnotContentsEdit(true);
+    } else if (str::Eq(action, StrL("cancel"))) {
+        EndAnnotContentsEdit(false);
+    }
+    WindowTab* tab = win->CurrentTab();
+    Annotation* sel = tab ? tab->selectedAnnotation : nullptr;
+    bool live = AnnotationIsLive(sel);
+    return fmt("editing=%d editPdf=%d leave=%d selected=%d contents=%s\n", IsEditingAnnotContents(win) ? 1 : 0,
+               win->pdfAnnotationsToolbarEnabled ? 1 : 0, win->leaveEditPdfAfterContentsEdit ? 1 : 0, live ? 1 : 0,
+               live ? Contents(sel) : Str{});
 }

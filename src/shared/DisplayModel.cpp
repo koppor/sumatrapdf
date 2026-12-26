@@ -68,16 +68,10 @@
 #include "SumatraConfig.h"
 #include "PagePosition.h"
 #include "DisplayModel.h"
+#include "Translations.h"
 
 // if true, we pre-render the pages right before and after the visible pages
 bool gPredictiveRender = true;
-
-static int ColumnsFromDisplayMode(DisplayMode displayMode) {
-    if (!IsSingle(displayMode)) {
-        return 2;
-    }
-    return 1;
-}
 
 ScrollState::ScrollState(int page, double x, double y) {
     this->page = page;
@@ -143,17 +137,13 @@ IPageDestination* DisplayModel::GetNamedDest(Str name) {
     return engine->GetNamedDest(name);
 }
 
-void DisplayModel::CreateThumbnail(Size size, const OnBitmapRendered* saveThumbnail) {
-    cb->RenderThumbnail(this, size, saveThumbnail);
-}
-
 // page labels (optional)
 bool DisplayModel::HasPageLabels() const {
     return engine->hasPageLabels;
 }
 
-TempStr DisplayModel::GetPageLabeTemp(int pageNo) const {
-    return engine->GetPageLabeTemp(pageNo);
+TempStr DisplayModel::GetPageLabelTemp(int pageNo) const {
+    return engine->GetPageLabelTemp(pageNo);
 }
 
 int DisplayModel::GetPageByLabel(Str label) const {
@@ -173,10 +163,6 @@ bool DisplayModel::ValidPageNo(int pageNo) const {
         return false;
     }
     return 1 <= pageNo && pageNo <= pageCount;
-}
-
-bool DisplayModel::GoToPrevPage(bool toBottom) {
-    return GoToPrevPage(toBottom ? -1 : 0);
 }
 
 // for quick type determination and type-safe casting
@@ -220,7 +206,7 @@ int DisplayModel::PageRotation(int pageNo) const {
     if (!AutoRotatesWidePages()) {
         return rotation;
     }
-    RectF box = PageMediaBoxForLayout(pageNo);
+    RectF box = PageZoomBox(pageNo);
     if (box.dx <= box.dy) {
         return rotation;
     }
@@ -246,6 +232,10 @@ bool DisplayModel::NeedHScroll() const {
 
 bool DisplayModel::NeedVScroll() const {
     return viewPort.dy < canvasSize.dy;
+}
+
+bool DisplayModel::UsesPageScrollbar() const {
+    return gSettings->scrollbarInSinglePage && displayMode == DisplayMode::SinglePage;
 }
 
 bool DisplayModel::CanScrollRight() const {
@@ -317,11 +307,61 @@ void DisplayModel::SetFacingStepOne(bool enable) {
     if (!pagesInfo || zoomReal < 0.01f || IsSingle(mode) || IsContinuous(mode)) {
         return;
     }
+    if (UsesAutomaticColumns()) {
+        BuildPageRows();
+    }
     GoToPage(startPage, 0);
 }
 
 bool DisplayModel::GetFacingStepOne() const {
     return facingStepOne;
+}
+
+int DisplayModel::GetColumns() const {
+    return pageColumns;
+}
+
+int DisplayModel::LayoutColumnsForFit() const {
+    if (UsesAutomaticColumns()) {
+        // fit the page as if it were in one column, then count how many fit
+        return 1;
+    }
+    return GetLayoutColumns();
+}
+
+int DisplayModel::GetLayoutColumns() const {
+    DisplayMode mode = GetDisplayMode();
+    if (IsSingle(mode)) {
+        return 1;
+    }
+    if (UsesAutomaticColumns()) {
+        return limitValue(automaticLayoutColumns, 1, kMaxPageColumns);
+    }
+    if (pageColumns > 1) {
+        return limitValue(pageColumns, 2, kMaxPageColumns);
+    }
+    return 2;
+}
+
+void DisplayModel::SetColumns(int columns) {
+    SetPageLayout(displayMode, columns, automaticColumns);
+}
+
+void DisplayModel::SetAutomaticColumns(bool enable) {
+    SetPageLayout(displayMode, pageColumns, enable);
+}
+
+bool DisplayModel::GetAutomaticColumns() const {
+    return automaticColumns;
+}
+
+bool DisplayModel::UsesAutomaticColumns() const {
+    DisplayMode mode = GetDisplayMode();
+    return automaticColumns && !IsSingle(mode) && !IsBookView(mode);
+}
+
+bool DisplayModel::HasAutomaticRows() const {
+    return UsesAutomaticColumns() && !IsContinuous(GetDisplayMode());
 }
 
 // CmdToggleMirror (#6221): pages are drawn flipped left to right. Page
@@ -356,6 +396,94 @@ void DisplayModel::SetTrimEmptyMargins(bool enable) {
         return;
     }
     trimEmptyMargins = enable;
+    if (enable) {
+        // exclusive with the vertical trims
+        trimTopBottom = false;
+        trimHeadersFooters = false;
+    }
+    RelayoutForTrim();
+}
+
+// Trim Top and Bottom turns Trim Empty Margins off, Trim Headers and Footers
+// needs Trim Top and Bottom
+void DisplayModel::SetTrimTopBottom(bool enable) {
+    if (trimTopBottom == enable) {
+        return;
+    }
+    trimTopBottom = enable;
+    if (enable) {
+        trimEmptyMargins = false;
+    } else {
+        trimHeadersFooters = false;
+    }
+    TrimModeChanged();
+}
+
+bool DisplayModel::GetTrimTopBottom() const {
+    return trimTopBottom;
+}
+
+void DisplayModel::SetTrimHeadersFooters(bool enable) {
+    if (trimHeadersFooters == enable && (!enable || trimTopBottom)) {
+        return;
+    }
+    trimHeadersFooters = enable;
+    if (enable) {
+        trimTopBottom = true;
+        trimEmptyMargins = false;
+    }
+    TrimModeChanged();
+}
+
+bool DisplayModel::GetTrimHeadersFooters() const {
+    return trimHeadersFooters;
+}
+
+// manual trim: fractions of the page height
+void DisplayModel::SetManualTrim(float top, float bottom) {
+    top = std::clamp(top, 0.0f, 0.45f);
+    bottom = std::clamp(bottom, 0.0f, 0.45f);
+    if (top == manualTrimTop && bottom == manualTrimBottom) {
+        return;
+    }
+    manualTrimTop = top;
+    manualTrimBottom = bottom;
+    if (HasManualTrim()) {
+        // exclusive with Trim Empty Margins, like the other vertical trims
+        trimEmptyMargins = false;
+    }
+    TrimModeChanged();
+}
+
+float DisplayModel::GetManualTrimTop() const {
+    return manualTrimTop;
+}
+
+float DisplayModel::GetManualTrimBottom() const {
+    return manualTrimBottom;
+}
+
+bool DisplayModel::HasManualTrim() const {
+    return manualTrimTop > 0.0f || manualTrimBottom > 0.0f;
+}
+
+bool DisplayModel::HasVerticalTrim() const {
+    return !trimEmptyMargins && (trimTopBottom || HasManualTrim());
+}
+
+bool DisplayModel::HasSaveableTrim() const {
+    return HasUserCrop() || trimEmptyMargins || (HasVerticalTrim() && !trimScanRunning);
+}
+
+// a layout-changing trim setting changed: start the scan if it's needed, drop
+// tiles rendered for the old page slots, lay out again
+void DisplayModel::TrimModeChanged() {
+    if (trimTopBottom) {
+        StartTrimScan(trimHeadersFooters);
+    }
+    if (gRenderCache) {
+        gRenderCache->FreeForDisplayModel(this);
+    }
     RelayoutForTrim();
 }
 
@@ -394,15 +522,77 @@ void DisplayModel::SetUserCrop(RectF box) {
     if (box.dx <= 0 || box.dy <= 0) {
         box = {};
     }
-    if (box == userCrop) {
+    if (box == userCrop && len(batchCrops) == 0 && cropPreview) {
         return;
     }
+    VecReset(batchCrops);
     userCrop = box;
+    cropPreview = true;
     RelayoutForTrim();
 }
 
 RectF DisplayModel::GetUserCrop() const {
     return userCrop;
+}
+
+RectF DisplayModel::GetPageCrop(int pageNo) const {
+    if (len(batchCrops) == 0) {
+        return userCrop;
+    }
+    return pageNo > 0 && pageNo <= len(batchCrops) ? batchCrops[pageNo - 1] : RectF{};
+}
+
+bool DisplayModel::HasUserCrop() const {
+    return !userCrop.IsEmpty() || len(batchCrops) > 0;
+}
+
+bool DisplayModel::GetCropPreview() const {
+    return cropPreview;
+}
+
+void DisplayModel::SetCropPreview(bool enable) {
+    if (cropPreview != enable) {
+        cropPreview = enable;
+        RelayoutForTrim();
+    }
+}
+
+bool DisplayModel::SetBatchCrop(const Vec<int>& pages, RectF box) {
+    Vec<RectF> crops;
+    if (!VecResize(crops, PageCount())) {
+        return false;
+    }
+    for (int page : pages) {
+        RectF media = PageMediaBox(page);
+        if (media.IsEmpty() || box.x + box.dx > media.dx || box.y + box.dy > media.dy) {
+            return false;
+        }
+        crops[page - 1] = {box.x / media.dx, box.y / media.dy, box.dx / media.dx, box.dy / media.dy};
+    }
+    VecReset(batchCrops);
+    VecTransferAppend(batchCrops, crops);
+    userCrop = {};
+    cropPreview = true;
+    RelayoutForTrim();
+    return true;
+}
+
+void DisplayModel::SetPageCrop(int pageNo, RectF box) {
+    if (!ValidPageNo(pageNo)) {
+        return;
+    }
+    if (len(batchCrops) == 0) {
+        if (!VecResize(batchCrops, PageCount())) {
+            return;
+        }
+        for (auto& crop : batchCrops) {
+            crop = userCrop;
+        }
+        userCrop = {};
+    }
+    batchCrops[pageNo - 1] = box;
+    cropPreview = true;
+    RelayoutForTrim();
 }
 
 void DisplayModel::SetAutoScrollSpeed(float speed) {
@@ -768,6 +958,20 @@ void DisplayModel::SyncWithEngineLayout() {
     cb->PagesRenumbered(this);
 }
 
+// Pages of a PDF were inserted or removed in place. Unlike a chapter layout,
+// pages have no Location that survives it: the caller has dropped whatever held
+// page numbers (selection, renders) and says where to scroll to
+void DisplayModel::ReloadPages(const ScrollState& ss) {
+    VecReset(remapOldLocs);
+    BuildPagesInfo();
+    Relayout(zoomVirtual, rotation);
+    ScrollState state = ss;
+    state.loc = {};
+    state.page = ClampI(state.page, 1, std::max(pageCount, 1));
+    SetScrollState(state);
+    cb->PagesRenumbered(this);
+}
+
 void EnsureFullLayout(DisplayModel* dm) {
     if (!dm || !dm->GetEngine()) {
         return;
@@ -865,9 +1069,9 @@ static void ShowChapterLayoutProgress(ChapterLayoutProgressMsg* msg) {
     int pages = engine ? engine->PageCount() : msg->dm->PageCount();
     TempStr text;
     if (msg->finished) {
-        text = fmt("Chapters laid out: %d, %d pages", msg->total, pages);
+        text = fmt(Tr("Chapters laid out: %d, %d pages").s, msg->total, pages);
     } else {
-        text = fmt("Laying out chapters: %d / %d", msg->done, msg->total);
+        text = fmt(Tr("Laying out chapters: %d / %d").s, msg->done, msg->total);
     }
     gShowChapterLayoutNotifFn(msg->dm, text, msg->finished);
 }
@@ -951,19 +1155,35 @@ void DisplayModel::GetDisplayState(FileState* fs) {
 
     DisplayMode savedMode = GetDisplayMode();
     float savedZoom = zoomVirtual;
+    int savedColumns = pageColumns;
+    bool savedAutomatic = automaticColumns;
     if (inPresentation) {
         savedMode = presDisplayMode;
         savedZoom = presZoomVirtual;
+        savedColumns = presPageColumns;
+        savedAutomatic = presAutomaticColumns;
     } else if (fsDisplayModeSaved) {
         savedMode = fsSavedDisplayMode;
+        savedColumns = fsSavedPageColumns;
+        savedAutomatic = fsSavedAutomaticColumns;
     }
     str::ReplaceWithCopy(&fs->displayMode, DisplayModeToString(savedMode));
     ZoomToString(&fs->zoom, savedZoom, fs);
+    fs->columns = savedColumns;
+    fs->automaticColumns = savedAutomatic;
 
     ScrollState ss = GetScrollState();
     // scrollPos is relative to the first visible page in the scroll state.
     str::ReplaceWithCopy(&fs->pageNo, StoredPagePosForPageTemp(this, ss.page));
     fs->pageCount = PageCount();
+    fs->flatPageNo = 0;
+    if (HasChapters()) {
+        if (engine->ChaptersLaidOut() == engine->ChapterCount()) {
+            fs->flatPageNo = CurrentPageNo();
+        } else {
+            fs->pageCount = 0;
+        }
+    }
     fs->scrollPos = PointF();
     if (!inPresentation) {
         fs->scrollPos = PointF((float)ss.x, (float)ss.y);
@@ -972,6 +1192,10 @@ void DisplayModel::GetDisplayState(FileState* fs) {
     fs->displayR2L = displayR2L;
     fs->uniformPageWidth = uniformPageWidth;
     fs->trimEmptyMargins = trimEmptyMargins;
+    fs->trimTopBottom = trimTopBottom;
+    fs->trimHeadersFooters = trimHeadersFooters;
+    fs->trimTop = manualTrimTop;
+    fs->trimBottom = manualTrimBottom;
     fs->userCrop = userCrop;
     fs->readingAutoScrollSpeed = autoScrollSpeed;
     fs->readColumns = readColumns;
@@ -1025,7 +1249,8 @@ SizeF DisplayModel::PageSizeAfterRotation(int pageNo, bool fitToContent, float c
         }
     }
 
-    RectF pageBox = PageMediaBoxForLayout(pageNo);
+    // not the layout box: the top / bottom trims never change the zoom
+    RectF pageBox = PageZoomBox(pageNo);
     RectF box = fitToContent ? PadContentBox(pageInfo->contentBox, pageBox, contentPad) : pageBox;
     // EngineImages::Transform calls PageMediabox, which extracts (and may
     // decode) that page. Continuous fit-width walks every page here; for
@@ -1048,22 +1273,25 @@ SizeF DisplayModel::PageSizeAfterRotation(int pageNo, bool fitToContent, float c
    (5)     5                (4,5)   4                  (5)   5
  */
 static int FirstPageInARowNo(int pageNo, int columns, bool showCover) {
+    if (columns < 1) {
+        columns = 1;
+    }
     if (showCover && columns > 1) {
-        pageNo++;
+        if (pageNo <= 1) {
+            return 1;
+        }
+        int afterCover = pageNo - 2;
+        return 2 + ((afterCover / columns) * columns);
     }
-    int firstPageNo = pageNo - ((pageNo - 1) % columns);
-    if (showCover && columns > 1 && firstPageNo > 1) {
-        firstPageNo--;
-    }
-    return firstPageNo;
+    return 1 + ((pageNo - 1) / columns) * columns;
 }
 
 static int LastPageInARowNo(int pageNo, int columns, bool showCover, int pageCount) {
-    int lastPageNo = FirstPageInARowNo(pageNo, columns, showCover) + columns - 1;
-    if (showCover && pageNo < columns) {
-        lastPageNo--;
+    int firstPageNo = FirstPageInARowNo(pageNo, columns, showCover);
+    if (showCover && columns > 1 && firstPageNo == 1) {
+        return 1;
     }
-    return std::min(lastPageNo, pageCount);
+    return std::min(firstPageNo + std::max(columns, 1) - 1, pageCount);
 }
 
 // ComicBookUI / ImageUI LandscapeAsSpread (issues #1324, #872): in facing and
@@ -1082,18 +1310,37 @@ bool DisplayModel::ShouldTreatLandscapeAsSpread() const {
     return gSettings->imageUI.landscapeAsSpread;
 }
 
+static bool IsFitContentZoom(float zoomVirtual) {
+    return zoomVirtual == kZoomFitContent || zoomVirtual == kZoomFitVisible;
+}
+
 // UI thread only (Relayout). Render threads read the cache under pagesInfoLock
-// (FreeIfFull, PageVisibleNearbyLocked), so it is built aside and swapped in.
-void DisplayModel::BuildSpreadFlags() {
+// (MakeRoomForBitmap, PageVisibleNearbyLocked), so it is built aside and swapped in.
+void DisplayModel::BuildPageRows() {
     int n = PageCount();
     bool useSpreads = n > 0 && ShouldTreatLandscapeAsSpread();
+    bool automatic = n > 0 && UsesAutomaticColumns();
+    bool book = IsBookView(GetDisplayMode());
+    bool step = automatic && StepsOnePage();
+    bool stacked = automatic && ContentScrollHorizontal();
+    Size vp = viewPort.dx > 0 && viewPort.dy > 0 ? viewPort.Size() : totalViewPortSize;
+    int available =
+        stacked ? vp.dy - windowMargin.top - windowMargin.bottom : vp.dx - windowMargin.left - windowMargin.right;
+    // Turning a page doesn't change the row boundaries of a fixed-scale PDF.
+    // Fit zoom, per-page scaling and mutable content boxes still need a scan.
+    AutomaticRowKey key;
+    if (automatic && HasAutomaticRows() && EngineMupdfIsPdf(engine) && zoomVirtual > 0 && !uniformPageWidth &&
+        !trimEmptyMargins && !HasUserCrop()) {
+        key = {zoomVirtual * 0.01f * dpiFactor, rotation, available, pageSpacing.dx, book, step};
+        if (key == automaticRowKey && HasPageRows()) {
+            return;
+        }
+    }
     Vec<u8> flags;
     Vec<int> first;
     Vec<int> last;
     if (useSpreads) {
         VecResize(flags, n);
-        VecResize(first, n);
-        VecResize(last, n);
         for (int i = 0; i < n; i++) {
             flags[i] = 0;
             PageInfo* pi = GetPageInfo(i + 1);
@@ -1105,14 +1352,35 @@ void DisplayModel::BuildSpreadFlags() {
                 flags[i] = 1;
             }
         }
-        Vec<FacingRow> rows;
-        CollectFacingRows(rows, n, IsBookView(GetDisplayMode()), flags);
-        for (int i = 0; i < len(rows); i++) {
-            const FacingRow& row = rows[i];
-            for (int p = row.firstPage; p <= row.lastPage; p++) {
-                first[p - 1] = row.firstPage;
-                last[p - 1] = row.lastPage;
+    }
+
+    int maxColumns = 1;
+    if (useSpreads || automatic) {
+        VecResize(first, n);
+        VecResize(last, n);
+        Vec<int> widths;
+        int columns = GetLayoutColumns();
+        if (automatic) {
+            // Fit Content in paged mode must not read every page's content box.
+            columns = HasAutomaticRows() && IsFitContentZoom(zoomVirtual) ? 1 : kMaxPageColumns;
+            if (columns > 1) {
+                AutomaticPageWidths(widths, stacked);
             }
+        }
+        for (int p = 1; p <= n;) {
+            FacingRow row = PageRowAt(p, n, columns, book, flags);
+            if (len(widths) > 0) {
+                row.lastPage = AutomaticRowEnd(p, row.lastPage, widths, available, pageSpacing.dx);
+            }
+            maxColumns = std::max(maxColumns, row.lastPage - p + 1);
+            // Step One Page can start a row at any page, including a page
+            // inside the current row. Otherwise cache the containing row.
+            int next = step ? p + 1 : row.lastPage + 1;
+            for (int i = p; i < next; i++) {
+                first[i - 1] = p;
+                last[i - 1] = row.lastPage;
+            }
+            p = next;
         }
     }
 
@@ -1120,13 +1388,14 @@ void DisplayModel::BuildSpreadFlags() {
     spreadFlags = flags;
     rowFirst = first;
     rowLast = last;
-    spreadCacheValid = useSpreads;
+    automaticRowsCached = automatic;
+    automaticRowKey = key;
+    automaticLayoutColumns = maxColumns;
 }
 
-// readers never build the cache: callers fall back to rows without spreads
-bool DisplayModel::HasSpreadFlags() const {
+bool DisplayModel::HasPageRows() const {
     int n = PageCount();
-    return spreadCacheValid && len(spreadFlags) == n && len(rowFirst) == n && len(rowLast) == n;
+    return n > 0 && automaticRowsCached == UsesAutomaticColumns() && len(rowFirst) == n && len(rowLast) == n;
 }
 
 // rows of a non-continuous facing / book view stepping one page start at any
@@ -1145,15 +1414,10 @@ int DisplayModel::FirstPageInRow(int pageNo) const {
     if (StepsOnePage()) {
         return pageNo;
     }
-    int columns = ColumnsFromDisplayMode(GetDisplayMode());
-    bool book = IsBookView(GetDisplayMode());
-    if (columns < 2 || !ShouldTreatLandscapeAsSpread()) {
-        return FirstPageInARowNo(pageNo, columns, book);
+    if (HasPageRows() && (UsesAutomaticColumns() || ShouldTreatLandscapeAsSpread())) {
+        return rowFirst[pageNo - 1];
     }
-    if (!HasSpreadFlags()) {
-        return FirstPageInARowNo(pageNo, columns, book);
-    }
-    return rowFirst[pageNo - 1];
+    return FirstPageInARowNo(pageNo, GetLayoutColumns(), IsBookView(GetDisplayMode()));
 }
 
 int DisplayModel::LastPageInRow(int pageNo) const {
@@ -1162,25 +1426,22 @@ int DisplayModel::LastPageInRow(int pageNo) const {
         return 1;
     }
     pageNo = limitValue(pageNo, 1, n);
+    if (UsesAutomaticColumns() && HasPageRows()) {
+        return rowLast[pageNo - 1];
+    }
+    int columns = GetLayoutColumns();
+    bool book = IsBookView(GetDisplayMode());
+    bool spreads = ShouldTreatLandscapeAsSpread() && HasPageRows();
     if (StepsOnePage()) {
         Vec<u8> noSpreads;
-        bool spreads = ShouldTreatLandscapeAsSpread() && HasSpreadFlags();
-        return FacingRowAt(pageNo, n, IsBookView(GetDisplayMode()), spreads ? spreadFlags : noSpreads).lastPage;
+        return PageRowAt(pageNo, n, columns, book, spreads ? spreadFlags : noSpreads).lastPage;
     }
-    int columns = ColumnsFromDisplayMode(GetDisplayMode());
-    bool book = IsBookView(GetDisplayMode());
-    if (columns < 2 || !ShouldTreatLandscapeAsSpread()) {
-        return LastPageInARowNo(pageNo, columns, book, n);
-    }
-    if (!HasSpreadFlags()) {
-        return LastPageInARowNo(pageNo, columns, book, n);
-    }
-    return rowLast[pageNo - 1];
+    return spreads ? rowLast[pageNo - 1] : LastPageInARowNo(pageNo, columns, book, n);
 }
 
 // the page a facing / book view row starts at when going to pageNo. Stepping
 // one page keeps the row on screen when it has pageNo (a search match on the
-// right page doesn't shift the pages); going to the last page shows two
+// right page doesn't shift the pages).
 int DisplayModel::RowStartForPage(int pageNo) const {
     if (!StepsOnePage()) {
         return FirstPageInRow(pageNo);
@@ -1191,100 +1452,234 @@ int DisplayModel::RowStartForPage(int pageNo) const {
     if (startPage <= pageNo && pageNo <= LastPageInRow(startPage)) {
         return startPage;
     }
-    int prev = pageNo - 1;
-    if (pageNo == PageCount() && prev >= 1 && LastPageInRow(prev) == pageNo) {
-        return prev;
-    }
-    return pageNo;
+    return pageNo == PageCount() ? LastRowStart() : pageNo;
 }
 
-// Stable-view nav point tracking: remember views the user dwelled on so
-// that Back / Forward have history entries for plain scrolling and page
-// turns, without turning every intermediate scroll position into a fake
-// history entry. A view becomes a candidate once it is reached; it is
-// committed into navHistory by the next view-changing operation, but only
-// if the user stayed on it for long enough.
-static constexpr u64 kStableNavPointDelayMs = 1500;
-
-static bool IsValidNavScrollState(const ScrollState& ss) {
-    return ss.page > 0;
+int DisplayModel::LastRowStart() const {
+    int last = PageCount();
+    if (!StepsOnePage()) {
+        return FirstPageInRow(last);
+    }
+    // Fill the last row without crossing a cover or a landscape spread.
+    int first = last;
+    while (first > 1 && LastPageInRow(first - 1) == last) {
+        first--;
+    }
+    return first;
 }
 
-// two views count as "the same" when they show the same page within about
-// half a viewport of each other, so small scroll adjustments don't create
-// distinct history entries
-static bool IsMeaningfullyDifferentNavScrollState(DisplayModel* dm, const ScrollState& a, const ScrollState& b) {
-    if (!IsValidNavScrollState(a) || !IsValidNavScrollState(b)) {
-        return true;
-    }
-    if (a.page != b.page) {
-        return true;
-    }
-    Rect viewPort = dm->GetViewPort();
-    double minDx = std::max(32.0, viewPort.dx * 0.50);
-    double minDy = std::max(32.0, viewPort.dy * 0.50);
-    return fabs(a.x - b.x) > minDx || fabs(a.y - b.y) > minDy;
+// Takes ownership of engine, including when it cannot be displayed.
+// --- background trim scan --------------------------------------------------
+// Reading the text of every page of a long book takes many seconds, so the scan
+// of SmartMargins.h runs on a worker. Its results reach the UI thread in one
+// batch, the layout is redone once with the view held in place, and progress
+// reaches the window through the controller callback. A model that went away
+// meanwhile is recognised by its absence from gLiveDisplayModels, a scan made
+// stale by InvalidateTrimScan() by its generation. Generations come from one
+// process-wide counter, so a model that reuses a freed model's address can't
+// match an old scan. A scan that is no longer wanted is also told to stop.
+static AtomicInt gTrimScanGenCounter = 0;
+
+// the progress notification only appears for a scan that is slow
+constexpr double kTrimScanNotifyAfterMs = 300.0;
+
+struct TrimScanRun {
+    TrimScanJob job;
+    DisplayModel* dm = nullptr;
+    int gen = 0;
+    AtomicInt cancel = 0; // set on the UI thread, read by the worker
+    TimeStamp start;
+};
+
+struct TrimScanProgressMsg {
+    DisplayModel* dm = nullptr;
+    int gen = 0;
+    int done = 0;
+    int total = 0;
+    double elapsedMs = 0;
+};
+
+static bool TrimScanIsCurrent(DisplayModel* dm, int gen) {
+    return gen != 0 && IsDisplayModelValid(dm) && dm->trimScanGen == gen;
 }
 
-// called right before an explicit view change with the current (pre-change)
-// scroll state. Returns true if that view should be committed to navHistory
-// (i.e. the caller should AddNavPoint()).
-static bool ShouldCommitStableNavPointBeforeViewChange(DisplayModel* dm, const ScrollState& curr) {
-    auto& nav = dm->stableNavPoint;
-    if (nav.suppress || !IsValidNavScrollState(curr)) {
-        return false;
+static void TrimScanProgressUi(TrimScanProgressMsg* m) {
+    if (TrimScanIsCurrent(m->dm, m->gen) && m->dm->cb && m->elapsedMs >= kTrimScanNotifyAfterMs) {
+        m->dm->cb->TrimScanProgress(m->dm, m->done, m->total);
     }
-
-    u64 now = GetTickCount64();
-
-    // first explicit user movement: remember the initial view so that Back
-    // can return to it. AddNavPoint() de-duplicates exact repeats.
-    if (!nav.hasPending) {
-        nav.pending = curr;
-        nav.pendingTick = now;
-        nav.hasPending = true;
-        nav.lastCommitted = curr;
-        nav.hasLastCommitted = true;
-        return true;
-    }
-
-    // the visible view changed since the last candidate was recorded; start
-    // the stability window again instead of committing an intermediate view
-    if (IsMeaningfullyDifferentNavScrollState(dm, curr, nav.pending)) {
-        nav.pending = curr;
-        nav.pendingTick = now;
-        return false;
-    }
-
-    if (now - nav.pendingTick < kStableNavPointDelayMs) {
-        return false;
-    }
-
-    if (nav.hasLastCommitted && !IsMeaningfullyDifferentNavScrollState(dm, curr, nav.lastCommitted)) {
-        return false;
-    }
-
-    nav.lastCommitted = curr;
-    nav.hasLastCommitted = true;
-    return true;
+    delete m;
 }
 
-// called after a view change completed; the new view becomes the candidate
-// for the next stable nav point
-static void RememberStableNavPointCandidateAfterViewChange(DisplayModel* dm, const ScrollState& curr) {
-    auto& nav = dm->stableNavPoint;
-    if (nav.suppress || !IsValidNavScrollState(curr)) {
+static void TrimScanFinishedUi(TrimScanRun* run) {
+    DisplayModel* dm = run->dm;
+    TrimScanJob* job = &run->job;
+    if (TrimScanIsCurrent(dm, run->gen)) {
+        dm->trimScanRun = nullptr;
+        dm->trimScanRunning = false;
+        dm->trimScanHeaders = job->withHeaders;
+        dm->trimScanFromCache = job->fromCache;
+        dm->trimScanHasBands = job->withHeaders;
+        dm->hfTopPt = job->hfTopPt;
+        dm->hfBottomPt = job->hfBottomPt;
+        VecReset(dm->pageTrims);
+        for (int i = 0; i < len(job->results); i++) {
+            const PageTrimInfo& r = job->results[i];
+            VecAppend(dm->pageTrims, r);
+            PageInfo* pi = dm->GetPageInfo(i + 1);
+            if (pi && pi->contentBox.IsEmpty()) {
+                pi->contentBox = r.contentBox;
+            }
+        }
+        logf("trim scan: %d pages in %.0f ms (%s)\n", job->nPages, job->ms,
+             job->fromCache ? StrL("cache hit") : StrL("scanned"));
+        // bitmaps rendered before the crop was known are of the untrimmed page
+        // and would be blitted as-is into the trimmed slots
+        if (gRenderCache) {
+            gRenderCache->FreeForDisplayModel(dm);
+        }
+        if (dm->pagesInfo) {
+            ScrollState state = dm->GetScrollState();
+            dm->Relayout(dm->GetZoomVirtual(), dm->GetRotation());
+            dm->SetScrollState(state);
+        }
+        if (dm->cb) {
+            // removes the progress notification
+            dm->cb->TrimScanProgress(dm, job->nPages, job->nPages);
+            dm->cb->Repaint();
+        }
+    }
+    run->job.engine->Release();
+    delete run;
+}
+
+// the next two run on the worker thread
+static void TrimScanProgressWorker(TrimScanJob* job, int done, int total) {
+    TrimScanRun* run = (TrimScanRun*)job->user;
+    auto* m = new TrimScanProgressMsg();
+    m->dm = run->dm;
+    m->gen = run->gen;
+    m->done = done;
+    m->total = total;
+    m->elapsedMs = TimeSinceInMs(run->start);
+    uitask::Post(MkFunc0<TrimScanProgressMsg>(TrimScanProgressUi, m), "TrimScanProgress");
+}
+
+static void TrimScanDoneWorker(TrimScanJob* job) {
+    TrimScanRun* run = (TrimScanRun*)job->user;
+    // last use of the engine on this thread; once the task is posted the UI
+    // thread may release it
+    job->engine->ReleaseTextExtractionThreadContext();
+    AtomicIntDec(&gDangerousThreadCount);
+    uitask::Post(MkFunc0<TrimScanRun>(TrimScanFinishedUi, run), "TrimScanFinished");
+}
+
+static void TrimScanThread(TrimScanRun* run) {
+    RunTrimScan(&run->job);
+}
+
+void DisplayModel::StartTrimScan(bool withHeaders, bool force) {
+    if (!engine || engine->PageCount() <= 0) {
         return;
     }
-    nav.pending = curr;
-    nav.pendingTick = GetTickCount64();
-    nav.hasPending = true;
+    bool covered = trimScanRunning || len(pageTrims) > 0;
+    if (!force && covered && (trimScanHeaders || !withHeaders)) {
+        return;
+    }
+    // headers are wanted now and the scan under way / done lacks them
+    CancelTrimScan();
+    trimScanGen = AtomicIntInc(&gTrimScanGenCounter);
+    trimScanRunning = true;
+    trimScanHeaders = withHeaders;
+    auto* run = new TrimScanRun();
+    run->dm = this;
+    run->gen = trimScanGen;
+    run->start = TimeGet();
+    run->job.engine = engine;
+    engine->AddRef();
+    run->job.nPages = engine->PageCount();
+    run->job.withHeaders = withHeaders;
+    run->job.useCache = !trimScanNoCache;
+    run->job.onProgress = TrimScanProgressWorker;
+    run->job.onDone = TrimScanDoneWorker;
+    run->job.cancel = &run->cancel;
+    run->job.user = run;
+    trimScanRun = run;
+    AtomicIntInc(&gDangerousThreadCount);
+    RunAsync(MkFunc0<TrimScanRun>(TrimScanThread, run), StrL("TrimScan"));
+}
+
+void DisplayModel::CancelTrimScan() {
+    if (trimScanRun) {
+        AtomicIntSet(&trimScanRun->cancel, 1);
+        trimScanRun = nullptr;
+    }
+    // the run's results are dropped; its own task still frees it
+    trimScanGen = AtomicIntInc(&gTrimScanGenCounter);
+    if (trimScanRunning) {
+        trimScanRunning = false;
+        if (cb) {
+            // removes the progress notification
+            cb->TrimScanProgress(this, 0, 0);
+        }
+    }
+}
+
+void DisplayModel::InvalidateTrimScan() {
+    CancelTrimScan();
+    trimScanRunning = false;
+    trimScanHeaders = false;
+    trimScanHasBands = false;
+    hfTopPt = 0.0f;
+    hfBottomPt = 0.0f;
+    VecReset(pageTrims);
+    // tiles rendered for the old crop don't fit the new page slots
+    if (gRenderCache) {
+        gRenderCache->FreeForDisplayModel(this);
+    }
+}
+
+// the pages' content changed (annotations added or removed, pages edited, the
+// file saved or reloaded): what was measured is out of date
+void DisplayModel::RestartTrimScanIfNeeded(bool dropResults) {
+    if (!trimTopBottom) {
+        // nothing uses the results: drop them, the next scan starts afresh
+        if (len(pageTrims) > 0 || trimScanRunning) {
+            InvalidateTrimScan();
+        }
+        return;
+    }
+    if (engine) {
+        ForgetTrimCache(engine->FilePath());
+    }
+    // not from the cache, which was made for the file as it is on disk
+    trimScanNoCache = true;
+    if (dropResults) {
+        InvalidateTrimScan();
+        TrimModeChanged();
+    } else {
+        // the old results keep the pages as they were until the new ones land
+        StartTrimScan(trimHeadersFooters, true);
+    }
+}
+
+const PageTrimInfo* DisplayModel::PageTrim(int pageNo) const {
+    if (pageNo < 1 || pageNo > len(pageTrims)) {
+        return nullptr;
+    }
+    return &pageTrims[pageNo - 1];
+}
+
+DisplayModel* DisplayModel::Create(EngineBase* engine, DocControllerCallback* cb) {
+    if (!engine || engine->PageCount() <= 0 || !cb) {
+        SafeEngineRelease(&engine);
+        return nullptr;
+    }
+    return new DisplayModel(engine, cb);
 }
 
 // must call SetInitialViewSettings() after creation
 DisplayModel::DisplayModel(EngineBase* engine, DocControllerCallback* cb) : DocController(cb) {
     this->engine = engine;
-    ReportIf(!engine || engine->PageCount() <= 0);
     engineType = engine->kind;
     VecAppend(gLiveDisplayModels, this);
 
@@ -1340,6 +1735,7 @@ void DisplayModel::SetUiDpi(int dpi) {
 // layout progress, render finished, ...) must stop running on it.
 void DisplayModel::Retire() {
     VecRemove(gLiveDisplayModels, this);
+    CancelTrimScan();
     pauseRendering = true;
     // its progress callback is for the tab that is going away
     EngineMupdfCancelLoadAllAnnotations(engine);
@@ -1348,6 +1744,8 @@ void DisplayModel::Retire() {
 DisplayModel::~DisplayModel() {
     logf("~DisplayModel: 0x%p\n", this);
     VecRemove(gLiveDisplayModels, this);
+    trimScanRunning = false; // nothing to notify: the tab is going away
+    CancelTrimScan();
     pauseRendering = true;
     EngineMupdfCancelHeadingToc(engine);
     EngineMupdfCancelLoadAllAnnotations(engine);
@@ -1404,11 +1802,43 @@ RectF DisplayModel::PageMediaBox(int pageNo) const {
 // pages the user can actually see and lay the rest out with an estimate; they
 // get measured (and the layout redone) once they scroll into view.
 RectF DisplayModel::PageMediaBoxForLayout(int pageNo) const {
+    return PageVerticalTrimBox(pageNo, NormalizeRotation(PageRotation(pageNo)));
+}
+
+// The page box with the vertical trims applied as they are for a page shown
+// with rotation rot. Save Trimmed Pages passes 0: what is written into the file
+// is the trim of the upright page, whatever the view's rotation.
+RectF DisplayModel::PageVerticalTrimBox(int pageNo, int rot) const {
+    RectF zoomBox = PageZoomBox(pageNo);
+    if (!HasVerticalTrim() || zoomBox.IsEmpty()) {
+        return zoomBox;
+    }
+    RectF box = PageTrimmedBox(pageNo, zoomBox, rot);
+    // edges the reader gave back (in screen terms: top / bottom as shown)
+    int expanded = PageMarginExpandedEdges(pageNo);
+    if (expanded != 0) {
+        if (rot == 180) {
+            expanded =
+                ((expanded & kPageEdgeTop) ? kPageEdgeBottom : 0) | ((expanded & kPageEdgeBottom) ? kPageEdgeTop : 0);
+        }
+        float top = (expanded & kPageEdgeTop) ? zoomBox.y : box.y;
+        float bottom = (expanded & kPageEdgeBottom) ? zoomBox.y + zoomBox.dy : box.y + box.dy;
+        box.y = top;
+        box.dy = bottom - top;
+    }
+    return box;
+}
+
+// Step 1 of the layout box (before the top / bottom trims): the estimated or
+// measured media box with the user crop applied, or the content box when
+// trimming empty margins.
+RectF DisplayModel::PageZoomBox(int pageNo) const {
     PageInfo* pi = GetPageInfo(pageNo);
     if (!pi) {
         return {};
     }
-    if (userCrop.IsEmpty() && trimEmptyMargins && !pi->contentBox.IsEmpty()) {
+    RectF crop = cropPreview ? GetPageCrop(pageNo) : RectF{};
+    if (crop.IsEmpty() && trimEmptyMargins && !pi->contentBox.IsEmpty()) {
         return pi->contentBox;
     }
     RectF box = estimatedMediaBox;
@@ -1418,10 +1848,150 @@ RectF DisplayModel::PageMediaBoxForLayout(int pageNo) const {
     } else if (!useLazyMediaBoxes) {
         box = PageMediaBox(pageNo);
     }
-    if (userCrop.IsEmpty()) {
+    if (crop.IsEmpty()) {
         return box;
     }
-    return {box.x + userCrop.x * box.dx, box.y + userCrop.y * box.dy, userCrop.dx * box.dx, userCrop.dy * box.dy};
+    return {box.x + crop.x * box.dx, box.y + crop.y * box.dy, crop.dx * box.dx, crop.dy * box.dy};
+}
+
+// What Trim Top and Bottom, Trim Headers and Footers and the manual trim leave
+// of the page, in page space. Only the height changes: the width is what the
+// zoom is computed from. Until the scan's results are in the page is whole.
+// Rotated 90 / 270 the page's top and bottom are its sides on screen: left alone.
+RectF DisplayModel::PageTrimmedBox(int pageNo, RectF zoomBox, int rot) const {
+    if (rot == 90 || rot == 270) {
+        return zoomBox;
+    }
+    RectF box = zoomBox;
+    const PageTrimInfo* t = trimTopBottom ? PageTrim(pageNo) : nullptr;
+    if (t && !t->contentBox.IsEmpty()) {
+        const RectF& content = t->contentBox;
+        float zTop = zoomBox.y;
+        float zBottom = zoomBox.y + zoomBox.dy;
+        float top = std::max(zTop, content.y - kSmartMarginPadPt);
+        float bottom = std::min(zBottom, content.y + content.dy + kSmartMarginPadPt);
+        if (trimHeadersFooters && t->hasBody) {
+            const PageBody& body = t->body;
+            // only the side this page has a header / footer on: a page without
+            // one may open with a plate or an ornament there is no text line for
+            if (body.hasHeader) {
+                top = std::max(top, body.top - kSmartMarginPadPt);
+                top = std::max(top, std::min(body.limitTop, body.top));
+            }
+            if (body.hasFooter) {
+                bottom = std::min(bottom, body.bottom + kSmartMarginPadPt);
+                bottom = std::min(bottom, std::max(body.limitBottom, body.bottom));
+            }
+        }
+        // the outer edges of the document stay: a document opens on its title and
+        // ends part-way down a page, and cropping those to the text blows what
+        // little is there up to a whole page
+        bool flipped = rot == 180;
+        if (pageNo <= 1) {
+            (flipped ? bottom : top) = flipped ? zBottom : zTop;
+        }
+        if (pageNo >= PageCount()) {
+            (flipped ? top : bottom) = flipped ? zTop : zBottom;
+        }
+        if (bottom > top) {
+            box.y = top;
+            box.dy = bottom - top;
+        }
+    }
+    return ApplyManualTrim(box, zoomBox, rot == 180);
+}
+
+// independent of the scan: a scanned book gets nothing from the automatic pass
+RectF DisplayModel::ApplyManualTrim(RectF box, RectF media, bool flipped) const {
+    if (!HasManualTrim()) {
+        return box;
+    }
+    float fTop = manualTrimTop;
+    float fBottom = manualTrimBottom;
+    if (flipped) {
+        std::swap(fTop, fBottom);
+    }
+    float top = std::max(box.y, media.y + media.dy * fTop);
+    float bottom = std::min(box.y + box.dy, media.y + media.dy * (1.0f - fBottom));
+    // a trim that would leave a sliver is a mis-set trim
+    if (bottom - top < media.dy * 0.05f) {
+        return box;
+    }
+    box.y = top;
+    box.dy = bottom - top;
+    return box;
+}
+
+int DisplayModel::PageMarginExpandedEdges(int pageNo) const {
+    for (const MarginExpansion& e : marginExpanded) {
+        if (e.pageNo == pageNo) {
+            return e.edges;
+        }
+    }
+    return 0;
+}
+
+void DisplayModel::SetPageMarginExpanded(int pageNo, int edges, bool expanded) {
+    for (int i = 0; i < len(marginExpanded); i++) {
+        MarginExpansion& e = marginExpanded[i];
+        if (e.pageNo != pageNo) {
+            continue;
+        }
+        e.edges = expanded ? (e.edges | edges) : (e.edges & ~edges);
+        if (e.edges == 0) {
+            VecRemoveAt(marginExpanded, i);
+        }
+        TrimModeChanged();
+        return;
+    }
+    if (expanded && edges != 0) {
+        VecAppend(marginExpanded, MarginExpansion{pageNo, edges});
+        TrimModeChanged();
+    }
+}
+
+// edges (as shown on screen) of the page that are shorter than its zoom box
+int DisplayModel::PageMarginTrimmedEdges(int pageNo) const {
+    if (!HasVerticalTrim()) {
+        return 0;
+    }
+    RectF zoomBox = PageZoomBox(pageNo);
+    RectF box = PageMediaBoxForLayout(pageNo);
+    int edges = 0;
+    if (box.y > zoomBox.y + 1.0f) {
+        edges |= kPageEdgeTop;
+    }
+    if (box.y + box.dy < zoomBox.y + zoomBox.dy - 1.0f) {
+        edges |= kPageEdgeBottom;
+    }
+    if (NormalizeRotation(PageRotation(pageNo)) == 180) {
+        edges = ((edges & kPageEdgeTop) ? kPageEdgeBottom : 0) | ((edges & kPageEdgeBottom) ? kPageEdgeTop : 0);
+    }
+    return edges;
+}
+
+// Suggestion for the manual trim dialog: the document's running header and
+// footer bands, a little past the band so the rule under a header goes too.
+bool DisplayModel::SuggestHeaderFooterTrim(float* topOut, float* bottomOut) {
+    *topOut = 0.0f;
+    *bottomOut = 0.0f;
+    float topPt = hfTopPt;
+    float bottomPt = hfBottomPt;
+    if (!trimScanHasBands) {
+        DetectRunningHeaderFooter(engine, &topPt, &bottomPt);
+    }
+    float pageDy = PageMediaBox(1).dy;
+    if (pageDy <= 0.0f) {
+        return false;
+    }
+    float pad = kSmartMarginPadPt * 2.0f;
+    if (topPt > 0.0f) {
+        *topOut = std::clamp((topPt + pad) / pageDy, 0.0f, 0.45f);
+    }
+    if (bottomPt > 0.0f) {
+        *bottomOut = std::clamp((bottomPt + pad) / pageDy, 0.0f, 0.45f);
+    }
+    return *topOut > 0.0f || *bottomOut > 0.0f;
 }
 
 // Pick the most common size among all pages measured so far. Visible spreads
@@ -1485,10 +2055,9 @@ void DisplayModel::UpdateEstimatedMediaBox() {
 }
 
 PageInfo* DisplayModel::GetPageInfo(int pageNo) const {
-    if (!ValidPageNo(pageNo)) {
+    if (!pagesInfo || !ValidPageNo(pageNo)) {
         return nullptr;
     }
-    ReportIf(!pagesInfo);
     return &pagesInfo[pageNo - 1];
 }
 
@@ -1519,7 +2088,11 @@ void DisplayModel::SetInitialViewSettings(DisplayMode newDisplayMode, int newSta
         // would make dpiFactor and therefore zoomReal negative
         screenDPI = 96;
     }
-    dpiFactor = 1.0f * (float)screenDPI / engine->fileDPI;
+    float fileDPI = engine->fileDPI;
+    if (!(fileDPI > 0) || !isfinite(fileDPI)) {
+        fileDPI = 96.f;
+    }
+    dpiFactor = (float)screenDPI / fileDPI;
     // pagesInfo isn't built yet, so ValidPageNo() (which reads pageCount from
     // the snapshot) would always say no; ask the engine directly
     if (newStartPage >= 1 && newStartPage <= engine->PageCount()) {
@@ -1571,12 +2144,7 @@ void DisplayModel::BuildPagesInfo() {
     // SetScrollState() and must not ask for a page past the end
     startPage = ClampI(startPage, 1, std::max(newCount, 1));
 
-    int columns = ColumnsFromDisplayMode(displayMode);
-    int newStartPage = startPage;
-    if (IsBookView(displayMode) && newStartPage == 1 && columns > 1) {
-        newStartPage--;
-    }
-
+    int columns = UsesAutomaticColumns() ? kMaxPageColumns : GetLayoutColumns();
     // measuring a page of a comic book / image directory reads the image off
     // disk, so measure them lazily (only what's visible) instead of measuring
     // every page for a continuous layout, which is very slow on network drives
@@ -1584,6 +2152,11 @@ void DisplayModel::BuildPagesInfo() {
     estimatedMediaBox = DefaultMediaBox(engine);
 
     bool isCont = IsContinuous(displayMode);
+    Vec<u8> noSpreads;
+    FacingRow nonContRow{};
+    if (!isCont) {
+        nonContRow = PageRowAt(startPage, newCount, columns, IsBookView(displayMode), noSpreads);
+    }
     for (int pageNo = 1; pageNo <= newCount; pageNo++) {
         PageInfo* pageInfo = &newInfo[pageNo - 1];
         pageInfo->visibleRatio = 0.0;
@@ -1591,7 +2164,7 @@ void DisplayModel::BuildPagesInfo() {
         // PageInfo declaration doesn't apply - set it here
         pageInfo->mediaBox = RectF(0, 0, -1, -1);
         pageInfo->loc = engine->LocationFromPageNo(pageNo);
-        bool isShown = isCont || (newStartPage <= pageNo && pageNo < newStartPage + columns);
+        bool isShown = isCont || (nonContRow.firstPage <= pageNo && pageNo <= nonContRow.lastPage);
         pageInfo->isShown = isShown;
     }
 
@@ -1600,6 +2173,7 @@ void DisplayModel::BuildPagesInfo() {
         ScopedMutex scope(&pagesInfoLock);
         oldInfo = pagesInfo;
         pagesInfo = newInfo;
+        automaticRowKey = {};
         pageCount = newCount;
         layoutGeneration = newGeneration;
     }
@@ -1634,6 +2208,11 @@ bool DisplayModel::PageVisible(int pageNo) const {
 
 /* Return true if a page is visible or a page in a row below or above is visible */
 bool DisplayModel::PageVisibleNearby(int pageNo) const {
+    if (StepsOnePage()) {
+        // Rows overlap. The next step can reveal a whole row after a
+        // separate cover or a wide page, not just one more page.
+        return pageNo >= startPage - 1 && pageNo <= LastPageInRow(std::min(startPage + 1, PageCount()));
+    }
     int first = FirstPageInRow(pageNo);
     int last = LastPageInRow(pageNo);
     int prevFirst = first > 1 ? FirstPageInRow(first - 1) : first;
@@ -1697,10 +2276,6 @@ static void GetImageLimitToWindowFlags(EngineBase* engine, bool& limitWidth, boo
 
 // Fit Content fits the content box on both axes, Fit Visible (Foxit's name)
 // fits its width and scrolls, like Fit Width without the page margins
-static bool IsFitContentZoom(float zoomVirtual) {
-    return zoomVirtual == kZoomFitContent || zoomVirtual == kZoomFitVisible;
-}
-
 static bool IsVirtualFitZoom(float zoomVirtual) {
     return zoomVirtual == kZoomFitWidth || zoomVirtual == kZoomFitHeight || zoomVirtual == kZoomFitPage ||
            IsFitContentZoom(zoomVirtual) || zoomVirtual == kZoomShrinkToFit || zoomVirtual == kZoomFitByOrientation;
@@ -1716,6 +2291,56 @@ static float FitWidthFraction(float zoomVirtual) {
     constexpr int kMaxFitWidthPercent = 100;
     int percent = limitValue(gSettings->fitWidthPercent, kMinFitWidthPercent, kMaxFitWidthPercent);
     return (float)percent / 100.0f;
+}
+
+// Measure a row at unit zoom, or unit page height for comics (#5921).
+// Content fit can discard the outer margins only: the inner margins still
+// occupy space between the first and last pages.
+static SizeF MeasureFitRow(const DisplayModel* dm, int first, int last, float zoom, bool matchHeights) {
+    bool stacked = dm->ContentScrollHorizontal();
+    bool reverse = dm->GetDisplayR2L();
+    float offset = 0;
+    RectF bounds;
+    for (int j = first; j <= last; j++) {
+        int i = reverse ? last - (j - first) : j;
+        SizeF size = dm->PageSizeAfterRotation(i);
+        if (size.dx <= 0 || size.dy <= 0) {
+            continue;
+        }
+        float scale = matchHeights ? 1.f / size.dy : 1.f;
+        RectF box(0, 0, size.dx * scale, size.dy * scale);
+        if (IsFitContentZoom(zoom)) {
+            PageInfo* pi = dm->GetPageInfo(i);
+            EngineBase* engine = dm->GetEngine();
+            if (pi->contentBox.IsEmpty()) {
+                pi->contentBox = engine->PageContentBox(i);
+            }
+            RectF media = dm->PageMediaBoxForLayout(i);
+            RectF padded = PadContentBox(pi->contentBox, media, ContentFitPadding(zoom));
+            if (!padded.IsEmpty()) {
+                box = engine->Transform(padded, i, scale, dm->PageRotation(i));
+            }
+        }
+        if (stacked) {
+            box.y += offset;
+            offset += size.dy * scale;
+        } else {
+            box.x += offset;
+            offset += size.dx * scale;
+        }
+        bounds = bounds.Union(box);
+    }
+    return bounds.Size();
+}
+
+// Reserve fixed gaps and allow for rounding each page up independently.
+static float FitRowScale(float available, float extent, int gaps, int spacing) {
+    float usable = available - gaps * (spacing + 1);
+    if (usable <= 0 || extent <= 0) {
+        return 0;
+    }
+    float scale = usable / extent;
+    return nextafterf(scale, 0.f);
 }
 
 // Comics / image collections often have pages of different pixel sizes. In facing
@@ -1744,39 +2369,20 @@ static float ZoomRealMatchFacingHeights(const DisplayModel* dm, float zoomVirtua
         return 0;
     }
 
-    bool fitToContent = IsFitContentZoom(zoomVirtual);
-    int first = dm->FirstPageInRow(pageNo);
-    int last = dm->LastPageInRow(pageNo);
-
-    Rect viewPort = dm->GetViewPort();
-    int areaDx = viewPort.dx - dm->windowMargin.left - dm->windowMargin.right;
-    int areaDy = viewPort.dy - dm->windowMargin.top - dm->windowMargin.bottom;
-    if (areaDx <= 0 || areaDy <= 0) {
+    int first = dm->StepsOnePage() ? dm->startPage : dm->FirstPageInRow(pageNo);
+    int last = dm->LastPageInRow(first);
+    SizeF row = MeasureFitRow(dm, first, last, zoomVirtual, true);
+    if (row.dx <= 0 || row.dy <= 0) {
         return 0;
     }
-
-    // Equal display heights: targetH * (w1/h1 + w2/h2) + spacing = row width.
-    float aspectSum = 0;
-    int nInRow = 0;
-    for (int i = first; i <= last; i++) {
-        SizeF sz = dm->PageSizeAfterRotation(i, fitToContent, ContentFitPadding(zoomVirtual));
-        if (sz.dx <= 0 || sz.dy <= 0) {
-            continue;
-        }
-        aspectSum += sz.dx / sz.dy;
-        nInRow++;
-    }
-    if (aspectSum <= 0 || nInRow == 0) {
-        return 0;
-    }
-
-    float spacing = (float)dm->pageSpacing.dx * (float)(nInRow - 1);
-    float usableDx = (float)areaDx - spacing;
-    if (usableDx <= 0) {
-        return 0;
-    }
-    float targetHFromWidth = usableDx * FitWidthFraction(zoomVirtual) / aspectSum;
-    float targetHFromHeight = (float)areaDy;
+    Rect vp = dm->GetViewPort();
+    float dx = (float)(vp.dx - dm->windowMargin.left - dm->windowMargin.right);
+    float dy = (float)(vp.dy - dm->windowMargin.top - dm->windowMargin.bottom);
+    bool stacked = dm->ContentScrollHorizontal();
+    int gaps = last - first;
+    float targetHFromWidth =
+        FitRowScale(dx * FitWidthFraction(zoomVirtual), row.dx, stacked ? 0 : gaps, dm->pageSpacing.dx);
+    float targetHFromHeight = FitRowScale(dy, row.dy, stacked ? gaps : 0, dm->pageSpacing.dx);
     float targetH;
     if (kZoomFitWidth == zoomVirtual || kZoomFitVisible == zoomVirtual) {
         targetH = targetHFromWidth;
@@ -1790,7 +2396,7 @@ static float ZoomRealMatchFacingHeights(const DisplayModel* dm, float zoomVirtua
         return 0;
     }
 
-    SizeF mySz = dm->PageSizeAfterRotation(pageNo, fitToContent, ContentFitPadding(zoomVirtual));
+    SizeF mySz = dm->PageSizeAfterRotation(pageNo);
     if (mySz.dy <= 0) {
         return 0;
     }
@@ -1854,43 +2460,26 @@ float DisplayModel::ZoomRealFromVirtualForPage(float zoomVirtual, int pageNo) co
     }
 
     SizeF row;
-    int columns = ColumnsFromDisplayMode(GetDisplayMode());
-
+    int columns = LayoutColumnsForFit();
+    int rowGaps = 0;
     bool fitToContent = IsFitContentZoom(zoomVirtual);
-    if (fitToContent && columns > 1) {
-        // Fit the content of all the pages in the same row into the visible area
-        // (i.e. don't crop inner margins but just the left-most, right-most, etc.)
-        int first = FirstPageInRow(pageNo);
-        int last = LastPageInRow(pageNo);
-        RectF box;
-        for (int i = first; i <= last; i++) {
-            PageInfo* pageInfo = GetPageInfo(i);
-            if (pageInfo->contentBox.IsEmpty()) {
-                pageInfo->contentBox = engine->PageContentBox(i);
-            }
-
-            RectF mbox = PageMediaBoxForLayout(i);
-            RectF pageBox = engine->Transform(mbox, i, 1.0, PageRotation(i));
-            RectF padded = PadContentBox(pageInfo->contentBox, mbox, ContentFitPadding(zoomVirtual));
-            RectF contentBox = engine->Transform(padded, i, 1.0, PageRotation(i));
-            if (contentBox.IsEmpty()) {
-                contentBox = pageBox;
-            }
-
-            contentBox.x += row.dx;
-            box = box.Union(contentBox);
-            row.dx += pageBox.dx + (float)pageSpacing.dx;
+    // Paged PDFs share one scale across the visible row. Fit its combined
+    // width instead of reserving the widest page's width for every column.
+    if (columns > 1 && (fitToContent || !IsContinuous(GetDisplayMode()))) {
+        int first = StepsOnePage() ? startPage : FirstPageInRow(pageNo);
+        int last = LastPageInRow(first);
+        if (fitToContent || last - first + 1 == columns) {
+            row = MeasureFitRow(this, first, last, zoomVirtual, false);
+            rowGaps = last - first;
+            columns = 1;
         }
-        row = box.Size();
-    } else {
+    }
+    if (row.dx <= 0) {
         row = PageSizeAfterRotation(pageNo, fitToContent, ContentFitPadding(zoomVirtual));
-        int nCols = columns;
         if (columns > 1 && ShouldTreatLandscapeAsSpread() && FirstPageInRow(pageNo) == LastPageInRow(pageNo) &&
             len(spreadFlags) >= pageNo && spreadFlags[pageNo - 1] != 0) {
-            nCols = 1;
+            columns = 1;
         }
-        row.dx *= (float)nCols;
-        row.dx += (float)((double)pageSpacing.dx * (double)(nCols - 1));
     }
 
     if (RectF(PointF(), row).IsEmpty()) {
@@ -1903,8 +2492,17 @@ float DisplayModel::ZoomRealFromVirtualForPage(float zoomVirtual, int pageNo) co
         return 0;
     }
 
-    float zoomX = (float)areaForPagesDx * FitWidthFraction(zoomVirtual) / row.dx;
-    float zoomY = (float)areaForPagesDy / row.dy;
+    float available = (float)areaForPagesDx * FitWidthFraction(zoomVirtual);
+    bool stacked = ContentScrollHorizontal();
+    float zoomX = FitColumnZoom(available, row.dx, stacked ? 1 : columns, pageSpacing.dx);
+    float zoomY = FitColumnZoom((float)areaForPagesDy, row.dy, stacked ? columns : 1, pageSpacing.dx);
+    if (rowGaps > 0) {
+        if (stacked) {
+            zoomY = FitRowScale((float)areaForPagesDy, row.dy, rowGaps, pageSpacing.dx);
+        } else {
+            zoomX = FitRowScale(available, row.dx, rowGaps, pageSpacing.dx);
+        }
+    }
     float zoom;
     // NOLINTNEXTLINE(bugprone-branch-clone): distinct fit modes that happen to pick the same axis
     if (kZoomFitWidth == zoomVirtual || kZoomFitVisible == zoomVirtual) {
@@ -1987,12 +2585,64 @@ int DisplayModel::CurrentPageNo() const {
     return mostVisiblePage;
 }
 
+// Keep Fit Width's exact pixel budget when converting to percentage zoom.
+// Rounding up on the return trip can cost the last column a pixel per page.
+float DisplayModel::ZoomForAutomaticColumns() const {
+    float real = GetZoomReal(CurrentPageNo());
+    float percent = real * 100 / dpiFactor;
+    while (percent * 0.01f * dpiFactor > real) {
+        percent = nextafterf(percent, 0.f);
+    }
+    return percent;
+}
+
+// Non-continuous automatic layout: the page to keep on screen when a new zoom or
+// window size changes how many pages are in a row. startPage is only the first
+// page of the row, so following it would lose the page the user was reading.
+int DisplayModel::AutomaticAnchorPage() const {
+    if (startPage < automaticAnchorPage && automaticAnchorPage <= LastPageInRow(startPage)) {
+        return automaticAnchorPage;
+    }
+    return startPage;
+}
+
+// after a relayout: if the anchor page or the page to scroll to fell out of the
+// row, go to the anchor's new row
+bool DisplayModel::FollowAutomaticAnchor(int anchorPageNo, ScrollState& ss) {
+    if (!ValidPageNo(anchorPageNo)) {
+        return false;
+    }
+    if (PageShown(anchorPageNo) && PageShown(ss.page)) {
+        return false;
+    }
+    ss = ScrollState(anchorPageNo, -1, -1);
+    ss.loc = GetPageInfo(anchorPageNo)->loc;
+    return true;
+}
+
+// Measure in device pixels, including the renderer's per-page rounding.
+// A rotated stack fits pages vertically within each row.
+void DisplayModel::AutomaticPageWidths(Vec<int>& widths, bool stacked) const {
+    bool continuous = IsContinuous(GetDisplayMode());
+    bool pdf = EngineMupdfIsPdf(engine);
+    VecResize(widths, PageCount());
+    for (int p = 1; p <= PageCount(); p++) {
+        // Non-continuous GetZoomReal depends on the very rows being built.
+        float zoom = continuous ? GetZoomReal(p) : ZoomRealFromVirtualForPage(zoomVirtual, p);
+        // PDF page boxes already include intrinsic rotation and user units.
+        // At unit scale the view transform only rotates and translates them.
+        SizeF size = pdf ? SizeAfterDisplayRotation(PageZoomBox(p).Size(), PageRotation(p)) : PageSizeAfterRotation(p);
+        Size px = PagePixelSize(size, zoom > 0 ? zoom : zoomReal);
+        widths[p - 1] = stacked ? px.dy : px.dx;
+    }
+}
+
 void DisplayModel::CalcZoomReal(float newZoomVirtual) {
     ReportIf(!IsValidZoom(newZoomVirtual));
     zoomVirtual = newZoomVirtual;
     int nPages = PageCount();
-    bool matchFacingHeights =
-        engine && engine->isImageCollection && !IsSingle(GetDisplayMode()) && IsVirtualFitZoom(newZoomVirtual);
+    bool matchFacingHeights = engine && engine->isImageCollection && !IsSingle(GetDisplayMode()) &&
+                              !UsesAutomaticColumns() && IsVirtualFitZoom(newZoomVirtual);
 
     if (matchFacingHeights) {
         // per-page zoom so facing comic pages share the same display height
@@ -2085,6 +2735,9 @@ void DisplayModel::CalcZoomReal(float newZoomVirtual) {
         }
         zoomReal = minZoom;
     }
+    if (UsesAutomaticColumns()) {
+        BuildPageRows();
+    }
 }
 
 // A viewport narrower than the window margins (squeezed or DPI-changed window)
@@ -2128,21 +2781,28 @@ float DisplayModel::ComputeZoomReal(int pageNo) const {
         return ZoomRealFromVirtualForPage(zoomVirtual, pageNo);
     }
     // facing / book: comics match heights per page (issue #5921); PDFs keep a
-    // uniform zoom so both pages in the row share the same scale
-    if (engine && engine->isImageCollection && IsVirtualFitZoom(zoomVirtual)) {
+    // uniform zoom so all pages in the row share the same scale
+    if (engine && engine->isImageCollection && !UsesAutomaticColumns() && IsVirtualFitZoom(zoomVirtual)) {
         float zoom = ZoomRealMatchFacingHeights(this, zoomVirtual, pageNo);
         if (zoom > 0) {
             return zoom;
         }
     }
-    pageNo = FirstPageInRow(pageNo);
-    int last = LastPageInRow(pageNo);
-    if (pageNo == last) {
-        return ZoomRealFromVirtualForPage(zoomVirtual, pageNo);
+    int first = StepsOnePage() ? startPage : FirstPageInRow(pageNo);
+    int last = LastPageInRow(first);
+    // The full fixed row was measured together, so its fit is the same
+    // for every page. Avoid measuring it again for each column.
+    if (!UsesAutomaticColumns() && IsVirtualFitZoom(zoomVirtual) && last - first + 1 == GetLayoutColumns()) {
+        return ZoomRealFromVirtualForPage(zoomVirtual, first);
     }
-    float zoomCurr = ZoomRealFromVirtualForPage(zoomVirtual, pageNo);
-    float zoomNext = ZoomRealFromVirtualForPage(zoomVirtual, last);
-    return std::min(zoomCurr, zoomNext);
+    float minZoom = (float)HUGE_VAL;
+    for (int page = first; page <= last; page++) {
+        float zoom = ZoomRealFromVirtualForPage(zoomVirtual, page);
+        if (zoom > 0 && zoom < minZoom) {
+            minZoom = zoom;
+        }
+    }
+    return minZoom == (float)HUGE_VAL ? 0 : minZoom;
 }
 
 // scrollY is how far the content-start edge has moved into the window.
@@ -2216,7 +2876,7 @@ void DisplayModel::Relayout(float newZoomVirtual, int newRotation) {
 
     rotation = NormalizeRotation(newRotation);
     zoomVirtual = newZoomVirtual;
-    BuildSpreadFlags();
+    BuildPageRows();
 
     bool needHScroll = false;
     bool needVScroll = false;
@@ -2242,7 +2902,7 @@ void DisplayModel::Relayout(float newZoomVirtual, int newRotation) {
                 PageMediaBox(pageNo);
             }
         }
-        BuildSpreadFlags();
+        BuildPageRows();
     }
     bool hideScrollbars = ScrollbarsAreHidden();
     bool useOverlayScrollbar = ScrollbarsUseOverlay();
@@ -2254,6 +2914,10 @@ void DisplayModel::Relayout(float newZoomVirtual, int newRotation) {
     // zoomReal is still unset on the first successful layout. CalcZoomReal
     // overwrites it inside the loop, so this has to be captured first.
     bool openingLayout = zoomReal < 0.01f;
+
+    // A scrollbar can change how many automatic columns fit. Each pass starts
+    // from the same page, not from the row the previous pass picked for it.
+    int wantedPage = HasAutomaticRows() && !StepsOnePage() ? AutomaticAnchorPage() : startPage;
 
     DocumentLayout layout;
     for (;;) {
@@ -2267,6 +2931,35 @@ void DisplayModel::Relayout(float newZoomVirtual, int newRotation) {
             return;
         }
         pendingRelayout = false;
+        if (!IsContinuous(displayMode)) {
+            // the row can change with an automatic column count (zoom / resize)
+            // or as lazy comic/image pages are measured, so keep isShown synced
+            // with the final row boundaries before populating DocumentLayout
+            constexpr int kMaxMeasureTries = 2 * kMaxPageColumns;
+            for (int tries = 0; tries <= kMaxMeasureTries; tries++) {
+                int rowFirst = FirstPageInRow(wantedPage);
+                int rowLast = LastPageInRow(rowFirst);
+                startPage = rowFirst;
+                bool measured = false;
+                for (int pageNo = 1; pageNo <= PageCount(); pageNo++) {
+                    PageInfo* pi = GetPageInfo(pageNo);
+                    bool isShown = pageNo >= rowFirst && pageNo <= rowLast;
+                    if (pi->isShown != isShown) {
+                        pi->isShown = isShown;
+                        pi->visibleRatio = 0;
+                    }
+                    if (isShown && !IsMediaBoxKnown(pi->mediaBox)) {
+                        PageMediaBox(pageNo);
+                        measured = true;
+                    }
+                }
+                if (!measured || tries == kMaxMeasureTries) {
+                    break;
+                }
+                CalcZoomReal(newZoomVirtual);
+                BuildPageRows();
+            }
+        }
 
         int newViewPortOffsetX = 0;
         if (0 != currZoomReal && kInvalidZoom != currZoomReal) {
@@ -2302,17 +2995,24 @@ void DisplayModel::Relayout(float newZoomVirtual, int newRotation) {
         params.usePageZooms = true;
         params.windowMargin = ToDocumentLayoutMargin(windowMargin);
         params.pageSpacing = pageSpacing;
+        params.columns = GetLayoutColumns();
+        params.fitEachRow = !IsSingle(displayMode) && (IsFitContentZoom(zoomVirtual) ||
+                                                       (engine->isImageCollection && IsVirtualFitZoom(zoomVirtual)));
         params.paddingAfterLastPage = gSettings->paddingAfterLastPage;
         params.scrollFollowsRotation = gSettings->continuousScrollFollowsRotation;
         params.freePan = freePan && !inPresentation;
         params.landscapeAsSpread = ShouldTreatLandscapeAsSpread();
         params.stepOnePage = StepsOnePage();
-        if (params.landscapeAsSpread && HasSpreadFlags()) {
+        if (UsesAutomaticColumns() && HasPageRows()) {
+            params.automaticRowEnds = rowLast;
+        } else if (params.landscapeAsSpread && HasPageRows()) {
             params.spreadFlags = spreadFlags;
         }
         layout.Relayout(params);
 
-        if (!hideScrollbars && !useOverlayScrollbar && !needVScroll && layout.canvasSize.dy > layout.viewPort.dy) {
+        // The native page scrollbar takes up space even when the page fits.
+        bool wantVScroll = UsesPageScrollbar() || layout.canvasSize.dy > layout.viewPort.dy;
+        if (!hideScrollbars && !useOverlayScrollbar && !needVScroll && wantVScroll) {
             needVScroll = true;
             viewPort = layout.viewPort;
             viewPort.dx -= DpiGetSystemMetrics(SM_CXVSCROLL, uiDpi);
@@ -2551,21 +3251,22 @@ void DisplayModel::RecalcVisibleParts() const {
         return;
     }
 
-    DocumentLayout layout;
-    layout.Reset(PageCount());
-    layout.viewPort = viewPort;
-    for (int pageNo = 1; pageNo <= PageCount(); ++pageNo) {
-        DocumentLayoutPage* layoutPage = layout.GetPage(pageNo);
+    int count = PageCount();
+    for (int pageNo = 1; pageNo <= count; ++pageNo) {
         PageInfo* pageInfo = GetPageInfo(pageNo);
-        if (!layoutPage || !pageInfo) {
+        if (!pageInfo) {
             continue;
         }
-        layoutPage->pos = pageInfo->pos;
-        layoutPage->isShown = pageInfo->isShown;
-        layoutPage->zoomReal = pageInfo->zoomReal;
+        Rect pageRect = pageInfo->pos;
+        Rect visiblePart = pageRect.Intersect(viewPort);
+        pageInfo->visibleRatio = 0;
+        if (!visiblePart.IsEmpty() && !pageRect.IsEmpty()) {
+            pageInfo->visibleRatio =
+                1.0f * (float)visiblePart.dx * (float)visiblePart.dy / ((float)pageRect.dx * (float)pageRect.dy);
+        }
+        pageInfo->pageOnScreen = pageRect;
+        pageInfo->pageOnScreen.Offset(-viewPort.x, -viewPort.y);
     }
-    layout.RecalcVisibleParts();
-    CopyDocumentLayoutToPageInfo(this, layout);
 }
 
 int DisplayModel::GetPageNoByPoint(Point pt) {
@@ -2813,21 +3514,25 @@ void DisplayModel::RenderVisibleParts() {
         // then render them one at a time so they don't flood the queue.
         // The chain is anchored to lastVisiblePage and stops once it scrolls
         // out of view (see RenderCache::RequestPredictiveRendering).
+        static_assert(kMaxPredictiveRequests >= 2 * kMaxPageColumns);
         int pred[kMaxPredictiveRequests];
         int nPred = 0;
-        if (lastVisiblePage < PageCount()) {
-            pred[nPred++] = lastVisiblePage + 1;
-        }
-        if (firstVisiblePage > 1) {
-            pred[nPred++] = firstVisiblePage - 1;
-        }
-        // prerender two more pages in facing and book view modes
-        if (!IsSingle(GetDisplayMode())) {
-            if (lastVisiblePage + 1 < PageCount()) {
-                pred[nPred++] = lastVisiblePage + 2;
+        // A clipped page at either edge still belongs to the current row.
+        // Step One Page advances the row start by one, so only request the
+        // new pages entering the overlapping row.
+        bool step = StepsOnePage();
+        int first = step ? startPage : FirstPageInRow(firstVisiblePage);
+        int last = LastPageInRow(step ? startPage : lastVisiblePage);
+        if (last < PageCount()) {
+            int nextLast = LastPageInRow(step ? first + 1 : last + 1);
+            for (int p = last + 1; p <= nextLast; p++) {
+                pred[nPred++] = p;
             }
-            if (firstVisiblePage > 2) {
-                pred[nPred++] = firstVisiblePage - 2;
+        }
+        if (first > 1) {
+            int prevFirst = step ? first - 1 : FirstPageInRow(first - 1);
+            for (int p = first - 1; p >= prevFirst; p--) {
+                pred[nPred++] = p;
             }
         }
         if (nPred > 0) {
@@ -2863,6 +3568,7 @@ void DisplayModel::SetViewPortSize(Size newViewPortSize) {
         ss = GetScrollState();
         atExact = AtExactScroll();
     }
+    int anchorPageNo = hadLayout && HasAutomaticRows() ? AutomaticAnchorPage() : 0;
 
     totalViewPortSize = newViewPortSize;
     // during document swap in ReplaceDocumentInCurrentTab a WM_PAINT can
@@ -2874,6 +3580,9 @@ void DisplayModel::SetViewPortSize(Size newViewPortSize) {
     Relayout(zoomVirtual, rotation);
     if (pendingRelayout) {
         return;
+    }
+    if (anchorPageNo > 0 && FollowAutomaticAnchor(anchorPageNo, ss)) {
+        atExact = false;
     }
 
     if (hasPendingScroll) {
@@ -2887,6 +3596,9 @@ void DisplayModel::SetViewPortSize(Size newViewPortSize) {
             SetScrollState(exactScroll, exactScrollPan);
         } else {
             SetScrollState(ss);
+        }
+        if (anchorPageNo > 0) {
+            automaticAnchorPage = anchorPageNo;
         }
     } else {
         RecalcVisibleParts();
@@ -2925,7 +3637,7 @@ Point DisplayModel::GetContentStart(int pageNo) const {
     return ToPoint(contentBox.TL());
 }
 
-void DisplayModel::GoToPage(int pageNo, int scrollY, bool addNavPt, int scrollX) {
+void DisplayModel::GoToPage(int pageNo, int scrollY, bool addNavPt, int scrollX, bool toBottom, PageNotify notify) {
     SyncWithEngineLayout();
     if (!ValidPageNo(pageNo)) {
         logf("DisplayModel::GoToPage: invalid pageNo: %d, nPages: %d\n", pageNo, engine->PageCount());
@@ -2933,14 +3645,15 @@ void DisplayModel::GoToPage(int pageNo, int scrollY, bool addNavPt, int scrollX)
         return;
     }
 
-    // a suppressed nav point ignores the scroll state; don't compute it: when
-    // SyncWithEngineLayout() restores the view, pages aren't laid out yet
-    if (addNavPt || (!stableNavPoint.suppress && ShouldCommitStableNavPointBeforeViewChange(this, GetScrollState()))) {
+    if (addNavPt) {
         AddNavPoint();
     }
 
     /* in facing / book view, land on the first page of the row */
     if (!IsSingle(GetDisplayMode())) {
+        if (HasAutomaticRows()) {
+            automaticAnchorPage = pageNo;
+        }
         pageNo = RowStartForPage(pageNo);
     }
     landOnPage = false;
@@ -2949,6 +3662,10 @@ void DisplayModel::GoToPage(int pageNo, int scrollY, bool addNavPt, int scrollX)
         /* in single page mode going to another page involves recalculating
            the size of canvas */
         ChangeStartPage(pageNo);
+        if (HasAutomaticRows()) {
+            // the new layout can start the page's row elsewhere
+            pageNo = startPage;
+        }
     } else if (IsFitContentZoom(zoomVirtual)) {
         // make sure that CalcZoomReal uses the correct page to calculate
         // the zoom level for (visibility will be recalculated below anyway)
@@ -2969,10 +3686,15 @@ void DisplayModel::GoToPage(int pageNo, int scrollY, bool addNavPt, int scrollX)
         Point start = GetContentStart(pageNo);
         scrollX = start.x;
         scrollY = start.y;
-        if (ColumnsFromDisplayMode(GetDisplayMode()) > 1) {
-            int lastPageNo = LastPageInRow(pageNo);
-            Point second = GetContentStart(lastPageNo);
-            scrollY = std::min(scrollY, second.y);
+        if (GetLayoutColumns() > 1) {
+            int firstPageNo = FirstPageInRow(pageNo);
+            int lastPageNo = LastPageInRow(firstPageNo);
+            for (int i = firstPageNo; i <= lastPageNo; i++) {
+                Point contentStart = GetContentStart(i);
+                PageInfo* pi = GetPageInfo(i);
+                scrollX = std::min(scrollX, pi->pos.x - pageInfo->pos.x + contentStart.x);
+                scrollY = std::min(scrollY, pi->pos.y - pageInfo->pos.y + contentStart.y);
+            }
         }
         viewPort.x = scrollX + pageInfo->pos.x - windowMargin.left;
     } else if (contentLanding && (rot == 90 || rot == 270)) {
@@ -3008,6 +3730,11 @@ void DisplayModel::GoToPage(int pageNo, int scrollY, bool addNavPt, int scrollX)
     // Navigation lands the page as without free pan. Exact view restores may
     // use the slack past the page edges.
     Size slack = restoringExactPan ? Size() : PanSlack();
+    // Hidden pages have no geometry until ChangeStartPage lays out the
+    // destination. The canvas now includes both pages of a spread.
+    if (toBottom) {
+        viewPort.y = canvasSize.dy - viewPort.dy - slack.dy;
+    }
     viewPort.x = limitValue(viewPort.x, slack.dx, canvasSize.dx - viewPort.dx - slack.dx);
     viewPort.y = limitValue(viewPort.y, slack.dy, canvasSize.dy - viewPort.dy - slack.dy);
 
@@ -3016,32 +3743,66 @@ void DisplayModel::GoToPage(int pageNo, int scrollY, bool addNavPt, int scrollX)
     EnsureTrimEmptyMarginsForVisiblePages();
     RenderVisibleParts();
     cb->UpdateScrollbars(this, canvasSize);
-    cb->PageNoChanged(this, pageNo);
+    if (notify == PageNotify::Now) {
+        cb->PageNoChanged(this, pageNo);
+    }
     RepaintDisplay();
-    RememberStableNavPointCandidateAfterViewChange(this, GetScrollState());
+}
+
+DisplayMode DisplayModel::ResolveDisplayMode(DisplayMode mode, bool keepContinuous) const {
+    if (!keepContinuous || !IsContinuous(displayMode)) {
+        return mode;
+    }
+    switch (mode) {
+        case DisplayMode::SinglePage:
+            return DisplayMode::Continuous;
+        case DisplayMode::Facing:
+            return DisplayMode::ContinuousFacing;
+        case DisplayMode::BookView:
+            return DisplayMode::ContinuousBookView;
+        default:
+            return mode;
+    }
 }
 
 void DisplayModel::SetDisplayMode(DisplayMode newDisplayMode, bool keepContinuous) {
+    SetPageLayout(ResolveDisplayMode(newDisplayMode, keepContinuous), pageColumns, automaticColumns);
+}
+
+// Changes the display mode and the columns together. Laying out after each
+// change would move to the start of a row of a layout nobody asked for, and
+// lose the page being read.
+void DisplayModel::SetPageLayout(DisplayMode newDisplayMode, int columns, bool automatic) {
     viewChanges++;
-    if (keepContinuous && IsContinuous(displayMode)) {
-        if (newDisplayMode == DisplayMode::SinglePage) {
-            newDisplayMode = DisplayMode::Continuous;
-        } else if (newDisplayMode == DisplayMode::Facing) {
-            newDisplayMode = DisplayMode::ContinuousFacing;
-        } else if (newDisplayMode == DisplayMode::BookView) {
-            newDisplayMode = DisplayMode::ContinuousBookView;
-        }
+    columns = columns <= 1 ? 0 : limitValue(columns, 2, kMaxPageColumns);
+    bool sameMode = displayMode == newDisplayMode;
+    if (sameMode && pageColumns == columns && automaticColumns == automatic) {
+        return;
     }
-    if (displayMode == newDisplayMode) {
+    bool hasLayout = pagesInfo && zoomReal >= 0.01f;
+    if (!pagesInfo || (sameMode && (!hasLayout || IsSingle(displayMode)))) {
+        displayMode = newDisplayMode;
+        pageColumns = columns;
+        automaticColumns = automatic;
         return;
     }
 
-    int currPageNo = CurrentPageNo();
+    // before anything changes: the anchor is relative to the current row
+    int currPageNo = HasAutomaticRows() ? AutomaticAnchorPage() : CurrentPageNo();
     if (IsFacing(newDisplayMode) && IsBookView(displayMode) && currPageNo < PageCount() && !facingStepOne) {
         currPageNo++;
     }
     displayMode = newDisplayMode;
-    if (IsContinuous(newDisplayMode) && useLazyMediaBoxes) {
+    pageColumns = columns;
+    automaticColumns = automatic;
+    bool continuous = IsContinuous(newDisplayMode);
+    if (sameMode && continuous) {
+        BuildPageRows();
+        RelayoutKeepingView();
+        return;
+    }
+
+    if (continuous && useLazyMediaBoxes) {
         // only the pages the user is looking at get measured on the ui thread;
         // the rest are laid out with an estimate derived from them and measured
         // as they scroll into view (see EnsureMediaBoxesForVisiblePages)
@@ -3051,44 +3812,77 @@ void DisplayModel::SetDisplayMode(DisplayMode newDisplayMode, bool keepContinuou
             }
         }
     }
-    if (IsContinuous(newDisplayMode)) {
-        /* mark all pages as shown but not yet visible. The equivalent code
-           for non-continuous mode is in DisplayModel::changeStartPage() called
-           from DisplayModel::GoToPage() */
+    if (continuous) {
+        /* mark all pages as shown but not yet visible. For non-continuous mode
+           Relayout() and ChangeStartPage() pick the shown pages */
         for (int pageNo = 1; pageNo <= PageCount(); pageNo++) {
-            pagesInfo[pageNo - 1].isShown = true;
             PageInfo* pageInfo = &(pagesInfo[pageNo - 1]);
+            pageInfo->isShown = true;
             pageInfo->visibleRatio = 0.0;
         }
+    }
+    BuildPageRows();
+    if (continuous) {
+        Relayout(zoomVirtual, rotation);
+    } else if (hasLayout) {
+        // GoToPage() doesn't lay out again when the same pages stay on screen,
+        // but their zoom and position can differ in the new layout
+        startPage = currPageNo;
+        automaticAnchorPage = currPageNo;
         Relayout(zoomVirtual, rotation);
     }
     GoToPage(currPageNo, 0);
 }
 
+// Fullscreen.DisplayMode, when it names a layout. "automatic" names none: a
+// model's display mode is always a resolved one
+static bool FullscreenDisplayModePref(DisplayMode* modeOut) {
+    DisplayMode mode{};
+    if (!TryParseDisplayMode(gSettings->fullscreen.displayMode, &mode) || mode == DisplayMode::Automatic) {
+        return false;
+    }
+    *modeOut = mode;
+    return true;
+}
+
+// The override can put the page being read in the middle of a different
+// row. Restore it only if the reader is still on that row.
+static bool StillOnReadingRow(DisplayModel* dm, int page) {
+    return dm->ValidPageNo(page) && dm->RowStartForPage(page) == dm->FirstPageInRow(dm->CurrentPageNo());
+}
+
 void DisplayModel::SetInPresentation(bool enable) {
-    // entering twice would save the presentation layout as the one to restore
-    if (enable && inPresentation) {
+    // entering twice would save the presentation layout as the one to restore;
+    // exiting when not in presentation would restore uninitialized state
+    if (enable == inPresentation) {
         return;
     }
     inPresentation = enable;
     if (inPresentation) {
+        presReadingPage = HasAutomaticRows() ? AutomaticAnchorPage() : CurrentPageNo();
         presDisplayMode = displayMode;
         presZoomVirtual = zoomVirtual;
+        presPageColumns = pageColumns;
+        presAutomaticColumns = automaticColumns;
         // disable the window margin during presentations
         windowMargin.top = windowMargin.right = windowMargin.bottom = windowMargin.left = 0;
         // Fullscreen.DisplayMode overrides the built-in single-page layout
         DisplayMode mode = DisplayMode::SinglePage;
-        TryParseDisplayMode(gSettings->fullscreen.displayMode, &mode);
-        SetDisplayMode(mode);
+        FullscreenDisplayModePref(&mode);
+        SetPageLayout(mode, 0, false);
         SetZoomVirtual(kZoomFitPage, nullptr);
         return;
     }
     SetUiDpi(uiDpi);
-    SetDisplayMode(presDisplayMode);
+    bool restorePage = StillOnReadingRow(this, presReadingPage);
+    SetPageLayout(presDisplayMode, presPageColumns, presAutomaticColumns);
     if (!IsValidZoom(presZoomVirtual)) {
         presZoomVirtual = zoomVirtual;
     }
     SetZoomVirtual(presZoomVirtual, nullptr);
+    if (restorePage && !PageVisible(presReadingPage)) {
+        GoToPage(presReadingPage, false);
+    }
 }
 
 // Windowed fullscreen (F11 / Shift+Ctrl+L): switch to Fullscreen.DisplayMode
@@ -3096,20 +3890,27 @@ void DisplayModel::SetInPresentation(bool enable) {
 // Presentation uses SetInPresentation instead.
 void DisplayModel::ApplyFullscreenDisplayMode(bool enable) {
     DisplayMode wanted{};
-    bool havePref = TryParseDisplayMode(gSettings->fullscreen.displayMode, &wanted);
+    bool havePref = FullscreenDisplayModePref(&wanted);
     if (enable) {
         if (!havePref) {
             return;
         }
         if (!fsDisplayModeSaved) {
+            fsReadingPage = HasAutomaticRows() ? AutomaticAnchorPage() : CurrentPageNo();
             fsSavedDisplayMode = displayMode;
+            fsSavedPageColumns = pageColumns;
+            fsSavedAutomaticColumns = automaticColumns;
             fsDisplayModeSaved = true;
         }
-        SetDisplayMode(wanted);
+        SetPageLayout(wanted, 0, false);
         return;
     }
     if (fsDisplayModeSaved) {
-        SetDisplayMode(fsSavedDisplayMode);
+        bool restorePage = StillOnReadingRow(this, fsReadingPage);
+        SetPageLayout(fsSavedDisplayMode, fsSavedPageColumns, fsSavedAutomaticColumns);
+        if (restorePage && !PageVisible(fsReadingPage)) {
+            GoToPage(fsReadingPage, false);
+        }
         fsDisplayModeSaved = false;
     }
 }
@@ -3201,10 +4002,21 @@ bool DisplayModel::GoToNextPage(bool keepViewOffset) {
     return true;
 }
 
-// true when the view is at the bottom and GoToNextPage would fail
+// The next-file hint doesn't require scrolling through trailing blank space.
 bool DisplayModel::IsAtDocumentEnd() const {
     if (!AtContentEdge(1)) {
-        return false;
+        if (!IsContinuous(GetDisplayMode()) || ScrollFollowsRotation() || PageCount() < 1) {
+            return false;
+        }
+        // Fit Page can leave a few pixels of margin below the viewport.
+        // PaddingAfterLastPage can leave much more. Check both pages of a spread.
+        int last = PageCount();
+        for (int i = FirstPageInRow(last); i <= last; i++) {
+            PageInfo* pi = GetPageInfo(i);
+            if (!pi || !pi->isShown || pi->pos.dy <= 0 || pi->pos.y + pi->pos.dy > viewPort.y + viewPort.dy) {
+                return false;
+            }
+        }
     }
     if (engine && engine->HasChapters()) {
         // mirrors GoToNextPage()'s chaptered check: NextLocation() returns its
@@ -3224,8 +4036,12 @@ bool DisplayModel::IsAtDocumentEnd() const {
     return firstPageInNewRow > PageCount();
 }
 
-bool DisplayModel::GoToPrevPage(int scrollY) {
+bool DisplayModel::GoToPrevPage(bool toBottom) {
     SyncWithEngineLayout();
+    bool continuous = IsContinuous(GetDisplayMode());
+    bool remember = !toBottom && gSettings->rememberViewOffsetOnPageTurn;
+    bool landAtBottom = !continuous && (toBottom || (!remember && gSettings->previousPageAtBottom));
+    int scrollY = continuous && toBottom ? -1 : 0;
     if (engine->HasChapters()) {
         // step before every page of the row on screen (Facing / Book view)
         Location cur = CurrentLocation();
@@ -3246,6 +4062,10 @@ bool DisplayModel::GoToPrevPage(int scrollY) {
         } while (pageNo >= first);
         pageNo = FirstPageInRow(pageNo);
         int sy = scrollY;
+        int sx = -1;
+        if (remember && !continuous) {
+            GetRememberedViewOffset(this, PageNoFromLocation(cur), &sx, &sy);
+        }
         if (-1 == sy) {
             PageInfo* pi = GetPageInfo(pageNo);
             if (ScrollFollowsRotation() && pi) {
@@ -3254,13 +4074,13 @@ bool DisplayModel::GoToPrevPage(int scrollY) {
                 sy = pi ? pi->pageOnScreen.dy : 0;
             }
         }
-        GoToPage(pageNo, sy);
+        GoToPage(pageNo, sy, false, sx, landAtBottom);
         return true;
     }
     int currPageNo = CurrentPageNo();
 
     Point top;
-    if ((0 == scrollY || -1 == scrollY) && IsFitContentZoom(zoomVirtual)) {
+    if (IsFitContentZoom(zoomVirtual)) {
         currPageNo = FirstVisiblePageNo();
         top = GetContentStart(currPageNo);
     }
@@ -3295,14 +4115,14 @@ bool DisplayModel::GoToPrevPage(int scrollY) {
         } else {
             scrollY = prev->pageOnScreen.dy;
         }
-    } else if (gSettings->rememberViewOffsetOnPageTurn && scrollY == 0) {
+    } else if (remember) {
         int scrollX = -1;
         GetRememberedViewOffset(this, currPageNo, &scrollX, &scrollY);
         GoToPage(firstPageInNewRow, scrollY, false, scrollX);
         return true;
     }
 
-    GoToPage(firstPageInNewRow, scrollY);
+    GoToPage(firstPageInNewRow, scrollY, false, -1, landAtBottom);
     return true;
 }
 
@@ -3318,17 +4138,24 @@ bool DisplayModel::GoToLastPage() {
     }
     int currPageNo = CurrentPageNo();
     int newPageNo = PageCount();
-    int firstPageInLastRow = RowStartForPage(newPageNo);
-
-    if (currPageNo == firstPageInLastRow) { /* are we on the last page already ? */
-        return false;
+    int firstPageInLastRow = LastRowStart();
+    bool moved = currPageNo != firstPageInLastRow;
+    if (moved) {
+        // End fills even a partial row that already contains the last page.
+        landOnPage = StepsOnePage();
+        GoToPage(StepsOnePage() ? firstPageInLastRow : newPageNo, 0, true);
     }
-    GoToPage(newPageNo, 0, true);
-    return true;
+    if (HasAutomaticRows()) {
+        automaticAnchorPage = newPageNo;
+    }
+    return moved;
 }
 
 bool DisplayModel::GoToFirstPage() {
     SyncWithEngineLayout();
+    if (HasAutomaticRows()) {
+        automaticAnchorPage = 1;
+    }
     if (IsContinuous(GetDisplayMode())) {
         if (ScrollFollowsRotation()) {
             if (AtContentEdge(-1)) {
@@ -3426,10 +4253,6 @@ void DisplayModel::GoToLocation(Location loc, bool addNavPoint) {
 }
 
 void DisplayModel::ScrollXTo(int xOff) {
-    if (ShouldCommitStableNavPointBeforeViewChange(this, GetScrollState())) {
-        AddNavPoint();
-    }
-
     int currPageNo = CurrentPageNo();
     viewPort.x = xOff;
     RecalcVisibleParts();
@@ -3441,7 +4264,6 @@ void DisplayModel::ScrollXTo(int xOff) {
         cb->PageNoChanged(this, CurrentPageNo());
     }
     RepaintDisplay();
-    RememberStableNavPointCandidateAfterViewChange(this, GetScrollState());
 }
 
 void DisplayModel::ScrollXBy(int dx) {
@@ -3462,14 +4284,9 @@ static void FinishYScroll(DisplayModel* dm, int prevPageNo) {
         dm->cb->PageNoChanged(dm, pageNo);
     }
     dm->RepaintDisplay();
-    RememberStableNavPointCandidateAfterViewChange(dm, dm->GetScrollState());
 }
 
 void DisplayModel::ScrollYTo(int yOff) {
-    if (ShouldCommitStableNavPointBeforeViewChange(this, GetScrollState())) {
-        AddNavPoint();
-    }
-
     int currPageNo = CurrentPageNo();
     viewPort.y = yOff;
     FinishYScroll(this, currPageNo);
@@ -3479,9 +4296,7 @@ void DisplayModel::ScrollYTo(int yOff) {
    switch to prev/next page in non-continuous mode if we scroll past the edges
    of current page */
 void DisplayModel::ScrollYBy(int dy, bool changePage) {
-    PageInfo* pageInfo;
     int currYOff = viewPort.y;
-    int newPageNo;
     int currPageNo;
 
     ReportIf(0 == dy);
@@ -3493,21 +4308,12 @@ void DisplayModel::ScrollYBy(int dy, bool changePage) {
         return;
     }
 
-    if (ShouldCommitStableNavPointBeforeViewChange(this, GetScrollState())) {
-        AddNavPoint();
-    }
-
     int newYOff = currYOff;
 
     if (!IsContinuous(GetDisplayMode()) && changePage) {
         if ((dy < 0) && (0 == currYOff)) {
             if (startPage > 1) {
-                newPageNo = startPage - 1;
-                ReportIf(!ValidPageNo(newPageNo));
-                pageInfo = GetPageInfo(newPageNo);
-                newYOff = pageInfo->pos.dy - viewPort.dy;
-                newYOff = std::max(newYOff, 0);
-                GoToPrevPage(newYOff);
+                GoToPrevPage(true);
                 return;
             }
         }
@@ -3646,8 +4452,10 @@ float DisplayModel::MaxZoomForDocument() const {
             maxCross = std::max(maxCross, dx);
         }
     }
-    // facing modes put two pages side by side
-    maxCross *= 2;
+    // facing modes put GetLayoutColumns() pages side by side
+    if (!IsSingle(GetDisplayMode())) {
+        maxCross *= (float)GetLayoutColumns();
+    }
     float largest = std::max(totalMain, maxCross);
     if (largest <= 0) {
         return kZoomMax;
@@ -3698,9 +4506,18 @@ void DisplayModel::SetZoomVirtual(float zoomLevel, Point* fixPt) {
     // relayouts again for the page it scrolls to, and that is the page whose
     // content the zoom must fit
     exactFitContent = IsFitContentZoom(zoomLevel);
+    bool automaticRows = HasAutomaticRows();
+    int anchorPageNo = automaticRows ? (fixPt ? centerPage : AutomaticAnchorPage()) : 0;
     Relayout(zoomLevel, rotation);
+    if (automaticRows) {
+        FollowAutomaticAnchor(anchorPageNo, ss);
+    }
     RestorePan pan = IsVirtualFitZoom(zoomLevel) ? RestorePan::WithinPages : RestorePan::Exact;
     SetScrollState(ss, pan);
+    if (anchorPageNo > 0) {
+        // SetScrollState navigates to the row start, not necessarily the page read.
+        automaticAnchorPage = anchorPageNo;
+    }
     exactFitContent = false;
 
     if (fixPt) {
@@ -3893,7 +4710,7 @@ Str DisplayModel::GetTextInRegion(int pageNo, RectF region) const {
         int charStart = byteIdx;
         int c = Utf8CodepointNext(pageText, byteIdx);
         if (c == '\n') {
-            if (result.LastChar() != '\n') {
+            if (len(result) > 0 && result.LastChar() != '\n') {
                 result.Append(StrL("\r\n"));
             }
             continue;
@@ -4045,6 +4862,9 @@ void DisplayModel::SetScrollState(const ScrollState& state, RestorePan pan) {
     restoringExactPan = freePan && pan == RestorePan::Exact;
     defer {
         restoringExactPan = false;
+        // the position is relative to the first visible page, but the page after
+        // it can fill more of the window and be the current one
+        cb->PageNoChanged(this, CurrentPageNo());
     };
     if (st.loc.IsValid() && engine && engine->HasChapters()) {
         st.page = PageNoFromLocation(st.loc);
@@ -4052,11 +4872,8 @@ void DisplayModel::SetScrollState(const ScrollState& state, RestorePan pan) {
     if (gLogScrollState) {
         logf("SetScrollState: page: %d, pos: %d,%d\n", st.page, (int)st.x, (int)st.y);
     }
-    // this restores a view (session restore, Back / Forward themselves):
-    // don't let stable nav point tracking record it as user navigation
-    stableNavPoint.suppress = true;
     // must have both GoToPage() calls
-    GoToPage(st.page, false);
+    GoToPage(st.page, 0, false, -1, false, PageNotify::Defer);
     // With free pan a negative offset is a real position; only the (-1, -1)
     // placeholder means "not scrolled".
     bool notScrolled = freePan ? (st.x == -1 && st.y == -1) : (st.x < 0 && st.y < 0);
@@ -4064,7 +4881,6 @@ void DisplayModel::SetScrollState(const ScrollState& state, RestorePan pan) {
         if (gLogScrollState) {
             logf("  exit because not scrolled\n");
         }
-        stableNavPoint.suppress = false;
         RememberExactScroll(state, pan, st.page);
         return;
     }
@@ -4103,9 +4919,7 @@ void DisplayModel::SetScrollState(const ScrollState& state, RestorePan pan) {
         EnsureTrimEmptyMarginsForVisiblePages();
         RenderVisibleParts();
         cb->UpdateScrollbars(this, canvasSize);
-        cb->PageNoChanged(this, st.page);
         RepaintDisplay();
-        stableNavPoint.suppress = false;
         RememberExactScroll(state, pan, st.page);
         return;
     }
@@ -4125,8 +4939,7 @@ void DisplayModel::SetScrollState(const ScrollState& state, RestorePan pan) {
     if (gLogScrollState) {
         logf("  newPt:  %d,%d\n", newPt.x, newPt.y);
     }
-    GoToPage(st.page, newPt.y, false, newPt.x);
-    stableNavPoint.suppress = false;
+    GoToPage(st.page, newPt.y, false, newPt.x, false, PageNotify::Defer);
     RememberExactScroll(state, pan, st.page);
 }
 

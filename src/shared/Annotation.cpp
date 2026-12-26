@@ -10,6 +10,8 @@
 
 extern "C" {
 #include <mupdf/pdf.h>
+// ext/patches/0120-pdf-text-stamp-appearance
+fz_rect pdf_sumatra_text_stamp_size(fz_context* ctx, const char* text, float size);
 }
 
 #include "gui/UIModels.h"
@@ -23,13 +25,7 @@ extern "C" {
 #include "Translations.h"
 #include "Annotation.h"
 
-// spot checks the definitions are the same
-static_assert((int)AnnotationType::Link == (int)PDF_ANNOT_LINK);
-static_assert((int)AnnotationType::ThreeD == (int)PDF_ANNOT_3D);
-static_assert((int)AnnotationType::Sound == (int)PDF_ANNOT_SOUND);
 static_assert((int)AnnotationType::Unknown == (int)PDF_ANNOT_UNKNOWN);
-static_assert((int)AnnotationType::Projection == (int)PDF_ANNOT_PROJECTION);
-static_assert(AnnotationType::Last == AnnotationType::Projection);
 
 // clang-format off
 static SeqStrings gAnnotationTextIcons = "Comment\0Help\0Insert\0Key\0NewParagraph\0Note\0Paragraph\0";
@@ -39,15 +35,78 @@ SeqStrings AnnotationTextIcons() {
     return gAnnotationTextIcons;
 }
 
-// clang-format off
-// indexed by AnnotationType; unlike AnnotationReadableNameTemp() these are not
-// translated, so they can appear in the annotation filter's ":t=" syntax
-static constexpr SeqStrings gAnnotationTypeNames =
-    "Text\0Link\0FreeText\0Line\0Square\0Circle\0Polygon\0PolyLine\0Highlight\0Underline\0Squiggly\0"
-    "StrikeOut\0Redact\0Stamp\0Caret\0Ink\0Popup\0FileAttachment\0Sound\0Movie\0RichMedia\0Widget\0"
-    "Screen\0PrinterMark\0TrapNet\0Watermark\0ThreeD\0Projection\0";
-// clang-format on
-static_assert(SeqStrCount(gAnnotationTypeNames) == (int)AnnotationType::Last + 1);
+enum AnnotationCapability : u8 {
+    AnnotMove = 1 << 0,
+    AnnotCopy = 1 << 1,
+    AnnotResize = 1 << 2,
+    AnnotInteriorColor = 1 << 3,
+    AnnotBorder = 1 << 4,
+    AnnotColor = 1 << 5,
+    AnnotOpacity = 1 << 6,
+};
+
+struct AnnotationTypeInfo {
+    AnnotationType type;
+    enum pdf_annot_type nativeType;
+    Str name;
+    u8 capabilities;
+};
+
+static constexpr AnnotationTypeInfo kAnnotationTypes[] = {
+    {AnnotationType::Text, PDF_ANNOT_TEXT, StrL("Text"), AnnotMove | AnnotCopy | AnnotColor | AnnotOpacity},
+    {AnnotationType::Link, PDF_ANNOT_LINK, StrL("Link"), 0},
+    {AnnotationType::FreeText, PDF_ANNOT_FREE_TEXT, StrL("FreeText"),
+     AnnotMove | AnnotCopy | AnnotResize | AnnotBorder | AnnotColor | AnnotOpacity},
+    {AnnotationType::Line, PDF_ANNOT_LINE, StrL("Line"),
+     AnnotMove | AnnotCopy | AnnotResize | AnnotInteriorColor | AnnotBorder | AnnotColor | AnnotOpacity},
+    {AnnotationType::Square, PDF_ANNOT_SQUARE, StrL("Square"),
+     AnnotMove | AnnotCopy | AnnotResize | AnnotInteriorColor | AnnotBorder | AnnotColor | AnnotOpacity},
+    {AnnotationType::Circle, PDF_ANNOT_CIRCLE, StrL("Circle"),
+     AnnotMove | AnnotCopy | AnnotResize | AnnotInteriorColor | AnnotBorder | AnnotColor | AnnotOpacity},
+    {AnnotationType::Polygon, PDF_ANNOT_POLYGON, StrL("Polygon"),
+     AnnotMove | AnnotCopy | AnnotResize | AnnotInteriorColor | AnnotBorder | AnnotColor | AnnotOpacity},
+    {AnnotationType::PolyLine, PDF_ANNOT_POLY_LINE, StrL("PolyLine"),
+     AnnotMove | AnnotCopy | AnnotResize | AnnotInteriorColor | AnnotBorder | AnnotColor | AnnotOpacity},
+    {AnnotationType::Highlight, PDF_ANNOT_HIGHLIGHT, StrL("Highlight"), AnnotColor | AnnotOpacity},
+    {AnnotationType::Underline, PDF_ANNOT_UNDERLINE, StrL("Underline"), AnnotColor | AnnotOpacity},
+    {AnnotationType::Squiggly, PDF_ANNOT_SQUIGGLY, StrL("Squiggly"), AnnotColor | AnnotOpacity},
+    {AnnotationType::StrikeOut, PDF_ANNOT_STRIKE_OUT, StrL("StrikeOut"), AnnotColor | AnnotOpacity},
+    {AnnotationType::Redact, PDF_ANNOT_REDACT, StrL("Redact"), AnnotMove | AnnotCopy | AnnotResize | AnnotOpacity},
+    {AnnotationType::Stamp, PDF_ANNOT_STAMP, StrL("Stamp"),
+     AnnotMove | AnnotCopy | AnnotResize | AnnotColor | AnnotOpacity},
+    {AnnotationType::Caret, PDF_ANNOT_CARET, StrL("Caret"), AnnotMove | AnnotCopy | AnnotColor | AnnotOpacity},
+    {AnnotationType::Ink, PDF_ANNOT_INK, StrL("Ink"), AnnotMove | AnnotCopy | AnnotBorder | AnnotColor | AnnotOpacity},
+    {AnnotationType::Popup, PDF_ANNOT_POPUP, StrL("Popup"), AnnotMove | AnnotResize},
+    {AnnotationType::FileAttachment, PDF_ANNOT_FILE_ATTACHMENT, StrL("FileAttachment"),
+     AnnotMove | AnnotColor | AnnotOpacity},
+    {AnnotationType::Sound, PDF_ANNOT_SOUND, StrL("Sound"), AnnotMove | AnnotColor},
+    {AnnotationType::Movie, PDF_ANNOT_MOVIE, StrL("Movie"), AnnotMove | AnnotResize},
+    {AnnotationType::RichMedia, PDF_ANNOT_RICH_MEDIA, StrL("RichMedia"), AnnotMove | AnnotResize},
+    {AnnotationType::Widget, PDF_ANNOT_WIDGET, StrL("Widget"), AnnotMove | AnnotResize},
+    {AnnotationType::Screen, PDF_ANNOT_SCREEN, StrL("Screen"), 0},
+    {AnnotationType::PrinterMark, PDF_ANNOT_PRINTER_MARK, StrL("PrinterMark"), 0},
+    {AnnotationType::TrapNet, PDF_ANNOT_TRAP_NET, StrL("TrapNet"), 0},
+    {AnnotationType::Watermark, PDF_ANNOT_WATERMARK, StrL("Watermark"), 0},
+    {AnnotationType::ThreeD, PDF_ANNOT_3D, StrL("ThreeD"), AnnotMove | AnnotResize},
+    {AnnotationType::Projection, PDF_ANNOT_PROJECTION, StrL("Projection"), 0},
+};
+
+static constexpr bool AnnotationTypesMatch() {
+    for (int i = 0; i < dimofi(kAnnotationTypes); i++) {
+        if ((int)kAnnotationTypes[i].type != i || (int)kAnnotationTypes[i].nativeType != i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static_assert(dimofi(kAnnotationTypes) == (int)AnnotationType::Last + 1);
+static_assert(AnnotationTypesMatch());
+
+static const AnnotationTypeInfo* AnnotationInfo(AnnotationType type) {
+    int idx = (int)type;
+    return idx >= 0 && idx < dimofi(kAnnotationTypes) ? &kAnnotationTypes[idx] : nullptr;
+}
 
 // Matches case- and space-insensitively, so "free text" and "freetext" both
 // name AnnotationType::FreeText. Unknown if there is no such type.
@@ -57,11 +116,9 @@ AnnotationType AnnotationTypeFromName(Str name) {
     if (len(want) == 0) {
         return AnnotationType::Unknown;
     }
-    int idx = 0;
-    SeqStrings names = gAnnotationTypeNames;
-    for (Str item = SeqStrFirst(names); len(item) > 0; item = SeqStrNext(item), idx++) {
-        if (str::EqI(item, want)) {
-            return (AnnotationType)idx;
+    for (const auto& info : kAnnotationTypes) {
+        if (str::EqI(info.name, want)) {
+            return info.type;
         }
     }
     return AnnotationType::Unknown;
@@ -69,10 +126,8 @@ AnnotationType AnnotationTypeFromName(Str name) {
 
 // the untranslated name ("Highlight", "FreeText"), empty for Unknown
 Str AnnotationTypeName(AnnotationType tp) {
-    if ((int)tp < 0 || (int)tp > (int)AnnotationType::Last) {
-        return {};
-    }
-    return SeqStrByIndex(gAnnotationTypeNames, (int)tp);
+    const auto* info = AnnotationInfo(tp);
+    return info ? info->name : Str{};
 }
 
 // Translate an English annotation type label for the UI.
@@ -228,6 +283,10 @@ AnnotationType Type(Annotation* annot) {
     }
     ReportIf((int)annot->type < 0);
     return annot->type;
+}
+
+EngineBase* AnnotationEngine(Annotation* annot) {
+    return annot ? annot->engine : nullptr;
 }
 
 int PageNo(Annotation* annot) {
@@ -437,26 +496,95 @@ bool SetQuadding(Annotation* annot, int newQuadding) {
     });
 }
 
-void SetQuadPointsAsRect(Annotation* annot, const Vec<RectF>& rects) {
-    if (!AnnotationIsLive(annot)) {
+static void SetQuadPoints(Annotation* annot, const Vec<fz_quad>& quads) {
+    int n = len(quads);
+    if (!AnnotationIsLive(annot) || n == 0) {
         return;
     }
-    int n = len(rects);
-    if (n == 0) {
-        return;
-    }
-    fz_quad* quads = AllocArray<fz_quad>(n);
-    if (!quads) {
-        return;
-    }
-    AutoFree<fz_quad> freeQuads(quads);
-    for (int i = 0; i < n; i++) {
-        quads[i] = fz_quad_from_rect(ToFzRect(rects[i]));
-    }
-    UpdateAnnot(annot, [n, quads](fz_context* ctx, pdf_annot* a) {
+    const fz_quad* els = quads.els;
+    UpdateAnnot(annot, [n, els](fz_context* ctx, pdf_annot* a) {
         pdf_clear_annot_quad_points(ctx, a);
-        pdf_set_annot_quad_points(ctx, a, n, quads);
+        pdf_set_annot_quad_points(ctx, a, n, els);
     });
+}
+
+// A glyph box, not a line of text: about as wide as it is tall, or narrower
+static bool IsGlyphLikeRect(const RectF& r) {
+    return r.dx > 0 && r.dy > 0 && r.dx <= r.dy * 1.5f;
+}
+
+// Is glyph box `next` the next glyph down a column of vertical text that
+// ends in `col`: under it, touching, and lined up with it.
+static bool ContinuesColumn(const RectF& col, const RectF& next) {
+    if (!IsGlyphLikeRect(next)) {
+        return false;
+    }
+    float overlap = std::min(col.x + col.dx, next.x + next.dx) - std::max(col.x, next.x);
+    if (overlap < 0.5f * std::min(col.dx, next.dx)) {
+        return false;
+    }
+    float bottom = col.y + col.dy;
+    float tolerance = 0.5f * std::max(next.dx, next.dy);
+    return next.y >= bottom - tolerance && next.y <= bottom + tolerance;
+}
+
+// Vertical text is selected one glyph box per glyph. Each box made a
+// highlight with its own rounded ends, so a column looked like a string of
+// beads, and underline drew a dash under every glyph. Stacked glyph boxes
+// become one quad that runs down the column: its baseline (ll to lr) points
+// down the page and its top (ul, ur) is on the right, like text turned 90
+// degrees clockwise. Highlight caps then go at the column's ends and
+// underline runs along its left side.
+static void QuadsFromSelectionRects(const Vec<RectF>& rects, Vec<fz_quad>& out) {
+    int n = len(rects);
+    for (int i = 0; i < n;) {
+        RectF col = rects[i];
+        int end = i + 1;
+        if (IsGlyphLikeRect(col)) {
+            while (end < n && ContinuesColumn(col, rects[end])) {
+                col = col.Union(rects[end]);
+                end++;
+            }
+        }
+        if (end - i < 2) {
+            VecAppend(out, fz_quad_from_rect(ToFzRect(rects[i])));
+            i++;
+            continue;
+        }
+        float x0 = col.x, y0 = col.y, x1 = col.x + col.dx, y1 = col.y + col.dy;
+        fz_quad q;
+        q.ll = fz_make_point(x0, y0);
+        q.lr = fz_make_point(x0, y1);
+        q.ul = fz_make_point(x1, y0);
+        q.ur = fz_make_point(x1, y1);
+        VecAppend(out, q);
+        i = end;
+    }
+}
+
+// rects are a text selection's boxes, in reading order
+void SetQuadPointsAsRect(Annotation* annot, const Vec<RectF>& rects) {
+    Vec<fz_quad> quads;
+    QuadsFromSelectionRects(rects, quads);
+    SetQuadPoints(annot, quads);
+}
+
+static Vec<fz_quad> GetQuadPoints(Annotation* annot) {
+    Vec<fz_quad> res;
+    if (!AnnotationIsLive(annot)) {
+        return res;
+    }
+    AnnotAccess access(annot);
+    fz_try(access.ctx) {
+        int n = pdf_annot_quad_point_count(access.ctx, access.annot);
+        for (int i = 0; i < n; i++) {
+            VecAppend(res, pdf_annot_quad_point(access.ctx, access.annot, i));
+        }
+    }
+    fz_catch(access.ctx) {
+        fz_report_error(access.ctx);
+    }
+    return res;
 }
 
 Vec<RectF> GetQuadPointsAsRect(Annotation* annot) {
@@ -467,6 +595,7 @@ Vec<RectF> GetQuadPointsAsRect(Annotation* annot) {
     AnnotAccess access(annot);
     fz_try(access.ctx) {
         int n = pdf_annot_quad_point_count(access.ctx, access.annot);
+        VecReserve(res, n);
         for (int i = 0; i < n; i++) {
             fz_quad q = pdf_annot_quad_point(access.ctx, access.annot, i);
             VecAppend(res, ToRectF(fz_rect_from_quad(q)));
@@ -533,8 +662,8 @@ bool ToggleFormButton(Annotation* annot) {
         // BaseCtx(), not a Ctx() clone: toggling regenerates the appearance,
         // which runs the button's format/calculate JS; mupdf executes (and
         // rethrows errors) on _ctx, so the fz_try must be on that context.
-        auto* ctx = e->BaseCtx();
         ScopedRecursiveMutex cs(&e->docLock);
+        auto* ctx = e->BaseCtx(cs);
         fz_try(ctx) {
             int wt = pdf_widget_type(ctx, a);
             int flags = pdf_annot_field_flags(ctx, a);
@@ -638,19 +767,21 @@ static bool SetWidgetValue(Annotation* annot, Str value, Str operation, SetValue
     EngineMupdf* e = annot->engine;
     auto* a = annot->pdfannot;
     bool ok = false;
+    fz_var(ok);
     TempStr valueZ = str::DupTemp(value);
     {
         // BaseCtx(), not a Ctx() clone: regenerating the appearance runs the
         // field's format/calculate JS, which mupdf executes (and rethrows
         // errors) on _ctx -- the fz_try must be on that same context.
-        auto* ctx = e->BaseCtx();
         ScopedRecursiveMutex cs(&e->docLock);
+        auto* ctx = e->BaseCtx(cs);
         fz_try(ctx) {
             ok = setValue(ctx, a, len(valueZ) == 0 ? "" : valueZ.s);
             pdf_update_annot(ctx, a);
             UpdateFormFieldPage(ctx, a); // refresh JS-calculated fields
         }
         fz_catch(ctx) {
+            ok = false;
             fz_report_error(ctx);
             logf("%s(): mupdf calls failed\n", operation);
         }
@@ -675,16 +806,20 @@ void GetWidgetChoiceOptions(Annotation* annot, StrVec& out) {
         return;
     }
     AnnotAccess access(annot);
+    const char** opts = nullptr;
+    fz_var(opts);
     fz_try(access.ctx) {
         int n = pdf_choice_widget_options(access.ctx, access.annot, 0, nullptr);
         if (n > 0) {
-            const char** opts = (const char**)fz_malloc(access.ctx, n * sizeof(char*));
+            opts = (const char**)fz_malloc(access.ctx, n * sizeof(char*));
             pdf_choice_widget_options(access.ctx, access.annot, 0, opts);
             for (int i = 0; i < n; i++) {
                 out.Append(Str(opts[i] ? opts[i] : ""));
             }
-            fz_free(access.ctx, (void*)opts);
         }
+    }
+    fz_always(access.ctx) {
+        fz_free(access.ctx, (void*)opts);
     }
     fz_catch(access.ctx) {
         fz_report_error(access.ctx);
@@ -754,12 +889,12 @@ bool SetContents(Annotation* annot, Str sv) {
     });
 }
 
-void DeleteAnnotation(Annotation* annot) {
+void DeleteAnnotationWithoutUI(Annotation* annot) {
     ReportIf(!annot);
     if (!annot) {
         return;
     }
-    // Caller must have DetachAnnotationFromUI (or have no UI holders).
+    // The application uses DeleteAnnotationFromUI for displayed annotations.
     EngineMupdf* e = annot->engine;
     if (!e) {
         delete annot;
@@ -816,6 +951,32 @@ int PopupId(Annotation* annot) {
 time_t ModificationDate(Annotation* annot) {
     return ReadAnnot(annot, (time_t)0,
                      [](fz_context* ctx, pdf_annot* a) { return (time_t)pdf_annot_modification_date(ctx, a); });
+}
+
+// the Annotations window edits the author in place; a type without /T support
+// stays unchanged
+bool SetAuthor(Annotation* annot, Str sv) {
+    ReportIf(!annot);
+    if (str::Eq(sv, Author(annot))) {
+        return false;
+    }
+    TempStr valueZ = str::DupTemp(sv);
+    return UpdateAnnotIf(annot, [valueZ](fz_context* ctx, pdf_annot* a) {
+        if (!pdf_annot_has_author(ctx, a)) {
+            return false;
+        }
+        pdf_set_annot_author(ctx, a, len(valueZ) == 0 ? "" : valueZ.s);
+        return true;
+    });
+}
+
+// the Annotations window edits the timestamp in place
+bool SetModificationDate(Annotation* annot, time_t secs) {
+    ReportIf(!annot);
+    if (secs == ModificationDate(annot)) {
+        return false;
+    }
+    return UpdateAnnot(annot, [secs](fz_context* ctx, pdf_annot* a) { pdf_set_annot_modification_date(ctx, a, secs); });
 }
 
 // mupdf never touches /M on its own, so whoever changes an annotation has to
@@ -1504,6 +1665,7 @@ Vec<PointF> GetVertices(Annotation* annot) {
     AnnotAccess access(annot);
     fz_try(access.ctx) {
         int n = pdf_annot_vertex_count(access.ctx, access.annot);
+        VecReserve(res, n);
         for (int i = 0; i < n; i++) {
             fz_point p = pdf_annot_vertex(access.ctx, access.annot, i);
             VecAppend(res, {p.x, p.y});
@@ -1689,6 +1851,30 @@ void SetBorderWidth(Annotation* annot, int newWidth) {
                 [newWidth](fz_context* ctx, pdf_annot* a) { pdf_set_annot_border_width(ctx, a, (float)newWidth); });
 }
 
+// a revision cloud: 0 is a plain border, 1 and 2 are cloudy, its scallops
+// small or large (the PDF's border effect intensity, which can be 0 to 2)
+int BorderCloudiness(Annotation* annot) {
+    return ReadAnnot(annot, 0, [](fz_context* ctx, pdf_annot* a) {
+        if (!pdf_annot_has_border_effect(ctx, a) || pdf_annot_border_effect(ctx, a) != PDF_BORDER_EFFECT_CLOUDY) {
+            return 0;
+        }
+        return pdf_annot_border_effect_intensity(ctx, a) > 1.5f ? 2 : 1;
+    });
+}
+
+void SetBorderCloudiness(Annotation* annot, int cloudiness) {
+    ReportIf(!annot);
+    UpdateAnnot(annot, [cloudiness](fz_context* ctx, pdf_annot* a) {
+        if (cloudiness <= 0) {
+            pdf_set_annot_border_effect(ctx, a, PDF_BORDER_EFFECT_NONE);
+            pdf_set_annot_border_effect_intensity(ctx, a, 0);
+            return;
+        }
+        pdf_set_annot_border_effect(ctx, a, PDF_BORDER_EFFECT_CLOUDY);
+        pdf_set_annot_border_effect_intensity(ctx, a, cloudiness >= 2 ? 2.f : 1.f);
+    });
+}
+
 int Opacity(Annotation* annot) {
     return ReadAnnot(annot, 0, [](fz_context* ctx, pdf_annot* a) { return (int)(pdf_annot_opacity(ctx, a) * 255.f); });
 }
@@ -1701,9 +1887,9 @@ void SetOpacity(Annotation* annot, int newOpacity) {
 }
 
 static Str GetUserTemp() {
-    Str u = Str(getenv("USER"));
+    TempStr u = GetEnvVariableTemp(StrL("USER"));
     if (len(u) == 0) {
-        u = Str(getenv("USERNAME"));
+        u = GetEnvVariableTemp(StrL("USERNAME"));
     }
     if (len(u) == 0) {
         return StrL("user");
@@ -1714,7 +1900,7 @@ static Str GetUserTemp() {
 static TempStr GetAnnotationTextIconTemp() {
     TempStr s = str::DupTemp(gSettings->annotations.textIconType);
     // this way user can use "new paragraph" and we'll match "NewParagraph"
-    str::RemoveCharsInPlace(s, StrL(" "));
+    s.len -= str::RemoveCharsInPlace(s, StrL(" "));
     int idx = SeqStrIndexIS(gAnnotationTextIcons, s);
     if (idx < 0) {
         return StrL("Note");
@@ -1722,51 +1908,9 @@ static TempStr GetAnnotationTextIconTemp() {
     return SeqStrByIndex(gAnnotationTextIcons, idx);
 }
 
-enum AnnotationCapability : u8 {
-    AnnotMove = 1 << 0,
-    AnnotCopy = 1 << 1,
-    AnnotResize = 1 << 2,
-    AnnotInteriorColor = 1 << 3,
-    AnnotBorder = 1 << 4,
-    AnnotColor = 1 << 5,
-    AnnotOpacity = 1 << 6,
-};
-
-static const u8 kAnnotationCapabilities[] = {
-    AnnotMove | AnnotCopy | AnnotColor | AnnotOpacity,                                                  // Text
-    0,                                                                                                  // Link
-    AnnotMove | AnnotCopy | AnnotResize | AnnotBorder | AnnotColor | AnnotOpacity,                      // FreeText
-    AnnotMove | AnnotCopy | AnnotResize | AnnotInteriorColor | AnnotBorder | AnnotColor | AnnotOpacity, // Line
-    AnnotMove | AnnotCopy | AnnotResize | AnnotInteriorColor | AnnotBorder | AnnotColor | AnnotOpacity, // Square
-    AnnotMove | AnnotCopy | AnnotResize | AnnotInteriorColor | AnnotBorder | AnnotColor | AnnotOpacity, // Circle
-    AnnotMove | AnnotCopy | AnnotResize | AnnotInteriorColor | AnnotBorder | AnnotColor | AnnotOpacity, // Polygon
-    AnnotMove | AnnotCopy | AnnotResize | AnnotInteriorColor | AnnotBorder | AnnotColor | AnnotOpacity, // PolyLine
-    AnnotColor | AnnotOpacity,                                                                          // Highlight
-    AnnotColor | AnnotOpacity,                                                                          // Underline
-    AnnotColor | AnnotOpacity,                                                                          // Squiggly
-    AnnotColor | AnnotOpacity,                                                                          // StrikeOut
-    AnnotMove | AnnotCopy | AnnotResize | AnnotOpacity,                                                 // Redact
-    AnnotMove | AnnotCopy | AnnotResize | AnnotColor | AnnotOpacity,                                    // Stamp
-    AnnotMove | AnnotCopy | AnnotColor | AnnotOpacity,                                                  // Caret
-    AnnotMove | AnnotCopy | AnnotBorder | AnnotColor | AnnotOpacity,                                    // Ink
-    AnnotMove | AnnotResize,                                                                            // Popup
-    AnnotMove | AnnotColor | AnnotOpacity, // FileAttachment
-    AnnotMove | AnnotColor,                // Sound
-    AnnotMove | AnnotResize,               // Movie
-    AnnotMove | AnnotResize,               // RichMedia
-    AnnotMove | AnnotResize,               // Widget
-    0,                                     // Screen
-    0,                                     // PrinterMark
-    0,                                     // TrapNet
-    0,                                     // Watermark
-    AnnotMove | AnnotResize,               // ThreeD
-    0,                                     // Projection
-};
-static_assert(dimof(kAnnotationCapabilities) == (int)AnnotationType::Last + 1);
-
 static bool HasAnnotationCapability(AnnotationType tp, AnnotationCapability capability) {
-    int idx = (int)tp;
-    return idx >= 0 && idx < dimof(kAnnotationCapabilities) && (kAnnotationCapabilities[idx] & capability) != 0;
+    const auto* info = AnnotationInfo(tp);
+    return info && (info->capabilities & capability) != 0;
 }
 
 bool AnnotationCanBeMoved(AnnotationType tp) {
@@ -1804,10 +1948,34 @@ bool AnnotationSupportsOpacity(AnnotationType tp) {
     return HasAnnotationCapability(tp, AnnotOpacity);
 }
 
+// a custom stamp's text with ${date}, ${time} and ${user} filled in
+static TempStr ExpandStampTextTemp(Str text) {
+    if (!str::Contains(text, StrL("${"))) {
+        return str::DupTemp(text);
+    }
+    char date[32]{};
+    char tim[32]{};
+    struct tm tm;
+    if (LocalTime(time(nullptr), &tm)) {
+        strftime(date, sizeof date, "%Y-%m-%d", &tm);
+        strftime(tim, sizeof tim, "%H:%M", &tm);
+    }
+    Str user = gSettings->annotations.defaultAuthor;
+    if (str::IsEmptyOrWhiteSpace(user) || str::Eq(user, StrL("(none)"))) {
+        user = GetUserTemp();
+    }
+    TempStr res = str::ReplaceTemp(text, StrL("${date}"), Str(date));
+    res = str::ReplaceTemp(res, StrL("${time}"), Str(tim));
+    return str::ReplaceTemp(res, StrL("${user}"), user);
+}
+
 Annotation* EngineMupdfCreateAnnotation(EngineBase* engine, int pageNo, PointF pos, AnnotCreateArgs* args) {
     static const float black[3] = {0, 0, 0};
 
     EngineMupdf* epdf = AsEngineMupdf(engine);
+    if (!epdf || !args) {
+        return nullptr;
+    }
     fz_context* ctx = epdf->Ctx();
     // creating an annotation is a create plus a handful of property changes;
     // Undo should take all of it back in one go
@@ -1818,6 +1986,7 @@ Annotation* EngineMupdfCreateAnnotation(EngineBase* engine, int pageNo, PointF p
         return nullptr;
     }
     pdf_annot* annot = nullptr;
+    fz_var(annot);
     pdf_page* page = nullptr;
     auto typ = args->annotType;
     auto col = args->col;
@@ -1847,6 +2016,31 @@ Annotation* EngineMupdfCreateAnnotation(EngineBase* engine, int pageNo, PointF p
         if (hasInkList) {
             for (PointF point : *args->inkPoints) {
                 VecAppend(inkPoints, {point.x, point.y});
+            }
+        }
+    }
+    // The enclosing operation gives each pen release its own undo step.
+    // UpdateAnnot refreshes the appearance, bounds and modification state.
+    if (typ == AnnotationType::Ink && args->inkGroupId && hasInkList && len(inkStrokeCounts) == 1) {
+        auto last = epdf->lastInk;
+        if (last.objectNo > 0 && last.groupId == args->inkGroupId && last.pageNo == pageNo &&
+            last.color == col.pdfCol && last.width == args->borderWidth && last.opacity == args->opacity) {
+            Annotation* prev = nullptr;
+            {
+                ScopedRecursiveMutex scope(&epdf->pagesLock);
+                if (len(pageInfo->annotations)) {
+                    prev = VecLast(pageInfo->annotations);
+                }
+            }
+            if (prev && prev->type == AnnotationType::Ink && UpdateAnnotIf(prev, [&](fz_context* c, pdf_annot* a) {
+                    if (pdf_to_num(c, pdf_annot_obj(c, a)) != last.objectNo) {
+                        return false;
+                    }
+                    pdf_add_annot_ink_list(c, a, len(inkPoints), inkPoints.els);
+                    return true;
+                })) {
+                epdf->lastInk = last;
+                return prev;
             }
         }
     }
@@ -2029,6 +2223,17 @@ Annotation* EngineMupdfCreateAnnotation(EngineBase* engine, int pageNo, PointF p
                     fz_rethrow(ctx);
                 }
             }
+            if (typ == AnnotationType::Stamp && !args->stampImage && !str::IsEmptyOrWhiteSpace(args->content)) {
+                // custom text stamp: MuPDF draws /Contents for /Name /SumatraText
+                // (ext/patches/0120); size the rect to the text at kTextStampFontSize
+                constexpr float kTextStampFontSize = 18.f;
+                const char* text = CStrTemp(ExpandStampTextTemp(args->content));
+                pdf_set_annot_icon_name(ctx, annot, "SumatraText");
+                pdf_set_annot_contents(ctx, annot, text);
+                fz_rect sz = pdf_sumatra_text_stamp_size(ctx, text, kTextStampFontSize);
+                fz_rect r = {pos.x, pos.y, pos.x + sz.x1, pos.y + sz.y1};
+                pdf_set_annot_rect(ctx, annot, r);
+            }
             // e.g. [CmdCreateAnnotPolyLine borderwidth=2] (#6208)
             if (args->borderWidth >= 0 && AnnotationSupportsBorder(typ)) {
                 pdf_set_annot_border_width(ctx, annot, (float)args->borderWidth);
@@ -2126,6 +2331,11 @@ Annotation* EngineMupdfCreateAnnotation(EngineBase* engine, int pageNo, PointF p
     if (args->opacity < 100) {
         SetOpacity(res, (args->opacity * 255) / 100);
     }
+    if (typ == AnnotationType::Ink && args->inkGroupId && hasInkList) {
+        int objectNo =
+            ReadAnnot(res, 0, [](fz_context* c, pdf_annot* a) { return pdf_to_num(c, pdf_annot_obj(c, a)); });
+        epdf->lastInk = {args->inkGroupId, objectNo, pageNo, col.pdfCol, args->borderWidth, args->opacity};
+    }
     pdf_drop_annot(ctx, annot);
     return res;
 }
@@ -2158,7 +2368,8 @@ struct AnnotationClipboard {
     PointF lineStart{};
     PointF lineEnd{};
     Vec<PointF> vertices;
-    Vec<RectF> quads;
+    // as is, not as rects: a column of vertical text runs down the page
+    Vec<fz_quad> quads;
     Vec<int> inkStrokeCounts;
     Vec<PointF> inkPoints;
     Pixmap* stampImage = nullptr;
@@ -2405,7 +2616,7 @@ bool CopyAnnotation(Annotation* annot) {
     GetLineEndingStyles(annot, &gAnnotClipboard.lineStartStyle, &gAnnotClipboard.lineEndStyle);
     gAnnotClipboard.hasLine = GetLinePoints(annot, gAnnotClipboard.lineStart, gAnnotClipboard.lineEnd);
     gAnnotClipboard.vertices = GetVertices(annot);
-    gAnnotClipboard.quads = GetQuadPointsAsRect(annot);
+    gAnnotClipboard.quads = GetQuadPoints(annot);
     GetInkList(annot, gAnnotClipboard.inkStrokeCounts, gAnnotClipboard.inkPoints);
     gAnnotClipboard.stampImage = GetStampImage(annot);
     return true;
@@ -2418,10 +2629,10 @@ static void OffsetPoints(Vec<PointF>& pts, float dx, float dy) {
     }
 }
 
-static void OffsetRects(Vec<RectF>& rects, float dx, float dy) {
-    for (int i = 0; i < len(rects); i++) {
-        rects[i].x += dx;
-        rects[i].y += dy;
+static void OffsetQuads(Vec<fz_quad>& quads, float dx, float dy) {
+    fz_matrix m = fz_translate(dx, dy);
+    for (int i = 0; i < len(quads); i++) {
+        quads[i] = fz_transform_quad(quads[i], m);
     }
 }
 
@@ -2440,8 +2651,8 @@ Annotation* PasteCopiedAnnotation(EngineBase* engine, int pageNo, PointF topLeft
     OffsetPoints(vertices, dx, dy);
     Vec<PointF> inkPoints = clip.inkPoints;
     OffsetPoints(inkPoints, dx, dy);
-    Vec<RectF> quads = clip.quads;
-    OffsetRects(quads, dx, dy);
+    Vec<fz_quad> quads = clip.quads;
+    OffsetQuads(quads, dx, dy);
 
     AnnotCreateArgs args{clip.type};
     args.content = clip.contents;
@@ -2527,7 +2738,7 @@ Annotation* PasteCopiedAnnotation(EngineBase* engine, int pageNo, PointF topLeft
         SetRectAndDiff(annot, newRect, clip.rectDiff);
     }
     if (len(quads) > 0) {
-        SetQuadPointsAsRect(annot, quads);
+        SetQuadPoints(annot, quads);
     }
     switch (clip.type) {
         case AnnotationType::Text:

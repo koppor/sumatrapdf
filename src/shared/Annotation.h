@@ -83,10 +83,18 @@ struct Annotation {
     EngineMupdf* engine = nullptr;
     pdf_annot* pdfannot = nullptr; // not owned
 
+    // AnnotMarkedText's cache: the page text under a text markup annotation
+    // (owned) and the rect it was read for; a different rect means the quads
+    // changed and the text is read again
+    Str markedText;
+    RectF markedTextRect;
+    bool markedTextLoaded = false;
+
     ~Annotation() {
         if (this == gPendingCutAnnotation) {
             gPendingCutAnnotation = nullptr;
         }
+        str::Free(markedText);
     }
 };
 
@@ -116,11 +124,13 @@ struct AnnotCreateArgs {
     const Vec<PointF>* polyLinePoints = nullptr;
     bool hasRect = false;
     RectF rect;
+    u64 inkGroupId = 0; // only freehand placement can join strokes
     const Vec<int>* inkStrokeCounts = nullptr;
     const Vec<PointF>* inkPoints = nullptr;
 };
 
 int PageNo(Annotation*);
+EngineBase* AnnotationEngine(Annotation*);
 RectF GetBounds(Annotation*);
 RectF GetRect(Annotation*);
 void SetRect(Annotation*, RectF);
@@ -128,7 +138,9 @@ void SetQuadPointsAsRect(Annotation*, const Vec<RectF>&);
 Vec<RectF> GetQuadPointsAsRect(Annotation*);
 
 Str Author(Annotation*);
+bool SetAuthor(Annotation*, Str);
 time_t ModificationDate(Annotation*);
+bool SetModificationDate(Annotation*, time_t);
 void SetModificationDateToNow(Annotation*);
 int PopupId(Annotation*); // -1 if not exist
 Str AnnotationReadableNameTemp(AnnotationType tp);
@@ -167,7 +179,8 @@ extern SeqStrings gQuaddingNames; // "Left\0Center\0Right\0"
 int QuaddingFromName(Str);
 int Quadding(Annotation*);
 int BorderWidth(Annotation*);
-Str IconName(Annotation*); // empty if no icon
+int BorderCloudiness(Annotation*); // 0 plain, 1 small scallops, 2 large
+Str IconName(Annotation*);         // empty if no icon
 int Opacity(Annotation*);
 void GetLineEndingStyles(Annotation*, int* start, int* end);
 bool GetLinePoints(Annotation*, PointF& start, PointF& end);
@@ -186,6 +199,7 @@ bool SetColor(Annotation*, PdfColor);
 bool SetInteriorColor(Annotation*, PdfColor);
 bool SetQuadding(Annotation*, int);
 void SetBorderWidth(Annotation*, int);
+void SetBorderCloudiness(Annotation*, int);
 void SetOpacity(Annotation*, int);
 void SetIconName(Annotation*, Str);
 bool HasEmbeddedFile(Annotation*);
@@ -216,7 +230,7 @@ bool ToggleFormButton(Annotation*);
 
 bool AnnotationIsLive(Annotation*);
 
-void DeleteAnnotation(Annotation*);
+void DeleteAnnotationWithoutUI(Annotation*);
 bool AnnotationCanBeMoved(AnnotationType);
 bool AnnotationIsTextMarkup(AnnotationType);
 bool AnnotationCanBeResized(AnnotationType);

@@ -12,6 +12,7 @@ bool IsDragDistance(int x1, int x2, int y1, int y2);
 bool NudgeSelectedAnnotation(MainWindow*, WPARAM key);
 void FinishAnnotationNudge(MainWindow*);
 void StartAutoScrollAtCursor(MainWindow*);
+void ScrollCanvasFromTouchpad(MainWindow*, Point delta);
 bool ShowImageOutlines();
 void ToggleShowImageOutlines();
 bool ShowTransparencyGrid();
@@ -35,10 +36,10 @@ void RevokeCanvasDropTarget(HWND hwndCanvas);
 void FillCanvasThemeBackground(HWND hwndCanvas);
 void DisconnectLastDragDataObject();
 
-// Timer for mouse wheel smooth scrolling
+// mouse wheel smooth scrolling: a step for the next frame
 constexpr UINT_PTR kSmoothScrollTimerID = 6;
-// Timer for smooth middle-click auto-scroll (issue #2693)
-constexpr UINT_PTR kAutoScrollTimerID = 7;
+constexpr UINT kWmSmoothScrollFrame = WM_APP + 60;
+void StopSmoothScroll(MainWindow* win);
 // Debounce for relabeling keyboard link targets after scrolling (issue #2629)
 constexpr UINT_PTR kLinkFollowTimerID = 11;
 constexpr uint kLinkFollowRecomputeDelayInMs = 300;
@@ -57,5 +58,12 @@ constexpr uint kAnnotationResizeRerenderDelayMs = 125;
 // Debounce re-rendering the page while arrow keys move an annotation
 constexpr UINT_PTR kAnnotationNudgeTimerID = 17;
 constexpr uint kAnnotationNudgeDelayMs = 150;
+// Fades out the laser pointer's trail
+constexpr UINT_PTR kLaserTrailTimerID = 21; // 20 is Canvas.cpp's kTouchpadTimerId
+// ticks the card of a hovered comment (AnnotTextPopup.cpp)
+constexpr UINT_PTR kCommentHoverTimerID = 22;
+// an ink stroke held still snaps to a shape (AnnotPlacement.cpp)
+constexpr UINT_PTR kInkHoldTimerID = 23;
+void CommentHoverOnTimer(MainWindow*);
 
 void CancelAnnotationResizeRerender(MainWindow* win);

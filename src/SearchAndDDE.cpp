@@ -163,10 +163,8 @@ void FindDebounceTimerFired(MainWindow* win) {
     }
 }
 
-// stops the debounce timer without running the pending search
-void FindDebounceStop(MainWindow* win) {
-    KillTimer(win->hwndFrame, kFindDebounceTimerId);
-    win->findDebouncePending = false;
+bool FindDebouncePending(MainWindow* win) {
+    return win->findDebouncePending;
 }
 
 // the find buttons are disabled while a find runs
@@ -777,6 +775,16 @@ LRESULT OnCopyData(HWND hwnd, WPARAM wp, LPARAM lp) {
         d->newWindow = data->newWindow;
         auto fn = MkFunc0<OpenManyCopyDataAsync>(OpenManyCopyDataAsyncRun, d);
         uitask::Post(fn, "OnCopyData/OpenMany");
+        return TRUE;
+    }
+
+    if (cds->dwData == kCopyDataSettings) {
+        int cmdCch = (int)(cds->cbData / sizeof(WCHAR));
+        if (cmdCch == 0 || ((wchar_t*)cds->lpData)[cmdCch - 1] != 0) {
+            return FALSE;
+        }
+        // synchronous: the sender opens its files only after this returns
+        ApplySettingsFlagsFromCmdLine(WStr((const wchar_t*)cds->lpData, cmdCch - 1));
         return TRUE;
     }
 

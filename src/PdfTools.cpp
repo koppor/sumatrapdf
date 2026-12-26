@@ -70,11 +70,6 @@ static void ShowToolOutput(Str path) {
     OpenPathInDefaultFileManager(path);
 }
 
-// the Sumatra app icon, shown in each tool dialog's title bar / taskbar
-static HICON GetAppIcon() {
-    return LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(GetAppIconID()));
-}
-
 // shared "Save As" browse used by the layout-based PDF tool dialogs below.
 // Seeds the dialog with the edit's current text and writes the chosen path back.
 static void BrowseForDest(HWND owner, Edit* edit, WStr filter, WStr defExt) {
@@ -88,10 +83,9 @@ static void BrowseForDest(HWND owner, Edit* edit, WStr filter, WStr defExt) {
     ofn.lpstrFile = dstFileName;
     ofn.nMaxFile = dimof(dstFileName);
     ofn.lpstrFilter = filter.s;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     ofn.lpstrDefExt = defExt.s;
 
-    if ((TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (ShowSaveFileDialog(&ofn)) {
         edit->SetText(ToUtf8Temp(dstFileName));
     }
 }
@@ -147,10 +141,13 @@ struct PdfToolDialog : WindowBase {
     PlatformFont* fontMeta = nullptr;
     // the window's height once laid out; the frame can only be dragged wider
     int windowDy = 0;
+    // the tool running on a thread, if any
+    PdfToolJob* job = nullptr;
 
     ~PdfToolDialog() override;
 
     bool CreateToolDialog(MainWindow*, WindowTab*, Str title);
+    bool CreateToolDialog(HWND owner, Str title);
     WindowTab* SrcTab() const;
     HBox* NewRow();
     VirtText* NewLabel(Str s, PlatformFont* font, Color col, int dy = 0, int dx = 0);
@@ -172,8 +169,13 @@ struct PdfToolDialog : WindowBase {
     void OnCancel(VirtMouseEvent* ev = nullptr);
     void OnGetMinMaxInfo(WindowBase::GetMinMaxInfoEvent* ev);
     void OnSize(WindowBase::SizeEvent* ev);
+    void OnAction(VirtMouseEvent* ev = nullptr);
+    void RunJob(PdfToolJob* job);
+    void DetachJob();
     // what the action button does; the only thing the dialogs really differ in
     virtual void DoIt(VirtMouseEvent* ev = nullptr) {}
+    virtual void JobEnded() { SetActionEnabled(true); }
+    virtual void JobProgress(int nDone, int nTotal) {}
 };
 
 // the tab the dialog was opened for; the user may have switched tabs since
@@ -182,6 +184,7 @@ WindowTab* PdfToolDialog::SrcTab() const {
 }
 
 PdfToolDialog::~PdfToolDialog() {
+    DetachJob();
     str::FreePtr(&srcPath);
     // ~WindowBase deletes `layout`, which owns the whole tree - the virtual
     // controls and the edits alike
@@ -189,6 +192,7 @@ PdfToolDialog::~PdfToolDialog() {
 
 static void PdfToolDialogOnClose(WindowBase::CloseEvent* ev) {
     auto* dlg = (PdfToolDialog*)ev->e->self;
+    dlg->DetachJob();
     // hand activation back to the main window ourselves: after the browse
     // dialog has been up, letting DestroyWindow pick the next window can drop
     // the frame behind whatever else is on screen
@@ -201,6 +205,70 @@ static void PdfToolDialogOnClose(WindowBase::CloseEvent* ev) {
 
 void PdfToolDialog::OnCancel(VirtMouseEvent*) {
     Close();
+}
+
+// the dialog goes away before its tool finishes; the output isn't opened
+void PdfToolDialog::DetachJob() {
+    if (job) {
+        if (job->canCancel) {
+            AtomicIntSet(&job->cancelled, 1);
+        }
+        job->owner = nullptr;
+        job = nullptr;
+    }
+}
+
+void PdfToolDialog::OnAction(VirtMouseEvent*) {
+    if (!job) {
+        DoIt();
+    }
+}
+
+// the action button stays disabled until FinishPdfToolJob
+void PdfToolDialog::RunJob(PdfToolJob* j) {
+    job = j;
+    job->owner = this;
+    SetActionEnabled(false);
+    StartPdfToolJob(job);
+}
+
+void FinishPdfToolJob(PdfToolJob* job) {
+    auto* dlg = (PdfToolDialog*)job->owner;
+    if (!dlg) {
+        return;
+    }
+    dlg->job = nullptr;
+    dlg->JobEnded();
+    if (job->res != 0 && job->fail == PdfToolFail::Notification) {
+        ShowWarningNotification(dlg->win, job->failMsg, kNotif5SecsTimeOut);
+        return;
+    }
+    if (job->res != 0) {
+        MessageBoxWarning(dlg->hwnd, job->failMsg, job->failTitle);
+        return;
+    }
+    MainWindow* w = dlg->win;
+    TempStr path = str::DupTemp(job->destPath);
+    dlg->Close();
+    if (job->done == PdfToolDone::ShowDest) {
+        ShowToolOutput(path);
+        return;
+    }
+    if (IsMainWindowValidAndNotClosing(w)) {
+        LoadArgs args(path, w);
+        StartLoadDocument(&args);
+        Str warning = job->CompressionWarning();
+        if (len(warning) > 0 && IsMainWindowValidAndNotClosing(w)) {
+            ShowWarningNotification(w, warning, kNotif5SecsTimeOut);
+        }
+    }
+}
+
+void PdfToolJobProgress(PdfToolJob* job) {
+    auto* dlg = (PdfToolDialog*)job->owner;
+    if (dlg) {
+        dlg->JobProgress(AtomicIntGet(&job->nDone), job->nTotal);
+    }
 }
 
 // no narrower than the layout's minimum, never taller than the layout
@@ -227,6 +295,10 @@ void PdfToolDialog::OnBrowse(VirtMouseEvent*) {
 bool PdfToolDialog::CreateToolDialog(MainWindow* w, WindowTab* tab, Str title) {
     win = w;
     srcPath = str::Dup(tab->filePath);
+    return CreateToolDialog(w->hwndFrame, title);
+}
+
+bool PdfToolDialog::CreateToolDialog(HWND owner, Str title) {
     colTxt = ThemeWindowTextColor();
     colBg = ThemeWindowControlBackgroundColor();
     colMuted = ThemeWindowDarkerTextColor();
@@ -238,16 +310,15 @@ bool PdfToolDialog::CreateToolDialog(MainWindow* w, WindowTab* tab, Str title) {
     cargs.font = GetDefaultGuiFont();
     cargs.style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
     cargs.visible = false;
-    cargs.icon = GetAppIcon();
     cargs.bgColor = colBg;
+    cargs.isRtl = IsUIRtl();
     onGetMinMaxInfo = MkMethod1<PdfToolDialog, WindowBase::GetMinMaxInfoEvent*, &PdfToolDialog::OnGetMinMaxInfo>(this);
     onSize = MkMethod1<PdfToolDialog, WindowBase::SizeEvent*, &PdfToolDialog::OnSize>(this);
     CreateCustom(cargs);
     if (!hwnd) {
         return false;
     }
-    // make the dialog an owned (rather than child) window of the main frame
-    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, (LONG_PTR)w->hwndFrame);
+    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, (LONG_PTR)owner);
     SetColors(colTxt, colBg);
 
     fontText = DlgUiFont(kToolDlgTextFontPx);
@@ -274,7 +345,7 @@ VirtText* PdfToolDialog::NewLabel(Str s, PlatformFont* font, Color col, int dy, 
     }
     if (dx > 0) {
         int textDx = PlatformFontMeasureText(font, s).dx;
-        t->padding.right = std::max(0, DpiScale(dx) - textDx);
+        t->PadEnd(std::max(0, DpiScale(dx) - textDx));
     }
     return t;
 }
@@ -429,7 +500,7 @@ void PdfToolDialog::AddFooter(Str actionText, Str hint, Str footerBtnText) {
     row->AddChild(cancelBtn);
 
     actionBtn = NewDlgButton(hwnd, actionText, fontText, DlgButtonStyle::Filled, true);
-    actionBtn->onClick = MkMethod1<PdfToolDialog, VirtMouseEvent*, &PdfToolDialog::DoIt>(this);
+    actionBtn->onClick = MkMethod1<PdfToolDialog, VirtMouseEvent*, &PdfToolDialog::OnAction>(this);
     row->AddChild(actionBtn);
     mainBox->AddChild(new Padding(row, DpiScaledInsets(kToolDlgFootPadDy, kToolDlgPadDx)));
 }
@@ -447,15 +518,16 @@ void PdfToolDialog::FinishDialog(Edit* focusOn) {
     // positions everything and picks up the virtual controls to paint
     DoLayout(size);
 
-    HwndCenterDialog(hwnd, win->hwndFrame);
+    HwndCenterDialog(hwnd, GetWindow(hwnd, GW_OWNER));
     UpdateTheme();
     SetIsVisible(true);
     EditSetFocus(focusOn);
 }
 
+// stays disabled while the tool runs
 void PdfToolDialog::SetActionEnabled(bool enabled) {
     if (actionBtn) {
-        SetDlgButtonEnabled(actionBtn, DlgButtonStyle::Filled, enabled);
+        SetDlgButtonEnabled(actionBtn, DlgButtonStyle::Filled, enabled && !job);
     }
 }
 
@@ -514,12 +586,12 @@ struct PdfPagesDialog : PdfToolDialog {
     int pageCount = 0;
     bool isExtract = true;
 
-    void AddPagesLine(Str pages);
+    void AddPagesLine(Str pages, Str label = {});
     void UpdatePages();
 };
 
-void PdfPagesDialog::AddPagesLine(Str pages) {
-    AddLine(Tr("Pages"));
+void PdfPagesDialog::AddPagesLine(Str pages, Str label) {
+    AddLine(len(label) ? label : Tr("Pages"));
     pagesEdit = AddLineEdit(pages);
     AddLineMeta();
 }
@@ -564,25 +636,10 @@ void PdfBakeDialog::DoIt(VirtMouseEvent*) {
     // build argv for pdfbake_main: "bake" input output
     char* argv[] = {(char*)"bake", (char*)"-p", PdfToolPasswordTemp(win, srcPath), CStrTemp(inputPath),
                     CStrTemp(destPath)};
-    int argc = dimofi(argv);
-
-    fz_set_optind(0);
-    int res = pdfbake_main(argc, argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfBakeDoIt: baked successfully\n");
-        MainWindow* w = win;
-        TempStr path = str::DupTemp(destPath);
-        Close();
-        // open the baked file
-        LoadArgs args(path, w);
-        StartLoadDocument(&args);
-    } else {
-        logf("PdfBakeDoIt: pdfbake_main failed with %d\n", res);
-        MessageBoxWarning(hwnd, Tr("Failed to bake PDF file."), Tr("Bake PDF"));
-    }
+    auto* j =
+        NewPdfToolJob(pdfbake_main, StrL("PdfBakeDoIt"), destPath, Tr("Failed to bake PDF file."), Tr("Bake PDF"));
+    SetPdfToolJobArgs(j, argv, dimofi(argv), tmpPath);
+    RunJob(j);
 }
 
 bool PdfBakeDialog::Create(MainWindow* w, WindowTab* tab) {
@@ -617,8 +674,11 @@ void ShowPdfBakeDialog(MainWindow* win) {
 // --- Extract PDF Text dialog ---
 
 struct PdfExtractTextDialog : PdfPagesDialog {
+    Checkbox* recognizeScans = nullptr;
     bool Create(MainWindow* win, WindowTab* tab);
     void DoIt(VirtMouseEvent* ev = nullptr) override;
+    void JobEnded() override;
+    void JobProgress(int nDone, int nTotal) override;
 };
 
 void PdfExtractTextDialog::DoIt(VirtMouseEvent*) {
@@ -634,21 +694,30 @@ void PdfExtractTextDialog::DoIt(VirtMouseEvent*) {
 
     logf("PdfExtractTextDoIt: extracting text from '%s' to '%s', pages: %s\n", srcPath, destPath, pages);
 
-    bool ok = false;
     WindowTab* tab = SrcTab();
+    if (recognizeScans && recognizeScans->IsChecked()) {
+        if (auto* job = NewOcrTextJob(tab, pages, destPath)) {
+            RunJob(job);
+        } else {
+            MessageBoxWarning(hwnd, Tr("Failed to extract text."), Tr("Extract Text"));
+        }
+        return;
+    }
     bool isPdf = tab && IsPdfDoc(tab);
     if (isPdf) {
         // use muconvert for PDF
         char* argv[] = {(char*)"convert", (char*)"-p",        PdfToolPasswordTemp(win, srcPath),
                         (char*)"-o",      CStrTemp(destPath), CStrTemp(srcPath),
                         CStrTemp(pages)};
-        int argc = dimofi(argv);
-        fz_set_optind(0);
-        ok = muconvert_main(argc, argv) == 0;
-    } else {
-        // use engine text extraction for other formats (DjVu, etc.)
-        ok = ExtractTextViaEngine(tab, destPath, pages);
+        auto* j = NewPdfToolJob(muconvert_main, StrL("PdfExtractTextDoIt"), destPath, Tr("Failed to extract text."),
+                                Tr("Extract Text"));
+        SetPdfToolJobArgs(j, argv, dimofi(argv), {});
+        j->done = PdfToolDone::ShowDest;
+        RunJob(j);
+        return;
     }
+    // use engine text extraction for other formats (DjVu, etc.)
+    bool ok = ExtractTextViaEngine(tab, destPath, pages);
 
     if (ok) {
         logf("PdfExtractTextDoIt: extracted successfully\n");
@@ -662,11 +731,25 @@ void PdfExtractTextDialog::DoIt(VirtMouseEvent*) {
 }
 
 bool PdfExtractTextDialog::Create(MainWindow* w, WindowTab* tab) {
-    if (!CreateToolDialog(w, tab, Tr("Extract Text From PDF"))) {
+    auto* engine = tab->GetEngine();
+    bool isImages = engine && engine->isImageCollection;
+    if (!CreateToolDialog(w, tab, Tr("Extract Text From Document"))) {
         return false;
     }
     pageCount = w->ctrl ? w->ctrl->PageCount() : 1;
     AddPagesLine(fmt("1-%d", pageCount));
+    if (CanRecognizePages(tab)) {
+        Checkbox::CreateArgs args;
+        args.parent = hwnd;
+        args.text = Tr("Recognize scanned text (OCR)");
+        args.font = fontText;
+        args.isRtl = IsUIRtl();
+        recognizeScans = new Checkbox();
+        recognizeScans->Create(args);
+        recognizeScans->SetIsChecked(isImages);
+        recognizeScans->SetColors(colTxt, colBg);
+        AddLine({})->AddChild(recognizeScans);
+    }
     TempStr noExt = path::GetPathNoExtTemp(srcPath);
     TempStr txtPath = str::JoinTemp(noExt, StrL(".txt"));
     AddFilesBlock(MakeUniqueFilePathTemp(txtPath), L"Text Files\0*.txt\0All Files\0*.*\0", L"txt");
@@ -675,6 +758,16 @@ bool PdfExtractTextDialog::Create(MainWindow* w, WindowTab* tab) {
     pagesEdit->onTextChanged = MkMethod0<PdfPagesDialog, &PdfPagesDialog::UpdatePages>(this);
     UpdatePages();
     return true;
+}
+
+void PdfExtractTextDialog::JobEnded() {
+    hintText->SetText(PageRangeHint());
+    UpdatePages();
+}
+
+void PdfExtractTextDialog::JobProgress(int nDone, int nTotal) {
+    hintText->SetText(fmt(Tr("Page %d of %d").s, nDone + 1, nTotal));
+    HwndInvalidate(hwnd);
 }
 
 void ShowPdfExtractTextDialog(MainWindow* win) {
@@ -780,7 +873,7 @@ void PdfCompressDialog::DoIt(VirtMouseEvent*) {
     }
     logf("PdfCompressDoIt: compressing '%s' to '%s'\n", inputPath, destPath);
 
-    // equivalent of: clean -gggg -e 100 -f -i -t -Z [picture options] input output
+    // equivalent of: clean -gggg -e 100 -z -f -i -t -Z [picture options] input output
     auto quality = dropQuality ? (PdfCompressQuality)CbGetCurrentSelection(dropQuality) : PdfCompressQuality::Same;
     Vec<char*> argv;
     VecAppend(argv, (char*)"clean");
@@ -790,22 +883,11 @@ void PdfCompressDialog::DoIt(VirtMouseEvent*) {
     VecAppend(argv, CStrTemp(inputPath));
     VecAppend(argv, CStrTemp(destPath));
 
-    fz_set_optind(0);
-    int res = pdfclean_main(len(argv), argv.els);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfCompressDoIt: compressed successfully\n");
-        MainWindow* w = win;
-        TempStr path = str::DupTemp(destPath);
-        Close();
-        LoadArgs args(path, w);
-        StartLoadDocument(&args);
-    } else {
-        logf("PdfCompressDoIt: pdfclean_main failed with %d\n", res);
-        MessageBoxWarning(hwnd, Tr("Failed to compress PDF file."), Tr("Compress PDF"));
-    }
+    auto* j = NewPdfToolJob(pdfclean_main, StrL("PdfCompressDoIt"), destPath, Tr("Failed to compress PDF file."),
+                            Tr("Compress PDF"));
+    j->compressionInputBytes = file::GetSize(inputPath);
+    SetPdfToolJobArgs(j, argv.els, len(argv), tmpPath);
+    RunJob(j);
 }
 
 bool PdfCompressDialog::Create(MainWindow* w, WindowTab* tab) {
@@ -876,24 +958,10 @@ void PdfDecompressDialog::DoIt(VirtMouseEvent*) {
     // equivalent of: clean -d input output
     char* argv[] = {(char*)"clean", (char*)"-p",         PdfToolPasswordTemp(win, srcPath),
                     (char*)"-d",    CStrTemp(inputPath), CStrTemp(destPath)};
-    int argc = dimofi(argv);
-
-    fz_set_optind(0);
-    int res = pdfclean_main(argc, argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfDecompressDoIt: decompressed successfully\n");
-        MainWindow* w = win;
-        TempStr path = str::DupTemp(destPath);
-        Close();
-        LoadArgs args(path, w);
-        StartLoadDocument(&args);
-    } else {
-        logf("PdfDecompressDoIt: pdfclean_main failed with %d\n", res);
-        MessageBoxWarning(hwnd, Tr("Failed to decompress PDF file."), Tr("Decompress PDF"));
-    }
+    auto* j = NewPdfToolJob(pdfclean_main, StrL("PdfDecompressDoIt"), destPath, Tr("Failed to decompress PDF file."),
+                            Tr("Decompress PDF"));
+    SetPdfToolJobArgs(j, argv, dimofi(argv), tmpPath);
+    RunJob(j);
 }
 
 bool PdfDecompressDialog::Create(MainWindow* w, WindowTab* tab) {
@@ -1005,27 +1073,11 @@ void PdfDeletePageDialog::DoIt(VirtMouseEvent*) {
                     (char*)"-f",        (char*)"-i",         (char*)"-t",
                     (char*)"-Z",        CStrTemp(inputPath), CStrTemp(destPath),
                     CStrTemp(pageRange)};
-    int argc = dimofi(argv);
-
-    fz_set_optind(0);
-    int res = pdfclean_main(argc, argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfDeletePageDoIt: %s pages successfully\n", op);
-        MainWindow* w = win;
-        TempStr path = str::DupTemp(destPath);
-        Close();
-        LoadArgs args(path, w);
-        StartLoadDocument(&args);
-    } else {
-        logf("PdfDeletePageDoIt: pdfclean_main failed with %d for %s\n", res, op);
-        Str msg =
-            isExtract ? Tr("Failed to extract pages from PDF file.") : Tr("Failed to delete pages from PDF file.");
-        Str title = isExtract ? Tr("Extract Pages From PDF") : Tr("Delete Pages From PDF");
-        MessageBoxWarning(hwnd, msg, title);
-    }
+    Str msg = isExtract ? Tr("Failed to extract pages from PDF file.") : Tr("Failed to delete pages from PDF file.");
+    Str title = isExtract ? Tr("Extract Pages From PDF") : Tr("Delete Pages From PDF");
+    auto* j = NewPdfToolJob(pdfclean_main, StrL("PdfDeletePageDoIt"), destPath, msg, title);
+    SetPdfToolJobArgs(j, argv, dimofi(argv), tmpPath);
+    RunJob(j);
 }
 
 // Page Up / Page Down skip the edit accelerator table; send next/prev page.
@@ -1146,22 +1198,10 @@ void PdfEncryptDialog::DoIt(VirtMouseEvent*) {
     char* argv[] = {(char*)"clean", (char*)"-E", (char*)"aes-256",    (char*)"-U",       pwdZ,
                     (char*)"-O",    pwdZ,        CStrTemp(inputPath), CStrTemp(destPath)};
 
-    fz_set_optind(0);
-    int res = pdfclean_main(dimofi(argv), argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfEncryptDoIt: encrypted successfully\n");
-        MainWindow* w = win;
-        TempStr path = str::DupTemp(destPath);
-        Close();
-        LoadArgs args(path, w);
-        StartLoadDocument(&args);
-    } else {
-        logf("PdfEncryptDoIt: pdfclean_main failed with %d\n", res);
-        MessageBoxWarning(hwnd, Tr("Failed to encrypt PDF file."), Tr("Encrypt PDF"));
-    }
+    auto* j = NewPdfToolJob(pdfclean_main, StrL("PdfEncryptDoIt"), destPath, Tr("Failed to encrypt PDF file."),
+                            Tr("Encrypt PDF"));
+    SetPdfToolJobArgs(j, argv, dimofi(argv), tmpPath);
+    RunJob(j);
 }
 
 bool PdfEncryptDialog::Create(MainWindow* w, WindowTab* tab) {
@@ -1213,6 +1253,7 @@ struct PdfStampDialog : PdfPagesDialog {
 
     bool Create(MainWindow* win, WindowTab* tab, bool watermark);
     void DoIt(VirtMouseEvent* ev = nullptr) override;
+    void JobEnded() override { UpdateButton(); }
     void UpdateButton();
 };
 
@@ -1236,23 +1277,8 @@ void PdfStampDialog::DoIt(VirtMouseEvent*) {
         return;
     }
     int posIdx = dropPosition ? CbGetCurrentSelection(dropPosition) : 0;
-    Vec<PdfStamp> stamps;
-    DialogStamps(watermark, textEdit->GetTextTemp(), pages, posIdx, stamps);
-    logf("PdfStampDialog: %d pages of '%s' to '%s'\n", len(stamps), srcPath, destPath);
-    Str err;
-    HCURSOR prev = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-    bool ok = StampPdfToFile(engine, stamps, destPath, &err);
-    SetCursor(prev);
-    if (!ok) {
-        logf("PdfStampDialog: failed: %s\n", err);
-        MessageBoxWarning(hwnd, err, watermark ? Tr("Add Watermark") : Tr("Add Page Numbers"));
-        return;
-    }
-    MainWindow* w = win;
-    TempStr path = str::DupTemp(destPath);
-    Close();
-    LoadArgs args(path, w);
-    StartLoadDocument(&args);
+    logf("PdfStampDialog: %d pages of '%s' to '%s'\n", len(pages), srcPath, destPath);
+    RunJob(NewStampJob(engine, watermark, textEdit->GetTextTemp(), pages, posIdx, destPath));
 }
 
 bool PdfStampDialog::Create(MainWindow* w, WindowTab* tab, bool watermarkArg) {
@@ -1316,9 +1342,395 @@ void ShowPdfPageNumbersDialog(MainWindow* win) {
     ShowPdfStampDialog(win, false);
 }
 
+struct PdfAdjustPreview : VirtImage {
+    Size GetIdealSize() override { return {kPdfAdjustPreviewSize, kPdfAdjustPreviewSize}; }
+    ~PdfAdjustPreview() override { FreePixmap(pixmap); }
+    void Paint(VirtPaintCtx& ctx) override {
+        if (pixmap) {
+            ctx.gfx->DrawPixmap(pixmap, FitSizeInRect({pixmap->width, pixmap->height}, ctx.content));
+        }
+    }
+};
+
+struct MergeAdjustResult {
+    bool accepted = false;
+    PdfPageAdjustment adjustment;
+};
+
+struct PdfAdjustDialog : PdfPagesDialog {
+    Edit* angleEdit = nullptr;
+    DropDown* flip = nullptr;
+    DropDown* corners = nullptr;
+    PdfAdjustPreview* preview = nullptr;
+    int currentPage = 1;
+    int previewPage = 1;
+    PdfPageAdjustment previewAdjustment;
+    EngineBase* mergeEngine = nullptr;
+    MergeAdjustResult* mergeResult = nullptr;
+
+    bool Create(MainWindow*, WindowTab*);
+    bool Create(HWND owner, int pageNo, PdfPageAdjustment initial);
+    void AddAdjustControls(PdfPageAdjustment initial);
+    void BindAdjustControls();
+    EngineBase* PreviewEngine();
+    bool ReadInput(Vec<int>& pages, PdfPageAdjustment& adjustment);
+    bool CanSave(PdfPageAdjustment adjustment, Str dest);
+    DropDown* AddOptions(Str label, StrVec& items);
+    void Refresh();
+    void Detect(VirtMouseEvent*);
+    void DoIt(VirtMouseEvent*) override;
+    void JobEnded() override { Refresh(); }
+};
+
+bool PdfAdjustDialog::ReadInput(Vec<int>& pages, PdfPageAdjustment& adjustment) {
+    if (pagesEdit) {
+        TempStr range = pagesEdit->GetTextTemp();
+        bool ok = ParseDeletePages(range, pageCount, pages);
+        SetMeta(PageRangeCountTemp(range, pageCount, true), ok);
+        if (!ok) {
+            return false;
+        }
+    }
+    adjustment.flip = (PdfPageFlip)std::max(0, CbGetCurrentSelection(flip));
+    adjustment.trimCorners = CbGetCurrentSelection(corners) == 1;
+    return ParsePdfAdjustAngle(angleEdit->GetTextTemp(), adjustment.angle);
+}
+
+bool PdfAdjustDialog::CanSave(PdfPageAdjustment adjustment, Str dest) {
+    return len(dest) && !str::EqI(srcPath, dest) && (adjustment.angle != 0 || adjustment.flip != PdfPageFlip::None);
+}
+
+EngineBase* PdfAdjustDialog::PreviewEngine() {
+    if (mergeEngine) {
+        return mergeEngine;
+    }
+    WindowTab* tab = SrcTab();
+    return tab ? tab->GetEngine() : nullptr;
+}
+
+void PdfAdjustDialog::Refresh() {
+    Vec<int> pages;
+    PdfPageAdjustment adjustment;
+    bool valid = ReadInput(pages, adjustment);
+    auto* engine = PreviewEngine();
+    SetActionEnabled(engine && valid && (mergeResult || CanSave(adjustment, destEdit->GetTextTemp())));
+    if (engine && valid) {
+        int page = mergeResult || VecContains(pages, currentPage) ? currentPage : pages[0];
+        if (preview->pixmap && page == previewPage && adjustment == previewAdjustment) {
+            return;
+        }
+        previewPage = page;
+        previewAdjustment = adjustment;
+        FreePixmap(preview->pixmap);
+        preview->pixmap = RenderPdfAdjustment(engine, previewPage, adjustment, DpiScale(kPdfAdjustPreviewSize));
+        HwndInvalidate(hwnd);
+    }
+}
+
+void PdfAdjustDialog::Detect(VirtMouseEvent*) {
+    if (auto* engine = PreviewEngine()) {
+        float angle = DetectPdfPageSkew(engine, previewPage);
+        angleEdit->SetText(fmt("%.1f", (double)angle));
+        Refresh();
+    }
+}
+
+void PdfAdjustDialog::DoIt(VirtMouseEvent*) {
+    Vec<int> pages;
+    PdfPageAdjustment adjustment;
+    if (!ReadInput(pages, adjustment)) {
+        return;
+    }
+    if (mergeResult) {
+        mergeResult->adjustment = adjustment;
+        mergeResult->accepted = true;
+        ScheduleDelete();
+        return;
+    }
+    TempStr dest = destEdit->GetTextTemp();
+    if (auto* engine = PreviewEngine(); engine && CanSave(adjustment, dest)) {
+        RunJob(NewPdfAdjustJob(engine, pages, adjustment, dest));
+    }
+}
+
+DropDown* PdfAdjustDialog::AddOptions(Str label, StrVec& items) {
+    auto* row = AddLine(label);
+    auto* dd = new DropDown();
+    DropDown::CreateArgs args;
+    args.parent = hwnd;
+    args.font = fontText;
+    args.isRtl = IsUIRtl();
+    dd->Create(args);
+    dd->SetItems(items);
+    CbSetCurrentSelection(dd, 0);
+    dd->SetColors(ThemeWindowTextColor(), ThemeWindowControlBackgroundColor());
+    row->AddChild(dd);
+    return dd;
+}
+
+void PdfAdjustDialog::AddAdjustControls(PdfPageAdjustment initial) {
+    AddLine(Tr("Angle (°)"));
+    angleEdit = AddLineEdit(fmt("%g", (double)initial.angle));
+    StrVec flips;
+    PdfAdjustFlipLabels(flips);
+    flip = AddOptions(Tr("Flip"), flips);
+    StrVec cornerOptions;
+    PdfAdjustCornerLabels(cornerOptions);
+    corners = AddOptions(Tr("Corners"), cornerOptions);
+    CbSetCurrentSelection(flip, (int)initial.flip);
+    CbSetCurrentSelection(corners, initial.trimCorners ? 1 : 0);
+    preview = new PdfAdjustPreview();
+    mainBox->AddChild(preview);
+}
+
+void PdfAdjustDialog::BindAdjustControls() {
+    footerBtn->SetIsVisible(true);
+    footerBtn->onClick = MkMethod1<PdfAdjustDialog, VirtMouseEvent*, &PdfAdjustDialog::Detect>(this);
+    auto refresh = MkMethod0<PdfAdjustDialog, &PdfAdjustDialog::Refresh>(this);
+    angleEdit->onTextChanged = refresh;
+    flip->onSelectionChanged = refresh;
+    corners->onSelectionChanged = refresh;
+    Refresh();
+    FinishDialog(angleEdit);
+}
+
+bool PdfAdjustDialog::Create(MainWindow* w, WindowTab* tab) {
+    if (!CreateToolDialog(w, tab, Tr("Adjust PDF Pages"))) {
+        return false;
+    }
+    pageCount = tab->GetEngine()->PageCount();
+    currentPage = w->ctrl->CurrentPageNo();
+    previewPage = currentPage;
+    // a rotated or mirrored view is saved as shown (#6721)
+    PdfPageAdjustment fromView = PdfAdjustmentFromView(tab->AsFixed());
+    AddPagesLine(PdfAdjustPagesTemp(fromView, currentPage, pageCount));
+    AddAdjustControls(fromView);
+    AddFilesBlock(MakeUniqueFilePathTemp(srcPath), L"PDF Files\0*.pdf\0All Files\0*.*\0", L"pdf");
+    AddFooter(Tr("Save PDF"), {}, Tr("Detect Skew"));
+    pagesEdit->onTextChanged = MkMethod0<PdfAdjustDialog, &PdfAdjustDialog::Refresh>(this);
+    destEdit->onTextChanged = pagesEdit->onTextChanged;
+    BindAdjustControls();
+    return true;
+}
+
+bool PdfAdjustDialog::Create(HWND owner, int pageNo, PdfPageAdjustment initial) {
+    if (!CreateToolDialog(owner, Tr("Adjust Selected Pages"))) {
+        return false;
+    }
+    currentPage = pageNo;
+    previewPage = pageNo;
+    AddAdjustControls(initial);
+    AddFooter(Tr("Apply"), {}, Tr("Detect Skew"));
+    BindAdjustControls();
+    return true;
+}
+
+bool RunMergeAdjustDialog(HWND owner, EngineBase* engine, int pageNo, PdfPageAdjustment& adjustment) {
+    auto* dlg = new PdfAdjustDialog();
+    MergeAdjustResult result;
+    dlg->mergeEngine = engine;
+    dlg->mergeResult = &result;
+    engine->AddRef();
+    defer {
+        engine->Release();
+    };
+    if (!dlg->Create(owner, pageNo, adjustment)) {
+        delete dlg;
+        return false;
+    }
+    RunModalWindow(dlg->hwnd, owner);
+    if (result.accepted) {
+        adjustment = result.adjustment;
+    }
+    return result.accepted;
+}
+
+void ShowPdfAdjustDialog(MainWindow* win) {
+    WindowTab* tab = win && win->IsDocLoaded() ? win->CurrentTab() : nullptr;
+    if (!tab || !len(tab->filePath) || !IsPdfDoc(tab)) {
+        return;
+    }
+    auto* dlg = new PdfAdjustDialog();
+    if (!dlg->Create(win, tab)) {
+        delete dlg;
+    }
+}
+
+enum class PdfOcrDialogMode {
+    Save,
+    Recognize,
+    Report,
+};
+
+struct PdfOcrDialog : PdfPagesDialog {
+    Edit* language = nullptr;
+    Checkbox* replace = nullptr;
+    PdfOcrDialogMode mode = PdfOcrDialogMode::Save;
+
+    bool Create(MainWindow*, WindowTab*);
+    Str Hint();
+    void Refresh();
+    void DoIt(VirtMouseEvent*) override;
+    void JobEnded() override;
+    void JobProgress(int nDone, int nTotal) override;
+};
+
+Str PdfOcrDialog::Hint() {
+    return replace && replace->IsChecked() ? Tr("Existing invisible OCR text will be replaced.")
+                                           : Tr("Scanned areas are recognized. Existing text is preserved.");
+}
+
+void PdfOcrDialog::Refresh() {
+    TempStr range = pagesEdit->GetTextTemp();
+    Vec<int> pages;
+    bool valid = ParseDeletePages(range, pageCount, pages);
+    SetMeta(PageRangeCountTemp(range, pageCount, true), valid);
+    if (mode != PdfOcrDialogMode::Save) {
+        SetActionEnabled(valid && PdfOcrLanguageOk(language->GetTextTemp()) && !IsPageOcrRunning(win));
+        return;
+    }
+    auto dest = destEdit->GetTextTemp();
+    SetActionEnabled(valid && len(dest) && !str::EqI(srcPath, dest) && PdfOcrLanguageOk(language->GetTextTemp()));
+}
+
+void PdfOcrDialog::DoIt(VirtMouseEvent*) {
+    auto* tab = SrcTab();
+    TempStr lang = language->GetTextTemp();
+    Vec<int> pages;
+    if (mode != PdfOcrDialogMode::Save) {
+        if (tab && tab == win->CurrentTab() && PdfOcrLanguageOk(lang) && !IsPageOcrRunning(win) &&
+            (mode != PdfOcrDialogMode::Report || GetOcrBatchReport(tab)) &&
+            ParseDeletePages(pagesEdit->GetTextTemp(), pageCount, pages)) {
+            RecognizeTextOnPages(win, pages, lang,
+                                 mode == PdfOcrDialogMode::Report ? OcrPageMode::Redo : OcrPageMode::Add);
+            Close();
+        }
+        return;
+    }
+    TempStr dest = destEdit->GetTextTemp();
+    if (tab && len(dest) && !str::EqI(srcPath, dest) && PdfOcrLanguageOk(lang) &&
+        ParseDeletePages(pagesEdit->GetTextTemp(), pageCount, pages)) {
+        auto textMode = replace && replace->IsChecked() ? PdfOcrText::ReplaceInvisible : PdfOcrText::Keep;
+        RunJob(NewPdfOcrJob(tab->GetEngine(), pages, lang, textMode, dest));
+    }
+}
+
+void PdfOcrDialog::JobEnded() {
+    hintText->SetText(Hint());
+    Refresh();
+}
+
+void PdfOcrDialog::JobProgress(int nDone, int nTotal) {
+    hintText->SetText(fmt(Tr("Page %d of %d").s, nDone + 1, nTotal));
+    HwndInvalidate(hwnd);
+}
+
+bool PdfOcrDialog::Create(MainWindow* win, WindowTab* tab) {
+    const auto* report = mode == PdfOcrDialogMode::Report ? GetOcrBatchReport(tab) : nullptr;
+    if (mode == PdfOcrDialogMode::Report && !report) {
+        return false;
+    }
+    Str title = Tr("Save as Searchable PDF");
+    Str action = Tr("Save PDF");
+    if (mode == PdfOcrDialogMode::Recognize) {
+        title = Tr("Recognize Text on Pages");
+        action = Tr("Recognize Text");
+    } else if (report) {
+        title = Tr("OCR Results");
+        action = Tr("Retry OCR");
+    }
+    if (!CreateToolDialog(win, tab, title)) {
+        return false;
+    }
+    pageCount = tab->GetEngine()->PageCount();
+    if (report) {
+        for (int i = (int)OcrPageStatus::Recognized; i < (int)OcrPageStatus::Count; ++i) {
+            auto status = (OcrPageStatus)i;
+            Str range = OcrReportRangeTemp(*report, status);
+            AddLine(OcrPageStatusLabel(status));
+            auto* edit = AddLineEdit(len(range) ? range : Tr("None"));
+            SendMessageW(edit->hwnd, EM_SETREADONLY, TRUE, 0);
+        }
+        AddPagesLine(OcrRetryRangeTemp(*report), Tr("Retry pages"));
+    } else {
+        AddPagesLine(fmt("1-%d", pageCount));
+    }
+    AddLine(Tr("OCR language"));
+    language = AddLineEdit(DefaultOcrLanguage());
+    if (mode == PdfOcrDialogMode::Save) {
+        bool isPdf = IsPdfDoc(tab);
+        if (isPdf) {
+            Checkbox::CreateArgs args;
+            args.parent = hwnd;
+            args.text = Tr("Replace existing OCR text");
+            args.font = fontText;
+            args.isRtl = IsUIRtl();
+            replace = new Checkbox();
+            replace->Create(args);
+            replace->SetColors(colTxt, colBg);
+            AddLine({})->AddChild(replace);
+            replace->onStateChanged = MkMethod0<PdfOcrDialog, &PdfOcrDialog::JobEnded>(this);
+        }
+        TempStr dest = isPdf ? MakeUniqueFilePathTemp(srcPath) : ImagesToPdfDestTemp(srcPath);
+        AddFilesBlock(dest, L"PDF Files\0*.pdf\0All Files\0*.*\0", L"pdf");
+    }
+    Str hint = report ? report->message : Hint();
+    AddFooter(action, hint);
+    auto refresh = MkMethod0<PdfOcrDialog, &PdfOcrDialog::Refresh>(this);
+    language->onTextChanged = refresh;
+    pagesEdit->onTextChanged = refresh;
+    if (destEdit) {
+        destEdit->onTextChanged = refresh;
+    }
+    Refresh();
+    FinishDialog(pagesEdit);
+    return true;
+}
+
+void ShowSearchablePdfDialog(MainWindow* win) {
+    WindowTab* tab = win && win->IsDocLoaded() ? win->CurrentTab() : nullptr;
+    if (!tab || !len(tab->filePath) || (!IsPdfDoc(tab) && !CanRecognizePages(tab))) {
+        return;
+    }
+    auto* dialog = new PdfOcrDialog();
+    if (!dialog->Create(win, tab)) {
+        delete dialog;
+    }
+}
+
+void ShowRecognizeRangeDialog(MainWindow* win) {
+    auto* tab = win ? win->CurrentTab() : nullptr;
+    if (!CanRecognizePages(tab)) {
+        return;
+    }
+    auto* dialog = new PdfOcrDialog();
+    dialog->mode = PdfOcrDialogMode::Recognize;
+    if (!dialog->Create(win, tab)) {
+        delete dialog;
+    }
+}
+
+void ShowOcrResultsDialog(MainWindow* win) {
+    auto* tab = win ? win->CurrentTab() : nullptr;
+    if (!CanRecognizePages(tab) || !GetOcrBatchReport(tab)) {
+        return;
+    }
+    auto* dialog = new PdfOcrDialog();
+    dialog->mode = PdfOcrDialogMode::Report;
+    if (!dialog->Create(win, tab)) {
+        delete dialog;
+    }
+}
+
 // --- Decrypt PDF dialog ---
 
+// also Remove PDF Permissions: an unencrypted copy has none
 struct PdfDecryptDialog : PdfToolDialog {
+    bool removePermissions = false;
+    Str Title() const { return removePermissions ? Tr("Remove PDF Permissions") : Tr("Decrypt PDF"); }
+    Str FailMsg() const {
+        return removePermissions ? Tr("Failed to remove PDF permissions.") : Tr("Failed to decrypt PDF file.");
+    }
     bool Create(MainWindow* win, WindowTab* tab);
     void DoIt(VirtMouseEvent* ev = nullptr) override;
 };
@@ -1333,7 +1745,7 @@ void PdfDecryptDialog::DoIt(VirtMouseEvent*) {
     TempStr tmpPath;
     TempStr inputPath = PdfToolInputTemp(tab ? tab->GetEngine() : nullptr, srcPath, &tmpPath);
     if (len(inputPath) == 0) {
-        ShowWarningNotification(win, Tr("Failed to decrypt PDF file."), kNotif5SecsTimeOut);
+        ShowWarningNotification(win, FailMsg(), kNotif5SecsTimeOut);
         return;
     }
     logf("PdfDecryptDoIt: decrypting '%s' to '%s'\n", inputPath, destPath);
@@ -1342,35 +1754,23 @@ void PdfDecryptDialog::DoIt(VirtMouseEvent*) {
     char* argv[] = {(char*)"clean", (char*)"-p",         PdfToolPasswordTemp(win, srcPath),
                     (char*)"-D",    CStrTemp(inputPath), CStrTemp(destPath)};
 
-    fz_set_optind(0);
-    int res = pdfclean_main(dimofi(argv), argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfDecryptDoIt: decrypted successfully\n");
-        MainWindow* w = win;
-        TempStr path = str::DupTemp(destPath);
-        Close();
-        LoadArgs args(path, w);
-        StartLoadDocument(&args);
-    } else {
-        logf("PdfDecryptDoIt: failed, src: '%s'\n", srcPath);
-        ShowWarningNotification(win, Tr("Failed to decrypt PDF file."), kNotif5SecsTimeOut);
-    }
+    auto* j = NewPdfToolJob(pdfclean_main, StrL("PdfDecryptDoIt"), destPath, FailMsg(), Title());
+    SetPdfToolJobArgs(j, argv, dimofi(argv), tmpPath);
+    j->fail = PdfToolFail::Notification;
+    RunJob(j);
 }
 
 bool PdfDecryptDialog::Create(MainWindow* w, WindowTab* tab) {
-    if (!CreateToolDialog(w, tab, Tr("Decrypt PDF"))) {
+    if (!CreateToolDialog(w, tab, Title())) {
         return false;
     }
     AddFilesBlock(MakeUniqueFilePathTemp(srcPath), L"PDF Files\0*.pdf\0All Files\0*.*\0", L"pdf");
-    AddFooter(Tr("Decrypt PDF"));
+    AddFooter(Title());
     FinishDialog(destEdit);
     return true;
 }
 
-void ShowPdfDecryptDialog(MainWindow* win) {
+static void ShowDecryptDialog(MainWindow* win, bool removePermissions) {
     if (!win || !win->IsDocLoaded()) {
         return;
     }
@@ -1389,9 +1789,18 @@ void ShowPdfDecryptDialog(MainWindow* win) {
     logf("ShowPdfDecryptDialog: opening for '%s'\n", tab->filePath);
 
     auto* dlg = new PdfDecryptDialog();
+    dlg->removePermissions = removePermissions;
     if (!dlg->Create(win, tab)) {
         delete dlg;
     }
+}
+
+void ShowPdfDecryptDialog(MainWindow* win) {
+    ShowDecryptDialog(win, false);
+}
+
+void ShowPdfRemovePermissionsDialog(MainWindow* win) {
+    ShowDecryptDialog(win, true);
 }
 
 // --- Convert to PDF dialog (comics, image folders, single images; issue #4118) ---
@@ -1419,19 +1828,7 @@ void ConvertToPdfDialog::DoIt(VirtMouseEvent*) {
     }
 
     logf("ConvertToPdf: converting '%s' to '%s'\n", srcPath, destPath);
-    // OFD keeps its text and vector paths; image collections become one image per page
-    bool ok = isOfd ? EngineMupdfSaveAsPdf(engine, destPath) : ConvertImageCollectionToPdf(engine, destPath);
-    if (ok) {
-        logf("ConvertToPdf: converted successfully\n");
-        MainWindow* w = win;
-        TempStr path = str::DupTemp(destPath);
-        Close();
-        LoadArgs args(path, w);
-        StartLoadDocument(&args);
-    } else {
-        logf("ConvertToPdf: SaveImageCollectionAsPdf failed\n");
-        MessageBoxWarning(hwnd, Tr("Failed to save a file"), Tr("Convert to PDF"));
-    }
+    RunJob(NewConvertToPdfJob(engine, destPath));
 }
 
 bool ConvertToPdfDialog::Create(MainWindow* w, WindowTab* tab) {
@@ -1532,20 +1929,7 @@ void ConvertEpubToPdfDialog::DoIt(VirtMouseEvent*) {
     }
     const EbookPdfPageSize& ps = kEbookPdfPageSizes[idx];
     logf("ConvertEpubToPdf: '%s' -> '%s', %s, %d pt\n", srcPath, destPath, ps.label, fontSize);
-
-    HCURSOR prev = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-    int nPages = EngineMupdfEbookToPdf(srcPath, destPath, ps.dx, ps.dy, (float)fontSize);
-    SetCursor(prev);
-    if (nPages == 0) {
-        MessageBoxWarning(hwnd, Tr("Failed to save a file"), Tr("Convert EPUB to PDF"));
-        return;
-    }
-    logf("ConvertEpubToPdf: wrote %d pages\n", nPages);
-    MainWindow* w = win;
-    TempStr path = str::DupTemp(destPath);
-    Close();
-    LoadArgs args(path, w);
-    StartLoadDocument(&args);
+    RunJob(NewEpubToPdfJob(srcPath, destPath, ps, fontSize));
 }
 
 bool ConvertEpubToPdfDialog::Create(MainWindow* w, WindowTab* tab) {
@@ -1594,19 +1978,7 @@ void ConvertCajToPdfDialog::DoIt(VirtMouseEvent*) {
         return;
     }
     logf("ConvertCajToPdf: '%s' -> '%s'\n", srcPath, destPath);
-
-    HCURSOR prev = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-    bool ok = ConvertCajToPdf(srcPath, destPath);
-    SetCursor(prev);
-    if (!ok) {
-        MessageBoxWarning(hwnd, CajErrorReasonTemp(srcPath), Tr("Convert CAJ to PDF"));
-        return;
-    }
-    MainWindow* w = win;
-    TempStr path = str::DupTemp(destPath);
-    Close();
-    LoadArgs args(path, w);
-    StartLoadDocument(&args);
+    RunJob(NewCajToPdfJob(srcPath, destPath));
 }
 
 bool ConvertCajToPdfDialog::Create(MainWindow* w, WindowTab* tab) {
@@ -1738,6 +2110,8 @@ struct ConvertPdfToImagesDialog : PdfToolDialog {
 
     bool Create(MainWindow* win, WindowTab* tab);
     void DoIt(VirtMouseEvent* ev = nullptr) override;
+    void JobEnded() override { UpdateButton(); }
+    void JobProgress(int nDone, int nTotal) override;
     void OnBrowseTemplate(VirtMouseEvent* ev = nullptr);
     void UpdateButton();
     bool SelectedPages(Vec<int>& pages);
@@ -1875,10 +2249,9 @@ void ConvertPdfToImagesDialog::OnBrowseTemplate(VirtMouseEvent*) {
     ofn.nMaxFile = dimof(dstFileName);
     ofn.lpstrFilter = L"PNG\0*.png\0JPEG\0*.jpg;*.jpeg\0BMP\0*.bmp\0GIF\0*.gif\0All Files\0*.*\0";
     ofn.nFilterIndex = (DWORD)(fmtIdx + 1);
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     ofn.lpstrDefExt = kConvertImageEncoders[fmtIdx].defExt.s;
 
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return;
     }
     TempStr picked = ToUtf8Temp(dstFileName);
@@ -1928,22 +2301,16 @@ void ConvertPdfToImagesDialog::DoIt(VirtMouseEvent*) {
     }
 
     logf("ConvertPdfToImages: '%s' -> '%s', %d page(s), %d DPI\n", srcPath, destPath, len(pages), dpi);
+    RunJob(NewImagesJob(engine, dm->GetRotation(), destPath, pages, dpi));
+}
 
-    HCURSOR prev = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-    Str firstPath;
-    int nOk = ConvertPagesToImages(engine, dm->GetRotation(), destPath, pages, dpi, &firstPath);
-    SetCursor(prev);
-
-    if (nOk == 0) {
-        str::Free(firstPath);
-        MessageBoxWarning(hwnd, Tr("Failed to convert to images."), Tr("Convert to Images"));
-        return;
-    }
-    logf("ConvertPdfToImages: wrote %d of %d file(s)\n", nOk, len(pages));
-    TempStr openPath = str::DupTemp(firstPath);
-    str::Free(firstPath);
-    Close();
-    ShowToolOutput(openPath);
+// the hint says which page is being converted
+void ConvertPdfToImagesDialog::JobProgress(int nDone, int nTotal) {
+    hintText->SetText(fmt(Tr("Page %d of %d").s, nDone + 1, nTotal));
+    hintText->SetColor(kColText, colMuted);
+    footerBtn->SetIsVisible(false);
+    DoLayout();
+    HwndInvalidate(hwnd);
 }
 
 bool ConvertPdfToImagesDialog::Create(MainWindow* w, WindowTab* tab) {
@@ -2096,10 +2463,9 @@ void SaveSelectionAsImageDialog::OnBrowseDest(VirtMouseEvent*) {
     ofn.nMaxFile = dimof(dstFileName);
     ofn.lpstrFilter = L"PNG\0*.png\0JPEG\0*.jpg;*.jpeg\0BMP\0*.bmp\0GIF\0*.gif\0All Files\0*.*\0";
     ofn.nFilterIndex = (DWORD)(fmtIdx + 1);
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     ofn.lpstrDefExt = kConvertImageEncoders[fmtIdx].defExt.s;
 
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return;
     }
     TempStr picked = ToUtf8Temp(dstFileName);
@@ -2267,9 +2633,8 @@ void MakePdfFromImages(MainWindow* win) {
     ofn.lpstrFile = dstFileName;
     ofn.nMaxFile = dimof(dstFileName);
     ofn.lpstrFilter = L"PDF documents\0*.pdf\0";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     ofn.lpstrDefExt = L"pdf";
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return;
     }
     TempStr dest = ToUtf8Temp(dstFileName);
@@ -2298,9 +2663,8 @@ void ExportAnnotations(MainWindow* win) {
     ofn.lpstrFile = dstFileName;
     ofn.nMaxFile = dimof(dstFileName);
     ofn.lpstrFilter = L"Markdown\0*.md\0CSV\0*.csv\0";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     ofn.lpstrDefExt = L"md";
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return;
     }
     TempStr dest = ToUtf8Temp(dstFileName);

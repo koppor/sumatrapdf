@@ -4,6 +4,7 @@
 struct AIChatAPIRequest;
 struct SelectionOnPage;
 struct MainWindow;
+struct PushedCitation;
 struct DocController;
 struct DisplayModel;
 struct ChmModel;
@@ -21,6 +22,7 @@ struct LoadArgs;
 struct ReadAloudHighlightMap;
 
 struct PdfSigResult;
+struct OcrBatchReport;
 
 #if defined(SUMATRA_NG)
 enum class SidebarContent {
@@ -82,6 +84,11 @@ struct AIChatTabState {
     str::Builder apiMessages;
     str::Builder apiReply;
     Str apiIdentity;
+    AIContext apiContext = AIContext::Default;
+    Str apiRange;
+    Str apiProgress;
+    Str apiContextText;
+    int apiContextEngine = 0;
     bool apiFailed = false;
     void* process = nullptr;
     // the running turn, 0 if none: its updates are routed by this
@@ -108,6 +115,7 @@ struct WindowTab {
         HexView,   // filePath's bytes (CmdViewAsHex)
     };
     MainWindow* win = nullptr;
+    u64 lifetimeId = 0;
     DocController* ctrl = nullptr;
     HexView* hex = nullptr;
     u64 loadStartedAt = 0;
@@ -116,15 +124,21 @@ struct WindowTab {
     i64 loadCopyBytesTotal = 0;
 #if !defined(SUMATRA_NG)
     LoadArgs* pendingLoadArgs = nullptr;
+    LoadArgs* pendingFolderLoad = nullptr; // owned by the background load
+    void ClearPendingFolderLoad();
 #endif
     // FileWatcher token for unsubscribing
     WatchedFile* watcher = nullptr;
     // list of rectangles of the last rectangular, text or image selection
     // (split by page, in user coordinates)
     Vec<SelectionOnPage>* selectionOnPage = nullptr;
-    TocTree* currToc = nullptr;   // not owned by us
-    TabState* tabState = nullptr; // when lazy loading
+    TocTree* currToc = nullptr;    // controller tree or sidebarToc
+    TocTree* sidebarToc = nullptr; // owned sidebar copy
+    TabState* tabState = nullptr;  // when lazy loading
     Annotation* selectedAnnotation = nullptr;
+    // selected from the Annotations list: no property row over the page, it
+    // would cover the text being read (#6675). A canvas click brings it back.
+    bool selectedFromList = false;
 #if !defined(SUMATRA_NG)
     HWND hwndPDFInfo = nullptr;
     HWND hwndPDFOutline = nullptr;
@@ -135,11 +149,16 @@ struct WindowTab {
     i64 autoReloadSize = -1;
     u64 autoReloadStartMs = 0;
     FILETIME autoReloadModTime{};
+    // an async auto-reload's engine load is running on a background thread
+    bool autoReloadInFlight = false;
 #if defined(SUMATRA_NG)
     Countdown autoReload;
 #endif
     ReadAloudHighlightMap* readAloudHighlight = nullptr;
     Str filePath;
+#if OS_WIN && !defined(SUMATRA_NG)
+    struct CrashOpenFile* crashOpenFile = nullptr;
+#endif
     // filePath's size for the tab tooltip, looked up once per SetFilePath and
     // unsaved-state change: -1 unreadable, kTabFileSizeUnknown not yet
     i64 tooltipFileSize = kTabFileSizeUnknown;
@@ -149,6 +168,11 @@ struct WindowTab {
     // couldn't tell). See FileLoadErrorReasonTemp()
     Str loadErrorReason;
     Str pendingFindText;
+    bool searchScannedPages = false;
+    bool autoOcr = false;
+    u64 autoOcrRevision = 0;
+    Vec<bool> autoOcrAttempted;
+    OcrBatchReport* ocrBatchReport = nullptr;
     // text of win->hwndFrame when the tab is selected
     Str frameTitle;
     // an array of ids for ToC items that have been expanded/collapsed by user
@@ -162,6 +186,8 @@ struct WindowTab {
     // previous View settings, needed when unchecking the Fit Width/Page toolbar buttons
     float prevZoomVirtual{kInvalidZoom};
     DisplayMode prevDisplayMode{DisplayMode::Automatic};
+    int prevColumns = 0;
+    bool prevAutomaticColumns = false;
     // per-document background color from FileState; kColorUnset = use default
     Color bgColor = kColorUnset;
     // per-document tab color from FileState; kColorUnset = use default
@@ -215,6 +241,7 @@ struct WindowTab {
     bool askedToSaveAnnotations = false;
     bool didScrollToSelectedAnnotation = false; // only automatically scroll once
     bool pendingShowSelectedAnnotation = false;
+    bool pendingAutoOpenAnnotList = false;
     bool hideAnnotations = false;
     // true if per-document background is explicitly set to checkered pattern
     bool bgColorCheckered = false;
@@ -227,6 +254,21 @@ struct WindowTab {
     // Skip the next file-watcher auto-reload (e.g. after we save annotations
     // and already call ReloadDocument ourselves). Consumed by kAutoReloadTimerID.
     bool ignoreNextAutoReload = false;
+    // In-text citation markers painted as colored dots on the source page.
+    // Populated by the Ctrl+J push UI task on a successful add (and by the
+    // future page-scan flow on a positive existence-check); read by Canvas
+    // WM_PAINT. Pointer-owned so callers can null-check cheaply; allocated
+    // lazily on first push to avoid a Vec for every tab that never sees a
+    // citation push.
+    Vec<PushedCitation>* pushedCitations = nullptr;
+    // pushedCitations restored from disk for this document (lazy, first paint)
+    bool pushedCitationsLoaded = false;
+    // pages already auto-scanned for bibliography entries (JabRef existence)
+    Vec<int> bibScanPages;
+    // The file as our save left it, -1 while the save is running. When it no
+    // longer matches, another program changed the file and the reload isn't skipped.
+    i64 ownSaveSize = -1;
+    FILETIME ownSaveModTime{};
     // follow the spoken word while reading; disabled when the user scrolls away
     bool readAloudAutoScroll = false;
     AutoScroll autoScroll;
@@ -273,4 +315,18 @@ bool IsPdfDoc(WindowTab* tab);
 bool IsEpubDoc(WindowTab* tab);
 bool IsMupdfNonPdfDoc(WindowTab* tab);
 bool IsCajDoc(WindowTab* tab);
-TempStr LoadingMessageTemp(WindowTab* tab);
+TempStr LoadingMessageTemp(WindowTab* tab, Str path = {});
+
+enum class AutoReloadTrigger {
+    TabFocus,
+    Timer,
+    TimerInMenu,
+};
+enum class AutoReloadAction {
+    Nothing,
+    Retry,
+    Reload,
+};
+AutoReloadAction DecideAutoReload(WindowTab* tab, AutoReloadTrigger trigger);
+void BeginOwnSave(WindowTab* tab);
+void EndOwnSave(WindowTab* tab);

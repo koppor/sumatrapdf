@@ -29,6 +29,7 @@
 #include "Favorites.h"
 #include "PageThumbnails.h"
 #include "TableOfContents.h"
+#include "TableOfContentsCommon.h"
 #include "SignatureUICommon.h"
 #include "SignatureUI.h"
 #include "LayersUI.h"
@@ -119,7 +120,7 @@ static int ViewControls(MainWindow* win, SidebarView v, ControlBase* out[2]) {
 bool IsSidebarViewAvailable(MainWindow* win, SidebarView v) {
     switch (v) {
         case SidebarView::Bookmarks:
-            return win->IsDocLoaded() && win->ctrl && win->ctrl->HasToc();
+            return win->IsDocLoaded() && HasTocForTab(win->CurrentTab());
         case SidebarView::Thumbnails:
             return CanShowThumbnails(win->CurrentTab());
         case SidebarView::Signatures:
@@ -150,6 +151,22 @@ SidebarPanel* SidebarPanelShowing(MainWindow* win, SidebarView v) {
 
 bool IsSidebarViewShown(MainWindow* win, SidebarView v) {
     return SidebarPanelShowing(win, v) != nullptr;
+}
+
+bool IsSidebarVisible(MainWindow* win) {
+    return win->uiState.sidebarTopVisible || win->uiState.sidebarBottomVisible;
+}
+
+void ShowSidebarForToggle(MainWindow* win) {
+    if (!IsSidebarVisible(win)) {
+        SidebarView view =
+            IsSidebarViewAvailable(win, SidebarView::Bookmarks) ? SidebarView::Bookmarks : SidebarView::Thumbnails;
+        ShowSidebarView(win, view);
+        return;
+    }
+    if (gSettings->sidebarAutoHide) {
+        FocusSidebarPanel(win->uiState.sidebarTopVisible ? win->sidebarTop : win->sidebarBottom);
+    }
 }
 
 static void SaveSidebarViews(MainWindow* win) {
@@ -223,6 +240,7 @@ void ShowSidebarView(MainWindow* win, SidebarView v) {
     if (!IsSidebarViewAvailable(win, v)) {
         return;
     }
+    RestoreHiddenSidebar(win);
     // about this document only, so only the panel that belongs to the document
     if (IsDocumentOnlyView(v)) {
         OnViewClick(win->sidebarTop, v);
@@ -488,6 +506,10 @@ static LRESULT CALLBACK WndProcSidebarPanel(HWND hwnd, UINT msg, WPARAM wp, LPAR
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
+static void OnLocateClick(SidebarPanel* p, VirtMouseEvent*) {
+    ExpandTocToCurrentPage(p->win);
+}
+
 static void UpdateViewIcons(SidebarPanel* p, int dpi) {
     int sz = RoundUp(DpiScaleByDpi(dpi, kViewIconDx), 4);
     int pad = DpiScaleByDpi(dpi, kViewIconPad);
@@ -506,6 +528,13 @@ static void UpdateViewIcons(SidebarPanel* p, int dpi) {
         }
         b->Invalidate();
     }
+    VirtIconButton* locate = p->locateBtn;
+    locate->pixmap = GetCachedPixmapForSvg(Str(gIconCurrentLocation), sz, sz);
+    locate->pixmapDisabled = GetCachedPixmapForSvg(Str(gIconCurrentLocation), sz, sz, ThemeWindowTextDisabledColor());
+    locate->padding = Insets{pad, pad, pad, pad};
+    locate->SetIsEnabled(IsSidebarViewAvailable(p->win, SidebarView::Bookmarks));
+    locate->SetIsVisible(p->view == SidebarView::Bookmarks && p->hosted);
+    locate->Invalidate();
 }
 
 SidebarPanel* CreateSidebarPanel(MainWindow* win, SidebarPanelKind kind) {
@@ -525,6 +554,7 @@ SidebarPanel* CreateSidebarPanel(MainWindow* win, SidebarPanelKind kind) {
 
     // [B][T][F] ... [x]; the Favorites tab has only the ✕
     auto* header = new HBox();
+    p->header = header;
     header->alignMain = MainAxisAlign::MainStart;
     header->alignCross = CrossAxisAlign::CrossCenter;
     using ClickFn = void (*)(SidebarPanel*, VirtMouseEvent*);
@@ -538,6 +568,9 @@ SidebarPanel* CreateSidebarPanel(MainWindow* win, SidebarPanelKind kind) {
         header->AddChild(b);
     }
     header->AddChild(new Spacer(0, 0), 1);
+    p->locateBtn = new VirtIconButton();
+    p->locateBtn->onClick = MkFunc1(OnLocateClick, p);
+    header->AddChild(p->locateBtn);
     p->closeBtn = new VirtCloseButton();
     p->closeBtn->onClick = MkFunc1(OnCloseClick, p);
     header->AddChild(p->closeBtn);
@@ -658,7 +691,26 @@ void AttachSidebarViews(MainWindow* win) {
     }
 }
 
+void UpdateSidebarPanelsRtl(MainWindow* win, bool rtl) {
+    // Keep virtual controls in physical coordinates for painting and hit testing.
+    // The frame mirrors the panel, and the header reverses its own children.
+    SidebarPanel* panels[] = {win->sidebarTop, win->sidebarMiddle, win->sidebarBottom, win->favoritesTabPanel};
+    for (SidebarPanel* p : panels) {
+        if (p) {
+            HwndSetRtl(p->hwnd, false);
+            p->header->rtl = rtl;
+            RelayoutSidebarPanel(p);
+        }
+    }
+}
+
 void UpdateSidebarPanelsText(MainWindow* win) {
+    if (win->tocFilterEdit) {
+        EditSetCueText(win->tocFilterEdit, Tr("Search Bookmarks"));
+    }
+    if (win->favFilterEdit) {
+        EditSetCueText(win->favFilterEdit, Tr("Search Favorites"));
+    }
     SidebarPanel* panels[] = {win->sidebarTop, win->sidebarMiddle, win->sidebarBottom, win->favoritesTabPanel};
     for (SidebarPanel* p : panels) {
         if (!p) {
@@ -667,6 +719,7 @@ void UpdateSidebarPanelsText(MainWindow* win) {
         for (int i = 0; i < kSidebarViewCount; i++) {
             p->viewBtns[i]->SetTooltip(ViewName((SidebarView)i));
         }
+        p->locateBtn->SetTooltip(Tr("Expand to Current Page"));
     }
 }
 

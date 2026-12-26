@@ -3,6 +3,7 @@
 
 #include "base/Base.h"
 #include "base/GuessFileType.h"
+#include "base/Timer.h"
 
 #include "gui/UIModels.h"
 
@@ -55,6 +56,143 @@ bool IsPointInSelection(MainWindow* win, Point pt) {
         }
     }
     return false;
+}
+
+PointF TouchpadScroll::Filter(PointF delta, bool ending, bool inertia) {
+    // Measure the initial displacement over a few pixels so a noisy first
+    // sample doesn't pick the axis. Keep the whole movement of short swipes.
+    constexpr float startDistance = 4;
+    constexpr float turnDistance = 10;
+    if (!ending && delta.x == 0 && delta.y == 0) {
+        return {};
+    }
+    if (direction == Direction::Pending) {
+        pending.x += delta.x;
+        pending.y += delta.y;
+        float x = fabsf(pending.x);
+        float y = fabsf(pending.y);
+        if (!ending && std::max(x, y) < startDistance) {
+            return {};
+        }
+        delta = pending;
+        direction = y >= 2 * x ? Direction::Vertical : x >= 2 * y ? Direction::Horizontal : Direction::Diagonal;
+    }
+    if (direction != Direction::Diagonal) {
+        bool vertical = direction == Direction::Vertical;
+        float& across = vertical ? delta.x : delta.y;
+        float along = vertical ? delta.y : delta.x;
+        // A single sideways wobble shouldn't unlock a long vertical swipe.
+        if (!inertia && fabsf(across) > 2 * fabsf(along)) {
+            turn += across;
+        } else {
+            turn = 0;
+        }
+        if (fabsf(turn) >= turnDistance) {
+            direction = vertical ? Direction::Horizontal : Direction::Vertical;
+            delta = vertical ? PointF(turn, 0) : PointF(0, turn);
+            turn = 0;
+        } else {
+            across = 0;
+        }
+    }
+    if (ending) {
+        *this = {};
+    }
+    return delta;
+}
+
+// --- smooth scrolling ---
+
+// A critically damped spring pulls the view to the target. It keeps its speed
+// when a wheel notch moves the target and starts from standstill, so a turning
+// wheel scrolls evenly: easing that starts at full speed (an exponential chase)
+// pulses with every notch (#6719).
+//
+// per second: 95% of the way is done after 4.74 / kSmoothScrollRate, 200 ms
+constexpr double kSmoothScrollRate = 24.0;
+// close and slow enough to end at the target
+constexpr double kSmoothScrollSnapPx = 0.5;
+constexpr double kSmoothScrollSnapPxPerSec = 30;
+// a stall doesn't make the view jump
+constexpr double kSmoothScrollMaxStepMs = 50;
+
+// exact for any dtMs: the motion is the same at every frame rate
+void SmoothScrollMotion(double& pos, double& velocity, double target, double dtMs) {
+    double dt = dtMs / 1000.0;
+    double dist = pos - target;
+    double c = velocity + kSmoothScrollRate * dist;
+    double decay = exp(-kSmoothScrollRate * dt);
+    double newDist = (dist + c * dt) * decay;
+    if (dist * newDist < 0) {
+        // the target came closer while moving fast: end there, don't swing back
+        newDist = 0;
+        velocity = 0;
+    } else {
+        velocity = (velocity - kSmoothScrollRate * c * dt) * decay;
+    }
+    pos = target + newDist;
+}
+
+// While the view is moving only the target changes.
+void StartOrUpdateSmoothScrollY(MainWindow* win, int targetY) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm) {
+        return;
+    }
+    int current = dm->yOffset();
+    if (current == targetY && !win->scrollAnimActive) {
+        return;
+    }
+    win->scrollTargetY = targetY;
+    win->scrollAnimDm = dm;
+    win->scrollAnimViewChanges = dm->viewChanges;
+    if (win->scrollAnimActive) {
+        return;
+    }
+    win->scrollAnimY = (double)current;
+    win->scrollAnimVelocity = 0;
+    win->scrollAnimActive = true;
+    CanvasStartSmoothScrollFrames(win);
+}
+
+// Moves the view by the time since the last step.
+// Returns true when that was the last step and the view is where it stays.
+bool SmoothScrollStep(MainWindow* win, double dtMs) {
+    if (!win->scrollAnimActive) {
+        return false;
+    }
+    DisplayModel* dm = win->AsFixed();
+    // another tab, or a new layout (display mode, zoom, rotation): the target is stale
+    if (!dm || dm != win->scrollAnimDm || dm->viewChanges != win->scrollAnimViewChanges) {
+        StopSmoothScroll(win);
+        return false;
+    }
+    int viewY = dm->yOffset();
+    if (fabs(win->scrollAnimY - (double)viewY) > 1.5) {
+        // something else moved the view
+        win->scrollAnimY = (double)viewY;
+    }
+
+    int target = win->scrollTargetY;
+    bool scrollingDown = target > win->scrollAnimY;
+    dtMs = limitValue(dtMs, 0.0, kSmoothScrollMaxStepMs);
+    SmoothScrollMotion(win->scrollAnimY, win->scrollAnimVelocity, (double)target, dtMs);
+    bool done = fabs((double)target - win->scrollAnimY) < kSmoothScrollSnapPx &&
+                fabs(win->scrollAnimVelocity) < kSmoothScrollSnapPxPerSec;
+    int y = done ? target : (int)lround(win->scrollAnimY);
+    if (y != viewY) {
+        dm->ScrollYTo(y);
+        // clamped at a document edge: the target can't be reached
+        done = done || dm->yOffset() != y;
+    }
+    if (done) {
+        StopSmoothScroll(win);
+        // The input handler checked before the animated view reached the bottom.
+        if (scrollingDown && dm->IsAtDocumentEnd()) {
+            OnDocumentVerticalScrollIntent(win, true);
+        }
+    }
+    return done;
 }
 
 // Size of resize handle hit area (in pixels)
@@ -369,6 +507,62 @@ bool IsFullPageImage(DisplayModel* dm, IPageElement* el, int pageNo) {
     RectF imgRc = el->GetRect();
     float imgArea = imgRc.dx * imgRc.dy;
     return imgArea >= 0.8f * pageArea;
+}
+
+void ZoomByMouseWheel(MainWindow* win, int delta, Point pt) {
+    StopSmoothScroll(win);
+    win->dragStartPending = false; // suppress the context menu after right-button zoom
+
+    // Both apps report a full notch as 120.
+    constexpr int notch = 120;
+    float step = gSettings->zoomWheelIncrement;
+    bool customStep = isfinite(step) && step > 0;
+    if (!customStep) {
+        // Preserve ZoomLevels (#5662) and the old relative wheel step unless overridden.
+        if (gSettings->zoomIncrement <= 0) {
+            // a precision wheel or touchpad sends a notch as many small deltas
+            static TimeStamp lastStepMsgTime{};
+            static u64 stepTabId = 0;
+            static int accumDelta = 0;
+            u64 id = win->CurrentTab()->lifetimeId;
+            bool reversed = (delta < 0) != (accumDelta < 0);
+            if (stepTabId != id || reversed || TimeSinceInMs(lastStepMsgTime) >= 500.0) {
+                accumDelta = 0;
+            }
+            stepTabId = id;
+            lastStepMsgTime = TimeGet();
+            accumDelta += delta;
+            for (; std::abs(accumDelta) >= notch; accumDelta += delta < 0 ? notch : -notch) {
+                float zoom = win->ctrl->GetNextZoomStep(delta < 0 ? kZoomMin : kZoomMax);
+                SmartZoom(win, zoom, &pt, false);
+            }
+            return;
+        }
+        step = 10;
+    }
+
+    // Events less than 150 ms apart are one gesture, relative to its starting zoom.
+    static TimeStamp lastWheelMsgTime{};
+    static u64 tabId = 0;
+    static float initialZoom = 0;
+    static double percent = 0;
+    auto* tab = win->CurrentTab();
+    if (tabId != tab->lifetimeId || TimeSinceInMs(lastWheelMsgTime) >= 150.0) {
+        tabId = tab->lifetimeId;
+        initialZoom = win->ctrl->GetZoomVirtual(true);
+        percent = 0;
+    }
+    lastWheelMsgTime = TimeGet();
+
+    // Keep fine touchpad deltas unchanged.
+    if (delta == notch || delta == -notch || (customStep && delta % notch == 0)) {
+        percent += (delta / notch) * (double)step;
+    } else {
+        percent += delta;
+    }
+    double factor = 1.0 + std::abs(percent) / 100.0;
+    double zoom = percent < 0 ? initialZoom / factor : initialZoom * factor;
+    SmartZoom(win, (float)std::clamp(zoom, (double)kZoomMin, (double)kZoomMax), &pt, false);
 }
 
 // accumulates wheel travel; 1 to turn to the previous page, -1 to the next, 0 to stay

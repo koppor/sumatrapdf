@@ -4,6 +4,7 @@
 struct MainWindow;
 struct WindowTab;
 struct VirtButton;
+struct VirtIconButton;
 struct VirtListBox;
 struct Edit;
 struct Gfx;
@@ -13,13 +14,22 @@ struct WindowBase;
 enum class VirtButtonStyle;
 
 void ShowAddFavoriteDialog(MainWindow* win, Str filePath, int pageNo, Str pageLabel, Str name);
+void AddFavoriteOnSettingsReloaded();
 void ShowEditFavoritesDialog(MainWindow* win);
-void ShowAdvancedSettingsDialog(MainWindow* win);
+void ShowAdvancedSettingsDialog(MainWindow* win, bool policyEditor = false);
+void ShowCustomAISettings(HWND owner);
 void ShowConfigureRestrictedUseDialog(MainWindow* win);
 void OpenSettingsFileInEditor();
 TempStr AdvSettingsRowsResultTemp(Str action, int arg, int* exitCodeOut);
 void ShowChangeBackgroundColorDialog(MainWindow* win);
 void ShowChangeLanguageDialog(MainWindow* win);
+void ShowCustomizeToolbarDialog(MainWindow* win);
+TempStr CustomizeToolbarDialogTestTemp(Str action, int arg);
+void ShowManageStampsDialog(MainWindow* win);
+TempStr ManageStampsDialogTestTemp(Str action, Str arg1, Str arg2);
+void ShowOcrLanguageDialog(MainWindow* win);
+void ShowOcrEngineDialog(MainWindow* win);
+void ShowOcrLanguageSetup(MainWindow* win, Str language);
 void ShowChangeScrollbarDialog(MainWindow* win);
 void ShowChangeThemeDialog(MainWindow* win);
 void ShowSetDocumentColorsFollowThemeDialog(MainWindow* win);
@@ -45,6 +55,10 @@ struct ChangeColorsArgs {
 void ShowChangeColorsDialog(ChangeColorsArgs* args);
 
 void ShowSetTabColorDialog(MainWindow* win, WindowTab* tab);
+void ShowConfigureViewDialog(MainWindow* win);
+void CloseConfigureView(MainWindow* win);
+WindowBase* CreateConfigureViewDropdown(MainWindow* win);
+void DismissConfigureViewDropdown(WindowBase* popup);
 void ShowCustomZoomDialog(MainWindow* win);
 void ShowPageGridDialog(MainWindow* win);
 void ResetPageGridToDefaults();
@@ -57,9 +71,13 @@ bool FinishSignaturePlacement(MainWindow* win, int x, int y, bool aborted);
 void ShowEbookSettingsDialog(MainWindow* win);
 Str ShowGetPasswordDialog(HWND hwndParent, Str fileName, bool* rememberPassword, bool* showPassword);
 void ShowGoToPageDialog(MainWindow* win);
+void ShowDocumentTextDialog(MainWindow* win, Str title, Str label, Str initial, Func1<Str> onDone);
+void SetTestDocumentText(Str);
+bool TakeTestDocumentText(Str&);
 void ShowInverseSearchDialog(MainWindow* win);
 void ShowSumatraPDFWebDialog(MainWindow* win);
 void ShowSettingsDialog(MainWindow* win);
+void ShowFileAssociations(MainWindow* win);
 
 enum class PrintRangeAdv {
     All = 0,
@@ -76,6 +94,13 @@ enum class PrintRotationAdv {
     Auto = 0,
     Portrait,
     Landscape
+};
+
+// where a page smaller than the paper goes
+enum class PrintAlignAdv {
+    Center = 0,
+    Top,
+    TopLeft
 };
 
 struct Print_Advanced_Data {
@@ -99,6 +124,9 @@ struct Print_Advanced_Data {
     // or have wrong, and image folders / comic books ignore it altogether
     // (#6223). Set via -print-settings "dpi=<n>" or PrinterDefaults.PrintDpi
     float dpiOverride = 0;
+    // not for PrintScaleAdv::None, which has centerHorizontally. Set via
+    // -print-settings "align=<s>" or PrinterDefaults.PageAlign
+    PrintAlignAdv align = PrintAlignAdv::Center;
 
     explicit Print_Advanced_Data(PrintRangeAdv range = PrintRangeAdv::All, PrintScaleAdv scale = PrintScaleAdv::Shrink,
                                  PrintRotationAdv rotation = PrintRotationAdv::Auto, bool autoRotate = true,
@@ -121,6 +149,7 @@ TempStr PDFScriptTestTemp(Str action, int idx, int* exitCodeOut);
 // color, Cancel outlined, the quiet ones plain words that fill on hover
 using DlgButtonStyle = VirtButtonStyle;
 VirtButton* NewDlgButton(HWND hwndForDpi, Str text, PlatformFont* font, DlgButtonStyle style, bool isDefault);
+void SetDlgButtonIcon(VirtIconButton* button, Str svg, int dpi);
 // a filled button goes pale while disabled
 void SetDlgButtonEnabled(VirtButton* b, DlgButtonStyle style, bool enabled);
 // the dialogs' UI font at `px`
@@ -136,7 +165,7 @@ VirtListBox* NewDlgList(int dpi, PlatformFont* font);
 void SetDlgListColors(VirtListBox* lb);
 ILayout* NewDlgListBox(VirtListBox* lb);
 void DrawDlgListItem(VirtListBox* lb, Gfx* gfx, Rect rc, bool selected, Str text, Str meta);
-Edit* NewDlgEdit(HWND parent, PlatformFont* font, Str text, int idealChars);
+Edit* NewDlgEdit(HWND parent, PlatformFont* font, Str text, int idealChars, bool withFrame = false);
 Checkbox* NewDlgCheckbox(HWND parent, Str text, PlatformFont* font, bool checked);
 Checkbox* NewDlgRadio(HWND parent, Str text, PlatformFont* font, bool checked, bool groupStart);
 HBox* NewDlgFieldRow();

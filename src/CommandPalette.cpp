@@ -118,12 +118,15 @@ struct CommandPaletteWnd : WindowBase, PaletteSources {
     void CollectTabsMru(MainWindow*, WindowTab* currTab);
     void CollectToc(MainWindow*);
     void CollectFavorites(MainWindow*);
+    void CollectFileHistory();
     void CollectAnnotations(MainWindow*);
     void CollectSettings();
     void FillSwitchRow();
 
     bool Create(MainWindow* win, Str prefix, int smartTabAdvance);
     void QueryChanged();
+    int SmartTabListLines();
+    void ResizeToFitList();
     void UpdateHelpRow();
     void UpdateCount();
     void UpdateSettingHelp();
@@ -142,7 +145,7 @@ struct CommandPaletteWnd : WindowBase, PaletteSources {
     void SelectSetting(Str path);
     void SetThumbnailMode(ThumbnailMode mode);
     void OnSelectionChange();
-    void OnListDoubleClick();
+    void OnListDoubleClick(Point);
     void DrawListBoxItem(VirtListBox::DrawItemEvent* ev);
 };
 
@@ -213,6 +216,8 @@ static i32 gCommandsNoActivate[] = {
 // clang-format on
 
 static int gPaletteOpDepth = 0;
+// a setting row is being applied, which can reload the settings
+static bool gApplyingSettingRow = false;
 static HWND gHwndToActivateOnClose = nullptr;
 static WindowTab* gTabToSelectOnClose = nullptr;
 static i32 gCmdIdToExecOnClose = 0;
@@ -384,6 +389,7 @@ static void ApplyRemoveItem(RemoveItemOp* op) {
     Str filter = CommandPaletteSkipWS(Str(wnd->editQuery->GetTextTemp()));
     FilterPaletteStrings(*wnd, filter, m->strings);
     wnd->listBox->SetModel(m);
+    wnd->ResizeToFitList();
 
     int n = m->ItemsCount();
     if (n == 0) {
@@ -761,11 +767,18 @@ void CommandPaletteWnd::ExecuteCurrentSelection() {
     }
 
     if (IsSettingRow(data)) {
-        Str itemText = m->strings[idx];
-        if (len(data->settingPath) > 0) {
+        gApplyingSettingRow = true;
+        defer {
+            gApplyingSettingRow = false;
+        };
+        // copies: applying the value can reload the document, which rebuilds
+        // the rows data and m->strings[idx] live in
+        TempStr itemText = str::DupTemp(m->strings[idx]);
+        TempStr path = str::DupTemp(data->settingPath);
+        if (len(path) > 0) {
             // a value picked for a setting: the row text is the value
-            SetSettingsValueFromStr(data->settingPath, itemText);
-            ReturnToSettings(data->settingPath);
+            SetSettingsValueFromStr(path, itemText);
+            ReturnToSettings(path);
             return;
         }
         if (data->settingType == SettingType::Bool) {
@@ -830,7 +843,7 @@ void CommandPaletteWnd::ExecuteCurrentSelection() {
     ScheduleDeleteAndExecCommand();
 }
 
-void CommandPaletteWnd::OnListDoubleClick() {
+void CommandPaletteWnd::OnListDoubleClick(Point) {
     ExecuteCurrentSelection();
 }
 
@@ -880,6 +893,7 @@ void CommandPaletteWnd::FillSwitchRow() {
         auto* t = new PaletteSwitchCtrl();
         InitKeyHint(t, PaletteFont(kPaletteMetaFontPx), sw.prefix, PaletteSwitchLabel(sw.label, sw.prefix),
                     active ? colTxt : colMuted, colBg);
+        t->SetRtl(IsUIRtl());
         t->wnd = this;
         t->prefix = sw.prefix;
         t->onClick = MkFunc1Void(OnPaletteSwitchClicked);
@@ -924,7 +938,9 @@ void CommandPaletteWnd::UpdateHelpRow() {
     PaletteHint hints[kPaletteMaxHints];
     int nHelp = PaletteHelpHints(kind, hints);
     for (int i = 0; i < nHelp; i++) {
-        helpRow->AddChild(NewKeyHint(PaletteFont(kPaletteHintFontPx), hints[i].key, hints[i].desc, colMuted, colBg));
+        VirtRichText* t = NewKeyHint(PaletteFont(kPaletteHintFontPx), hints[i].key, hints[i].desc, colMuted, colBg);
+        t->SetRtl(IsUIRtl());
+        helpRow->AddChild(t);
     }
     // the count at the right end
     helpRow->AddChild(new Spacer(0, 0), 1);
@@ -1044,7 +1060,7 @@ bool CommandPaletteWnd::Create(MainWindow* win, Str prefix, int smartTabAdvance)
         args.parent = hwnd;
         args.isMultiLine = false;
         args.withBorder = false;
-        args.cueText = StrL("Type a command");
+        args.cueText = Tr("Type a command");
         args.text = prefix;
         args.font = PaletteFont(kPaletteQueryFontPx);
         args.isRtl = IsUIRtl();
@@ -1080,7 +1096,7 @@ bool CommandPaletteWnd::Create(MainWindow* win, Str prefix, int smartTabAdvance)
         c->SetColor(kColListText, colTxt);
         c->SetColor(kColListBg, colBg);
         c->padding = DpiScaledInsets(0, kPaletteInsetDx);
-        c->onDoubleClick = MkMethod0<CommandPaletteWnd, &CommandPaletteWnd::OnListDoubleClick>(this);
+        c->onDoubleClick = MkMethod1<CommandPaletteWnd, Point, &CommandPaletteWnd::OnListDoubleClick>(this);
         c->onDrawItem =
             MkMethod1<CommandPaletteWnd, VirtListBox::DrawItemEvent*, &CommandPaletteWnd::DrawListBoxItem>(this);
         c->onSelectionChanged = MkMethod0<CommandPaletteWnd, &CommandPaletteWnd::OnSelectionChange>(this);
@@ -1132,12 +1148,7 @@ bool CommandPaletteWnd::Create(MainWindow* win, Str prefix, int smartTabAdvance)
     dx = limitValue(dx, 640, 1024);
     if (smartTabMode) {
         // size the window to the number of tabs instead of using a fixed height
-        int itemDy = listBox->GetItemHeight();
-        int maxLines = 16;
-        if (itemDy > 0) {
-            maxLines = std::max((rc.dy - DpiScale(160)) / itemDy, 3);
-        }
-        listBox->idealSizeLines = std::min(listBox->model->ItemsCount(), maxLines);
+        listBox->idealSizeLines = SmartTabListLines();
         dy = 0;
     }
     LayoutAndSizeToContent(layout, dx, dy, hwnd);
@@ -1346,7 +1357,7 @@ static TempStr UpdateCommandNameTemp(MainWindow* win, int cmdId, Str s) {
         isOn = gPredictiveRender;
     }
     if (isToggle) {
-        return str::JoinTemp(s, isOn ? StrL(": set to false") : StrL(": set to true"));
+        return str::JoinTemp(s, StrL(": "), isOn ? Tr("set to false") : Tr("set to true"));
     }
 
     // these two cycle through values rather than on and off, so they name what
@@ -1449,6 +1460,63 @@ void CommandPaletteWnd::CollectTabsMru(MainWindow* mainWin, WindowTab* currTab) 
     }
 }
 
+// re-filter the rows from the re-collected sources
+static void RefilterPaletteRows(CommandPaletteWnd* wnd) {
+    if (!wnd->listBox || !wnd->listBox->model) {
+        return;
+    }
+    // keep the selected row, which a reload can move ("changed first")
+    auto* m = (ListBoxModelCP*)wnd->listBox->model;
+    int sel = wnd->listBox->GetCurrentSelection();
+    TempStr selText = (sel >= 0 && sel < m->ItemsCount()) ? str::DupTemp(m->strings[sel]) : TempStr{};
+    Str filter = CommandPaletteSkipWS(Str(wnd->editQuery->GetTextTemp()));
+    FilterPaletteStrings(*wnd, filter, m->strings);
+    wnd->listBox->SetModel(m);
+    wnd->UpdateHelpRow();
+    wnd->UpdateCount();
+    int n = m->ItemsCount();
+    if (n == 0) {
+        return;
+    }
+    sel = std::clamp(sel, 0, n - 1);
+    for (int i = 0; selText && i < n; i++) {
+        if (str::Eq(m->strings[i], selText)) {
+            sel = i;
+            break;
+        }
+    }
+    CommandPaletteSetCurrentSelection(wnd, sel);
+}
+
+// ReloadSettings() freed the FileState / Favorite objects the file history and
+// favorites rows point at: collect them again from the new gSettings
+void CommandPaletteOnSettingsReloaded() {
+    gFavFsToGoToOnClose = nullptr;
+    gFavToGoToOnClose = nullptr;
+    CommandPaletteWnd* wnd = gCommandPaletteWnd;
+    if (!wnd || !wnd->hwnd || !IsMainWindowValidAndNotClosing(wnd->win)) {
+        return;
+    }
+    wnd->CollectFavorites(wnd->win);
+    wnd->CollectFileHistory();
+    // a setting row being applied refilters when it returns to the settings
+    if (!gApplyingSettingRow) {
+        RefilterPaletteRows(wnd);
+    }
+}
+
+// a reload replaced the document: the TOC and annotation rows point into the
+// freed controller
+void CommandPaletteOnDocumentReloaded(MainWindow* win) {
+    CommandPaletteWnd* wnd = gCommandPaletteWnd;
+    if (!wnd || !wnd->hwnd || wnd->win != win) {
+        return;
+    }
+    wnd->CollectToc(win);
+    wnd->CollectAnnotations(win);
+    RefilterPaletteRows(wnd);
+}
+
 void CommandPaletteWnd::CollectToc(MainWindow* mainWin) {
     toc.Reset();
     currTocIdx = 0;
@@ -1493,15 +1561,8 @@ void CommandPaletteWnd::CollectFavorites(MainWindow* mainWin) {
     WindowTab* currTab = mainWin->CurrentTab();
     Str currFilePath = currTab ? currTab->filePath : Str();
 
-    FileState* currFs = nullptr;
-    if (currFilePath) {
-        for (FileState* fs : *gSettings->fileStates) {
-            if (str::Eq(fs->filePath, currFilePath)) {
-                currFs = fs;
-                break;
-            }
-        }
-    }
+    // the history matches paths ignoring case
+    FileState* currFs = currFilePath ? FileHistoryFindByPath(currFilePath) : nullptr;
     if (currFs) {
         AppendFavoritesForFile(favorites, currFs, true);
     }
@@ -1510,6 +1571,19 @@ void CommandPaletteWnd::CollectFavorites(MainWindow* mainWin) {
             continue;
         }
         AppendFavoritesForFile(favorites, fs, false);
+    }
+}
+
+void CommandPaletteWnd::CollectFileHistory() {
+    fileHistory.Reset();
+    for (FileState* fs : *gSettings->fileStates) {
+        TempStr s = ConvertPathForDisplayTemp(fs->filePath);
+        if (len(s) == 0) {
+            continue;
+        }
+        ItemDataCP data;
+        data.filePath = fs->filePath;
+        fileHistory.Append(s, data);
     }
 }
 
@@ -1549,17 +1623,7 @@ void CommandPaletteWnd::CollectStrings(MainWindow* mainWin) {
     }
     CollectAnnotations(mainWin);
     CollectSettings();
-
-    fileHistory.Reset();
-    for (FileState* fs : *gSettings->fileStates) {
-        TempStr s = ConvertPathForDisplayTemp(fs->filePath);
-        if (len(s) == 0) {
-            continue;
-        }
-        ItemDataCP data;
-        data.filePath = fs->filePath;
-        fileHistory.Append(s, data);
-    }
+    CollectFileHistory();
 
     StrVecCP tempCommands;
     int cmdId = 0;
@@ -1790,6 +1854,33 @@ void CommandPaletteWnd::DrawListBoxItem(VirtListBox::DrawItemEvent* ev) {
     }
 }
 
+// Ctrl+Tab's list is as tall as its rows, up to what fits in the frame
+int CommandPaletteWnd::SmartTabListLines() {
+    int itemDy = listBox->GetItemHeight();
+    int maxLines = 16;
+    if (itemDy > 0) {
+        Rect rc = HwndClientRect(win->hwndFrame);
+        maxLines = std::max((rc.dy - DpiScale(160)) / itemDy, 3);
+    }
+    // an empty list keeps a row, so no match doesn't collapse the window
+    return limitValue(listBox->model->ItemsCount(), 1, maxLines);
+}
+
+// Ctrl+Tab's window is sized to the tabs: keep it so when typing filters them
+// or Delete closes one, instead of leaving an empty area below the last row
+void CommandPaletteWnd::ResizeToFitList() {
+    if (!smartTabMode || thumbnailMode) {
+        return;
+    }
+    int lines = SmartTabListLines();
+    if (lines == listBox->idealSizeLines) {
+        return;
+    }
+    listBox->idealSizeLines = lines;
+    LayoutAndSizeToContent(layout, HwndClientRect(hwnd).dx, 0, hwnd);
+    DoLayout();
+}
+
 void CommandPaletteWnd::QueryChanged() {
     Str filter = CommandPaletteSkipWS(Str(editQuery->GetTextTemp()));
     if (win->AsFixed() && str::StartsWith(filter, Str(kPalettePrefixThumbnails))) {
@@ -1811,6 +1902,7 @@ void CommandPaletteWnd::QueryChanged() {
     }
     FilterPaletteStrings(*this, filter, m->strings);
     listBox->SetModel(m);
+    ResizeToFitList();
     UpdateHelpRow();
     UpdateCount();
     int nItems = m->ItemsCount();

@@ -61,7 +61,7 @@ relative to `ext/mupdf`, so `-p1` from inside that directory.
 | `0058-unwrap-display-list-image` | `fz_unwrap_display_list_image`: the one raster an SVG draws, so Save Image / copy keep its bytes and resolution (#6330) |
 | `0059-svg-text-path` | SVG `<textPath>` places glyphs along the referenced path; such text used to pile up at the origin (#6332) |
 | `0060-pdf-update-object-keeps-stream` | `pdf_update_object` carries a stream over when the entry moves to a new xref section; a stream added in the session lost its data on a `garbage=3` save |
-| `0061-stext-tall-font-glyph-ink` | a font box taller than 3em (Cambria Math bbox used as ascent/descent) takes glyph ink for the vertical selection edges (#6348) |
+| `0061-stext-tall-font-glyph-ink` | a font box taller than 2em (font bbox used as ascent/descent) gives selection quads a 1em box grown to the glyph ink (#6348, #6710) |
 | `0062-svg-rgba-font-face` | SVG `rgba()` colors and `@font-face` data URI fonts (WOFF/TTF) in `<style>`; such text drew black in Times (#6339) |
 | `0063-epub-fixed-layout-page` | an EPUB chapter whose viewport gives width and height is one page of exactly that size, without the `@page` margin; such books had blank pages between chapters (#1293) |
 | `0064-html-css-transform` | CSS `transform` / `transform-origin` on blocks and `position:absolute` on inline boxes; InDesign fixed-layout text (`scale(0.05)` around per-word positioned spans) ran off the page (#1293) |
@@ -92,6 +92,47 @@ relative to `ext/mupdf`, so `-p1` from inside that directory.
 | `0089-pdf-undo-purge-resource-cache` | undo / redo drop cached font / colorspace / image resources for the objects they swap, so a free text edited after an undo doesn't use a missing font (#6549) |
 | `0090-pdf-fit-rich-text-in-autosize-field` | an auto-size single-line text field shrinks Thai / Hindi / Arabic text to fit instead of wrapping it out of sight |
 | `0091-pdf-free-text-vertical-align` | a free text's `/DS` `vertical-align:middle\|bottom` puts its text in the middle or at the bottom of the box (text box Vertical Alignment) |
+| `0092-markdown-hard-line-breaks` | open Markdown with soft line breaks preserved for the fixed-page view |
+| `0093-redact-actualtext-despite-alt` | redaction keeps editing a tagged element's `/ActualText` when its `/Alt` (a description) doesn't match the text; `/ActualText` kept the redacted words |
+| `0094-html-outline-targets-one-walk` | an HTML / FB2 / MOBI outline is resolved in one walk of the tree (`fz_find_html_targets`), not one per entry; long books took seconds to open |
+| `0095-pdf-dest-rotated-page-axes` | a link / bookmark destination on a page rotated 90 or 270 degrees keeps the right coordinate; `/XYZ null 500` went to a made-up height |
+| `0096-pdf-signature-widget-error` | creating a signature field that fails reports the error instead of returning the deleted widget, which Sign PDF went on to sign |
+| `0097-scalable-image-subarea-ctm` | a partly visible SVG / display-list image (a tile of a zoomed page) was stretched over the whole image; after `0057` |
+| `0098-pdf-password-field-appearance` | a password field's appearance stream has one `*` per character; the typed password was saved in the clear |
+| `0099-pdf-combo-display-text` | a combo box with [export, display] options shows the display text; it showed the export value ("2") |
+| `0100-dirname-backslash` | `fz_dirname` splits on `\` too on Windows; a document opened by its Windows path got `.` as its folder, so an HTML page's relative images weren't found |
+| `0101-pdf-font-resource-ttc-face` | two faces of a `.ttc` added to a PDF are two fonts; the second got the first one's glyphs |
+| `0102-pdf-tounicode-surrogates` | an embedded font's ToUnicode gives emoji / rare CJK as UTF-16 surrogate pairs, not `<1f600>` |
+| `0103-html-size-counts-images` | an HTML / EPUB chapter's size in the store counts its images (`<img>`, CSS backgrounds); image-heavy books were undercounted |
+| `0104-pdf-abandon-purge-resource-cache` | an abandoned edit forgets the cached fonts / images of the objects it rolls back, like undo (`0089`) |
+| `0105-pdf-form-reset-keeps-appearance` | a form reset switches checkboxes / radio buttons with their own appearance, not a regenerated generic one |
+| `0106-pdf-script-button-value` | a checkbox / radio value set by a script (or our radio toggle) is a name in `/V`, and buttons keep their own appearances |
+| `0107-html-aat-deleted-glyph` | a glyph an Apple font's morx shaping deleted (0xFFFF) isn't drawn |
+| `0108-html-draw-abort-cookie` | drawing an HTML / EPUB page stops when the render is aborted |
+| `0109-pdf-appearance-encoding-check` | form text the simple writer can't encode in the encoding it picks ("x ≈ 5", "Привет ™") takes the rich layout instead of replacement characters; after `0009` |
+| `0110-svg-image-preserve-aspect-ratio` | an SVG `<image>` keeps its aspect ratio (`preserveAspectRatio`, default `xMidYMid meet`); it was stretched to its box; after `0044` / `0056` |
+| `0111-stext-hangul-word-spaces` | infer word spaces after Hangul using the existing glyph-gap threshold (#6625) |
+| `0112-stext-reflow-line-breaks` | keep the source separator at reflowed line and page breaks (#6635) |
+| `0113-epub-media-overlays` | expose the EPUB archive and lay out fragment rectangles for recorded narration |
+| `0114-pdfocr-text-only` | optionally write only the OCR text layer so it can be added to an existing page |
+| `0115-pdfocr-grayscale-rows` | advance the source row when preparing a grayscale image for OCR |
+| `0116-tessocr-utf8-language-path` | open Tesseract language files from UTF-8 paths on Windows |
+| `0117-pdfocr-external-recognizer` | build invisible PDF text from an external OCR engine's positioned words |
+| `0118-epub-link-paragraph` | expose the laid-out paragraph at a link fragment for precise citation previews (#6655) |
+| `0119-epub-toc-nav-fallback` | an EPUB whose NCX is missing, broken or empty uses its nav document for the table of contents; a bad NCX or nav no longer fails the whole book |
+| `0120-pdf-text-stamp-appearance` | a stamp with `/Name /SumatraText` draws its `/Contents` as framed bold text in any script; `pdf_sumatra_text_stamp_size()` measures it (custom stamps) |
+| `0121-html-image-vertical-align-line-height` | an image with `vertical-align: middle` (text-top, sub, ...) gets line room below the baseline; a page-tall one was drawn halfway down the page and ran onto the next (#6677) |
+| `0122-html-count-pages-without-trailing-margin` | an HTML / EPUB chapter's page count stops at the last drawn line or decorated block; a trailing html / body margin made a blank last page (#6677) |
+| `0123-pdf-dests-fall-back-to-name-tree` | a named destination missing from the catalog `/Dests` dictionary is looked up in the `/Names /Dests` tree; with both, links went nowhere (#6709) |
+| `0124-stroke-thick-tiny-curves` | a stroke wider than the curve it follows is solid: joins inside a flattened curve went straight across the inner side, which folded back and cut a hole (Acrobat ink clicks rendered as hollow rings, #6712) |
+| `0125-html-svg-fit-css-box` | an inline `<svg>` with a percentage size takes its shape from the `viewBox` and is fitted into its CSS box (`preserveAspectRatio`); it was drawn on a letter page and stretched, squashing the pictures of fixed-layout EPUBs; after `0044` / `0056` / `0110` (#6725) |
+| `0126-pdf-repair-xref-without-catalog` | an xref whose `/Root` names an object it doesn't have (it numbers objects 0..11, the file's are 24..34) is repaired; the document had no pages (ACDSee slide shows) |
+| `0127-pdfposter-percent-margin` | `poster -m 10%` overlaps the tiles by 10% of a tile, not 1% |
+| `0128-css-rgba-alpha` | the alpha of CSS `rgba()` is 0..1, not 0..255; opaque text was invisible |
+| `0129-css-import` | HTML / EPUB style sheets named by `@import` are loaded |
+| `0130-pdf-crop-box-without-area` | a `/CropBox` of `[0 0 0 0]` or off the paper is ignored; the page was blank and US Letter size |
+| `0131-office-docx-converter` | a DOCX is converted by our `src/mupdf/docx.c`, which keeps styles, fonts, formatting and page margins; `office.c` only showed bare paragraphs |
+| `backport-ab37474fc-redact-actualtext` | redaction rewrites a tagged element's `/ActualText`, not `/Alt`; the redacted words stayed in the file (mupdf bug 709973) |
 
 That is the whole list: `ext/mupdf` is byte-for-byte `1.28.6` plus these
 patches, and nothing else.

@@ -23,10 +23,12 @@ UINT_PTR NextSubclassId();
 Rect HwndClientRect(HWND);
 Rect HwndWindowRect(HWND);
 void HwndInvalidateRect(HWND hwnd, Rect rect, bool erase);
+void HwndInvalidateLtrRect(HWND hwnd, Rect rect, bool erase);
 void HwndInvalidate(HWND hwnd, bool erase = false);
 Rect HwndMapRectToWindow(Rect, HWND hwndFrom, HWND hwndTo);
 Rect HwndMapLtrClientRectToScreen(HWND hwnd, Rect r);
 int HwndMapChildXForRtlParent(HWND parent, int ltrX, int childDx);
+Rect HwndMirrorRtlRect(HWND hwnd, Rect r);
 void HwndMoveWindow(HWND hwnd, Rect* r);
 void HwndResizeClientSize(HWND, int, int);
 Rect ChildPosWithinParent(HWND);
@@ -62,6 +64,10 @@ bool HwndSetFocusForce(HWND hwnd);
 bool HwndIsFocused(HWND);
 bool HwndIsOnScreenKeyboard(HWND);
 bool HwndIsVisible(HWND hwnd);
+bool HwndIsStyleVisible(HWND hwnd);
+bool IsMouseMessageFromTouch();
+bool IsMouseMessageFromFinger();
+bool IsTouchPointerMessage(UINT msg, WPARAM wp);
 void HwndSetVisible(HWND hwnd, bool visible);
 void HwndToForeground(HWND hwnd);
 
@@ -71,6 +77,7 @@ bool HwndIsWindowStyleSet(HWND hwnd, DWORD flags);
 void HwndSetWindowStyle(HWND hwnd, DWORD flags, bool enable);
 bool HwndIsRtl(HWND hwnd);
 void HwndSetRtl(HWND hwnd, bool isRtl);
+void HwndSetRtlTree(HWND hwnd, bool isRtl);
 
 //--- HWND: text / font / icon / paint
 
@@ -168,7 +175,7 @@ void TreeViewExpandRecursively(HWND hTree, HTREEITEM hItem, uint flag, bool subt
 
 int MsgBox(HWND, Str text, Str caption, UINT flags);
 void MsgBoxWarning(HWND hwnd, Str msg, Str title = Str());
-HWND ShowTextInWindow(Str title, Str text, HWND* hwndPtr = nullptr);
+HWND ShowTextInWindow(Str title, Str text, HWND* hwndPtr = nullptr, const TextWindowOption* option = nullptr);
 void ShowTextInWindowDialog(Str title, Str text);
 
 //--- GDI: draw / measure
@@ -214,7 +221,6 @@ struct RenderedBitmap {
 };
 
 HBITMAP CreateMemoryBitmap(Size size, HANDLE* hDataMapping = nullptr);
-bool BlitHBITMAP(HBITMAP hbmp, HDC hdc, Rect target);
 
 inline bool IsPrinterDC(HDC hdc) {
     int tech = GetDeviceCaps(hdc, TECHNOLOGY);
@@ -253,14 +259,6 @@ class DeferWinPosHelper {
     void MoveWindowNoCopyBits(HWND hWnd, Rect r);
 };
 
-//--- DC state
-
-struct SavedDCState {
-    HWND hwnd;
-    HDC hdc;
-    HFONT oldFont;
-};
-
 //--- clipboard
 
 bool OpenClipboardForUpdate();
@@ -279,14 +277,23 @@ void MenuSetText(HMENU m, int id, WStr s);
 void MenuSetText(HMENU m, int id, Str s);
 TempStr MenuToSafeStringTemp(Str s);
 
-//--- keyboard state
+//--- file dialogs
 
-bool IsShiftPressed();
-bool IsAltPressed();
 void SetTestSaveFileName(Str path);
 bool TakeTestSaveFileName(OPENFILENAMEW* ofn);
 void SetTestOpenFileNames(Str paths);
 bool TakeTestOpenFileNames(StrVec& out);
+
+inline bool ShowSaveFileDialog(OPENFILENAMEW* ofn) {
+    // Windows locks the process's current directory. Don't leave it in the save folder (#6745).
+    ofn->Flags |= OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    return TakeTestSaveFileName(ofn) || GetSaveFileNameW(ofn);
+}
+
+//--- keyboard state
+
+bool IsShiftPressed();
+bool IsAltPressed();
 bool IsCtrlPressed();
 bool IsRightButtonPressed();
 int ReleaseThreadKeyState();
@@ -312,11 +319,16 @@ bool IsProcess32();
 bool IsArmBuild();
 bool IsRunningInWow64();
 bool IsProcessAndOsArchSame();
+// Windows 11 is 10.0.22000 and up
+constexpr DWORD kWin11Build = 22000;
 bool GetOsVersion(OSVERSIONINFOEX& ver);
 TempStr OsNameFromVerTemp(const OSVERSIONINFOEX& ver);
 TempStr GetWindowsVerTemp();
 bool IsProcessRunningElevated();
+bool IsProcessAdmin();
 bool CanTalkToProcess(DWORD procId);
+// how long ago the process started, -1 if unknown (e.g. it exited)
+i64 ProcessAgeMs(DWORD procId);
 void DisableDataExecution();
 void MaskFpExceptions();
 
@@ -340,22 +352,25 @@ TempStr CpuFeaturesTemp();
 
 //--- environment / errors / paths
 
-TempStr GetEnvVariableTemp(Str name);
 TempStr GetLastErrorStrTemp(DWORD& err);
 void LogLastError(DWORD err = 0);
-Str GetLastErrorAsStr(Arena* arena);
+// why a CreateWindowEx failed; pass GetLastError() taken right after the call
+void LogCreateWindowFailed(Str what, DWORD err, HINSTANCE inst, const WCHAR* className, DWORD style, DWORD exStyle,
+                           HWND parent);
 TempStr GetSpecialFolderTemp(int csidl, bool createIfMissing = false);
 // initialCch is only a starting guess; tests pass a tiny value to force the retry
 TempStr GetTempDirTemp(int initialCch = MAX_PATH);
 void ChangeCurrDirToDocuments();
 TempStr ResolveLnkTemp(Str path);
+// path of the i-th file of a drop, of any length
+TempStr DragQueryFileTemp(HDROP hDrop, int i);
 bool CreateShortcut(Str shortcutPath, Str exePath, Str args = Str(), Str description = Str(), int iconIndex = 0);
 void AddPathToRecentDocs(Str path);
 
 //--- process launch / shell
 
 HANDLE LaunchProcessWithCmdLine(Str exe, Str cmdLine);
-HANDLE LaunchProcessInDir(Str cmdLine, Str currDir = Str(), DWORD flags = 0);
+HANDLE LaunchProcessInDir(Str cmdLine, Str currDir = Str(), DWORD flags = 0, HANDLE parent = nullptr);
 bool CreateProcessHelper(Str exe, Str args);
 // set in test mode (-for-testing): nothing is launched or handed to the
 // desktop, so tests don't open a browser or Finder in front of whoever uses
@@ -364,6 +379,7 @@ extern bool gBlockExternalLaunch;
 // how many were blocked, for a test to check
 extern int gExternalLaunchesBlocked;
 bool ExternalLaunchBlocked(Str what);
+void SetExternalLaunchAllowDir(Str dir);
 bool LaunchFileShell(Str path, Str params = Str(), Str verb = Str(), bool hidden = false);
 bool LaunchBrowser(Str url);
 void OpenPathInDefaultFileManager(Str path);
@@ -393,8 +409,6 @@ bool WriteRegStr(HKEY keySub, Str keyName, Str valName, Str value);
 bool LoggedWriteRegStr(HKEY keySub, Str keyName, Str valName, Str value);
 bool ReadRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD& value);
 bool WriteRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD value);
-bool LoggedWriteRegDWORD(HKEY keySub, Str keyName, Str valName, DWORD value);
-bool LoggedWriteRegNone(HKEY hkey, Str key, Str valName);
 bool CreateRegKey(HKEY keySub, Str keyName);
 bool DeleteRegKey(HKEY keySub, Str keyName, bool resetACLFirst = false);
 bool LoggedDeleteRegKey(HKEY keySub, Str keyName, bool resetACLFirst = false);
@@ -412,6 +426,8 @@ uint GuessTextCodepage(Str data, uint defVal = CP_ACP);
 TempStr NormalizeString(Str str, int /* NORM_FORM */ form);
 void VariantInitBstr(VARIANT& urlVar, WStr s);
 bool DDEExecute(WStr server, WStr topic, WStr command);
+// makes creating clsid fail in this process, on every thread (Windows 8+)
+bool BlockComClass(const CLSID& clsid);
 
 //--- resources / instance / common controls
 
@@ -440,7 +456,6 @@ LARGE_INTEGER TimeNow();
 //--- misc
 
 TempStr GetDefaultPrinterNameTemp();
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 // IUnknown::Release() for a COM object with an AtomicInt refCount: calls `del` at 0
 // (a lambda, so the object's private destructor stays reachable)

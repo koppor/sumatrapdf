@@ -37,6 +37,7 @@
 #include "gui/AppShell.h"
 #include "gui/Sidebar.h"
 #include "MenuDefs.h"
+#include "TableOfContents.h"
 #include "Favorites.h"
 
 #include "SumatraLog.h"
@@ -105,7 +106,7 @@ void AppendFavMenus(MenuRef m, Str currFilePath) {
             AppendFavMenuItems(m, f, favs, favIdx, true, f == currFileFav);
             continue;
         }
-        Str s = Tr("Current file");
+        Str s = Tr("Current File");
         if (f != currFileFav) {
             s = path::GetBaseNameTemp(filePath);
         }
@@ -197,6 +198,7 @@ void ToggleFavoritesTab(MainWindow* win) {
 }
 
 void UpdateFavoritesTree(MainWindow* win) {
+    RefreshTocFavorites(win);
     // rebuild (honors current search filter if any)
     ApplyFavFilter(win);
     FavTreeModel* newModel = SidebarFavModel(win);

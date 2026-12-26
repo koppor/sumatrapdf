@@ -13,16 +13,16 @@
 #endif
 #include "gui/Dpi.h"
 #if !defined(SUMATRA_NG)
+#include "base/ScopedWin.h"
 #include "gui/PlatformFont.h"
 #endif
 #include "base/Timer.h"
 
 #include "gui/UIModels.h"
 
-#if defined(SUMATRA_NG)
-#endif
 #include "Settings.h"
 #include "Commands.h"
+#include "MenuDefs.h"
 #include "DisplayMode.h"
 #include "DocController.h"
 #include "EngineBase.h"
@@ -37,7 +37,6 @@
 #include "WindowTab.h"
 #include "MainWindow.h"
 #include "DisplayModel.h"
-#include "VirtualDesktop.h"
 #endif
 #include "AppTools.h"
 #if !defined(SUMATRA_NG)
@@ -67,14 +66,14 @@
 #include "Notifications.h"
 #include "ExplorerQuickLook.h"
 #include "Tabs.h"
-#include "StripGroups.h"
 #include "GlobalHotkeys.h"
 #include "PagePosition.h"
 #include "CachedObjects.h"
-#include "AppHelpersCommon.h"
+#include "SessionStateCommon.h"
 #endif
 #include "AppSettings.h"
-void ReloadSettingsUpdateWindows(bool showToolbarBefore);
+#include "MouseMode.h"
+void ReloadSettingsUpdateWindows();
 #if defined(SUMATRA_NG)
 void HomePageInvalidateLayoutCache();
 int CmdIdFromVirtualZoom(float virtualZoom); // Menu.h
@@ -84,6 +83,8 @@ void ApplySettingsToWindowsUi();
 // workaround for OnMenuExit
 // if this flag is set, CloseWindow will not save prefs before closing the window.
 bool gDontSaveSettings = false;
+// set once the app has started to exit: its windows are closing for good
+bool gAppQuitting = false;
 
 // coalesces ScheduleSaveSettings() onto one uitask; a sync SaveSettings()
 // clears it so a pending post becomes a no-op
@@ -92,6 +93,10 @@ static bool gSaveSettingsPending = false;
 // last bytes we wrote (or loaded). Watcher reloads and SaveSettings() writes
 // are skipped when the file / serialized prefs still match this.
 static Str gLastSavedPrefs;
+
+// Settings that couldn't be written, for the next LoadSettings() to parse
+// instead of the file (see ForceReloadSettings).
+static Str gInMemoryPrefs;
 
 static bool IsLastSavedPrefs(Str s) {
     return len(gLastSavedPrefs) == len(s) && str::Eq(gLastSavedPrefs, s);
@@ -173,6 +178,44 @@ static bool MigrateDocumentColorsFollowThemeSetting(Str prefsData) {
         return true;
     }
     return false;
+}
+
+static constexpr SeqStrings kObsoleteSettings = "ShowMenubarWithTabs\0SidebarOnRight\0CustomAI.IncludeCurrentPage\0";
+
+// 3.6 had only the ShowToolbar bools. Toolbar and Fullscreen.Toolbar have
+// defaults, so whether the file sets them has to be checked in the file (#6714).
+static bool MigrateWindowLayoutSettings(Str prefsData) {
+    SquareTreeNode* root = len(prefsData) > 0 ? ParseSquareTree(prefsData) : nullptr;
+    if (!root) {
+        return false;
+    }
+    bool migrated = false;
+    Str oldSide = root->GetValue(StrL("SidebarOnRight"));
+    if (!str::IsNull(oldSide)) {
+        if (str::IsNull(root->GetValue(StrL("SidebarOnOppositeSide")))) {
+            gSettings->sidebarOnOppositeSide = ParseSettingBool(oldSide);
+        }
+        migrated = true;
+    }
+    // Keep the 3.7 pre-release preference for the active layout (#6763).
+    Str withTabs = root->GetValue(StrL("ShowMenubarWithTabs"));
+    if (!str::IsNull(withTabs)) {
+        if (gSettings->useTabs) {
+            gSettings->showMenubar = ParseSettingBool(withTabs);
+        }
+        migrated = true;
+    }
+    if (str::IsNull(root->GetValue(StrL("Toolbar"))) && !gSettings->showToolbar) {
+        SetToolbarMode(kToolbarHide);
+        migrated = true;
+    }
+    SquareTreeNode* fullscreen = root->GetChild(StrL("Fullscreen"));
+    if (fullscreen && str::IsNull(fullscreen->GetValue(StrL("Toolbar"))) && gSettings->fullscreen.showToolbar) {
+        SetFullscreenToolbarMode(kToolbarShow);
+        migrated = true;
+    }
+    delete root;
+    return migrated;
 }
 
 // Older ng builds stored Unix nanoseconds here. Convert realistic post-2001
@@ -263,6 +306,72 @@ TempStr GetSettingsPathTemp() {
     return GetPathInAppDataDirTemp(GetSettingsFileNameTemp());
 }
 
+static TempStr GetSettingsBackupPathTemp(Str settingsPath) {
+    return str::JoinTemp(settingsPath, StrL(".bak"));
+}
+
+// Overwrite the settings file in place, after writing the same bytes to
+// SumatraPDF-settings.txt.bak. If writing the settings file fails (e.g. disk
+// full) and leaves it empty or cut short, LoadSettings() falls back to the backup.
+// Not file::WriteFileAtomic: replacing a file by rename waits until every other
+// program that has it open (search indexer, sync / backup tool, antivirus) lets
+// go of it. That froze the UI for 11 s on some saves (#6651). Overwriting in
+// place doesn't wait. The backup is kept, not deleted, for the same reason.
+static bool WriteSettingsFile(Str path, Str prefs) {
+    auto t0 = TimeGet();
+    TempStr backupPath = GetSettingsBackupPathTemp(path);
+    if (!file::WriteFile(backupPath, prefs)) {
+        // don't touch the settings file: without a backup, a failed write
+        // could lose it
+        logf("WriteSettingsFile: failed to write '%s'\n", backupPath);
+        return false;
+    }
+    double backupMs = TimeSinceInMs(t0);
+    bool ok = file::WriteFile(path, prefs);
+    double totalMs = TimeSinceInMs(t0);
+    if (totalMs > 500) {
+        logf("WriteSettingsFile: %.0f ms for %d bytes: backup %.0f, settings %.0f ms\n", totalMs, len(prefs), backupMs,
+             totalMs - backupMs);
+    }
+    return ok;
+}
+
+static bool HasUnclosedBlock(Str data) {
+    bool res = false;
+    delete ParseSquareTree(data, &res);
+    return res;
+}
+
+// data is what a failed save left of backup: the start of it, cut inside a [
+// block. Both are checked because users edit the file: one with a missing ]
+// isn't the start of the backup, one with the end deleted has its blocks closed.
+static bool IsCutShort(Str data, Str backup) {
+    return len(data) < len(backup) && str::StartsWith(backup, data) && HasUnclosedBlock(data) &&
+           !HasUnclosedBlock(backup);
+}
+
+// the settings file is empty or cut short after a failed save: use the backup
+// WriteSettingsFile() wrote just before it. Not when it's missing: deleting
+// the settings file is how users reset settings.
+static Str ReadSettingsFileOrBackup(Str path, bool* usedBackup) {
+    *usedBackup = false;
+    Str data = file::ReadFile(path);
+    TempStr backupPath = GetSettingsBackupPathTemp(path);
+    // after a save that worked both have the same size
+    if (!file::Exists(path) || file::GetSize(backupPath) <= len(data)) {
+        return data;
+    }
+    Str backup = file::ReadFile(backupPath);
+    if (len(backup) == 0 || (len(data) > 0 && !IsCutShort(data, backup))) {
+        str::Free(backup);
+        return data;
+    }
+    logf("ReadSettingsFileOrBackup: '%s' has %d of %d bytes, using '%s'\n", path, len(data), len(backup), backupPath);
+    str::Free(data);
+    *usedBackup = true;
+    return backup;
+}
+
 static void setMin(int& i, int minVal) {
     i = std::max(i, minVal);
 }
@@ -337,6 +446,22 @@ static void CreateTextSnippetCommands() {
         TempStr text = str::ReplaceTemp(ts->text, StrL("\\n"), StrL("\n"));
         CommandArg* args = NewStringArg(kCmdArgText, text);
         CreateCustomCommand(StrL(""), CmdInsertTextSnippet, args, ts->name, ts->key);
+    }
+}
+
+// Create one command per custom text stamp.
+static void CreateStampCommands() {
+    for (Stamp* st : *gSettings->stamps) {
+        if (!st || str::IsEmptyOrWhiteSpace(st->text)) {
+            continue;
+        }
+        // Settings values are single-line: \n in Text is a line break.
+        TempStr text = str::ReplaceTemp(st->text, StrL("\\n"), StrL("\n"));
+        CommandArg* args = NewStringArg(kCmdArgText, text);
+        AddStringArgIfSet(&args, kCmdArgColor, st->color.s);
+        // the name is what menus and the palette show: one line
+        TempStr name = str::ReplaceTemp(st->text, StrL("\\n"), StrL(" "));
+        CreateCustomCommand(StrL(""), CmdInsertTextStamp, args, name, st->key);
     }
 }
 
@@ -421,7 +546,7 @@ static void CreateCustomShortcuts() {
 void ApplySettingsToOpenWindows() {
     if (gSettings) {
         setMinMax(gSettings->saveMemory, 0, 100);
-        gSaveMemory = gSettings->saveMemory;
+        AtomicIntSet(&gSaveMemory, gSettings->saveMemory);
     }
 #if !defined(SUMATRA_NG)
     for (MainWindow* win : gWindows) {
@@ -431,23 +556,11 @@ void ApplySettingsToOpenWindows() {
             int dpi = win->frameDpi > 0 ? win->frameDpi : DpiGetForHwnd(win->hwndFrame);
             dm->SetUiDpi(dpi);
         }
+        ApplyMenuBarVisibility(win);
         // LoadSettings re-creates custom commands (themes, external viewers,
         // selection handlers, shortcuts) with fresh command ids. Menus still
-        // hold the old ids unless rebuilt - without this, e.g. "Set theme ..."
+        // hold the old ids unless rebuilt - without this, e.g. "Set Theme ..."
         // does nothing until restart (issue #5822).
-        bool customCaption = SettingsUseTabs() || !gSettings->showCaption;
-        if (!win->isQuickLook && !gPluginMode && !gMyWindowWasEmbedded && customCaption != win->tabsInTitlebar) {
-            SetMenu(win->hwndFrame, nullptr);
-            if (!customCaption) {
-                DestroyMenuBarRebar(win);
-            }
-            SetTabsInTitlebar(win, customCaption);
-            UpdateTabWidth(win);
-            bool menuVisible = SettingsUseTabs() ? gSettings->showMenubarWithTabs : gSettings->showMenubar;
-            if (customCaption && menuVisible) {
-                CreateMenuBarRebar(win);
-            }
-        }
         RebuildMenuBarForWindow(win);
         ReCreateToolbar(win);
         ToolbarUpdateStateForWindow(win, true);
@@ -466,21 +579,6 @@ void ApplySettingsToOpenWindows() {
     ReRegisterGlobalHotkeys();
 }
 
-// FileStates are large; the minidump comment only needs the rest.
-static void UpdateCrashHandlerSettings() {
-    if (!gSettings) {
-        return;
-    }
-    Vec<FileState*> empty;
-    Vec<FileState*>* saved = gSettings->fileStates;
-    gSettings->fileStates = &empty;
-    Str d = SerializeSettings(gSettings, {}, SerializeOpt::NoSecrets);
-    gSettings->fileStates = saved;
-    CrashHandlerSetSettings(d);
-    str::Free(d);
-}
-
-#if !defined(SUMATRA_NG)
 TabState* CloneTabState(const TabState* src) {
     TabState* dst = (TabState*)AllocStruct<TabState>();
     str::ReplaceWithCopy(&dst->filePath, src->filePath);
@@ -496,23 +594,11 @@ TabState* CloneTabState(const TabState* src) {
     str::ReplaceWithCopy(&dst->groupName, src->groupName);
     str::ReplaceWithCopy(&dst->groupColor.s, src->groupColor.s);
     dst->groupCollapsed = src->groupCollapsed;
+    dst->columns = src->columns;
+    dst->automaticColumns = src->automaticColumns;
     return dst;
 }
 
-static SessionData* CloneSessionData(const SessionData* src) {
-    SessionData* dst = NewSessionData();
-    dst->tabIndex = src->tabIndex;
-    dst->windowState = src->windowState;
-    dst->windowPos = src->windowPos;
-    dst->sidebarDx = src->sidebarDx;
-    str::ReplaceWithCopy(&dst->virtualDesktopId, src->virtualDesktopId);
-    for (TabState* ts : *src->tabStates) {
-        VecAppend(*dst->tabStates, CloneTabState(ts));
-    }
-    return dst;
-}
-
-#endif
 // session snapshot loaded at startup. Also the source of state for re-saving
 // not-yet-loaded (lazy) tabs, kept mirroring the live session by
 // SyncInitialSessionData() so it never carries closed-window entries.
@@ -521,107 +607,40 @@ Vec<SessionData*>* gInitialSessionData = nullptr;
 int gInitialSessionDataGen = 0;
 
 #if defined(SUMATRA_NG)
-// ng: orig's SaveSettings() calls UpdateTabFileDisplayStateForTab() for every
-// tab, then RememberSessionState() + SyncInitialSessionData(). All three need
-// MainWindow / WindowTab, which live in the SumatraPDF target because `app`
-// also links into the console tools, so the shell installs them here.
-// src/SessionState.cpp has orig's code.
+// The ng shell installs the window session save hook. Console tools also link
+// this settings module and have no windows.
 void (*gRememberSessionStateFn)() = nullptr;
-#else
-// keep gInitialSessionData mirroring the just-saved live session, so re-saving
-// not-yet-loaded tabs never feeds stale state from a closed window back into the
-// saved session (fixes #5668). Call after RememberSessionState().
-static void SyncInitialSessionData() {
-    if (!gInitialSessionData) {
-        return;
-    }
-    FreeSessionDataVec(gInitialSessionData);
-    gInitialSessionDataGen++;
-    for (SessionData* sd : *gSettings->sessionData) {
-        VecAppend(*gInitialSessionData, CloneSessionData(sd));
-    }
-    RefreshLazyTabStatePointers();
-}
-
-static void RememberSessionState() {
-    Vec<SessionData*>* sessionState = gSettings->sessionData;
-    FreeSessionDataVec(sessionState);
-
-    if (!SettingsRememberOpenedFiles()) {
-        return;
-    }
-
-    // which virtual desktop each window is on, so restoring puts it back (#6271)
-    ISumatraVirtualDesktopManager* vdm = CreateVirtualDesktopManager();
-    for (auto* win : gWindows) {
-        if (win->isQuickLook) {
-            continue;
-        }
-        SessionData* windowState = NewSessionData();
-        for (WindowTab* tab : win->Tabs()) {
-            if (len(tab->filePath) == 0 || tab->IsHexTab()) {
-                // home page or hex view tab
-                continue;
-            }
-            Str fp = tab->filePath;
-            if (!tab->ctrl) {
-                // file not loaded into a tab (lazy loading, or a placeholder for
-                // a missing file). Prefer the tab's own remembered state -- it's
-                // authoritative and disambiguates the same file open in multiple
-                // windows -- and only fall back to the (in-sync) startup snapshot.
-                TabState* src = tab->tabState;
-                if (!src) {
-                    src = FindSessionTabState(fp);
-                }
-                if (src) {
-                    TabState* ts = CloneTabState(src);
-                    StripGroupSaveTab(win, tab, ts);
-                    VecAppend(*windowState->tabStates, ts);
-                }
-                continue;
-            }
-            FileState* fs = NewFileState(fp);
-            tab->ctrl->GetDisplayState(fs);
-            fs->showToc = tab->showToc;
-            str::ReplaceWithCopy(&fs->sidebarView, SidebarViewToStr(tab->sidebarView));
-            *fs->tocState = tab->tocState;
-            TabState* ts = NewTabState(fs);
-            StripGroupSaveTab(win, tab, ts);
-            VecAppend(*windowState->tabStates, ts);
-            DeleteFileState(fs);
-        }
-        if (len(*windowState->tabStates) == 0) {
-            FreeSessionData(windowState);
-            continue;
-        }
-        str::ReplaceWithCopy(&windowState->virtualDesktopId, GetWindowDesktopIdTemp(vdm, win->hwndFrame));
-        // 1-based index among document tabs only (home / about tab is omitted
-        // from TabStates above). Using the UI tab index would mis-restore when
-        // the home tab was closed at save time but recreated on the next start.
-        int docOrdinal = 0;
-        int selectedDocOrdinal = 1;
-        WindowTab* cur = win->CurrentTab();
-        for (WindowTab* tab : win->Tabs()) {
-            if (tab->IsAboutTab() || tab->IsHexTab() || len(tab->filePath) == 0) {
-                continue;
-            }
-            docOrdinal++;
-            if (tab == cur) {
-                selectedDocOrdinal = docOrdinal;
-            }
-        }
-        windowState->tabIndex = selectedDocOrdinal;
-        RememberDefaultWindowPosition(win);
-        windowState->windowState = gSettings->windowState;
-        windowState->windowPos = gSettings->windowPos;
-        windowState->sidebarDx = gSettings->sidebarDx;
-        VecAppend(*sessionState, windowState);
-    }
-    if (vdm) {
-        vdm->Release();
-    }
-}
 #endif
+
+// Session state and string forms of parsed values, ready to serialize.
+static void SyncSettingsForSerialize() {
+    RestoreEnforcedSettings();
+    // Advanced Settings and the command palette change only the modes
+    SyncLegacyToolbarSettings();
+#if defined(SUMATRA_NG)
+    // update display states for all tabs, then snapshot the session
+    if (gRememberSessionStateFn) {
+        gRememberSessionStateFn();
+    }
+#else
+    SaveWindowSessionState();
+#endif
+
+    // remove entries which should (no longer) be remembered
+    FileHistoryPurge(!gSettings->rememberStatePerDocument);
+    // update display mode and zoom fields from internal values.
+    // "page aspect" is not a DisplayMode enum value — keep the string.
+    if (!IsPageAspectDisplayMode(gSettings->defaultDisplayMode)) {
+        str::ReplaceWithCopy(&gSettings->defaultDisplayMode, DisplayModeToString(gSettings->defaultDisplayModeEnum));
+    }
+    ZoomToString(&gSettings->defaultZoom, gSettings->defaultZoomFloat, nullptr);
+    if (gSettings->imageUI.defaultZoomFloat != 0) {
+        ZoomToString(&gSettings->imageUI.defaultZoom, gSettings->imageUI.defaultZoomFloat, nullptr);
+    }
+    if (gSettings->comicBookUI.defaultZoomFloat != 0) {
+        ZoomToString(&gSettings->comicBookUI.defaultZoom, gSettings->comicBookUI.defaultZoomFloat, nullptr);
+    }
+}
 
 // called whenever global preferences change or a file is
 // added or removed from the file history (in order to keep
@@ -647,47 +666,14 @@ static bool SaveSettings(bool force) {
         return false;
     }
     logf("SaveSettings\n");
-#if defined(SUMATRA_NG)
-    // update display states for all tabs, then snapshot the session
-    if (gRememberSessionStateFn) {
-        gRememberSessionStateFn();
-#else
-    // update display states for all tabs
-    // we snapshot the list because SaveSettings() can be called re-entrantly
-    // (e.g. from LoadDocumentFinish while other documents are still loading/closing)
-    for (MainWindow* win : gWindows) {
-        Vec<WindowTab*> tabs = win->Tabs();
-        for (WindowTab* tab : tabs) {
-            UpdateTabFileDisplayStateForTab(tab);
-        }
-#endif
-    }
-#if !defined(SUMATRA_NG)
-    RememberSessionState();
-    SyncInitialSessionData();
-    SyncTabGroups();
-#endif
-
-    // remove entries which should (no longer) be remembered
-    FileHistoryPurge(!gSettings->rememberStatePerDocument);
-    // update display mode and zoom fields from internal values.
-    // "page aspect" is not a DisplayMode enum value — keep the string.
-    if (!IsPageAspectDisplayMode(gSettings->defaultDisplayMode)) {
-        str::ReplaceWithCopy(&gSettings->defaultDisplayMode, DisplayModeToString(gSettings->defaultDisplayModeEnum));
-    }
-    ZoomToString(&gSettings->defaultZoom, gSettings->defaultZoomFloat, nullptr);
-    if (gSettings->imageUI.defaultZoomFloat != 0) {
-        ZoomToString(&gSettings->imageUI.defaultZoom, gSettings->imageUI.defaultZoomFloat, nullptr);
-    }
-    if (gSettings->comicBookUI.defaultZoomFloat != 0) {
-        ZoomToString(&gSettings->comicBookUI.defaultZoom, gSettings->comicBookUI.defaultZoomFloat, nullptr);
-    }
+    SyncSettingsForSerialize();
 
     TempStr path = GetSettingsPathTemp();
     ReportIf(len(path) == 0);
     if (len(path) == 0) {
         return false;
     }
+    LOG_UI_BLOCKING_OP("SaveSettings '%s'", path);
     // startup save is skipped under -for-testing, so the file can be missing
     // while these bytes still match the last in-memory snapshot
     bool missing = !file::Exists(path);
@@ -698,15 +684,18 @@ static bool SaveSettings(bool force) {
     if (len(prefs) == 0) {
         return false;
     }
-    UpdateCrashHandlerSettings();
+    CrashHandlerSetSettings(gSettings);
 
     if (!missing && (IsLastSavedPrefs(prefs) || (prevPrefs.len == prefs.len && str::Eq(prefs, prevPrefs)))) {
         RememberLastSavedPrefs(prefs);
+#if defined(SUMATRA_NG) && OS_WASM
+        WasmPersistSettings(WasmSaveRequest::Retry);
+#endif
         return true;
     }
 
     WatchedFileSetIgnore(gWatchedSettingsFile, true);
-    bool ok = file::WriteFile(path, prefs);
+    bool ok = WriteSettingsFile(path, prefs);
     if (ok) {
         RememberLastSavedPrefs(prefs);
         gSettings->lastPrefUpdate = file::GetModificationTime(path);
@@ -735,6 +724,7 @@ static void SaveSettingsPosted() {
 }
 
 void ScheduleSaveSettings() {
+    RestoreEnforcedSettings();
     if (gSaveSettingsPending || gForTesting || gDontSaveSettings) {
         return;
     }
@@ -762,6 +752,118 @@ void SaveSettingsNow() {
     SaveSettings();
 }
 
+// An installation policy is independent of the writable settings directory.
+// Keep only offsets across reloads: the collected names are temporary strings.
+struct EnforcedField {
+    int offset;
+    SettingType type;
+};
+
+static Vec<EnforcedField> gEnforcedFields;
+static Settings* gPersonalValues = nullptr;
+static Settings* gPolicyValues = nullptr;
+
+TempStr EnforcedSettingsPathTemp() {
+    return GetPathInExeDirTemp(StrL("SumatraPDF-settings-enforced.txt"));
+}
+
+bool IsSettingEnforced(int offset) {
+    for (const auto& field : gEnforcedFields) {
+        if (field.offset == offset) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsSettingEnforced(const void* ptr) {
+    return gSettings && ptr && IsSettingEnforced((int)((const u8*)ptr - (const u8*)gSettings));
+}
+
+// Only a serialization snapshot borrows strings. The two persistent copies
+// own their strings independently of the live settings and of one another.
+static void CopyPolicyFields(Settings* dst, const Settings* src, bool borrow = false) {
+    for (const auto& field : gEnforcedFields) {
+        u8* d = (u8*)dst + field.offset;
+        const u8* s = (const u8*)src + field.offset;
+        switch (field.type) {
+            case SettingType::Bool:
+                *(bool*)d = *(const bool*)s;
+                break;
+            case SettingType::Float:
+                *(float*)d = *(const float*)s;
+                break;
+            case SettingType::Int:
+                *(int*)d = *(const int*)s;
+                break;
+            case SettingType::String:
+            case SettingType::Color: {
+                Str* value = field.type == SettingType::Color ? &((ParsedColor*)d)->s : (Str*)d;
+                Str from = field.type == SettingType::Color ? ((const ParsedColor*)s)->s : *(const Str*)s;
+                if (borrow) {
+                    *value = from;
+                } else if (!str::Eq(*value, from)) {
+                    str::ReplaceWithCopy(value, from);
+                    if (field.type == SettingType::Color) {
+                        ((ParsedColor*)d)->wasParsed = false;
+                    }
+                }
+                break;
+            }
+            default:
+                ReportIf(true);
+        }
+    }
+}
+
+void RestoreEnforcedSettings() {
+    if (gPolicyValues && gSettings) {
+        CopyPolicyFields(gSettings, gPolicyValues);
+    }
+}
+
+static void ClearEnforcedSettings() {
+    VecReset(gEnforcedFields);
+    DeleteSettings(gPersonalValues);
+    DeleteSettings(gPolicyValues);
+    gPersonalValues = gPolicyValues = nullptr;
+}
+
+static void LoadEnforcedSettings() {
+#if OS_WIN && !defined(SUMATRA_NG)
+    TempStr data = file::ReadFileWithArena(EnforcedSettingsPathTemp(), GetTempArena());
+    if (!len(data)) {
+        return;
+    }
+    SquareTreeNode* root = ParseSquareTree(data);
+    if (!root) {
+        return;
+    }
+    Vec<SettingField> fields;
+    CollectSettingFields(fields, true);
+    for (const auto& sf : fields) {
+        if (sf.field->type == SettingType::Compact) {
+            continue;
+        }
+        Str value = root->GetValue(sf.path);
+        if (str::IsNull(value)) {
+            continue;
+        }
+        if (!gPolicyValues) {
+            gPolicyValues = NewSettings({});
+            gPersonalValues = NewSettings({});
+        }
+        VecAppend(gEnforcedFields, EnforcedField{sf.offset, sf.field->type});
+        DeserializeSettingField(*sf.field, (u8*)gPolicyValues + sf.offset - sf.field->offset, value);
+    }
+    delete root;
+    if (gPolicyValues) {
+        CopyPolicyFields(gPersonalValues, gSettings);
+        RestoreEnforcedSettings();
+    }
+#endif
+}
+
 bool LoadSettings() {
     ReportIf(gSettings);
 
@@ -771,16 +873,24 @@ bool LoadSettings() {
     TempStr settingsPath = GetSettingsPathTemp();
     bool settingsMigrated = false;
     {
-        Str prefsData = file::ReadFile(settingsPath);
+        bool usedBackup = false;
+        Str prefsData = len(gInMemoryPrefs) > 0 ? gInMemoryPrefs : ReadSettingsFileOrBackup(settingsPath, &usedBackup);
+        gInMemoryPrefs = {};
 
         gSettings = NewSettings(prefsData);
         ReportIf(!gSettings);
         gprefs = gSettings;
         settingsMigrated = MigrateDocumentColorsFollowThemeSetting(prefsData);
+        settingsMigrated |= MigrateWindowLayoutSettings(prefsData);
         settingsMigrated |= MigrateLegacyFileTime(&gSettings->timeOfLastUpdateCheck);
-        RememberLastSavedPrefs(prefsData);
+        // the settings file is still empty or cut short: write the restored settings to it
+        settingsMigrated |= usedBackup;
+        if (!usedBackup) {
+            RememberLastSavedPrefs(prefsData);
+        }
         str::Free(prefsData);
     }
+    LoadEnforcedSettings();
     if (MigrateRenamedThemeNames()) {
         // the file still named a theme we dropped; save so it stops doing that
         settingsMigrated = true;
@@ -800,8 +910,9 @@ bool LoadSettings() {
     if (trans::ValidateLangCode(gprefs->uiLanguage)) {
         SetCurrentLang(gprefs->uiLanguage);
     } else {
-        // guess the ui language on first start
-        str::ReplaceWithCopy(&gprefs->uiLanguage, trans::DetectUserLang());
+        // guess the ui language on first start. Tests check English text, so
+        // they don't follow the Windows language unless they set UiLanguage
+        str::ReplaceWithCopy(&gprefs->uiLanguage, gForTesting ? StrL("en") : trans::DetectUserLang());
     }
 
     gprefs->lastPrefUpdate = file::GetModificationTime(settingsPath);
@@ -830,12 +941,16 @@ bool LoadSettings() {
         gprefs->comicBookUI.defaultZoomFloat = ZoomFromString(gprefs->comicBookUI.defaultZoom, 0);
     }
 
-    int weekDiff = GetWeekCount() - gprefs->openCountWeek;
-    gprefs->openCountWeek = GetWeekCount();
-    if (weekDiff > 0) {
-        // "age" openCount statistics (cut in in half after every week)
-        for (FileState* fs : *gprefs->fileStates) {
-            fs->openCount >>= weekDiff;
+    int week = GetWeekCount();
+    i64 weekDiff = (i64)week - gprefs->openCountWeek;
+    gprefs->openCountWeek = week;
+    // Age the count by cutting it in half for each elapsed week.
+    for (FileState* fs : *gprefs->fileStates) {
+        setMin(fs->openCount, 0);
+        if (weekDiff >= 31) {
+            fs->openCount = 0;
+        } else if (weekDiff > 0) {
+            fs->openCount >>= (int)weekDiff;
         }
     }
 
@@ -863,21 +978,7 @@ bool LoadSettings() {
         str::ReplaceWithCopy(&gprefs->scrollbars, StrL("windows"));
     }
 
-    // toolbar mode: if unset/invalid, derive from the legacy showToolbar bool
-    // so existing settings (ShowToolbar = false) keep working
-    if (SeqStrIndexIS(gToolbarModeNames, gprefs->toolbar) < 0) {
-        str::ReplaceWithCopy(&gprefs->toolbar, gprefs->showToolbar ? StrL("show") : StrL("hide"));
-    } else {
-        // keep the legacy bool consistent with the mode
-        gprefs->showToolbar = !str::EqI(gprefs->toolbar, StrL("hide"));
-    }
-
-    // fullscreen toolbar mode: same migration from Fullscreen.ShowToolbar
-    if (SeqStrIndexIS(gToolbarModeNames, gprefs->fullscreen.toolbar) < 0) {
-        str::ReplaceWithCopy(&gprefs->fullscreen.toolbar, gprefs->fullscreen.showToolbar ? StrL("show") : StrL("hide"));
-    } else {
-        gprefs->fullscreen.showToolbar = !str::EqI(gprefs->fullscreen.toolbar, StrL("hide"));
-    }
+    SyncLegacyToolbarSettings();
 
     if (SeqStrIndexIS(gToolbarPositionNames, gprefs->toolbarPosition) < 0) {
         str::ReplaceWithCopy(&gprefs->toolbarPosition, StrL("top"));
@@ -912,6 +1013,10 @@ bool LoadSettings() {
         }
         SetDefaultEbookFont(fontName, fontSize);
         SetDefaultChmFont(EbookFontNameFromSetting(gprefs->chmUI.fontName));
+        auto& md = gprefs->markdownUI;
+        auto& html = gprefs->htmlUI;
+        SetWebDocStyles({md.fontName, md.fontSize, md.lineSpacing, md.maxContentWidth, md.preserveLineBreaks},
+                        {html.fontName, html.fontSize, html.lineSpacing});
     }
 
 #if !defined(SUMATRA_NG)
@@ -923,9 +1028,13 @@ bool LoadSettings() {
     // Note: some are also created in ReCreateSumatraAcceleratorTable()
     CreateZoomCommands();
     CreateThemeCommands();
+    CreateMouseModeCommands();
+    CreateToolbarModeCommands();
+    CreateColumnMenuCommands();
     CreateExternalViewersCommands();
     CreateSelectionHandlerCommands();
     CreateTextSnippetCommands();
+    CreateStampCommands();
     CreateCustomShortcuts();
 
     // re-create accelerators
@@ -936,12 +1045,17 @@ bool LoadSettings() {
     ApplySettingsToOpenWindows();
     bool readAloudVoiceCleared = ApplyReadAloudVoiceFromSettings();
 
+    if (gPolicyValues) {
+        // Keep validated values, including normalized zoom and language.
+        CopyPolicyFields(gPolicyValues, gSettings);
+    }
+
     bool needsSave = !file::Exists(settingsPath) || readAloudVoiceCleared || settingsMigrated;
     if (needsSave) {
         SaveSettings();
     }
 
-    UpdateCrashHandlerSettings();
+    CrashHandlerSetSettings(gSettings);
 
     logf("LoadSettings('%s') took %.2f ms\n", settingsPath, TimeSinceInMs(timeStart));
     return true;
@@ -967,14 +1081,14 @@ static void ReloadSettings(bool force = false) {
 
 #endif
     TempStr settingsPath = GetSettingsPathTemp();
-    if (!file::Exists(settingsPath)) {
+    if (len(gInMemoryPrefs) == 0 && !file::Exists(settingsPath)) {
         return;
     }
 
     // make sure that the settings file is readable - else wait
     // a short while to prevent accidental data loss
     // this is triggered when e.g. saving the file with VS Code
-    bool ok = false;
+    bool ok = len(gInMemoryPrefs) > 0;
     Str prefsData{};
     for (int i = 0; !ok && i < 5; i++) {
         str::Free(prefsData);
@@ -1008,7 +1122,6 @@ static void ReloadSettings(bool force = false) {
 
     TempStr uiLanguage = str::DupTemp(gSettings->uiLanguage);
     TempStr thumbnailsType = str::DupTemp(gSettings->thumbnailsType);
-    bool showToolbar = gSettings->showToolbar;
 
     // FileState* in the cache and chrome die with CleanUpSettings()
     // (crash 8c34d7eda). LoadSettings() rebuilds both; do not destroy after.
@@ -1025,17 +1138,18 @@ static void ReloadSettings(bool force = false) {
     FileHistorySetStates(nullptr);
     // no cache trim until LoadSettings() restores it: reading the file
     // allocates and the trim's canFree callbacks read gSettings
-    gSaveMemory = 0;
+    AtomicIntSet(&gSaveMemory, 0);
     CleanUpSettings();
 
     ok = LoadSettings();
     ReportIf(!ok || !gSettings);
 
     if (!str::Eq(uiLanguage, gSettings->uiLanguage)) {
-        SetCurrentLanguageAndRefreshUI(gSettings->uiLanguage);
+        // LoadSettings() already made it the current language
+        RefreshUIForLanguage();
     }
 
-    ReloadSettingsUpdateWindows(showToolbar);
+    ReloadSettingsUpdateWindows();
 
     UpdateDocumentColors();
     UpdateFixedPageScrollbarsVisibility();
@@ -1048,13 +1162,25 @@ static void ReloadSettings(bool force = false) {
 }
 
 void CleanUpSettings() {
+    ClearEnforcedSettings();
     DeleteSettings(gSettings);
     gSettings = nullptr;
 }
 
 void ForceReloadSettings() {
-    // a pending scheduled save must reach the file before we re-read it
-    FlushScheduledSaveSettings();
+    bool canSave = !gForTesting && !gDontSaveSettings && HasPermission(Perm::SavePreferences);
+    if (canSave) {
+        // a pending scheduled save must reach the file before we re-read it
+        FlushScheduledSaveSettings();
+        ReloadSettings(true);
+        return;
+    }
+
+    // the file won't get the change (-for-testing, restricted): reload it from memory
+    SyncSettingsForSerialize();
+    TempStr prevPrefs = file::ReadFileWithArena(GetSettingsPathTemp(), GetTempArena());
+    str::Free(gInMemoryPrefs);
+    gInMemoryPrefs = SerializeSettings(gSettings, prevPrefs, SerializeOpt::All);
     ReloadSettings(true);
 }
 
@@ -1124,6 +1250,18 @@ constexpr int kMinFontSize = 9;
 int GetAnnotPopupFontSize() {
     int fntSize = gSettings->annotations.popupFontSize;
     return fntSize >= kMinFontSize ? fntSize : 0;
+}
+
+// UIFontSize; 0 when not set and the platform's default applies
+int GetUserUiFontSize() {
+    int fntSize = gSettings->uIFontSize;
+    return fntSize >= kMinFontSize ? fntSize : 0;
+}
+
+// TreeFontSize, else UIFontSize; 0 when neither is set
+int GetUserTreeFontSize() {
+    int fntSize = gSettings->treeFontSize;
+    return fntSize >= kMinFontSize ? fntSize : GetUserUiFontSize();
 }
 
 #if !defined(SUMATRA_NG)
@@ -1254,7 +1392,40 @@ PlatformFont* GetAppSidebarLabelFont() {
     return GetAppSidebarLabelFontForDpi(DpiGet());
 }
 
+// Use a single face for the translated label and its Latin access key. Some
+// system menu fonts fall back to much smaller glyphs for these scripts (#6735).
+static Str PreferredMenuFont(Str lang) {
+    if (str::Eq(lang, StrL("am")) || str::Eq(lang, StrL("he")) || str::Eq(lang, StrL("ka"))) {
+        return StrL("Segoe UI");
+    }
+    if (str::Eq(lang, StrL("mm"))) {
+        return StrL("Myanmar Text");
+    }
+    if (str::Eq(lang, StrL("th"))) {
+        return StrL("Leelawadee UI");
+    }
+    if (str::Eq(lang, StrL("bn")) || str::Eq(lang, StrL("hi")) || str::Eq(lang, StrL("ml")) ||
+        str::Eq(lang, StrL("ne")) || str::Eq(lang, StrL("pa")) || str::Eq(lang, StrL("sat")) ||
+        str::Eq(lang, StrL("si")) || str::Eq(lang, StrL("ta"))) {
+        return StrL("Nirmala UI");
+    }
+    return {};
+}
+
 PlatformFont* GetAppMenuFontForDpi(int dpi) {
+    Str face = PreferredMenuFont(trans::GetCurrentLangCode());
+    if (len(face) > 0) {
+        // GDI silently substitutes another face when the requested font is missing.
+        auto* font = GetUserGuiFont(face, GetAppMenuFontSizeForDpi(dpi));
+        AutoReleaseDC dc(nullptr);
+        if (font && dc) {
+            ScopedSelectFont selected(dc, font->GetHFont());
+            WCHAR actual[LF_FACESIZE]{};
+            if (GetTextFaceW(dc, dimof(actual), actual) && str::EqI(ToUtf8Temp(WStr(actual)), face)) {
+                return font;
+            }
+        }
+    }
     UiFontsAtDpi* fonts = GetUiFontsAtDpi(dpi);
     if (fonts->appMenuFont) {
         return fonts->appMenuFont;
@@ -1272,11 +1443,6 @@ PlatformFont* GetAppMenuFont() {
 }
 
 bool IsMenuFontSizeDefault() {
-    auto fntSize = gSettings->uIFontSize;
-    return fntSize < kMinFontSize;
-}
-
-bool IsAppFontSizeDefault() {
     auto fntSize = gSettings->uIFontSize;
     return fntSize < kMinFontSize;
 }
@@ -1299,12 +1465,12 @@ TempStr ZoomLevelStr(float zoom) {
         return Tr("Fit Visible");
     }
     if (zoom == kZoomShrinkToFit) {
-        return Tr("Shrink To Fit");
+        return Tr("Shrink to Fit");
     }
     if (zoom == kZoomFitByOrientation) {
         return Tr("Fit by Orientation");
     }
-    if (zoom == 0) {
+    if (zoom == 0 || !isfinite(zoom)) {
         return StrL("-");
     }
     return fmt("%.f%%", zoom);
@@ -1322,7 +1488,7 @@ float ParseZoomText(Str text, const Vec<float>& levels, float fallback) {
         return fallback;
     }
     float zoom = (float)atof(CStrTemp(text));
-    if (zoom == 0) {
+    if (zoom == 0 || !isfinite(zoom)) {
         return fallback;
     }
     return limitValue(zoom, kZoomMin, kZoomMax);
@@ -1430,7 +1596,8 @@ Settings* gSettings = nullptr;
 
 // leaves a user can edit by path: the scalar types and compact structs.
 // Arrays, pointer sub-structs and internal fields are skipped
-static void CollectSettingFieldsInStruct(Vec<SettingField>& out, const StructInfo* info, int baseOffset, Str prefix) {
+static void CollectSettingFieldsInStruct(Vec<SettingField>& out, const StructInfo* info, int baseOffset, Str prefix,
+                                         bool forPolicy) {
     const char* fieldName = info->fieldNames;
     const char* fieldComment = info->fieldComments; // parallel to fieldNames
     for (u16 i = 0; i < info->fieldCount; i++) {
@@ -1442,14 +1609,16 @@ static void CollectSettingFieldsInStruct(Vec<SettingField>& out, const StructInf
             comment = Str(fieldComment);
             fieldComment += len(comment) + 1;
         }
-        if (field.internal || field.secret || field.type == SettingType::Comment || field.offset == (size_t)-1) {
+        bool includeUpdateCheck = forPolicy && !len(prefix) && str::Eq(fname, StrL("CheckForUpdates"));
+        if ((field.internal && !includeUpdateCheck) || field.secret || field.type == SettingType::Comment ||
+            field.offset == (size_t)-1) {
             continue;
         }
         int offset = baseOffset + (int)field.offset;
         TempStr path = len(prefix) > 0 ? fmt("%s.%s", prefix, fname) : str::DupTemp(fname);
         switch (field.type) {
             case SettingType::Struct:
-                CollectSettingFieldsInStruct(out, (const StructInfo*)field.value, offset, path);
+                CollectSettingFieldsInStruct(out, (const StructInfo*)field.value, offset, path, forPolicy);
                 break;
             case SettingType::Bool:
             case SettingType::Int:
@@ -1471,11 +1640,11 @@ static void CollectSettingFieldsInStruct(Vec<SettingField>& out, const StructInf
     }
 }
 
-void CollectSettingFields(Vec<SettingField>& out) {
+void CollectSettingFields(Vec<SettingField>& out, bool forPolicy) {
     if (!gSettings) {
         return;
     }
-    CollectSettingFieldsInStruct(out, &gSettingsInfo, 0, {});
+    CollectSettingFieldsInStruct(out, &gSettingsInfo, 0, {}, forPolicy);
 }
 
 // the layout is fixed at compile time, so an offset stays valid across the
@@ -1528,7 +1697,7 @@ bool* FindSettingsBoolSetting(Str name) {
 }
 
 void ToggleSettingsBool(bool* p) {
-    if (!p) {
+    if (!p || IsSettingEnforced(p)) {
         return;
     }
     *p = !*p;
@@ -1590,7 +1759,7 @@ bool SetSettingsValueFromStr(Str path, Str value) {
     if (!gSettings || len(path) == 0) {
         return false;
     }
-    if (!FindSettingInStruct(&gSettingsInfo, (u8*)gSettings, {}, path, &type, &p)) {
+    if (!FindSettingInStruct(&gSettingsInfo, (u8*)gSettings, {}, path, &type, &p) || IsSettingEnforced(p)) {
         return false;
     }
     // snapshot the settings that need an explicit apply (tabs, menu bar, ...)
@@ -1665,13 +1834,6 @@ void DeleteFileState(FileState* fs) {
     FreeStruct(&gFileStateInfo, fs);
 }
 
-void DeleteFileStates(Vec<FileState*>* a) {
-    for (auto* fs : *a) {
-        DeleteFileState(fs);
-    }
-    delete a;
-}
-
 Favorite* NewFavorite(Str pageNo, Str name, Str pageLabel) {
     Favorite* fav = (Favorite*)DeserializeStruct(&gFavoriteInfo, {});
     str::ReplaceWithCopy(&fav->pageNo, pageNo);
@@ -1689,7 +1851,17 @@ void DeleteFavorite(Favorite* fav) {
 }
 
 Settings* NewSettings(Str data) {
-    return (Settings*)DeserializeStruct(&gSettingsInfo, data);
+    auto* settings = (Settings*)DeserializeStruct(&gSettingsInfo, data);
+    if (settings && str::ContainsI(data, StrL("IncludeCurrentPage"))) {
+        SquareTreeNode* root = ParseSquareTree(data);
+        auto* ai = root ? root->GetChild(StrL("CustomAI")) : nullptr;
+        if (ai && str::IsNull(ai->GetValue(StrL("Context"))) &&
+            str::EqI(ai->GetValue(StrL("IncludeCurrentPage")), StrL("true"))) {
+            str::ReplaceWithCopy(&settings->customAI.context, StrL("current page"));
+        }
+        delete root;
+    }
+    return settings;
 }
 
 // With file history turned off the only thing worth keeping about a file is a
@@ -1720,14 +1892,11 @@ static bool FileStateWorthKeepingWithoutHistory(FileState* fs) {
 // FileState identity kept when RememberStatePerDocument is false. Display
 // fields (page, zoom, scroll, window) are omitted (#5907).
 static SeqStrings kFileStateKeepNoPerDoc =
-    "Favorites\0EBookUI\0FilePath\0DecryptionKey\0OpenCount\0IsPinned\0IsMissing\0UseDefaultState\0";
+    "Favorites\0EBookUI\0FilePath\0DecryptionKey\0OpenCount\0LastClosedTime\0IsPinned\0IsMissing\0UseDefaultState\0";
 
 // prevData is used to preserve fields that exists in prevField but not in Settings
 // caller has to free()
 Str SerializeSettings(Settings* prefs, Str prevData, SerializeOpt opt) {
-    Vec<FileState*>* allFileStates = prefs->fileStates;
-    Vec<FileState*> withFavorites;
-
     // The two settings mean different things and must not be conflated (#5907):
     // RememberStatePerDocument = false only drops the per-document state (page,
     // zoom, scroll, window placement) - the list of files stays, because that is
@@ -1736,52 +1905,70 @@ Str SerializeSettings(Settings* prefs, Str prevData, SerializeOpt opt) {
     bool dropPerDocState = !prefs->rememberStatePerDocument || !prefs->rememberOpenedFiles;
     bool dropHistory = !prefs->rememberOpenedFiles;
 
-    if (dropPerDocState) {
-        for (FileState* fs : *prefs->fileStates) {
-            fs->useDefaultState = true;
-            if (FileStateWorthKeepingWithoutHistory(fs)) {
-                VecAppend(withFavorites, fs);
-            }
-        }
-        if (dropHistory) {
-            // serialize the filtered list, then put the real one back below -
-            // the in-memory history is still needed for this session
-            prefs->fileStates = &withFavorites;
-        }
-        FieldInfo keepFields[dimof(gFileStateFields)];
-        char keepNames[512];
-        int nKeep = 0;
-        int namesLen = 0;
-        const char* srcName = gFileStateInfo.fieldNames;
-        for (int i = 0; i < dimofi(gFileStateFields); i++) {
-            Str name = Str(srcName);
-            if (SeqStrIndex(kFileStateKeepNoPerDoc, name) >= 0) {
-                keepFields[nKeep] = gFileStateFields[i];
-                int n = len(name);
-                ReportIf(namesLen + n + 1 > (int)sizeof(keepNames));
-                memcpy(keepNames + namesLen, name.s, (size_t)n + 1);
-                namesLen += n + 1;
-                nKeep++;
-            }
-            srcName += len(name) + 1;
-        }
-        const FieldInfo* savedFields = gFileStateInfo.fields;
-        const char* savedNames = gFileStateInfo.fieldNames;
-        u16 savedCount = gFileStateInfo.fieldCount;
-        gFileStateInfo.fields = keepFields;
-        gFileStateInfo.fieldNames = keepNames;
-        gFileStateInfo.fieldCount = (u16)nKeep;
-
-        Str serialized = SerializeStruct(&gSettingsInfo, prefs, prevData, opt);
-
-        gFileStateInfo.fields = savedFields;
-        gFileStateInfo.fieldNames = savedNames;
-        gFileStateInfo.fieldCount = savedCount;
-        prefs->fileStates = allFileStates;
-        return serialized;
+    // History filtering uses the effective permissions above. Only the
+    // serialized preference values come from the user's unmodified settings.
+    Settings personal;
+    if (prefs == gSettings && gPersonalValues && opt == SerializeOpt::All) {
+        personal = *prefs;
+        CopyPolicyFields(&personal, gPersonalValues, true);
+        prefs = &personal;
+    }
+    if (!dropPerDocState) {
+        return SerializeStruct(&gSettingsInfo, prefs, prevData, opt, kObsoleteSettings);
     }
 
-    return SerializeStruct(&gSettingsInfo, prefs, prevData, opt);
+    Vec<FileState> states;
+    for (FileState* fs : *prefs->fileStates) {
+        if (dropHistory && !FileStateWorthKeepingWithoutHistory(fs)) {
+            continue;
+        }
+        if (!VecAppend(states, *fs)) {
+            return {};
+        }
+        VecLast(states).useDefaultState = true;
+    }
+
+    Vec<FileState*> statePtrs;
+    if (len(states) > 0 && !VecReserve(statePtrs, len(states))) {
+        return {};
+    }
+    for (FileState& fs : states) {
+        VecAppend(statePtrs, &fs);
+    }
+    Settings snapshot = *prefs;
+    snapshot.fileStates = &statePtrs;
+
+    FieldInfo keepFields[dimof(gFileStateFields)];
+    str::Builder keepNames;
+    int nKeep = 0;
+    const char* srcName = gFileStateInfo.fieldNames;
+    for (int i = 0; i < dimofi(gFileStateFields); i++) {
+        Str name(srcName);
+        if (SeqStrIndex(kFileStateKeepNoPerDoc, name) >= 0) {
+            keepFields[nKeep++] = gFileStateFields[i];
+            keepNames.Append(Str(srcName, len(name) + 1));
+        }
+        srcName += len(name) + 1;
+    }
+    StructInfo fileInfo = gFileStateInfo;
+    fileInfo.fields = keepFields;
+    fileInfo.fieldNames = ToStr(keepNames).s;
+    fileInfo.fieldCount = (u16)nKeep;
+
+    Vec<FieldInfo> settingsFields;
+    if (!VecAppendN(settingsFields, gSettingsInfo.fields, gSettingsInfo.fieldCount)) {
+        return {};
+    }
+    for (FieldInfo& field : settingsFields) {
+        if (field.type == SettingType::Array && field.offset == offsetof(Settings, fileStates)) {
+            field.value = (intptr_t)&fileInfo;
+            StructInfo settingsInfo = gSettingsInfo;
+            settingsInfo.fields = VecData(settingsFields);
+            return SerializeStruct(&settingsInfo, &snapshot, prevData, opt, kObsoleteSettings);
+        }
+    }
+    ReportIf(true);
+    return {};
 }
 
 void DeleteSettings(Settings* gp) {
@@ -1810,6 +1997,8 @@ TabState* NewTabState(FileState* fs) {
     state->showToc = fs->showToc;
     str::ReplaceWithCopy(&state->sidebarView, fs->sidebarView);
     *state->tocState = *fs->tocState;
+    state->columns = fs->columns;
+    state->automaticColumns = fs->automaticColumns;
     return state;
 }
 
@@ -1867,4 +2056,125 @@ ParsedColor& CanvasBgColSetting(EngineBase* engine) {
         return gSettings->eBookUI.windowBgCol;
     }
     return gSettings->fixedPageUI.windowBgCol;
+}
+
+static void FreeManageStampsItem(ManageStampsItem& it) {
+    str::Free(it.text);
+    str::Free(it.color);
+    str::Free(it.key);
+    it = {};
+}
+
+ManageStampsModel::~ManageStampsModel() {
+    for (ManageStampsItem& it : items) {
+        FreeManageStampsItem(it);
+    }
+}
+
+void ManageStampsInit(ManageStampsModel* m) {
+    for (ManageStampsItem& it : m->items) {
+        FreeManageStampsItem(it);
+    }
+    VecClear(m->items);
+    for (Stamp* st : *gSettings->stamps) {
+        if (!st || str::IsEmptyOrWhiteSpace(st->text)) {
+            continue;
+        }
+        ManageStampsItem it;
+        it.text = str::Dup(st->text);
+        it.color = str::Dup(st->color.s);
+        it.key = str::Dup(st->key);
+        VecAppend(m->items, it);
+    }
+    m->sel = len(m->items) > 0 ? 0 : -1;
+}
+
+// a new stamp after the selected one (or at the end), selected
+bool ManageStampsAdd(ManageStampsModel* m, Str text, Str color) {
+    if (str::IsEmptyOrWhiteSpace(text)) {
+        return false;
+    }
+    ManageStampsItem it;
+    it.text = str::Dup(text);
+    it.color = str::Dup(color);
+    int idx = (m->sel >= 0 && m->sel < len(m->items)) ? m->sel + 1 : len(m->items);
+    VecInsertAt(m->items, idx, it);
+    m->sel = idx;
+    return true;
+}
+
+bool ManageStampsUpdate(ManageStampsModel* m, Str text, Str color) {
+    if (m->sel < 0 || m->sel >= len(m->items) || str::IsEmptyOrWhiteSpace(text)) {
+        return false;
+    }
+    ManageStampsItem& it = m->items[m->sel];
+    str::ReplaceWithCopy(&it.text, text);
+    str::ReplaceWithCopy(&it.color, color);
+    return true;
+}
+
+void ManageStampsRemove(ManageStampsModel* m) {
+    if (m->sel < 0 || m->sel >= len(m->items)) {
+        return;
+    }
+    FreeManageStampsItem(m->items[m->sel]);
+    VecRemoveAt(m->items, m->sel);
+    if (m->sel >= len(m->items)) {
+        m->sel = len(m->items) - 1;
+    }
+}
+
+bool ManageStampsCanMove(ManageStampsModel* m, int dir) {
+    int to = m->sel + dir;
+    return m->sel >= 0 && m->sel < len(m->items) && to >= 0 && to < len(m->items);
+}
+
+void ManageStampsMove(ManageStampsModel* m, int dir) {
+    if (!ManageStampsCanMove(m, dir)) {
+        return;
+    }
+    int to = m->sel + dir;
+    std::swap(m->items[m->sel], m->items[to]);
+    m->sel = to;
+}
+
+static void FreeStamp(Stamp* st) {
+    str::Free(st->text);
+    str::Free(st->color.s);
+    str::Free(st->key);
+    free(st);
+}
+
+// writes the stamps to the settings, which re-creates their commands
+void ManageStampsApply(ManageStampsModel* m) {
+    for (Stamp* st : *gSettings->stamps) {
+        if (st) {
+            FreeStamp(st);
+        }
+    }
+    VecClear(*gSettings->stamps);
+    for (ManageStampsItem& it : m->items) {
+        Stamp* st = AllocStruct<Stamp>();
+        str::ReplaceWithCopy(&st->text, it.text);
+        if (!str::IsEmptyOrWhiteSpace(it.color)) {
+            SetColorText(st->color, it.color);
+        }
+        if (len(it.key) > 0) {
+            str::ReplaceWithCopy(&st->key, it.key);
+        }
+        VecAppend(*gSettings->stamps, st);
+    }
+    logf("ManageStampsApply: %d stamps\n", len(m->items));
+    ScheduleSaveSettings();
+    ForceReloadSettings();
+}
+
+// for -dbg-control TestManageStamps: one stamp per line, '*' marks the selected one
+TempStr ManageStampsStateTemp(ManageStampsModel* m) {
+    str::Builder out;
+    for (int i = 0; i < len(m->items); i++) {
+        ManageStampsItem& it = m->items[i];
+        out.Append(fmt("%s%s|%s\n", i == m->sel ? StrL("*") : StrL(""), it.text, it.color));
+    }
+    return ToStrTemp(out);
 }

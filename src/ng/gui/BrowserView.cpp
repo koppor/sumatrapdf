@@ -13,6 +13,7 @@
 #include "VirtKeys.h"
 
 #include "base/GuessFileType.h"
+#include "base/UITask.h"
 #include "base/Win.h"
 #if OS_WIN
 #include "../../../ext/webview2/WebView2.h"
@@ -24,6 +25,8 @@
 #include "MainWindow.h"
 #include "gui/AppShell.h"
 #include "gui/BrowserView.h"
+#include "MarkdownToc.h"
+#include "gui/MarkdownView.h"
 #include "BrowserViewCommon.h"
 #if OS_WIN
 #include "WebViewCapture.h"
@@ -102,13 +105,43 @@ static const char* kFindNotifyJs = R"JS(window.__sumatraFindNotify = function() 
   if (window.ipc && window.ipc.postMessage) { window.ipc.postMessage(s); }
 };)JS";
 
+#if OS_WIN
+// ng: orig's AcceleratorKeyPressed handler (WebView.cpp). gpui's webview has
+// none, so the page posts "key <vk> <mods>" for what WebView2 treats as an
+// accelerator (Ctrl / Alt combos, F-keys, Esc) and the frame runs it.
+// Clipboard and select-all stay with the page. mods: 1 shift, 2 ctrl, 4 alt.
+static const char* kForwardKeysJs = R"JS((function(){
+  if (window.__sumatraKeysHooked) { return; }
+  window.__sumatraKeysHooked = true;
+  var pageKeys = { 65: 1, 67: 1, 86: 1, 88: 1, 89: 1, 90: 1 };
+  window.addEventListener("keydown", function(e) {
+    var vk = e.keyCode;
+    if (vk === 16 || vk === 17 || vk === 18 || vk === 91 || vk === 92) { return; }
+    var fkey = vk >= 112 && vk <= 135;
+    if (!e.ctrlKey && !e.altKey && !fkey && vk !== 27) { return; }
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && pageKeys[vk]) { return; }
+    var mods = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0);
+    try {
+      var wv = window.chrome && window.chrome.webview;
+      if (wv && wv.postMessage) { wv.postMessage("key " + vk + " " + mods); }
+    } catch (ex) {}
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+})();)JS";
+#endif
+
 struct BrowserView {
+    // set: the pages are Markdown, drawn with elements, and none of the web
+    // view fields below are used
+    MarkdownView* md = nullptr;
     MainWindow* win = nullptr;
     BrowserViewCallback* cb = nullptr;
     Str virtualHost; // owned
     gp::App* app = nullptr;
     gp::Entity<gp::WebView> view;
     bool created = false;
+    bool creating = false;
     // the element asked for a view; it is made from the shell's tick, not
     // during the frame (see BrowserViewCreatePending)
     bool wantCreate = false;
@@ -119,6 +152,9 @@ struct BrowserView {
     bool ownHost = false;
     bool visible = false;
     int clipTop = 0;
+    // popups drawn over the view: wanted, and what the window region cuts out
+    Vec<Rect> holes;
+    Vec<Rect> clipHoles;
     // composition color; unset keeps the white host chm and markdown use
     Color background = kColorUnset;
     int zoomPercent = 100;
@@ -133,6 +169,12 @@ struct BrowserView {
 };
 
 static Vec<BrowserView*> gBrowserViews;
+
+#if OS_LINUX
+static const char* kWebViewRuntime = "WebKitGTK";
+#else
+static const char* kWebViewRuntime = "WebView2";
+#endif
 
 // Asked while building every frame's command context, so the answer is kept
 // for two seconds: finding the WebView2 runtime reads the registry each time.
@@ -353,9 +395,37 @@ static void OnPageLoad(void* ctx, wry::PageLoadEvent ev, gp::Str url) {
 }
 
 // the notifications kReportScrollJs / kFindInPageJs post back
+struct PageKeyData {
+    MainWindow* win = nullptr;
+    int vk = 0;
+    int mods = 0;
+};
+
+// a shortcut pressed in the page, run by the frame as if pressed there.
+// Posted: the IPC callback runs inside WebView2's event dispatch.
+static void RunPageKey(PageKeyData* d) {
+    AutoDelete delData(d);
+    if (!IsMainWindowValidAndNotClosing(d->win) || !d->win->gpuiWin) {
+        return;
+    }
+    gp::Window* gw = d->win->gpuiWin;
+    gp::WindowKeyDown(gw, d->vk, (d->mods & 1) != 0, (d->mods & 2) != 0, (d->mods & 4) != 0);
+    // no WM_CHAR follows a key that didn't come from the keyboard
+    gw->eatChar = false;
+    gp::AppInvalidate(gw);
+}
+
+static void ForwardPageKey(BrowserView* bv, int vk, int mods) {
+    auto* d = new PageKeyData;
+    d->win = bv->win;
+    d->vk = vk;
+    d->mods = mods;
+    uitask::Post(MkFunc0<PageKeyData>(RunPageKey, d), "BrowserViewPageKey");
+}
+
 static void OnIpcMessage(void* ctx, gp::Str, gp::Str body) {
     auto* bv = (BrowserView*)ctx;
-    if (!bv) {
+    if (!bv || !bv->cb) {
         return;
     }
     Str msg = FromGpui(body);
@@ -369,6 +439,11 @@ static void OnIpcMessage(void* ctx, gp::Str, gp::Str body) {
         if (bv->cb) {
             bv->cb->OnFindResult(gen, current, total);
         }
+        return;
+    }
+    int vk = 0, mods = 0;
+    if (!str::IsNull(str::Parse(msg, "key %d %d", &vk, &mods))) {
+        ForwardPageKey(bv, vk, mods);
         return;
     }
     Str payload = msg;
@@ -398,15 +473,29 @@ BrowserView* BrowserViewCreate(MainWindow* win, HWND, BrowserViewCallback* cb, S
     bv->win = win;
     bv->cb = cb;
     bv->virtualHost = str::Dup(len(virtualHost) > 0 ? virtualHost : Str(kDefaultVirtualHost));
-    VecAppend(gBrowserViews, bv);
+    if (!VecAppend(gBrowserViews, bv)) {
+        str::Free(bv->virtualHost);
+        delete bv;
+        return nullptr;
+    }
     return bv;
 }
 
-void BrowserViewDelete(BrowserView* bv) {
-    if (!bv) {
-        return;
+BrowserView* BrowserViewCreateMarkdown(MainWindow* win, BrowserViewCallback* cb, Str virtualHost) {
+    BrowserView* bv = BrowserViewCreate(win, {}, cb, virtualHost);
+    if (bv) {
+        bv->md = MarkdownViewNew(cb, bv->virtualHost);
+        MarkdownViewSetWindow(bv->md, win);
     }
-    VecRemove(gBrowserViews, bv);
+    return bv;
+}
+
+bool BrowserViewIsMarkdown(BrowserView* bv) {
+    return bv && bv->md;
+}
+
+static void FreeBrowserView(BrowserView* bv) {
+    MarkdownViewDelete(bv->md);
     if (bv->app && bv->view.IsValid()) {
         gp::EntityDrop(bv->app, bv->view.id);
     }
@@ -418,6 +507,16 @@ void BrowserViewDelete(BrowserView* bv) {
     delete bv;
 }
 
+void BrowserViewDelete(BrowserView* bv) {
+    if (!bv || VecRemove(gBrowserViews, bv) < 0) {
+        return;
+    }
+    bv->cb = nullptr;
+    if (!bv->creating) {
+        FreeBrowserView(bv);
+    }
+}
+
 MainWindow* BrowserViewWindow(BrowserView* bv) {
     return bv ? bv->win : nullptr;
 }
@@ -425,6 +524,9 @@ MainWindow* BrowserViewWindow(BrowserView* bv) {
 void BrowserViewSetWindow(BrowserView* bv, MainWindow* win) {
     if (bv) {
         bv->win = win;
+        if (bv->md) {
+            MarkdownViewSetWindow(bv->md, win);
+        }
     }
 }
 
@@ -451,10 +553,10 @@ void BrowserViewRefreshSurface(BrowserView*) {}
 
 // --- navigation -------------------------------------------------------------
 
-// WKWebView only delivers a scheme we registered. The app still speaks
-// https://sumatrapdf.* ; the view is asked for sumatrapdf://* instead.
+// WKWebView and WebKitGTK only deliver a scheme we registered. The app still
+// speaks https://sumatrapdf.* ; the view is asked for sumatrapdf://* instead.
 static TempStr ToWebViewUrlTemp(Str url) {
-#if OS_DARWIN
+#if !OS_WIN
     Str prefix(kHostPrefix);
     if (str::StartsWith(url, prefix)) {
         Str rest(url.s + prefix.len, url.len - prefix.len);
@@ -490,6 +592,10 @@ void BrowserViewNavigate(BrowserView* bv, Str url) {
     if (!bv || len(url) == 0) {
         return;
     }
+    if (bv->md) {
+        MarkdownViewNavigate(bv->md, url);
+        return;
+    }
     TempStr fullUrl = ToWebViewUrlTemp(FullUrlTemp(bv, url));
     wry::WebView* raw = Raw(bv);
     if (!raw) {
@@ -506,6 +612,10 @@ void BrowserViewGoBack(BrowserView* bv) {
     if (!BrowserViewCanGoBack(bv)) {
         return;
     }
+    if (bv->md) {
+        MarkdownViewGo(bv->md, -1);
+        return;
+    }
     bv->historyDelta = -1;
     Eval(bv, StrL("history.back();"));
 }
@@ -514,15 +624,25 @@ void BrowserViewGoForward(BrowserView* bv) {
     if (!BrowserViewCanGoForward(bv)) {
         return;
     }
+    if (bv->md) {
+        MarkdownViewGo(bv->md, 1);
+        return;
+    }
     bv->historyDelta = 1;
     Eval(bv, StrL("history.forward();"));
 }
 
 bool BrowserViewCanGoBack(BrowserView* bv) {
+    if (BrowserViewIsMarkdown(bv)) {
+        return MarkdownViewCanGo(bv->md, -1);
+    }
     return bv && Raw(bv) && bv->historyIdx > 0;
 }
 
 bool BrowserViewCanGoForward(BrowserView* bv) {
+    if (BrowserViewIsMarkdown(bv)) {
+        return MarkdownViewCanGo(bv->md, 1);
+    }
     return bv && Raw(bv) && bv->historyIdx + 1 < len(bv->history);
 }
 
@@ -536,6 +656,10 @@ void BrowserViewSetZoomPercent(BrowserView* bv, int zoom) {
         zoom = 100;
     }
     bv->zoomPercent = zoom;
+    if (bv->md) {
+        MarkdownViewSetZoom(bv->md, zoom);
+        return;
+    }
     wry::WebView* raw = Raw(bv);
     if (raw) {
         wry::WebViewZoom(raw, (double)zoom / 100.0);
@@ -547,6 +671,9 @@ int BrowserViewGetZoomPercent(BrowserView* bv) {
 }
 
 Point BrowserViewGetScrollPos(BrowserView* bv) {
+    if (BrowserViewIsMarkdown(bv)) {
+        return MarkdownViewScrollPos(bv->md);
+    }
     return bv ? bv->scrollPos : Point(-1, -1);
 }
 
@@ -556,6 +683,10 @@ void BrowserViewSetScrollPos(BrowserView* bv, Point pos) {
     }
     pos.x = std::max(pos.x, 0);
     pos.y = std::max(pos.y, 0);
+    if (bv->md) {
+        MarkdownViewSetScrollPos(bv->md, pos);
+        return;
+    }
     Eval(bv, fmt("window.scrollTo(%d, %d);", pos.x, pos.y));
     bv->scrollPos = pos;
 }
@@ -565,10 +696,18 @@ void BrowserViewEval(BrowserView* bv, Str js) {
 }
 
 void BrowserViewSelectAll(BrowserView* bv) {
+    if (BrowserViewIsMarkdown(bv)) {
+        MarkdownViewSelectAll(bv->md);
+        return;
+    }
     Eval(bv, StrL("document.execCommand('selectAll', false, null)"));
 }
 
 void BrowserViewCopySelection(BrowserView* bv) {
+    if (BrowserViewIsMarkdown(bv)) {
+        MarkdownViewCopySelection(bv->md);
+        return;
+    }
     Eval(bv, StrL("document.execCommand('copy', false, null)"));
 }
 
@@ -606,6 +745,9 @@ void BrowserViewFindInPageUI(BrowserView* bv) {
 // --- in-page find -----------------------------------------------------------
 
 bool BrowserViewCanFindInPage(BrowserView* bv) {
+    if (BrowserViewIsMarkdown(bv)) {
+        return MarkdownViewIsLoaded(bv->md);
+    }
     return Raw(bv) != nullptr;
 }
 
@@ -614,6 +756,10 @@ bool BrowserViewCanFindInPage(BrowserView* bv) {
 // first match at/below the current scroll position
 void BrowserViewFindStart(BrowserView* bv, Str term, bool matchCase, bool wholeWord, int gen, int gotoIdx) {
     if (!BrowserViewCanFindInPage(bv)) {
+        return;
+    }
+    if (bv->md) {
+        MarkdownViewFindStart(bv->md, term, matchCase, wholeWord, gen, gotoIdx);
         return;
     }
     TempStr esc = JsEscapeTemp(term);
@@ -630,6 +776,10 @@ void BrowserViewFindStart(BrowserView* bv, Str term, bool matchCase, bool wholeW
 void BrowserViewFindAllPages(BrowserView* bv, const StrVec& pageUrls, Str term, bool matchCase, bool wholeWord,
                              int gen) {
     if (!BrowserViewCanFindInPage(bv)) {
+        return;
+    }
+    if (bv->md) {
+        MarkdownViewFindAllPages(bv->md, pageUrls, term, matchCase, wholeWord, gen);
         return;
     }
     str::Builder js;
@@ -658,11 +808,19 @@ void BrowserViewFindGoto(BrowserView* bv, int idx) {
     if (!BrowserViewCanFindInPage(bv)) {
         return;
     }
+    if (bv->md) {
+        MarkdownViewFindGoto(bv->md, idx);
+        return;
+    }
     Eval(bv, fmt("window.__sumatraFind && __sumatraFind.gotoMatch(%d);", idx));
 }
 
 void BrowserViewFindClear(BrowserView* bv) {
     if (!BrowserViewCanFindInPage(bv)) {
+        return;
+    }
+    if (bv->md) {
+        MarkdownViewFindClear(bv->md);
         return;
     }
     Eval(bv, StrL("window.__sumatraFind && __sumatraFind.clear();"));
@@ -672,6 +830,10 @@ void BrowserViewFindClear(BrowserView* bv) {
 constexpr int kBrowserArrowStep = 40;
 
 void BrowserViewScrollKey(BrowserView* bv, int vk) {
+    if (BrowserViewIsMarkdown(bv)) {
+        MarkdownViewScrollKey(bv->md, vk);
+        return;
+    }
     if (!bv || !Raw(bv)) {
         return;
     }
@@ -707,7 +869,7 @@ void BrowserViewScrollKey(BrowserView* bv, int vk) {
 // the frame never reaches the page. Both scroll from here.
 LRESULT BrowserViewPassUIMsg(BrowserView* bv, UINT msg, WPARAM wp, LPARAM) {
 #if OS_WIN
-    if (!bv || !Raw(bv)) {
+    if (!bv || (!bv->md && !Raw(bv))) {
         return 0;
     }
     if (msg == WM_KEYDOWN) {
@@ -717,7 +879,7 @@ LRESULT BrowserViewPassUIMsg(BrowserView* bv, UINT msg, WPARAM wp, LPARAM) {
     if (msg == WM_KEYUP) {
         return 0;
     }
-    if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL) {
+    if (bv->md || (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL)) {
         return 0;
     }
     if ((LOWORD(wp) & MK_CONTROL) || IsCtrlPressed()) {
@@ -752,11 +914,15 @@ static void CreateWebView(BrowserView* bv, gp::Ctx* cx) {
     bv->app = cx->app;
     bv->createTries++;
 
-    wry::InitializationScript scripts[4];
-    scripts[0].script = ToGpui(Str(kReportScrollJs));
-    scripts[1].script = ToGpui(Str(kFindInPageJs));
-    scripts[2].script = ToGpui(Str(kJsNotifyJs));
-    scripts[3].script = ToGpui(Str(kFindNotifyJs));
+    wry::InitializationScript scripts[5];
+    int nScripts = 0;
+    scripts[nScripts++].script = ToGpui(Str(kReportScrollJs));
+    scripts[nScripts++].script = ToGpui(Str(kFindInPageJs));
+    scripts[nScripts++].script = ToGpui(Str(kJsNotifyJs));
+    scripts[nScripts++].script = ToGpui(Str(kFindNotifyJs));
+#if OS_WIN
+    scripts[nScripts++].script = ToGpui(Str(kForwardKeysJs));
+#endif
 
     wry::CustomProtocol protocol;
     protocol.name = ToGpui(Str(kProtocolName));
@@ -771,7 +937,7 @@ static void CreateWebView(BrowserView* bv, gp::Ctx* cx) {
     attrs.customProtocols = &protocol;
     attrs.customProtocolCount = 1;
     attrs.initializationScripts = scripts;
-    attrs.initializationScriptCount = dimofi(scripts);
+    attrs.initializationScriptCount = nScripts;
     attrs.ctx = bv;
     attrs.navigationHandler = OnNavigationStarting;
     attrs.onPageLoadHandler = OnPageLoad;
@@ -800,9 +966,18 @@ static void CreateWebView(BrowserView* bv, gp::Ctx* cx) {
 
     // creating runs a nested message loop, which can ask for another page
     Str startUrl = str::Dup(bv->pendingUrl);
+    bv->creating = true;
     gWebViewCreateDepth++;
-    bv->view = gp::WebViewNew(cx, &attrs);
+    gp::Entity<gp::WebView> view = gp::WebViewNew(cx, &attrs);
     gWebViewCreateDepth--;
+    bv->creating = false;
+    bv->view = view;
+    // Keep the callback context alive until native creation and disposal finish.
+    if (!bv->cb) {
+        FreeBrowserView(bv);
+        str::Free(startUrl);
+        return;
+    }
     gp::WebView* wv = bv->view.Get(cx->app);
     if (!wv || !gp::WebViewRaw(wv)) {
         str::Free(startUrl);
@@ -810,7 +985,7 @@ static void CreateWebView(BrowserView* bv, gp::Ctx* cx) {
         // give up and show the missing-runtime message
         if (bv->createTries >= 3) {
             bv->created = true;
-            logf("BrowserView: could not create a webview (WebView2 runtime missing?)\n");
+            logf("BrowserView: could not create a webview (%s missing?)\n", Str(kWebViewRuntime));
         }
         return;
     }
@@ -848,7 +1023,12 @@ static void CreateWebView(BrowserView* bv, gp::Ctx* cx) {
 // inside gpui's paint (the window never stops repainting if it does), so the
 // shell's tick makes the pending views instead of BrowserViewBuild()
 void BrowserViewCreatePending(MainWindow* win, gp::Ctx* cx) {
-    for (BrowserView* bv : gBrowserViews) {
+    // a copy: creating runs a nested loop that can add or delete views
+    Vec<BrowserView*> views = gBrowserViews;
+    for (BrowserView* bv : views) {
+        if (!VecContains(gBrowserViews, bv)) {
+            continue;
+        }
         if (bv->win == win && bv->wantCreate && !bv->created && !bv->ownHost) {
             CreateWebView(bv, cx);
             AppShellInvalidate(win);
@@ -866,13 +1046,38 @@ void BrowserViewCreatePendingIn(BrowserView* bv, gp::Ctx* cx) {
     if (!bv || !bv->ownHost || !bv->wantCreate || bv->created) {
         return;
     }
+    MainWindow* win = bv->win;
     CreateWebView(bv, cx);
-    AppShellInvalidate(bv->win);
+    AppShellInvalidate(win);
+}
+
+// ng: gpui draws a popup menu in the frame, under the web view's native
+// window (orig's menus are windows of their own), so the region cuts it out
+void BrowserViewSetHoles(BrowserView* bv, const Vec<Rect>& holes) {
+    if (!bv) {
+        return;
+    }
+    VecReset(bv->holes);
+    for (const Rect& r : holes) {
+        VecAppend(bv->holes, r);
+    }
+}
+
+static bool SameRects(const Vec<Rect>& a, const Vec<Rect>& b) {
+    if (len(a) != len(b)) {
+        return false;
+    }
+    for (int i = 0; i < len(a); i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static void ClipBrowserTop(BrowserView* bv, int top) {
 #if OS_WIN
-    if (top == bv->clipTop) {
+    if (top == bv->clipTop && SameRects(bv->holes, bv->clipHoles)) {
         return;
     }
     auto* controller = (ICoreWebView2Controller*)wry::WebViewControllerRaw(Raw(bv));
@@ -882,9 +1087,18 @@ static void ClipBrowserTop(BrowserView* bv, int top) {
     }
     // Clip the native surface without changing the page's viewport or scroll position.
     HRGN region = nullptr;
-    if (top > 0) {
-        Rect frame = HwndClientRect(AppShellNativeHwnd(bv->win));
+    if (top > 0 || len(bv->holes) > 0) {
+        HWND frameHwnd = AppShellNativeHwnd(bv->win);
+        Rect frame = HwndClientRect(frameHwnd);
         region = CreateRectRgn(0, AppShellDpiPx(bv->win, top), frame.dx, frame.dy);
+        // holes are in frame client pixels, the region in the host window's
+        for (const Rect& r : bv->holes) {
+            POINT pts[2] = {{r.x, r.y}, {r.x + r.dx, r.y + r.dy}};
+            MapWindowPoints(frameHwnd, hwnd, pts, 2);
+            HRGN hole = CreateRectRgn(pts[0].x, pts[0].y, pts[1].x, pts[1].y);
+            CombineRgn(region, region, hole, RGN_DIFF);
+            DeleteObject(hole);
+        }
     }
     if (!SetWindowRgn(hwnd, region, TRUE)) {
         if (region) {
@@ -893,12 +1107,19 @@ static void ClipBrowserTop(BrowserView* bv, int top) {
         return;
     }
     bv->clipTop = top;
+    VecReset(bv->clipHoles);
+    for (const Rect& r : bv->holes) {
+        VecAppend(bv->clipHoles, r);
+    }
 #endif
 }
 
 gp::El* BrowserViewBuild(BrowserView* bv, gp::Ctx* cx, int clipTop) {
     if (!bv) {
         return nullptr;
+    }
+    if (bv->md) {
+        return MarkdownViewBuild(bv->md, cx);
     }
     if (!bv->created) {
         bv->wantCreate = true;
@@ -920,7 +1141,10 @@ gp::El* BrowserViewBuild(BrowserView* bv, gp::Ctx* cx, int clipTop) {
             ->ItemsCenter()
             ->JustifyCenter()
             ->Bg(th.tokens.muted)
-            ->Child(gp::TextEl(cx->a, GStrL("No embedded browser (WebView2) is available"))->Font(14)->Fg(th.mutedFg));
+            ->Child(
+                gp::TextEl(cx->a, GpuiDup(cx->a, fmt("No embedded browser (%s) is available", Str(kWebViewRuntime))))
+                    ->Font(14)
+                    ->Fg(th.mutedFg));
     }
     if (len(bv->pendingUrl) > 0) {
         wry::WebView* raw = Raw(bv);
@@ -930,11 +1154,11 @@ gp::El* BrowserViewBuild(BrowserView* bv, gp::Ctx* cx, int clipTop) {
         }
     }
     ClipBrowserTop(bv, clipTop);
-    // The web view stays hidden until the page loads. Without this fill the
-    // capture (and the user) sees the window's white ground instead of the theme.
+    // The web view is transparent, so this is what shows through a page that
+    // does not paint its own ground. An unset color is white.
     gp::El* host = gp::Div(cx->a)->SizeFull();
     if (ColorSkipsPaint(bv->background)) {
-        host->Bg(gp::ThemeNow(cx->app).tokens.muted);
+        host->Bg(ToGpui(kColWhite));
     } else {
         host->Bg(ToGpui(bv->background));
     }

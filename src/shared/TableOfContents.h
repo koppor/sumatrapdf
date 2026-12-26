@@ -9,6 +9,8 @@ void ToggleTocBox(MainWindow*);
 void LoadTocTree(MainWindow*);
 // rebuild the tree view after the controller replaced its TocTree
 void ReloadTocTree(WindowTab*);
+void RefreshTocFavorites(MainWindow*);
+bool HasTocForTab(WindowTab*);
 void UpdateTocSelection(MainWindow*, int currPageNo);
 void ExpandTocToCurrentPage(MainWindow*);
 void UpdateTocExpansionState(Vec<int>& tocState, MainWindow*, TocTree*);
@@ -31,6 +33,16 @@ void TocTreeItemSelectedByKey(MainWindow*, TocItem*);
 // the bookmarks pane's context menu, built and executed from the pane
 MenuModel* BuildTocContextMenu(MainWindow*, TocItem*);
 void TocContextMenuCommand(MainWindow*, TocItem*, int cmdId);
+// the commands that edit PDF bookmarks, for the bookmarks pane's context menu
+extern const int gPdfBookmarkCmds[];
+extern const int gPdfBookmarkCmdsCount;
+bool IsPdfBookmarkCommand(int cmdId);
+bool CanEditPdfBookmark(MainWindow*, TocItem*, int cmdId);
+void RunPdfBookmarkCommand(MainWindow*, TocItem*, int cmdId);
+enum class PdfBookmarkEdit;
+bool CanDragPdfBookmark(MainWindow*, TocItem*);
+bool CanDropPdfBookmark(TocItem* source, TocItem* target, PdfBookmarkEdit);
+void DropPdfBookmark(MainWindow*, TocItem* source, TocItem* target, PdfBookmarkEdit);
 void TocExpandAll(MainWindow*);
 void TocCollapseAll(MainWindow*);
 void TocExpandToLevel(MainWindow*, int level);

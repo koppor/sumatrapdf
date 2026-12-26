@@ -4,6 +4,11 @@
 // --- shared by TableOfContentsCommon.cpp and each app's TableOfContents.cpp ---
 
 IPageDestination* SnapshotDestForDeferredNav(IPageDestination* dest, int tocPageNo);
+bool HasTocFavoritesGroup(TocTree* tree);
+TocTree* LoadSidebarToc(WindowTab*);
+bool FollowTocFavorite(MainWindow*, IPageDestination*);
+IPageDestination* NewTocFavoriteDest(Str storedPage, PointF scrollPos, int page);
+bool IsTocFavoriteDest(IPageDestination*);
 TocItem* FindTocItemByTitlePage(TocItem* item, Str title, int pageNo);
 struct GoToTocLinkData {
     WindowTab* tab = nullptr;
@@ -27,6 +32,7 @@ GoToTocLinkData* NewGoToTocLinkData(MainWindow* win, TocItem* tocItem, bool sele
 void CollectTocItemsOnPage(TreeModel* tm, int pageNo, Vec<TocItem*>& out);
 bool TocMatchingItemsContains(const Vec<TocItem*>& items, TocItem* item);
 bool TocMatchingItemsEq(const Vec<TocItem*>& a, const Vec<TocItem*>& b);
+Color TocItemTextColor(const TocItem* item, Color bg, Color text, bool focusedSelection);
 void GetLeftRightCounts(TocItem* node, int& l2r, int& r2l);
 void SetInitialExpandState(TocItem* item, Vec<int>& tocState);
 void AddFavoriteFromToc(MainWindow* win, TocItem* dti);
@@ -36,6 +42,11 @@ TocItem* FilterTocItemRec(TocItem* item, const StrVec& words);
 
 // implemented by each app
 void GoToTocLink(GoToTocLinkData* d);
+bool IsSidebarVisible(MainWindow* win);
+void ShowSidebarForToggle(MainWindow* win);
+
+void ToggleSidebar(MainWindow* win);
+bool RestoreHiddenSidebar(MainWindow* win);
 
 TocItem* TreeItemForPageNo(TreeModel* tm, int pageNo);
 TocItem* TreeItemForChapter(TreeModel* tm, int chapter, int pageNo);

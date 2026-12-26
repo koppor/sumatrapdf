@@ -19,6 +19,7 @@
 #include "SvgIcons.h"
 #include "Toolbar.h"
 #include "SearchAndDDE.h"
+#include "SearchAndDDECommon.h"
 #include "FindWindow.h"
 #include "Translations.h"
 #include "FindBar.h"
@@ -50,7 +51,21 @@ TempStr FindUiStateResultTemp(Str action, int* exitCodeOut) {
         out.Append(StrL("ERROR no-window\n"));
         return finish(1);
     }
-    if (str::Eq(action, StrL("show-all"))) {
+    if (str::Eq(action, StrL("language-cn")) || str::Eq(action, StrL("language-en"))) {
+        MainWindow* first = gWindows[0];
+        TempStr text = FindEditTextTemp(first);
+        int start, end, newStart, newEnd;
+        FindEditGetSelection(first, start, end);
+        SetCurrentLanguageAndRefreshUI(str::Eq(action, StrL("language-cn")) ? StrL("cn") : StrL("en"));
+        FindEditGetSelection(first, newStart, newEnd);
+        if (!str::Eq(text, FindEditTextTemp(first)) || start != newStart || end != newEnd) {
+            out.Append(StrL("ERROR language switch changed search text or selection"));
+            return finish(1);
+        }
+        for (MainWindow* w : gWindows) {
+            out.Append(FindLanguageStateTemp(w));
+        }
+    } else if (str::Eq(action, StrL("show-all"))) {
         for (MainWindow* w : gWindows) {
             ShowFindBar(w);
         }
@@ -87,7 +102,7 @@ TempStr FindUiStateResultTemp(Str action, int* exitCodeOut) {
     if (dm && dm->textSearch && len(dm->textSearch->result) > 0) {
         hitPage = dm->textSearch->result[0].pageNo;
     }
-    bool busy = first->findThread || first->findCountThread || first->findDebouncePending;
+    bool busy = first->findThread || first->findCountThread || FindDebouncePending(first);
     int page = first->ctrl ? first->ctrl->CurrentPageNo() : 0;
     out.Append(
         fmt("OK windows=%d docs=%d pref=%d compact=%d floating=%d firstTextLen=%d matches=%d hitPage=%d "

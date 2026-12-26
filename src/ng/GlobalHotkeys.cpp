@@ -12,6 +12,7 @@
 #include "Notifications.h"
 #include "MainWindow.h"
 #include "SumatraPDF.h"
+#include "SumatraConfig.h"
 #include "Screenshot.h"
 #include "AppSettings.h"
 #include "gui/AppShell.h"
@@ -71,7 +72,7 @@ void RegisterGlobalHotkeys(HWND hwnd) {
     if (!VecContains(gActiveFrameHwndMRU, hwnd)) {
         VecAppend(gActiveFrameHwndMRU, hwnd);
     }
-    if (IsOtherSumatraProcessRunning()) {
+    if (!gForTesting && IsOtherSumatraProcessRunning()) {
         return;
     }
     if (gGlobalHotkeysHwnd && gGlobalHotkeysHwnd != hwnd) {
@@ -102,8 +103,8 @@ void RegisterGlobalHotkeys(HWND hwnd) {
         UINT mod = ShortcutToHotkeyMod(ks);
         UINT vk = ks.vk;
         int hotkeyId = kGlobalHotkeyBaseId + idx++;
-        BOOL ok = RegisterHotKey(hwnd, hotkeyId, mod, vk);
-        if (!ok) {
+        // Test instances dispatch synthetic WM_HOTKEY without claiming system shortcuts.
+        if (!gForTesting && !RegisterHotKey(hwnd, hotkeyId, mod, vk)) {
             MaybeDelayedWarningNotification(fmt("Couldn't register '%s' global hotkey for '%s'", sc->key, sc->cmd));
             continue;
         }
@@ -111,8 +112,7 @@ void RegisterGlobalHotkeys(HWND hwnd) {
         if (cmdId <= 0) {
             cmdId = GetCommandIdByName(sc->cmd);
         }
-        GlobalHotkeyInfo info{hotkeyId, cmdId, sc->key, sc->cmd};
-        VecAppend(gGlobalHotkeys, info);
+        AddGlobalHotkey(hotkeyId, cmdId, sc->key, sc->cmd);
         logf("RegisterGlobalHotkeys: '%s' -> %s (%d)\n", sc->key, sc->cmd, cmdId);
     }
 }

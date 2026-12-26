@@ -13,11 +13,7 @@ uint distSq(int x, int y) {
 }
 // underscore is mainly used for programming and is thus considered a word character
 bool isWordChar(int c) {
-#if OS_WIN
-    return (c > 0 && c <= 0xffff && IsCharAlphaNumericW((WCHAR)c)) || c == '_';
-#else
-    return (c > 0 && c <= 0xffff && iswalnum((wint_t)c)) || c == '_';
-#endif
+    return (c > 0 && c <= 0xffff && IsAlNumW(c)) || c == '_';
 }
 
 static bool isDigit(int c) {
@@ -26,8 +22,18 @@ static bool isDigit(int c) {
 
 TextSelection::TextSelection(EngineBase* engine) : engine(engine) {}
 
+// r's ends in reading order
+static void OrderRange(const TextRange& r, int* fromPage, int* fromGlyph, int* toPage, int* toGlyph) {
+    bool reverse = r.endPage != r.startPage ? r.endPage < r.startPage : r.endGlyph < r.startGlyph;
+    *fromPage = reverse ? r.endPage : r.startPage;
+    *fromGlyph = reverse ? r.endGlyph : r.startGlyph;
+    *toPage = reverse ? r.startPage : r.endPage;
+    *toGlyph = reverse ? r.startGlyph : r.endGlyph;
+}
+
 void TextSelection::Reset() {
     VecReset(result);
+    VecReset(added);
     wordStartPage = wordStartGlyph = wordEndPage = wordEndGlyph = -1;
 }
 
@@ -369,6 +375,8 @@ static void AppendSelectedLines(Str text, Rect* coords, int textLen, int glyph, 
     }
 
     const PageLine* prev = nullptr;
+    int cpCursor = 0;
+    int byteCursor = 0;
     for (const PageLine& l : lines) {
         if (!selected(l)) {
             continue;
@@ -395,7 +403,18 @@ static void AppendSelectedLines(Str text, Rect* coords, int textLen, int glyph, 
             }
         }
         if (to > from) {
-            b.Append(Utf8SliceByCodepoints(text, from, to - from));
+            // Advance running UTF-8 cursor instead of rescanning from byte 0 per line.
+            if (from < cpCursor) {
+                cpCursor = 0;
+                byteCursor = 0;
+            }
+            Str tail(text.s + byteCursor, text.len - byteCursor);
+            Str slice = Utf8SliceByCodepoints(tail, from - cpCursor, to - from);
+            b.Append(slice);
+            if (slice.s) {
+                byteCursor = (int)((slice.s - text.s) + slice.len);
+                cpCursor = to;
+            }
         }
         if (len(b) > 0) {
             out->Append(ToStr(b));
@@ -492,22 +511,31 @@ void TextSelection::SelectUpTo(int pageNo, int glyphIx) {
     }
 
     VecClear(result);
-    int fromPage, fromGlyph, toPage, toGlyph;
-    GetGlyphRange(&fromPage, &fromGlyph, &toPage, &toGlyph);
+    for (const TextRange& r : Ranges()) {
+        int fromPage, fromGlyph, toPage, toGlyph;
+        OrderRange(r, &fromPage, &fromGlyph, &toPage, &toGlyph);
+        for (int page = fromPage; page <= toPage; page++) {
+            int textLen = 0;
+            engine->GetTextForPage(page, &textLen);
 
-    for (int page = fromPage; page <= toPage; page++) {
-        int textLen = 0;
-        engine->GetTextForPage(page, &textLen);
-
-        int glyph = page == fromPage ? fromGlyph : 0;
-        int end = page == toPage ? toGlyph : textLen;
-        glyph = std::max(glyph, 0);
-        end = std::min(end, textLen);
-        int length = end - glyph;
-        if (length > 0) {
-            FillResultRects(this, page, glyph, length);
+            int glyph = page == fromPage ? fromGlyph : 0;
+            int end = page == toPage ? toGlyph : textLen;
+            glyph = std::max(glyph, 0);
+            end = std::min(end, textLen);
+            int length = end - glyph;
+            if (length > 0) {
+                FillResultRects(this, page, glyph, length);
+            }
         }
     }
+}
+
+Vec<TextRange> TextSelection::Ranges() const {
+    Vec<TextRange> res = added;
+    if (startPage != -1 && startGlyph != -1 && endPage != -1 && endGlyph != -1) {
+        VecAppend(res, TextRange{startPage, startGlyph, endPage, endGlyph});
+    }
+    return res;
 }
 
 static int CountDigits(Str text, int& byteIdx, int maxCount, int (*step)(Str, int&)) {
@@ -696,6 +724,7 @@ void TextSelection::SelectWordsUpTo(int pageNo, double x, double y) {
 
 void TextSelection::CopySelection(TextSelection* orig) {
     Reset();
+    added = orig->added;
     StartAt(orig->startPage, orig->startGlyph);
     SelectUpTo(orig->endPage, orig->endGlyph);
 }
@@ -703,18 +732,19 @@ void TextSelection::CopySelection(TextSelection* orig) {
 TempStr TextSelection::ExtractTextTemp(Str lineSep) {
     StrVec lines;
 
-    int fromPage, fromGlyph, toPage, toGlyph;
-    GetGlyphRange(&fromPage, &fromGlyph, &toPage, &toGlyph);
-
     // callers joining with " " want one flat line, not restored indentation
     bool layout = str::ContainsChar(lineSep, '\n');
-    for (int page = fromPage; page <= toPage; page++) {
-        int textLen;
-        engine->GetTextForPage(page, &textLen);
-        int glyph = page == fromPage ? fromGlyph : 0;
-        int length = (page == toPage ? toGlyph : textLen) - glyph;
-        if (length > 0) {
-            FillResultRects(this, page, glyph, length, &lines, layout);
+    for (const TextRange& r : Ranges()) {
+        int fromPage, fromGlyph, toPage, toGlyph;
+        OrderRange(r, &fromPage, &fromGlyph, &toPage, &toGlyph);
+        for (int page = fromPage; page <= toPage; page++) {
+            int textLen;
+            engine->GetTextForPage(page, &textLen);
+            int glyph = page == fromPage ? fromGlyph : 0;
+            int length = (page == toPage ? toGlyph : textLen) - glyph;
+            if (length > 0) {
+                FillResultRects(this, page, glyph, length, &lines, layout);
+            }
         }
     }
 
@@ -722,11 +752,7 @@ TempStr TextSelection::ExtractTextTemp(Str lineSep) {
 }
 
 void TextSelection::GetGlyphRange(int* fromPage, int* fromGlyph, int* toPage, int* toGlyph) const {
-    bool reverse = PosBefore(endPage, endGlyph, startPage, startGlyph);
-    *fromPage = reverse ? endPage : startPage;
-    *fromGlyph = reverse ? endGlyph : startGlyph;
-    *toPage = reverse ? startPage : endPage;
-    *toGlyph = reverse ? startGlyph : endGlyph;
+    OrderRange(TextRange{startPage, startGlyph, endPage, endGlyph}, fromPage, fromGlyph, toPage, toGlyph);
 }
 
 // Cross a page boundary, landing at its first or last glyph.
@@ -791,18 +817,32 @@ static bool MoveFreeEndByWord(EngineBase* engine, int& page, int& glyph, int dir
     return true;
 }
 
-// True if glyph i is a zero-width newline (line break in the page text stream).
-static bool IsLineBreakAt(Str text, Rect* coords, int i, int textLen) {
-    if (i < 0 || i >= textLen || !coords) {
-        return false;
+// Not every glyph has a box to work from: line breaks are zero-width and spaces
+// can come back with no height. Find the nearest one that does, preferring the
+// glyph before the caret so the caret lands at the end of the text to its left.
+bool GlyphHasBox(Rect* coords, int i) {
+    return coords[i].dy > 0 && (coords[i].x || coords[i].dx);
+}
+
+int NearestGlyphWithBox(Rect* coords, int textLen, int ix, bool* isBeforeOut) {
+    ix = ClampI(ix, 0, textLen - 1);
+    for (int i = ix; i >= 0; i--) {
+        if (GlyphHasBox(coords, i)) {
+            if (isBeforeOut) {
+                *isBeforeOut = i < ix;
+            }
+            return i;
+        }
     }
-    if (coords[i].x || coords[i].dx) {
-        return false;
+    for (int i = ix + 1; i < textLen; i++) {
+        if (GlyphHasBox(coords, i)) {
+            if (isBeforeOut) {
+                *isBeforeOut = false;
+            }
+            return i;
+        }
     }
-    int byteIdx = Utf8CodepointToByteIndex(text, i);
-    int nextByte = byteIdx;
-    int c = Utf8CodepointNext(text, nextByte);
-    return c == '\n';
+    return -1;
 }
 
 // Move free end by one visual line (same x when possible). dir +1 = next line.
@@ -810,43 +850,45 @@ static bool MoveFreeEndByLine(EngineBase* engine, int& page, int& glyph, int dir
     int nPages = engine->PageCount();
     Rect* coords = nullptr;
     int textLen = 0;
-    Str text = engine->GetTextForPage(page, &textLen, &coords);
+    engine->GetTextForPage(page, &textLen, &coords);
     if (textLen <= 0 || !coords) {
         return MoveTextPage(engine, page, glyph, dir, nPages);
     }
 
-    // reference point: center of the glyph left of the free end (or first glyph)
-    int refIx = ClampI(glyph, 1, textLen) - 1;
-    while (refIx > 0 && !coords[refIx].x && !coords[refIx].dx && !IsLineBreakAt(text, coords, refIx, textLen)) {
-        refIx--;
+    // At page end the glyph to the left can be a trailing newline with no box.
+    int refIx = NearestGlyphWithBox(coords, textLen, glyph - 1);
+    if (refIx < 0) {
+        return MoveTextPage(engine, page, glyph, dir, nPages);
     }
     int refX = coords[refIx].x + (coords[refIx].dx / 2);
     int refY = coords[refIx].y + (coords[refIx].dy / 2);
-    int lineH = coords[refIx].dy > 0 ? coords[refIx].dy : 12;
+    int lineH = coords[refIx].dy;
     int ySlop = std::max(lineH / 2, 2);
 
     int bestIx = -1;
     int bestDist = INT_MAX;
-    int targetBandY = -1;
+    int targetBandY = 0;
+    bool hasTargetBand = false;
 
     bool forward = dir > 0;
     for (int i = 0; i < textLen; i++) {
-        if (!coords[i].x && !coords[i].dx) {
+        if (!GlyphHasBox(coords, i)) {
             continue;
         }
         int cy = coords[i].y + (coords[i].dy / 2);
         if (forward ? cy <= refY + ySlop : cy >= refY - ySlop) {
             continue;
         }
-        if (targetBandY < 0 || (forward ? cy < targetBandY : cy > targetBandY)) {
+        if (!hasTargetBand || (forward ? cy < targetBandY : cy > targetBandY)) {
             targetBandY = cy;
+            hasTargetBand = true;
         }
     }
-    if (targetBandY < 0) {
+    if (!hasTargetBand) {
         return MoveTextPage(engine, page, glyph, dir, nPages);
     }
     for (int i = 0; i < textLen; i++) {
-        if (!coords[i].x && !coords[i].dx) {
+        if (!GlyphHasBox(coords, i)) {
             continue;
         }
         int cy = coords[i].y + (coords[i].dy / 2);

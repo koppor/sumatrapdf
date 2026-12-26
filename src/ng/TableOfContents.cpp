@@ -10,7 +10,6 @@
 // there is no second copy of the tree to keep in sync.
 
 #include "base/Base.h"
-#include "base/BitManip.h"
 #include "base/File.h"
 #include "base/UITask.h"
 
@@ -70,7 +69,9 @@ void GoToTocLink(GoToTocLinkData* d) {
     // isn't unselected in UpdateTocSelection right again
     win->tocKeepSelection = true;
     if (d->dest) {
-        ctrl->HandleLink(d->dest, win->linkHandler);
+        if (!FollowTocFavorite(win, d->dest)) {
+            ctrl->HandleLink(d->dest, win->linkHandler);
+        }
     } else if (d->pageNo > 0) {
         ctrl->GoToPage(d->pageNo, true);
     }
@@ -132,7 +133,7 @@ void ClearTocBox(MainWindow* win) {
 
     win->tocLoaded = false;
 
-    SidebarSetTocSelection(win, nullptr);
+    SidebarClearTocItems(win);
     VecReset(win->tocMatchingItems);
 
     // clear filter state
@@ -240,11 +241,13 @@ void ExpandTocToCurrentPage(MainWindow* win) {
         return;
     }
     // make sure the bookmarks (table of contents) sidebar is visible
-    if (!win->uiState.tocVisible) {
-        SetTocVisibility(win, true);
+    // the panel that's open can show thumbnails or favorites instead
+    if (!SidebarContentVisible(win, SidebarContent::Bookmarks)) {
+        SidebarToggleBookmarks(win);
     }
-    TocTree* tm = CurrentTocTree(win);
-    if (!win->tocLoaded || !win->uiState.tocVisible || !tm) {
+    WindowTab* tab = win->CurrentTab();
+    TocTree* tm = tab ? tab->currToc : nullptr;
+    if (!win->tocLoaded || !SidebarContentVisible(win, SidebarContent::Bookmarks) || !tm) {
         return;
     }
     int currPageNo = win->ctrl->CurrentPageNo();
@@ -258,6 +261,11 @@ void ExpandTocToCurrentPage(MainWindow* win) {
     }
     if (!item) {
         return;
+    }
+    // a filter can hide the item
+    if (len(SidebarTocFilterTextTemp(win)) > 0) {
+        SidebarSetTocFilterText(win, StrL(""));
+        TocFilterChanged(win);
     }
     SidebarRevealTocItem(win, item);
     SetTocMultiHighlight(win, tm, item);
@@ -404,6 +412,12 @@ MenuModel* BuildTocContextMenu(MainWindow* win, TocItem* dti) {
         pageNo = PageDestGetPageNo(dest);
     }
     MenuModel* popup = BuildMenuFromDef(menuDefContextToc, nullptr);
+    for (int i = 0; i < gPdfBookmarkCmdsCount; i++) {
+        int cmd = gPdfBookmarkCmds[i];
+        if (!CanEditPdfBookmark(win, dti, cmd)) {
+            MenuRemove(popup, cmd);
+        }
+    }
     if (!dti || !dti->child) {
         MenuRemove(popup, CmdTocExpandChapter);
         MenuRemove(popup, CmdTocCollapseChapter);
@@ -437,12 +451,12 @@ MenuModel* BuildTocContextMenu(MainWindow* win, TocItem* dti) {
         TempStr delText;
         if (win->ctrl->HasChapters()) {
             Location loc = win->ctrl->LocationFromPageNo(pageNo);
-            addText = fmt(Tr("Add chapter %d page %d to favorites").s, loc.chapter, loc.page);
-            delText = fmt(Tr("Remove chapter %d page %d from favorites").s, loc.chapter, loc.page);
+            addText = fmt(Tr("Add Chapter %d Page %d to Favorites").s, loc.chapter, loc.page);
+            delText = fmt(Tr("Remove Chapter %d Page %d from Favorites").s, loc.chapter, loc.page);
         } else {
-            TempStr pageLabel = win->ctrl->GetPageLabeTemp(pageNo);
-            addText = fmt(Tr("Add page %s to favorites").s, pageLabel);
-            delText = fmt(Tr("Remove page %s from favorites").s, pageLabel);
+            TempStr pageLabel = win->ctrl->GetPageLabelTemp(pageNo);
+            addText = fmt(Tr("Add Page %s to Favorites").s, pageLabel);
+            delText = fmt(Tr("Remove Page %s from Favorites").s, pageLabel);
         }
 
         if (isBookmarked) {
@@ -507,6 +521,10 @@ static void SaveEmbeddedFile(WindowTab* tab, IPageDestination* dest) {
 }
 
 void TocContextMenuCommand(MainWindow* win, TocItem* dti, int cmd) {
+    if (IsPdfBookmarkCommand(cmd)) {
+        RunPdfBookmarkCommand(win, dti, cmd);
+        return;
+    }
     logf("TocContextMenuCommand: %d (%s) on '%s'\n", cmd, GetCommandName(cmd), dti ? dti->title : Str{});
     Str filePath = win->ctrl ? win->ctrl->GetFilePath() : Str{};
     int pageNo = 0;
@@ -586,7 +604,7 @@ void LoadTocTree(MainWindow* win) {
     tab->currToc = nullptr;
     SidebarSetTocFilterText(win, StrL(""));
 
-    auto* tocTree = tab->ctrl->GetToc();
+    auto* tocTree = LoadSidebarToc(tab);
     if (!tocTree || !tocTree->root) {
         return;
     }
@@ -597,11 +615,13 @@ void LoadTocTree(MainWindow* win) {
     // consider a ToC tree right-to-left if a more than half of the
     // alphabetic characters are in a right-to-left script
     int l2r = 0, r2l = 0;
-    GetLeftRightCounts(tocTree->root, l2r, r2l);
+    TocItem* first = tocTree->root->child;
+    TocItem* outline = HasTocFavoritesGroup(tocTree) ? first->next : first;
+    GetLeftRightCounts(outline ? outline : first, l2r, r2l);
     SidebarSetTocRtl(win, r2l > l2r);
 
     SetInitialExpandState(tocTree->root, tab->tocState);
-    AutoExpandTopLevelItems(tocTree->root->child);
+    AutoExpandTopLevelItems(outline);
 }
 
 // The controller swapped in a different TocTree (the markdown / html TOC is
@@ -632,6 +652,7 @@ void ReloadTocTree(WindowTab* tab) {
     int currPageNo = win->currPageNo;
 
     ClearTocBox(win);
+    win->currPageNo = currPageNo;
     LoadTocTree(win);
 
     if (!tab->currToc) {
@@ -648,6 +669,25 @@ void ReloadTocTree(WindowTab* tab) {
     }
     // nothing matched (or nothing was selected): fall back to the current page
     UpdateTocSelection(win, currPageNo);
+}
+
+void RefreshTocFavorites(MainWindow* win) {
+    WindowTab* tab = win->CurrentTab();
+    if (!tab || !tab->ctrl || !win->tocLoaded) {
+        return;
+    }
+    FileState* fs = GetFavByFilePath(tab->ctrl->GetFilePath());
+    if (!HasTocFavoritesGroup(tab->sidebarToc) && (!fs || len(*fs->favorites) == 0)) {
+        return;
+    }
+    UpdateTocExpansionState(tab->tocState, win, tab->currToc);
+    TempStr filter = str::DupTemp(SidebarTocFilterTextTemp(win));
+    ReloadTocTree(tab);
+    if (len(filter)) {
+        SidebarSetTocFilterText(win, filter);
+        TocFilterChanged(win);
+    }
+    AppShellInvalidate(win);
 }
 
 // --- the bookmark filter ----------------------------------------------------

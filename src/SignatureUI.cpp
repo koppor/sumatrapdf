@@ -73,7 +73,7 @@ struct SignaturesCtrl : VirtListBox {
 
     void DrawRow(DrawItemEvent* ev);
     void OnSelected();
-    void OnOpen();
+    void OnOpen(Point);
 };
 
 void SignaturesCtrl::DrawRow(DrawItemEvent* ev) {
@@ -98,7 +98,7 @@ void SignaturesCtrl::DrawRow(DrawItemEvent* ev) {
     Color col = GetColor(kColListText);
     gfx->DrawText(len(e->signer) > 0 ? e->signer : Tr("Unknown signer"), rcText, gfxTextEllipsis | gfxTextVCenter, font,
                   col);
-    gfx->DrawText(e->status, rcStatus, gfxTextEllipsis | gfxTextVCenter, font, AccentColor(col, 40));
+    gfx->DrawText(Tr(e->status), rcStatus, gfxTextEllipsis | gfxTextVCenter, font, AccentColor(col, 40));
 }
 
 void SignaturesCtrl::OnSelected() {
@@ -109,7 +109,7 @@ void SignaturesCtrl::OnSelected() {
     }
 }
 
-void SignaturesCtrl::OnOpen() {
+void SignaturesCtrl::OnOpen(Point) {
     int i = GetCurrentSelection();
     if (i >= 0) {
         ShowSignatureDialog(win, i);
@@ -124,7 +124,7 @@ void CreateSignaturesCtrl(MainWindow* win) {
     c->SetModel(c->rows);
     c->onDrawItem = MkMethod1<SignaturesCtrl, VirtListBox::DrawItemEvent*, &SignaturesCtrl::DrawRow>(c);
     c->onSelectionChanged = MkMethod0<SignaturesCtrl, &SignaturesCtrl::OnSelected>(c);
-    c->onDoubleClick = MkMethod0<SignaturesCtrl, &SignaturesCtrl::OnOpen>(c);
+    c->onDoubleClick = MkMethod1<SignaturesCtrl, Point, &SignaturesCtrl::OnOpen>(c);
     c->SetIsVisible(false);
     win->signaturesCtrl = c;
     SignaturesCtrlColorsAndDpi(win, DpiGetForHwnd(win->hwndFrame));
@@ -179,6 +179,7 @@ struct SigBar {
     int builtDpi = 0;
     Color builtBg = 0;
     Color builtText = 0;
+    bool builtRtl = false;
 };
 
 static void OnSigBarClose(MainWindow* win) {
@@ -261,13 +262,16 @@ void SigBarUpdate(MainWindow* win) {
     SigBarColors(verdict, &bg, &txt);
     Str msg = OverallSigMessage(res->sum);
     SigBar* bar = win->sigBar;
-    if (bar->builtMsg == msg.s && bar->builtDpi == dpi && bar->builtBg == bg && bar->builtText == txt) {
+    bool isRtl = IsUIRtl();
+    if (bar->builtMsg == msg.s && bar->builtDpi == dpi && bar->builtBg == bg && bar->builtText == txt &&
+        bar->builtRtl == isRtl) {
         return;
     }
     bar->builtMsg = msg.s;
     bar->builtDpi = dpi;
     bar->builtBg = bg;
     bar->builtText = txt;
+    bar->builtRtl = isRtl;
     host->bgColor = bg;
 
     PlatformFont* font = DlgUiFont(kToolDlgTextFontPx);
@@ -277,6 +281,7 @@ void SigBarUpdate(MainWindow* win) {
     auto* row = new HBox();
     row->alignCross = CrossAxisAlign::CrossCenter;
     row->gap = pad;
+    row->rtl = isRtl;
     auto* icon = new VirtIconButton();
     icon->pixmap = VerdictPixmap(verdict, iconDx);
     row->AddChild(icon);
@@ -358,10 +363,11 @@ bool SignatureWnd::Create(MainWindow* w, const PdfSigEntry* e) {
     auto* head = new HBox();
     head->alignCross = CrossAxisAlign::CrossCenter;
     head->gap = DpiScale(kSigBarPadDx);
+    head->rtl = isRtl;
     auto* icon = new VirtIconButton();
     icon->pixmap = VerdictPixmap(e->verdict, DpiScale(kSigBarIconDx + 6));
     head->AddChild(icon);
-    head->AddChild(NewSigCaption(e->status, DlgUiFont(kSigStatusFontPx), SigVerdictColor(e->verdict)), 1);
+    head->AddChild(NewSigCaption(Tr(e->status), DlgUiFont(kSigStatusFontPx), SigVerdictColor(e->verdict)), 1);
     vbox->AddChild(new Padding(head, DpiScaledInsets(12, kToolDlgPadDx, 0, kToolDlgPadDx)));
 
     Edit::CreateArgs editArgs;
@@ -416,36 +422,11 @@ void ShowSignatureDialog(MainWindow* win, int entryIdx) {
 
 //--- the mark on a visible signature
 
-static bool MarksEnabled(MainWindow* win) {
-    return win->AsFixed() && !win->pdfAnnotationsToolbarEnabled;
-}
-
-static Rect SignatureScreenRect(DisplayModel* dm, const PdfSigEntry* e) {
-    if (e->rect.IsEmpty() || e->pageNo <= 0 || !dm->ValidPageNo(e->pageNo) || !dm->PageVisible(e->pageNo)) {
-        return {};
-    }
-    return dm->CvtToScreen(e->pageNo, e->rect);
-}
-
-static int SignatureAtPoint(MainWindow* win, Point pt) {
-    PdfSigResult* res = CurrentSignatures(win);
-    DisplayModel* dm = win->AsFixed();
-    if (!res || !dm || !MarksEnabled(win)) {
-        return -1;
-    }
-    for (int i = 0; i < len(res->entries); i++) {
-        if (SignatureScreenRect(dm, res->entries[i]).Contains(pt)) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 // a visible signature looks signed whatever its state: this says what it is
 void PaintSignatureMarks(MainWindow* win, Gfx* gfx) {
     PdfSigResult* res = CurrentSignatures(win);
-    DisplayModel* dm = win->AsFixed();
-    if (!res || !dm || !MarksEnabled(win)) {
+    DisplayModel* dm = SignatureMarkModel(win);
+    if (!res || !dm) {
         return;
     }
     int dx = DpiScaleByDpi(DpiGetForHwnd(win->hwndCanvas), kSigMarkDx);
@@ -458,28 +439,6 @@ void PaintSignatureMarks(MainWindow* win, Gfx* gfx) {
         gfx->FillEllipse(rc, MkRgb(0xff, 0xff, 0xff));
         gfx->DrawPixmap(VerdictPixmap(e->verdict, dx), rc);
     }
-}
-
-struct SigMarkClick {
-    MainWindow* win = nullptr;
-    int idx = 0;
-};
-
-static void OnSigMarkClick(SigMarkClick* c) {
-    if (IsMainWindowValid(c->win)) {
-        ShowSignatureDialog(c->win, c->idx);
-    }
-    delete c;
-}
-
-bool SigMarksOnLeftDown(MainWindow* win, int x, int y) {
-    int idx = SignatureAtPoint(win, Point{x, y});
-    if (idx < 0) {
-        return false;
-    }
-    auto* c = new SigMarkClick{win, idx};
-    uitask::Post(MkFunc0<SigMarkClick>(OnSigMarkClick, c), "SigMarkClick");
-    return true;
 }
 
 bool SigMarksOnSetCursor(MainWindow* win) {

@@ -115,6 +115,7 @@ struct Annotation;
 struct AnnotEditToolbar;
 struct AnnotFilterToolbar;
 struct AnnotTextPopup;
+struct CommentHover;
 struct MeasurementToolbar;
 
 // ng: orig's cursors that are bitmaps, which gpui's CursorKind cannot name;
@@ -123,9 +124,12 @@ enum class NativeCursor {
     None,
     // the hand of a drag-pan (orig's gCursorDrag)
     Drag,
+    OpenHand,
     LaserPointer,
     TextAnnotationPlacement,
     InkAnnotationPlacement,
+    // MouseMode zoom
+    Magnifier,
 };
 struct AnnotationHoverOverlay;
 struct RefHoverState;
@@ -145,6 +149,8 @@ enum class AnnotPlacementKind {
     Ink,
     // not placed: each text selection made while it's on is highlighted
     Highlighter,
+    // removes the ink strokes it is dragged over
+    Eraser,
 };
 
 struct AnnotPlacement {
@@ -157,10 +163,21 @@ struct AnnotPlacement {
     RectF rect;
     Vec<PointF> points;
     Vec<int> strokeCounts;
+    u64 inkGroupId = 0;
+    u64 inkReleasedAt = 0;
     bool circle = false;
     bool mouseDown = false;
     bool didDrag = false;
     bool constrain = false;
+    // an erase drag is under way, as one undo step
+    bool erasing = false;
+    // holding the pen still at the end of an ink stroke snaps it to a clean
+    // shape (InkShapes.cpp): where the hold started and for how long (ng)
+    Point inkHoldAnchor;
+    int inkHoldMs = 0;
+    // the InkShapeKind it snapped to (0: still freehand), in page coordinates
+    int inkShape = 0;
+    Vec<PointF> inkShapePoints;
 
     void Reset();
 };
@@ -194,6 +211,8 @@ struct CanvasScrollInfo {
 };
 
 struct StressTest;
+struct LaserTrail;
+struct ContentEditState;
 
 /* Describes information related to one window with (optional) a document
    on the screen */
@@ -205,6 +224,7 @@ struct MainWindow {
     MainWindow(const MainWindow&) = delete;
     MainWindow& operator=(const MainWindow&) = delete;
     ~MainWindow();
+    u64 lifetimeId = 0;
 
     bool IsCurrentTabAbout() const;
     bool IsDocLoaded() const;
@@ -311,10 +331,11 @@ struct MainWindow {
     float yScrollAccum = 0;
     // mouse wheel notches not yet turned into a scroll or a page flip
     int wheelAccumDelta = 0;
-    // Smooth mouse-wheel scrolling: exponential chase of scrollTargetY.
+    // Smooth mouse-wheel scrolling to scrollTargetY (SmoothScrollStep).
     // scrollAnimY is sub-pixel; only integer steps are applied to the view.
     int scrollTargetY = 0;
     double scrollAnimY = 0;
+    double scrollAnimVelocity = 0; // pixels per second
     bool scrollAnimActive = false;
     // the document and DisplayModel::viewChanges scrollTargetY was computed for
     DisplayModel* scrollAnimDm = nullptr;
@@ -352,6 +373,10 @@ struct MainWindow {
     bool textDragPending = false;
     // true when mouse down on image, waiting for drag (Windows: OLE drag-out)
     bool imageDragPending = false;
+    // MouseMode zoom: the press started a marquee zoom rectangle; with Ctrl a
+    // click zooms out and a drag is a rectangle selection
+    bool marqueeZoomPending = false;
+    bool marqueeZoomCtrl = false;
     IPageElement* imageDragElement = nullptr;
     int imageDragElementGen = 0; // engine's elementsGeneration when it was taken
     int imageDragPageNo = -1;    // page of imageDragElement for screen-rect / hotspot
@@ -362,6 +387,7 @@ struct MainWindow {
     // moving / resizing an existing rectangular selection
     SelectionDragEdge selectionDragEdge = SelectionDragEdge::None;
     Rect selectionEditOrig;
+    bool lockSelectionRatio = false;
     // a drag after a double click extends the selection a word at a time
     bool selectingByWord = false;
     // a long press with a finger selected a word and put a drag handle under
@@ -412,8 +438,6 @@ struct MainWindow {
     bool findMatchWholeWord = false;
     // find-as-you-type is debounced: orig arms a WM_TIMER on hwndFrame, here
     // the shell's tick counts this down and fires the deferred search.
-    // findDebouncePending mirrors findDebounce.IsArmed(): shared code reads it
-    bool findDebouncePending = false;
     Countdown findDebounce;
     // the current find session already recorded its starting view
     bool searchStartMarked = false;
@@ -489,7 +513,8 @@ struct MainWindow {
     bool sidebarOverlayHovered = false;
     // frame pixels SidebarWindowSize = grow added for the sidebar (0: none)
     int sidebarGrewFrameDx = 0;
-    // Windows: the frame's last non-maximized rectangle in screen pixels, for
+    bool sidebarHidden = false;
+    // the frame's last non-maximized rectangle in screen units, for
     // settings saved after the frame is gone (AppShellNormalWindowRect)
     Rect normalWindowRc;
     bool tocLoaded = false;
@@ -519,6 +544,8 @@ struct MainWindow {
 
     // orig's "Edit PDF" mode: the annotation button row under the toolbar
     bool pdfAnnotationsToolbarEnabled = false;
+    // Add Comment turned Edit PDF on for the comment editor: off when it closes
+    bool leaveEditPdfAfterContentsEdit = false;
     // the property row under the selected annotation, and the annotation list
     AnnotEditToolbar* annotEditToolbar = nullptr;
     AnnotFilterToolbar* annotFilterToolbar = nullptr;
@@ -530,6 +557,8 @@ struct MainWindow {
     bool annotListFloatPosUserSet = false;
     // read-only card with a clicked annotation's whole text
     AnnotTextPopup* annotTextPopup = nullptr;
+    // hovering a commented highlight shows its card (AnnotTextPopup.h)
+    CommentHover* commentHover = nullptr;
     // the canvas' cursor image; canvasCursor is the kind shown without one
     NativeCursor nativeCursor = NativeCursor::None;
     // Edit PDF: the card with the properties of the annotation under the cursor
@@ -570,13 +599,25 @@ struct MainWindow {
     // undo step
     bool pdfEditOperationActive = false;
     AnnotPlacement annotPlacement;
+    // "Edit page content" mode (ContentEditCommon.cpp); made on first use
+    ContentEditState* contentEdit = nullptr;
+    // the laser pointer's fading strokes (LaserPointerCursor.h); made on first use
+    LaserTrail* laserTrail = nullptr;
 
     // the page element the open context menu was opened on, highlighted while
     // it is up, and the canvas point every context-menu command works from
     RectF contextMenuHighlightRect;
     int contextMenuHighlightPageNo = 0;
+    // the element is text markup's comment: the marker hugs its lines
+    Annotation* contextMenuHighlightAnnot = nullptr;
     Point contextMenuPt;
     bool contextMenuPtValid = false;
+    // contextMenuPt on its page: the view can scroll while the menu is up
+    int contextMenuPageNo = 0;
+    PointF contextMenuPagePt;
+    // glyph under the click, so read aloud does not hit-test again after the scroll
+    int contextMenuReadPage = 0;
+    int contextMenuReadGlyph = -1;
 
     bool showSelection = false;
     // -quicklook: a chrome-less always-on-top preview window (Explorer Space)
@@ -644,6 +685,7 @@ bool IsMainWindowValidAndNotClosing(MainWindow*);
 bool IsCurrentTab(MainWindow* win, WindowTab* tab);
 bool IsWindowTabValid(WindowTab*);
 void PostForWindow(MainWindow*, void (*fn)(MainWindow*), Kind kind);
+void PostForWindow(MainWindow*, u64 lifetimeId, void (*fn)(MainWindow*), Kind kind);
 void PostForTab(WindowTab*, void (*fn)(WindowTab*), Kind kind);
 extern Vec<MainWindow*> gWindows;
 void CleanRemoteDestNameInPlace(Str& destName);

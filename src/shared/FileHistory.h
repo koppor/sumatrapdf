@@ -19,6 +19,17 @@ FileState* FileHistoryMarkFileLoaded(Str filePath);
 void FileHistoryDemote(Str filePath, bool hide = false);
 void FileHistoryGetFrequencyOrder(Vec<FileState*>& list);
 void FileHistoryGetRecentlyOpenedOrder(Vec<FileState*>& list);
+void FileHistoryMarkFileClosed(Str filePath);
+
+// HomePageSortByFrequentlyRead, HomePageSortBy
+enum class HomePageSort {
+    Opened,
+    Closed,
+    Frequency,
+};
+HomePageSort GetHomePageSort();
+// the order the home page lists the history in
+void FileHistoryGetHomePageOrder(Vec<FileState*>& list);
 void FileHistoryPurge(bool alwaysUseDefaultState = false);
 
 // what Reopen Last Closed brings back: one closed tab, or a closed window's tabs
@@ -29,7 +40,7 @@ struct ClosedDocuments {
     bool isWindow = false;
 };
 
-int RecentlyCloseDocumentsCount();
+int RecentlyClosedDocumentsCount();
 void RememberRecentlyClosedDocument(Str path);
 void RememberRecentlyClosedWindow(const StrVec& paths, int activeIdx);
 ClosedDocuments* PopRecentlyClosed();

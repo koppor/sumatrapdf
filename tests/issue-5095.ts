@@ -23,9 +23,9 @@ type Button = { visible: boolean; idx: number };
 // gives users this string as the starting point for their own
 const DEFAULT_LAYOUT =
   "CmdOpenFile CmdPrint | PageInfo CmdGoToPrevPage CmdGoToNextPage | " +
-  "CmdNavigateBack CmdNavigateForward | CmdToggleReadAloud | " +
+  "CmdNavigateBack CmdNavigateForward | CmdToggleAutoOcr CmdToggleReadAloud | " +
   "CmdZoomFitWidthAndContinuous CmdZoomFitPageAndSinglePage CmdRotateLeft CmdRotateRight " +
-  "CmdZoomOut CmdZoomIn | CmdFindFirst | CmdToggleEditPDF";
+  "CmdZoomOut CmdZoomCustom CmdZoomIn | CmdFindFirst | CmdToggleEditPDF";
 
 function makePdf(): string {
   // a bookmark, so the chapter buttons have something to go to
@@ -153,16 +153,16 @@ export async function testit(): Promise<void> {
     }
   }
   // optional buttons: not in the standard layout, on the toolbar when listed
-  const chapterCmds = ["CmdGoToPrevChapter", "CmdGoToNextChapter"];
+  const optionalCmds = ["CmdGoToPrevChapter", "CmdGoToNextChapter", "CmdToggleSidebar"];
   writeSettings(appdata, "");
-  const stdChapters = await readToolbar(appdata, pdf, chapterCmds);
-  writeSettings(appdata, "CmdGoToPrevChapter CmdGoToNextChapter | PageInfo");
-  const chapters = await readToolbar(appdata, pdf, chapterCmds);
-  for (const name of chapterCmds) {
-    if (stdChapters.get(name)!.visible) {
+  const stdOptional = await readToolbar(appdata, pdf, optionalCmds);
+  writeSettings(appdata, `${optionalCmds.join(" ")} | PageInfo`);
+  const customOptional = await readToolbar(appdata, pdf, optionalCmds);
+  for (const name of optionalCmds) {
+    if (stdOptional.get(name)!.visible) {
       throw new Error(`${name} is on the standard toolbar`);
     }
-    if (!chapters.get(name)!.visible) {
+    if (!customOptional.get(name)!.visible) {
       throw new Error(`${name} is missing although the layout lists it`);
     }
   }

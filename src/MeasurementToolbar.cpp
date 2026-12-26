@@ -22,6 +22,7 @@
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "MainWindow.h"
+#include "ContentEditCommon.h"
 #include "FileHistory.h"
 #include "SumatraPDF.h"
 #include "SumatraDialogs.h"
@@ -196,6 +197,7 @@ bool MeasurementToolbar::Create(MainWindow* mainWin) {
     args.visible = false;
     args.style = WS_POPUPWINDOW | WS_CAPTION;
     args.font = GetFont();
+    args.isRtl = IsUIRtl();
     CreateCustom(args);
     if (!hwnd) {
         return false;
@@ -270,6 +272,7 @@ bool MeasurementToolbar::Create(MainWindow* mainWin) {
     box->AddChild(result);
     box->AddChild(status);
     layout = new Padding(box, DpiScaledInsets(8));
+    LayoutSetRtl(layout, IsUIRtl());
 
     scale = DefaultScale();
     str::ReplaceWithCopy(&unit, StrL("pt"));
@@ -295,6 +298,7 @@ void ToggleMeasurement(MainWindow* win) {
         return;
     }
     CancelAnnotationPlacement(win);
+    ExitContentEdit(win);
     CloseSignDocumentDialog(win);
     win->DeleteToolTip();
     auto* bar = new MeasurementToolbar();

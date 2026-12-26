@@ -64,7 +64,8 @@ struct InstallerWnd {
     Checkbox* checkboxRegisterPreview = nullptr;
     Checkbox* checkboxRegisterThumbnails = nullptr;
     Checkbox* checkboxDesktopShortcut = nullptr;
-    int currProgress = 0;
+    // incremented by the installer thread
+    AtomicInt currProgress = 0;
     Progress* progressBar = nullptr;
     Button* btnExit = nullptr;
     Button* btnInstall = nullptr;
@@ -82,10 +83,10 @@ static void ProgressStep() {
         // when extracting with -x we don't create window
         return;
     }
-    gWnd->currProgress++;
+    int progress = AtomicIntInc(&gWnd->currProgress);
     if (gWnd->progressBar) {
         // possibly dangerous as is called on a thread
-        gWnd->progressBar->SetCurrent(gWnd->currProgress);
+        gWnd->progressBar->SetCurrent(progress);
     }
 }
 
@@ -976,8 +977,6 @@ static PreviewHandlers PreviewHandlersToInstall(Flags* cli) {
 }
 
 static void InstallerThread(Flags* cli) {
-    bool ok;
-
     gInstallFailed = true;
 
     TempStr installedExePath = path::JoinTemp(cli->installDir, Str(kExeName));
@@ -995,6 +994,12 @@ static void InstallerThread(Flags* cli) {
     // Prefer previous install's allUsers when restoring after a failed extract.
     bool freeAllUsers = gPrevInstall.allUsers || allUsers;
     ShellExtInstallState removedExts{};
+    // Check before touching files, so that a failed update leaves a working install.
+    if (allUsers && !CanWriteInstallRegistry(key)) {
+        NotifyFailed(Tr("Administrator access is required."));
+        goto Exit;
+    }
+
     FreeInstallationFilesInUse(cli->installDir, freeAllUsers, &removedExts);
     // SearchIndexer often keeps PdfFilter.dll mapped after unregister; stop it
     // before renames (started again in Exit).
@@ -1007,20 +1012,22 @@ static void InstallerThread(Flags* cli) {
         goto Exit;
     }
 
-    // for cleaner upgrades, remove registry entries and shortcuts from previous installations
-    // doing it unconditionally, because deleting non-existing things doesn't hurt
-    // (filter/preview already unregistered in FreeInstallationFilesInUse)
+    {
+        auto shortcut = cli->noDesktopShortcut ? DesktopShortcut::Omit : DesktopShortcut::Create;
+        InstallRegResult result = InstallRegistryInfo(key, cli->installDir, shortcut);
+        if (result != InstallRegResult::Complete) {
+            NotifyFailed(InstallRegError(result));
+            RestoreShellExtensions(removedExts);
+            goto Exit;
+        }
+    }
+
     UninstallPreviewDll();
     UninstallSearchFilter();
-    if (gPrevInstall.allUsers) {
-        RemoveInstallRegistryKeys(HKEY_LOCAL_MACHINE);
-        RemoveUninstallerRegistryInfo(HKEY_LOCAL_MACHINE);
-    }
-    RemoveInstallRegistryKeys(HKEY_CURRENT_USER);
-    RemoveUninstallerRegistryInfo(HKEY_CURRENT_USER);
+    RemovePreviousInstallRegistry(key, gPrevInstall.allUsers);
     RemoveAppShortcuts();
 
-    CopySettingsFile();
+    CopySettingsFile(cli);
 
     // mark them as uninstalled
     gPrevInstall.searchFilterInstalled = false;
@@ -1037,25 +1044,9 @@ static void InstallerThread(Flags* cli) {
 
     CreateAppShortcuts(allUsers, !cli->noDesktopShortcut, installedExePath);
 
-    // consider installation a success from here on
-    // (still warn, if we've failed to create the uninstaller, though)
-    gInstallFailed = false;
-
-    ok = WriteUninstallerRegistryInfo(key, allUsers, cli->installDir);
-    if (!ok) {
-        NotifyFailed(Tr("Failed to write the uninstallation information to the registry"));
-    }
-    // remembered for the next upgrade (GetPreviousInstallInfo)
-    LoggedWriteRegDWORD(key, GetRegPathUninstTemp(StrL(kAppName)), StrL(kRegDesktopShortcut),
-                        cli->noDesktopShortcut ? 0 : 1);
-
-    ok = WriteExtendedFileExtensionInfo(key, installedExePath);
-    if (!ok) {
-        NotifyFailed(Tr("Failed to write the extended file extension information to the registry"));
-    }
-
     AddInstallDirToPath(allUsers, cli->installDir);
 
+    gInstallFailed = false;
     ProgressStep();
     log(StrL("Installer thread finished\n"));
 Exit:
@@ -1209,7 +1200,14 @@ static void OnButtonInstall(InstallerWnd* wnd) {
     logf("OnButtonInstall: needsElevation=%d elevated=%d allUsers=%d dir='%s'\n", (int)needsElevation,
          (int)IsProcessRunningElevated(), (int)cli->allUsers, cli->installDir);
     if (needsElevation && !IsProcessRunningElevated()) {
-        RestartElevatedForAllUsers(cli);
+        // UAC declined or failed: stay, so another folder can be picked
+        if (RestartElevatedForAllUsers(cli) != 0) {
+            SetMsg(Tr("Administrator access is required."), kColorMsgFailed);
+            MessageBeep(MB_ICONEXCLAMATION);
+            wnd->btnInstall->SetIsEnabled(true);
+            InstallerRepaintNow();
+            return;
+        }
         ScheduleDeleteTempInstaller();
         ::ExitProcess(0);
     }
@@ -1311,7 +1309,7 @@ static void OnInstallationFinished(Flags* cli) {
     DeleteWnd(&gWnd->btnInstall);
     DeleteWnd(&gWnd->progressBar);
     auto isRtl = IsUIRtl();
-    if (!cli->fastInstall) {
+    if (!cli->fastInstall && !cli->installFromPortable) {
         gWnd->btnRunSumatra = CreateDefaultButton(gWnd->hwnd, Tr("Start SumatraPDF"), isRtl);
         gWnd->btnRunSumatra->onClick = MkFunc0Void(OnButtonStartSumatra);
     }
@@ -1319,9 +1317,10 @@ static void OnInstallationFinished(Flags* cli) {
     gMsgError = gFirstError;
     HwndRepaintNow(gWnd->hwnd);
 
-    if (cli->fastInstall) {
+    if (cli->fastInstall || cli->installFromPortable) {
         StartSumatra();
         ScheduleDeleteTempInstaller();
+        DeletePortableAfterInstall(cli);
         ::ExitProcess(0);
     }
 }
@@ -1730,6 +1729,13 @@ static LRESULT CALLBACK WndProcInstallerFrame(HWND hwnd, UINT msg, WPARAM wp, LP
             PostQuitMessage(0);
             break;
 
+        case WM_CLOSE:
+            // closing mid-install would leave *.copy files and unregistered shell extensions
+            if (gWnd->hThread) {
+                return 0;
+            }
+            return DefWindowProc(hwnd, msg, wp, lp);
+
         case WM_ERASEBKGND:
             return TRUE;
 
@@ -2025,7 +2031,7 @@ bool ExtractInstallerFiles(Str dir) {
     // extract. Dialog retries every 3s if a file stays locked; user can abort.
     // Legacy libmupdf.dll (through 3.6) is moved/deleted best-effort (different name).
     bool silent = gCliNew.silent || (gCli && gCli->silent);
-    bool skipSelfExe = gCli && gCli->justExtractFiles && IsExtractingOverSelf(dir);
+    bool skipSelfExe = gCli && (gCli->justExtractFiles || gCli->installFromPortable) && IsExtractingOverSelf(dir);
     if (!PrepareInstallDirByRenaming(dir, silent, skipSelfExe)) {
         log(StrL("ExtractInstallerFiles: PrepareInstallDirByRenaming failed\n"));
         // Some files may already be *.copy; put them back before aborting.
@@ -2105,6 +2111,13 @@ static bool ShouldInstallMismatchedArch(HWND hwndParent) {
 }
 
 int RunInstaller() {
+    if (gCli->installFromPortable) {
+        KeepTempInstaller();
+        if (!CanConvertPortable()) {
+            return 1;
+        }
+    }
+
     gLogRegistryCalls = true;
     trans::SetCurrentLangByCode(trans::DetectUserLang());
 
@@ -2119,6 +2132,7 @@ int RunInstaller() {
     gCliNew.silent = gCli->silent;
     gCliNew.runInstallNow = gCli->runInstallNow;
     gCliNew.fastInstall = gCli->fastInstall;
+    gCliNew.installFromPortable = gCli->installFromPortable;
     if (gCli->log) {
         installerLogPath = GetInstallerLogPath();
         bool removeLog = !gCli->runInstallNow;
@@ -2238,5 +2252,8 @@ Exit:
     str::Free(installerLogPath);
     str::Free(gFirstError);
 #endif
+    if (gCliNew.silent && gInstallStarted && !gInstallFailed) {
+        DeletePortableAfterInstall(&gCliNew);
+    }
     return ret;
 }

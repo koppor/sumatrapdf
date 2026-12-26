@@ -27,14 +27,30 @@ gpui::App* AppShellGetApp();
 // ng: the theme is installed before the first window opens, so the app has to
 // be known before AppShellCreateWindow()
 void AppShellSetApp(gpui::App*);
+void AppShellSyncDirection();
+bool AppShellSidebarOnRight();
 // a system setting changed (orig's WM_SETTINGCHANGE)
 void AppShellSettingChanged();
+// bind the keymap again from the accelerators, after a settings reload
+void AppShellRebindKeys();
 gpui::component::PopupMenu* AppShellMenuPopup(gpui::Ctx* cx, MenuModel* model, Str id, bool cues);
 // runs the event loop until the last window closes
 int AppShellRun(gpui::App* app);
-// height of the menu bar row above the canvas, in dips. Zero where the
-// menu bar is the OS one (macOS) rather than a row of the window.
+// the menu bar row's height for the default font, in dips
 constexpr int kMenuBarDy = 28;
+// the tab label's size for the default font, in dips; Home's margins are 1rem of it
+constexpr float kTabFontPx = 12;
+// gpui's AppMenuBar title size, in dips
+constexpr float kMenuBarFontPx = 14;
+// orig's GetAppFont / GetAppMenuFont: UIFontSize when it is set, else defPx
+float AppUiFontPx(float defPx);
+// orig's GetAppTreeFont: TreeFontSize, else UIFontSize, else defPx
+float AppTreeFontPx(float defPx);
+// height of the menu bar row above the canvas, in dips: kMenuBarDy, taller
+// for a big UIFontSize. Only meaningful where the bar is a row of the window.
+int MenuBarDy();
+// orig's GetTabbarHeight: kTabBarDy, taller for a big UIFontSize
+int TabBarDy();
 // true when the menu bar is the OS one, not a row of the window
 bool AppShellNativeMenu();
 // install the OS menu bar from the window's model. No-op when the bar is
@@ -65,6 +81,7 @@ void AppShellQuit();
 void AppShellActivateWindow(MainWindow* win);
 void AppShellNoteActivation(MainWindow* win, bool active);
 void AppShellRaiseAbove(MainWindow* win);
+void AppShellDefaultEsc(MainWindow* win);
 void AppShellMinimizeWindow(MainWindow* win);
 void AppShellRequestCloseWindow(MainWindow* win);
 bool AppShellIsFrameFocused(MainWindow* win);
@@ -137,6 +154,8 @@ void AppShellSetFullScreen(MainWindow* win, bool fullScreen, bool restoreMaximiz
 Rect AppShellWindowScreenRect(MainWindow* win);
 // the canvas (MainWindow::canvasRc) in screen pixels; empty on wasm
 Rect AppShellCanvasScreenRect(MainWindow* win);
+Point AppShellContentOrigin(MainWindow* win);
+Rect AppShellDipsToScreen(gpui::Window* gw, float x, float y, float dx, float dy);
 // moves / sizes the frame to `r` (outer rectangle, screen pixels; empty: leave
 // it) and maximizes it. False on wasm.
 bool AppShellPlaceWindow(MainWindow* win, Rect r, bool maximize);
@@ -168,6 +187,20 @@ void AppShellToggleDpiOverride();
 #if OS_DARWIN
 void AppShellHandleOpenDocs(gpui::App* app);
 void AppShellOpenDocsReady();
+// macOS full screen entered with the green button: make room for AppKit's
+// title bar while it's over the tabs.
+void AppShellHandleFullScreen();
+bool AppShellIsNativeFullScreen(MainWindow* win);
+bool AppShellExitNativeFullScreen(MainWindow* win);
+enum class FullScreenTest {
+    State,
+    Toggle,
+    ShowTitleBar,
+    HideTitleBar,
+    CloseBorderless
+};
+void AppShellTestFullScreen(MainWindow* win, FullScreenTest op);
+TempStr AppShellFullScreenStateTemp(MainWindow* win);
 #endif
 // presentation mode's auto-hidden cursor (orig hides it with SetCursor(null))
 void AppShellShowCursor(MainWindow* win, bool show);
@@ -175,6 +208,7 @@ void AppShellShowCursor(MainWindow* win, bool show);
 // when motion starts from an input handler, so it does not wait out that
 // cadence for the first frame.
 void AppShellRequestFastTick(MainWindow* win);
+void AppShellStartScrollFrames(MainWindow* win);
 // Fullscreen.PreventSleep: keep the display awake (Windows only for now)
 void AppShellPreventSleep(bool on);
 #if OS_WIN

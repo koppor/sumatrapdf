@@ -11,10 +11,12 @@ constexpr int kThumbnailFullDy = 212;
 
 struct Pixmap;
 struct FileState;
-struct RenderedBitmap;
-using OnBitmapRendered = Func1<RenderedBitmap*>;
+struct DocController;
 
 bool ThumbnailsAreFullPage();
+bool ThumbnailsShowLastRead();
+int ThumbnailPageForFileState(FileState* fs);
+void RefreshThumbnailOnClose(DocController* ctrl, bool skipHistory);
 Size ThumbnailFrameSize();
 Size ThumbnailDrawSize(Size thumb, Size frame);
 bool ThumbnailSizeMatchesType(Size sz);
@@ -34,4 +36,3 @@ TempStr GetThumbnailPathTemp(Str filePath);
 void DeleteThumbnailForFile(Str path);
 void EmptyThumbnailCacheDirectory();
 void HomePageThumbnailChanged(FileState* fs);
-void CreateChmThumbnail(Str path, const Size& size, const OnBitmapRendered* saveThumbnail);

@@ -2,6 +2,7 @@
    License: Simplified BSD (see COPYING.BSD) */
 
 #include "base/Base.h"
+#include "base/Dict.h"
 #include "base/LzmaSimpleArchive.h"
 #include "EmbeddedResources.h"
 
@@ -17,11 +18,24 @@ extern LANGID GetLangIdByIdx(int idx);
 #endif
 extern bool IsLangRtl(int langIdx);
 
-// A view into the shared language table.
-static Str gCurrLangCode;
-static int gCurrLangIdx = 0;
-// for each translation: english string followed by a translation
-static StrVec* gTranslationCache = nullptr;
+// Tr() returns borrowed strings that can outlive a language switch. Build a
+// catalog once per requested language and keep it immutable until shutdown.
+// Readers take one snapshot, including the language used for RTL and lookup.
+struct Catalog {
+    int langIdx;
+    dict::StrToInt index;
+    StrVec values;
+
+    Catalog(int idx, int count) : langIdx(idx), index(count * 2) {}
+};
+
+static Mutex gCatalogMutex;
+static Vec<Catalog*> gCatalogs;
+static AtomicPtr gCurrentCatalog = nullptr;
+
+static const Catalog* CurrentCatalog() {
+    return (const Catalog*)AtomicPtrGet(&gCurrentCatalog);
+}
 
 static TempStr UnescapeTemp(Str sOrig) {
     TempStr s = str::DupTemp(sOrig);
@@ -80,13 +94,8 @@ static TempStr UnescapeTemp(Str sOrig) {
     return s;
 }
 
-static void FreeTranslations() {
-    delete gTranslationCache;
-    gTranslationCache = nullptr;
-}
-
-static void ParseTranslationsTxt(Str d, Str langCode) {
-    TempStr langCodePref = str::JoinTemp(langCode, StrL(":"));
+static Catalog* ParseTranslationsTxt(Str d, int langIdx) {
+    TempStr langCodePref = str::JoinTemp(GetLangCodeByIdx(langIdx), StrL(":"));
 
     StrVec lines;
     Split(&lines, d, StrL("\n"), true);
@@ -99,9 +108,7 @@ static void ParseTranslationsTxt(Str d, Str langCode) {
     int nLines = len(lines);
     logf("ParseTranslationsTxt: %d lines, nStrings: %d\n", nLines, nStrings);
 
-    delete gTranslationCache;
-    gTranslationCache = new StrVec();
-    auto* c = gTranslationCache;
+    auto* catalog = new Catalog(langIdx, nStrings);
     int nUntranslated = 0;
 
     Str orig;
@@ -122,96 +129,70 @@ static void ParseTranslationsTxt(Str d, Str langCode) {
             }
             i++;
         }
+        // Keep the first of duplicate keys, including untranslated ones.
+        Str key = UnescapeTemp(orig);
+        catalog->index.Insert(key, len(catalog->values));
         if (len(trans) == 0) {
             nUntranslated++;
-        }
-        TempStr unescaped = UnescapeTemp(orig);
-        c->Append(unescaped);
-        if (len(trans) == 0) {
-            c->Append({});
+            catalog->values.Append({});
             continue;
         }
-        unescaped = UnescapeTemp(trans);
-        c->Append(unescaped);
+        Str value = UnescapeTemp(trans);
+        // Keep Change Language recognizable if the user picks a language
+        // accidentally. Build the suffix here so lookup never mutates storage.
+        if (str::ContainsI(key, StrL("Change Language")) && !str::ContainsI(value, StrL("Change Language"))) {
+            bool dots = str::EndsWith(value, StrL("..."));
+            if (dots) {
+                value.len -= 3;
+            }
+            value = str::JoinTemp(value, StrL(" (Change Language)"), dots ? StrL("...") : Str{});
+        }
+        catalog->values.Append(value);
     }
-    ReportDebugIf(len(*c) != nStrings * 2);
     if (nUntranslated > 0 && !str::Eq(langCodePref, StrL("en:"))) {
         logf("Untranslated strings: %d for lang '%s'\n", nUntranslated, langCodePref);
     }
+    return catalog;
 }
 
-// don't free the result
 Str GetTranslation(Str s) {
-    if (gCurrLangIdx == 0) {
-        // 0 is english, no translation needed
+    auto* catalog = CurrentCatalog();
+    int idx = -1;
+    if (!catalog || !catalog->langIdx || !catalog->index.Get(s, &idx)) {
         return s;
     }
-    auto* c = gTranslationCache;
-    if (!c) {
-        // translations failed to load (e.g. corrupted resource data)
-        return s;
-    }
-    int n = len(*c);
-    ReportDebugIf(n % 2 != 0);
-    n = n / 2;
-    int sLen = len(s);
-    for (int i = 0; i < n; i++) {
-        int idx = i * 2;
-        Str s2 = c->At(idx);
-        if (s2.len == sLen && str::Eq(s, s2)) {
-            Str tr = c->At(idx + 1);
-            if (len(tr) == 0) {
-                logf("Didn't find translation for '%s'\n", s);
-                return s;
-            }
-            // special case of "Change Language"
-            // if we accidentally change language, we want be able to
-            // change it back so add ("Change Language") to translation
-            if (str::ContainsI(s, StrL("Change Language")) && !str::ContainsI(tr, StrL("Change Language"))) {
-                tr = str::JoinTemp(tr, StrL(" (Change Language)"));
-            }
-            return tr;
-        }
-    }
-    ReportDebugIf(true);
-    return s;
+    Str tr = catalog->values.At(idx);
+    return len(tr) > 0 ? tr : s;
 }
 
 Str GetCurrentLangCode() {
-    return gCurrLangCode;
-}
-
-// when we can't load translations, reset the language to english so that
-// GetTranslation() doesn't try to use a gTranslationCache that was never built
-static void FallbackToEnglish() {
-    gCurrLangIdx = 0;
-    gCurrLangCode = GetLangCodeByIdx(0);
+    auto* catalog = CurrentCatalog();
+    return GetLangCodeByIdx(catalog ? catalog->langIdx : 0);
 }
 
 void SetCurrentLangByCode(Str langCode) {
-    if (str::Eq(langCode, gCurrLangCode)) {
-        return;
-    }
-
+    ScopedMutex lock(&gCatalogMutex);
     int idx = FindLangIdx(langCode);
     if (idx < 0) {
         logf("SetCurrentLangByCode: unknown lang code: '%s'\n", langCode);
         // set to English
         idx = 0;
     }
-    ReportDebugIf(-1 == idx);
-    gCurrLangIdx = idx;
-    gCurrLangCode = GetLangCodeByIdx(idx);
+    for (auto* catalog : gCatalogs) {
+        if (catalog->langIdx == idx) {
+            AtomicPtrSet(&gCurrentCatalog, catalog);
+            return;
+        }
+    }
     if (idx == 0 && !gIsDebugBuild) {
-        // perf: in release builds we skip parsing translations for english
-        // in debug we want to execute this code to catch errors
+        AtomicPtrSet(&gCurrentCatalog, nullptr);
         return;
     }
     int dataSize = 0;
     u8* data = GetEmbeddedFileData(StrL("translations.txt"), &dataSize);
     if (!data) {
         logf("SetCurrentLangByCode: translations.txt not found in IDR_EMBEDDED_PAK\n");
-        FallbackToEnglish();
+        AtomicPtrSet(&gCurrentCatalog, nullptr);
         return;
     }
     logf("SetCurrentLangByCode: translations.txt uncompressed=%d\n", dataSize);
@@ -219,7 +200,7 @@ void SetCurrentLangByCode(Str langCode) {
     if (dataSize <= 0) {
         logf("SetCurrentLangByCode: translations.txt is empty (no translations available)\n");
         free(data);
-        FallbackToEnglish();
+        AtomicPtrSet(&gCurrentCatalog, nullptr);
         return;
     }
     Str d = Str((char*)data, dataSize);
@@ -234,11 +215,13 @@ void SetCurrentLangByCode(Str langCode) {
     if (!hasString) {
         logf("SetCurrentLangByCode: translations.txt has no strings (no translations available)\n");
         free(data);
-        FallbackToEnglish();
+        AtomicPtrSet(&gCurrentCatalog, nullptr);
         return;
     }
-    ParseTranslationsTxt(d, langCode);
+    auto* catalog = ParseTranslationsTxt(d, idx);
     free(data);
+    VecAppend(gCatalogs, catalog);
+    AtomicPtrSet(&gCurrentCatalog, catalog);
 }
 
 Str ValidateLangCode(Str langCode) {
@@ -251,7 +234,8 @@ Str ValidateLangCode(Str langCode) {
 }
 
 bool IsCurrLangRtl() {
-    return IsLangRtl(gCurrLangIdx);
+    auto* catalog = CurrentCatalog();
+    return catalog && IsLangRtl(catalog->langIdx);
 }
 
 // BCP 47 / ISO 639 tags whose apptranslator code differs; most codes match
@@ -340,7 +324,9 @@ Str DetectUserLang() {
 #endif
 
 void Destroy() {
-    FreeTranslations();
+    ScopedMutex lock(&gCatalogMutex);
+    AtomicPtrSet(&gCurrentCatalog, nullptr);
+    DeleteVecMembers(gCatalogs);
 }
 
 } // namespace trans
@@ -397,8 +383,226 @@ bool Translations_UnitTestUnescape() {
     }
     return true;
 }
+
+bool Translations_UnitTestLookup() {
+    using namespace trans;
+    ScopedMutex lock(&gCatalogMutex);
+    void* saved = AtomicPtrGet(&gCurrentCatalog);
+    Str d = StrL(
+        "header\nheader\n:Open\nde:Offnen\n:Close\nfr:Fermer\n:Change Language\nde:Sprache\n:Change "
+        "Language...\nde:Sprache...\n:Open\nde:Dup\n");
+    auto* de = ParseTranslationsTxt(d, FindLangIdx(StrL("de")));
+    auto* fr = ParseTranslationsTxt(d, FindLangIdx(StrL("fr")));
+    defer {
+        AtomicPtrSet(&gCurrentCatalog, saved);
+        delete de;
+        delete fr;
+    };
+    AtomicPtrSet(&gCurrentCatalog, de);
+    bool ok = str::Eq(GetTranslation(StrL("Open")), StrL("Offnen"));
+    ok = ok && str::Eq(GetTranslation(StrL("Close")), StrL("Close"));
+    ok = ok && str::Eq(GetTranslation(StrL("New command")), StrL("New command"));
+    ok = ok && str::Eq(GetTranslation(StrL("Change Language")), StrL("Sprache (Change Language)"));
+    ok = ok && str::Eq(GetTranslation(StrL("Change Language...")), StrL("Sprache (Change Language)..."));
+    // a substring of a key must not match
+    ok = ok && str::Eq(GetTranslation(Str("Openx", 4)), StrL("Offnen"));
+
+    Str held = GetTranslation(StrL("Change Language..."));
+    AtomicPtrSet(&gCurrentCatalog, fr);
+    ok = ok && str::Eq(GetTranslation(StrL("Close")), StrL("Fermer"));
+    ok = ok && str::Eq(held, StrL("Sprache (Change Language)..."));
+    auto read = [](bool* passed) {
+        for (int i = 0; i < 10000; i++) {
+            Str value = GetTranslation(StrL("Open"));
+            if (!str::Eq(value, StrL("Open")) && !str::Eq(value, StrL("Offnen"))) {
+                return;
+            }
+        }
+        *passed = true;
+    };
+    bool passed = false;
+    ThreadHandle thread = StartThread(MkFunc0<bool>(read, &passed), StrL("TranslationLookup"));
+    for (int i = 0; i < 10000; i++) {
+        AtomicPtrSet(&gCurrentCatalog, i % 2 ? de : fr);
+    }
+    ok = JoinThread(&thread, -1) && passed && ok;
+    return ok;
+}
+
+bool Translations_UnitTestAccessKeys() {
+    Str english[] = {StrL("&File"), StrL("&Go To"), StrL("Read Aloud"), StrL("Debug")};
+    constexpr int n = dimof(english);
+    struct {
+        Str titles[n];
+        Str want[n];
+    } tests[] = {
+        {{StrL("&File"), StrL("&Go To"), StrL("Read Aloud"), StrL("Debug")},
+         {StrL("&File"), StrL("&Go To"), StrL("&Read Aloud"), StrL("&Debug")}},
+        // the first letter is taken: first letters of other words, then any letter
+        {{StrL("&Datei"), StrL("&Gehe"), StrL("Debug Rot"), StrL("Debug")},
+         {StrL("&Datei"), StrL("&Gehe"), StrL("Debug &Rot"), StrL("D&ebug")}},
+        // Vietnamese: ASCII letters first, never T (Alt + T is a shortcut)
+        {{StrL("T\xE1\xBA\xADp tin"), StrL("Nh\xE1\xBA\xA3y"),
+          StrL("\xC4\x90\xE1\xBB\x8D"
+               "c To"),
+          StrL("Debug")},
+         {StrL("T\xE1\xBA\xAD&p tin"), StrL("&Nh\xE1\xBA\xA3y"), StrL("\xC4\x90\xE1\xBB\x8D&c To"), StrL("&Debug")}},
+        // Chinese: the English key in parentheses
+        {{StrL("\xE6\x96\x87(&F)"), StrL("\xE5\x89\x8D"), StrL("\xE6\x9C\x97"), StrL("Debug")},
+         {StrL("\xE6\x96\x87(&F)"), StrL("\xE5\x89\x8D(&G)"), StrL("\xE6\x9C\x97(&R)"), StrL("&Debug")}},
+        // Arabic and Russian keys can't be typed on a Latin keyboard: the English
+        // key instead, also for a '&' after the title
+        {{StrL("&\xD9\x85\xD9\x84"), StrL("\xD9\x85\xD9\x84&"), StrL("\xD8\xA7\xD9\x84"), StrL("Debug")},
+         {StrL("\xD9\x85\xD9\x84(&F)"), StrL("\xD9\x85\xD9\x84(&G)"), StrL("\xD8\xA7\xD9\x84(&R)"), StrL("&Debug")}},
+        {{StrL("&\xD0\xA4\xD0\xB0\xD0\xB9\xD0\xBB"), StrL("\xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5&\xD1\x85\xD0\xBE\xD0\xB4"),
+          StrL("Read"), StrL("Debug")},
+         {StrL("\xD0\xA4\xD0\xB0\xD0\xB9\xD0\xBB(&F)"),
+          StrL("\xD0\x9F\xD0\xB5\xD1\x80\xD0\xB5\xD1\x85\xD0\xBE\xD0\xB4(&G)"), StrL("&Read"), StrL("&Debug")}},
+    };
+    StrVec eng;
+    for (Str s : english) {
+        eng.Append(s);
+    }
+    for (auto& t : tests) {
+        StrVec titles;
+        for (Str s : t.titles) {
+            titles.Append(s);
+        }
+        AddMissingAccessKeys(titles, eng);
+        for (int i = 0; i < n; i++) {
+            if (!str::Eq(titles.At(i), t.want[i])) {
+                logf("Translations_UnitTestAccessKeys: '%s' => '%s', want '%s'\n", t.titles[i], titles.At(i),
+                     t.want[i]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
 #endif
 
 Str Tr(Str s) {
     return trans::GetTranslation(s);
+}
+
+// the case-folded access key of a title, 0 if it has none
+static int AccessKeyOf(WStr s) {
+    for (int i = 0; i + 1 < s.len; i++) {
+        if (s.s[i] != L'&') {
+            continue;
+        }
+        if (s.s[i + 1] != L'&') {
+            return FoldCaseRune(s.s[i + 1]);
+        }
+        i++;
+    }
+    return 0;
+}
+
+static bool IsAccessKeyLetter(int c) {
+    // Alt + digit selects a tab
+    return IsAlNumW(c) && !(c >= '0' && c <= '9');
+}
+
+// Where to put '&' in s, -1 if it has no ASCII letter to use. A key in another
+// script can't be typed with a Latin keyboard, which is often the one in use
+// (#6705). First letters of words go first.
+static int FindAccessKeyPos(WStr s, const Vec<int>& used) {
+    for (int pass = 0; pass < 2; pass++) {
+        bool wantWordStart = pass == 0;
+        bool prevInWord = false;
+        for (int i = 0; i < s.len; i++) {
+            int c = s.s[i];
+            bool isWordStart = !prevInWord;
+            prevInWord = IsAlNumW(c) || IsCombiningMark(c);
+            if (c >= 0x80 || !IsAccessKeyLetter(c) || isWordStart != wantWordStart) {
+                continue;
+            }
+            if (!VecContains(used, FoldCaseRune(c))) {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+// s without its access key's '&', or a trailing '&' that marks nothing; some
+// translations put it after a right-to-left title, where it made "(" the key
+// of "Title&(&F)" (#6705)
+static WStr RemoveAccessKeyMark(WStr s) {
+    WCHAR* out = AllocArrayTemp<WCHAR>(s.len + 1);
+    int n = 0;
+    bool removed = false;
+    for (int i = 0; i < s.len; i++) {
+        if (s.s[i] == L'&' && i + 1 < s.len && s.s[i + 1] == L'&') {
+            out[n++] = s.s[i++];
+            out[n++] = s.s[i];
+            continue;
+        }
+        if (s.s[i] == L'&' && !removed) {
+            removed = true;
+            continue;
+        }
+        out[n++] = s.s[i];
+    }
+    out[n] = 0;
+    return WStr(out, n);
+}
+
+static bool IsAsciiLetterKey(int key) {
+    return key >= 'a' && key <= 'z';
+}
+
+// the key for "Title(&X)": the English title's own, else another of its
+// letters, else any; 0 if all are used
+static char FindEnglishAccessKey(Str english, const Vec<int>& used) {
+    int own = AccessKeyOf(ToWStrTemp(english));
+    TempStr all = str::JoinTemp(english, StrL("abcdefghijklmnopqrstuvwxyz"));
+    for (int i = -1; i < len(all); i++) {
+        int c = i < 0 ? own : FoldCaseRune((u8)all.s[i]);
+        if (c >= 'a' && c <= 'z' && !VecContains(used, c)) {
+            return (char)(c - 'a' + 'A');
+        }
+    }
+    return 0;
+}
+
+// Every title gets an ASCII letter as its key, unique among them: one of its
+// own, else the English title's in parentheses, "Datei(&F)".
+void AddMissingAccessKeys(StrVec& titles, const StrVec& english) {
+    Vec<int> used;
+    // Alt + T is CmdTranslateSelectionTooltip's shortcut, which wins over a menu
+    VecAppend(used, (int)'t');
+    for (int i = 0; i < len(titles); i++) {
+        WStr ws = ToWStrTemp(titles.At(i));
+        int key = AccessKeyOf(ws);
+        if (IsAsciiLetterKey(key) && !VecContains(used, key)) {
+            VecAppend(used, key);
+            continue;
+        }
+        bool trailingMark = ws.len > 0 && ws.s[ws.len - 1] == L'&' && !AccessKeyOf(ws);
+        if (key || trailingMark) {
+            titles.SetAt(i, ToUtf8Temp(RemoveAccessKeyMark(ws)));
+        }
+    }
+    for (int i = 0; i < len(titles); i++) {
+        Str title = titles.At(i);
+        WStr ws = ToWStrTemp(title);
+        if (AccessKeyOf(ws)) {
+            continue;
+        }
+        int pos = FindAccessKeyPos(ws, used);
+        if (pos >= 0) {
+            VecAppend(used, FoldCaseRune(ws.s[pos]));
+            TempStr before = ToUtf8Temp(WStr(ws.s, pos));
+            TempStr after = ToUtf8Temp(WStr(ws.s + pos, ws.len - pos));
+            titles.SetAt(i, str::JoinTemp(before, StrL("&"), after));
+            continue;
+        }
+        char key = FindEnglishAccessKey(english.At(i), used);
+        if (key) {
+            VecAppend(used, FoldCaseRune(key));
+            titles.SetAt(i, fmt("%s(&%c)", title, key));
+        }
+    }
 }

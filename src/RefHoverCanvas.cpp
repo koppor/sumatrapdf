@@ -5,6 +5,7 @@
 // Canvas.cpp so the WM handler stays wiring-only.
 
 #include "base/Base.h"
+#include "base/GuessFileType.h"
 #include "base/Win.h"
 
 #include "gui/UIModels.h"
@@ -13,6 +14,7 @@
 #include "DocController.h"
 #include "DisplayMode.h"
 #include "EngineBase.h"
+#include "EngineAll.h"
 #include "DisplayModel.h"
 #include "RefHover.h"
 #include "RefHoverPopupCommon.h"
@@ -54,6 +56,32 @@ bool RefHoverScheduleLink(RefHoverState* s, HWND hwndCanvas, DisplayModel* dm, i
     RefHoverSchedule(s, hwndCanvas, delayMs, screenPt, destPage, destPt.x, destPt.y, destZoom, srcPage, srcRect,
                      pageScreenRect);
     s->pending.noteRef = dest->isNoteRef;
+    s->pending.destRegion = EngineMupdfEpubLinkPreview(dm->GetEngine(), dest);
+    s->pending.brokenPdfFootnote = dest->isBrokenPdfFootnote;
+    return true;
+}
+
+// schedules the popup for the link or plain-text citation at canvas point (x, y)
+bool RefHoverScheduleAt(RefHoverState* s, HWND hwndCanvas, DisplayModel* dm, int x, int y, IPageElement* el,
+                        int srcPageNo, int delayMs) {
+    if (RefHoverScheduleLink(s, hwndCanvas, dm, x, y, el, delayMs)) {
+        return true;
+    }
+    if (srcPageNo <= 0) {
+        return false;
+    }
+    PointF pagePtF = dm->CvtFromScreen({x, y}, srcPageNo);
+    Point pagePt{(int)pagePtF.x, (int)pagePtF.y};
+    int destPage = -1;
+    float destX = -1.f, destY = -1.f;
+    RectF citationSrcRect{};
+    if (!RefHoverTryPlainText(s, dm->GetEngine(), srcPageNo, pagePt, destPage, destX, destY, citationSrcRect)) {
+        return false;
+    }
+    Point screenPt = HwndClientToScreen(hwndCanvas, Point(x, y));
+    Rect pageScreenRect = PageScreenRectToScreen(hwndCanvas, dm, srcPageNo);
+    RefHoverSchedule(s, hwndCanvas, delayMs, screenPt, destPage, destX, destY, 0.f, srcPageNo, citationSrcRect,
+                     pageScreenRect);
     return true;
 }
 
@@ -120,35 +148,39 @@ void RefHoverOnCanvasMouseMove(RefHoverState*& s, HWND hwndCanvas, DocController
     s->ctrl = ctrl;
     s->linkHandler = linkHandler;
 
-    bool scheduled = false;
-    if (RefHoverScheduleLink(s, hwndCanvas, dm, x, y, el, hoverDelayMs)) {
+    if (RefHoverScheduleAt(s, hwndCanvas, dm, x, y, el, srcPageNo, hoverDelayMs)) {
         TrackMouseLeave(hwndCanvas);
-        scheduled = true;
-    } else if (srcPageNo > 0) {
+        RefHoverClearBibHover(s, hwndCanvas);
+        return;
+    }
+    if (srcPageNo > 0) {
         PointF pagePtF = dm->CvtFromScreen({x, y}, srcPageNo);
         Point pagePt{(int)pagePtF.x, (int)pagePtF.y};
-        int destPage = -1;
-        float destX = -1.f, destY = -1.f;
-        RectF citationSrcRect{};
-        if (RefHoverTryPlainText(s, dm->GetEngine(), srcPageNo, pagePt, destPage, destX, destY, citationSrcRect)) {
-            TrackMouseLeave(hwndCanvas);
-            Point screenPt = HwndClientToScreen(hwndCanvas, Point(x, y));
-            Rect pageScreenRect = PageScreenRectToScreen(hwndCanvas, dm, srcPageNo);
-            RefHoverSchedule(s, hwndCanvas, hoverDelayMs, screenPt, destPage, destX, destY, 0.f, srcPageNo,
-                             citationSrcRect, pageScreenRect);
-            scheduled = true;
-        }
-    }
-    if (!scheduled) {
+        // No link, no citation pattern: the cursor may rest on the
+        // reference list itself — probe for a bib entry after the delay.
         RefHoverScheduleHide(s, hwndCanvas, hoverDelayMs);
+        RefHoverScheduleBibProbe(s, hwndCanvas, hoverDelayMs, srcPageNo, pagePt);
+        // tracking a cursor that isn't over the canvas would fire a
+        // leave at once, killing the probe timer
+        if (HwndIsCursorOverWindow(hwndCanvas)) {
+            TrackMouseLeave(hwndCanvas);
+        }
+        return;
     }
+    RefHoverClearBibHover(s, hwndCanvas);
+    RefHoverScheduleHide(s, hwndCanvas, hoverDelayMs);
 }
 
 void RefHoverOnCanvasMouseLeave(RefHoverState* s, HWND hwndCanvas, int hoverDelayMs) {
     if (!s) {
         return;
     }
+    // A leave during mouse-capture release can arrive before a clicked note is shown.
+    if (hoverDelayMs < 0 && s->pending.noteRef && s->pending.destPage > 0 && !HwndIsVisible(s->hwndPopup)) {
+        return;
+    }
     RefHoverScheduleHide(s, hwndCanvas, hoverDelayMs);
+    RefHoverClearBibHover(s, hwndCanvas);
 }
 
 void RefHoverOnCanvasLeftButtonDown(RefHoverState* s, HWND hwndCanvas) {

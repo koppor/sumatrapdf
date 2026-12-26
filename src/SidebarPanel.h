@@ -18,7 +18,7 @@ enum class SidebarPanelKind {
 // are the window's; each is in one panel at most, and moves between them.
 //
 //   +-----------------------+
-//   | [B] [T] [F]        x  |  header: B selected
+//   | [B] [T] [F]    [o] x  |  header: B selected, [o] locates the current page
 //   | [search bookmarks  ]  |
 //   | tree ...              |  the view
 //   +-----------------------+
@@ -30,8 +30,11 @@ struct SidebarPanel {
     UINT_PTR subclassId = 0;
     // VBox(header, view); the view's layout isn't owned, it's the window's
     VBox* layout = nullptr;
+    HBox* header = nullptr;
     VirtRoot* root = nullptr;
     VirtIconButton* viewBtns[kSidebarViewCount]{};
+    // with Bookmarks: selects the bookmark of the current page
+    VirtIconButton* locateBtn = nullptr;
     VirtCloseButton* closeBtn = nullptr;
     // stands in for the view while the panel shows none
     ILayout* noView = nullptr;
@@ -54,6 +57,7 @@ void HideSidebarView(MainWindow*, SidebarView);
 void FocusSidebarPanel(SidebarPanel*);
 HWND SidebarPanelFocusHwnd(SidebarPanel*);
 bool SidebarPanelHasFocus(SidebarPanel*);
+void UpdateSidebarPanelsRtl(MainWindow*, bool rtl);
 void UpdateSidebarPanelsText(MainWindow*);
 void UpdateSidebarPanelsDpi(MainWindow*, int dpi);
 void UpdateSidebarPanelsIcons(MainWindow*);

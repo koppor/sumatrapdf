@@ -408,8 +408,69 @@ enum {
     CmdImagesToPdf = 602,
     CmdExportAnnotations = 603,
     CmdLocateFile = 604,
+    CmdBatchCropPages = 605,
+    CmdCropCurrentPage = 606,
+    CmdLockSelectionRatio = 607,
+    CmdAddPdfBookmark = 608,
+    CmdAddPdfBookmarkChild = 609,
+    CmdRenamePdfBookmark = 610,
+    CmdDeletePdfBookmark = 611,
+    CmdSetPdfBookmarkPage = 612,
+    CmdMovePdfBookmarkUp = 613,
+    CmdMovePdfBookmarkDown = 614,
+    CmdToggleCropPreview = 615,
+    CmdAdjustPdfPages = 616,
+    CmdSaveSearchablePdf = 617,
+    CmdCopyTextFromScannedRegion = 618,
+    CmdRecognizeTextOnPage = 619,
+    CmdRecognizeTextRange = 620,
+    CmdSearchScannedPages = 621,
+    CmdCancelPageOcr = 622,
+    CmdChooseOcrLanguage = 623,
+    CmdRedoPageOcr = 624,
+    CmdShowOcrResults = 625,
+    CmdOcrLanguageSetup = 626,
+    CmdChooseOcrEngine = 627,
+    CmdToggleAutoOcr = 628,
+    CmdToggleSidebar = 629,
+    CmdReportBug = 630,
+    CmdRequestFeature = 631,
+    CmdInstallPortable = 632,
+    CmdFileAssociations = 633,
+    CmdShowScannedRegionText = 634,
+    CmdInkEraser = 635,
+    CmdInsertBlankPage = 636,
+    CmdRotatePdfPageLeft = 637,
+    CmdRotatePdfPageRight = 638,
+    CmdInsertPdfPages = 639,
+    CmdIndentPdfBookmark = 640,
+    CmdOutdentPdfBookmark = 641,
+    CmdCustomizeToolbar = 642,
+    CmdInsertTextStamp = 643,
+    CmdManageStamps = 644,
+    CmdAddComment = 645,
+    CmdToggleAIChat = 646,
+    CmdTranslateSelectionTooltip = 647,
+    CmdSetMouseMode = 648,
+    CmdSetToolbarMode = 649,
+    CmdOpenSelectedDocumentNewCopy = 650,
+    CmdToggleNightLight = 651,
+    CmdToggleTrimTopBottom = 652,
+    CmdToggleTrimHeadersFooters = 653,
+    CmdTrimHeadersFootersDialog = 654,
+    CmdToggleEditContent = 655,
+    CmdNavigateAnnotations = 656,
+    CmdDefaultEsc = 657,
+    CmdSetColumns = 658,
+    CmdToggleAutomaticColumns = 661,
+    CmdConfigureView = 662,
+    CmdGoToNextAnnotation = 663,
+    CmdGoToPrevAnnotation = 664,
+    CmdPdfRemovePermissions = 665,
+    CmdConfigureEnforcedSettings = 666,
+    CmdRefHoverPushToJabRef = 667,
 
-    CmdLast = 604,
+    CmdLast = 667,
     CmdFirstCustom = CmdLast + 100,
 
     // aliases, at the end to not mess ordering
@@ -471,6 +532,8 @@ struct CustomCommand {
 
     // optional name, if given this shows up in command palette
     Str name;
+    // what name points to after SetCustomCommandName()
+    Str nameOwned;
 
     // optional keyboard shortcut
     Str key;
@@ -500,11 +563,13 @@ extern const int gCommandAltDescsCount;
 int GetCommandIdByName(Str);
 Str GetCommandName(int commandId);
 Str GetCommandDescription(int commandId);
+TempStr LinkTooltipTemp(Str target);
 
 CustomCommand* CreateCustomCommand(Str definition, int origCmdId, CommandArg* args, Str name = {}, Str key = {});
 CustomCommand* CloneCustomCommand(CustomCommand* cmd, Str name = {}, Str key = {});
 CustomCommand* FindCustomCommand(int cmdId);
 void FreeCustomCommands();
+void SetCustomCommandName(CustomCommand* cmd, Str name);
 CommandArg* NewStringArg(Str name, Str val);
 CommandArg* NewFloatArg(Str name, float val);
 void InsertArg(CommandArg** firstPtr, CommandArg* arg);
@@ -555,6 +620,8 @@ void GetCommandsWithOrigId(Vec<CustomCommand*>& commands, int origId);
 // optional bool to force a state on a toggle command instead of flipping it (#5067)
 #define kCmdArgState StrL("state")
 #define kCmdArgName StrL("name")
+#define kCmdArgOcrLanguage StrL("language")
+#define kCmdArgOcrPages StrL("pages")
 #define kCmdArgExt StrL("ext")
 // path of the file to open, e.g. [CmdFileHistory C:\dir\file.pdf]
 #define kCmdArgFilePath StrL("filepath")

@@ -104,6 +104,7 @@ struct NavFilesInFolderWnd : WindowBase {
     Edit* dirEdit = nullptr; // HWND; shown over dirLabel while editing the path
     bool editingPath = false;
     VirtIconButton* navBtns[NavBtnCount]{};
+    VirtRichText* keyHints = nullptr;
     Edit* filterEdit = nullptr; // HWND
     StrVec filterWords;
     Vec<u8> highlighted; // scratch for DrawMaybeHighlightedText
@@ -128,7 +129,7 @@ struct NavFilesInFolderWnd : WindowBase {
     void RefreshList();
     void ExecuteCurrentSelection(bool inNewTab = false);
     void DeleteCurrentSelection();
-    void OnListDoubleClick();
+    void OnListDoubleClick(Point);
     void GoUp();
     void GoBack();
     void GoForward();
@@ -148,10 +149,11 @@ struct NavFilesInFolderWnd : WindowBase {
 };
 
 static NavFilesInFolderWnd* gNavFilesWnd = nullptr;
+// across windows: a new window at a freed one's address must not take its scans
+static int gNavScanGen = 0;
 static HWND gHwndToActivateOnNavClose = nullptr;
 
 NavFilesInFolderWnd::~NavFilesInFolderWnd() {
-    scanGen++; // in-flight scans must not apply to a destroyed window
     str::Free(currDir);
     str::Free(pendingSelectPath);
 }
@@ -229,75 +231,6 @@ static void FilterNavEntries(ListBoxModelNav* m, const StrVec& words) {
 static void ClearNavModel(ListBoxModelNav* m) {
     FreeNavEntries(m->all);
     VecReset(m->entries);
-}
-
-void AppendHomeFileEntry(Vec<NavFileEntry>& out, Str path) {
-    if (!CanOpenFile(path)) {
-        return;
-    }
-    // Quick access keeps listing files after they are deleted
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!path::GetCachedAttributesEx(path, &fad)) {
-        return;
-    }
-    NavFileEntry e;
-    e.path = str::Dup(path);
-    e.name = str::Dup(path);
-    e.size = ((i64)fad.nFileSizeHigh << 32) | (i64)fad.nFileSizeLow;
-    VecAppend(out, e);
-}
-
-// Built on a worker thread: listing + filtering + sorting a folder of tens of
-// thousands of files must not freeze the UI (discussion #6014).
-void CollectNavEntriesForDir(Str dir, Vec<NavFileEntry>& out) {
-    if (len(dir) == 0) {
-        CollectHomeEntries(out);
-        return;
-    }
-    // ".." also in a drive root, where it leads to the home view
-    AppendNavParentEntry(out);
-    int firstIdx = 1; // keep ".." at the top when sorting
-
-    DirIter di{dir};
-    di.includeFiles = true;
-    di.includeDirs = true;
-    for (DirIterEntry* de : di) {
-        DWORD attrs = de->fd->dwFileAttributes;
-        if (attrs & FILE_ATTRIBUTE_HIDDEN) {
-            continue;
-        }
-        TempStr leaf = NavLeafNameTemp(de);
-        if (len(leaf) == 0) {
-            continue;
-        }
-        // own path/name before any further temp allocations
-        Str fullPath = str::Dup(de->filePath);
-
-        NavFileEntry e;
-        e.path = fullPath;
-        if (IsDirectory(de)) {
-            e.isDir = true;
-            e.name = str::Join(leaf, StrL("\\"));
-        } else {
-            if (!CanOpenFile(leaf)) {
-                str::Free(fullPath);
-                continue;
-            }
-            e.name = str::Dup(leaf);
-            e.size = GetFileSize(de);
-            // FindFirstFile size is sometimes 0 on network/cloud providers even
-            // when the file has content; attributes are cached for network paths.
-            if (e.size == 0) {
-                WIN32_FILE_ATTRIBUTE_DATA fad{};
-                if (path::GetCachedAttributesEx(fullPath, &fad) && !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                    e.size = ((i64)fad.nFileSizeHigh << 32) | (i64)fad.nFileSizeLow;
-                }
-            }
-        }
-        VecAppend(out, e);
-    }
-
-    SortNavEntries(out, firstIdx);
 }
 
 static int FindEntryIndex(NavFilesInFolderWnd* wnd, ListBoxModelNav* m, Str selectPath);
@@ -580,7 +513,7 @@ void NavFilesInFolderWnd::SetDir(Str dir, Str selectPath, int selectIdx, NavList
     }
     str::ReplaceWithCopy(&currDir, dir);
     UpdateNavButtons();
-    scanGen++;
+    scanGen = ++gNavScanGen;
     scanInFlight = true;
     str::ReplaceWithCopy(&pendingSelectPath, selectPath);
     pendingSelectIdx = selectIdx;
@@ -804,7 +737,7 @@ void NavFilesInFolderWnd::DeleteCurrentSelection() {
     SetFocusTo(listBox);
 }
 
-void NavFilesInFolderWnd::OnListDoubleClick() {
+void NavFilesInFolderWnd::OnListDoubleClick(Point) {
     ExecuteCurrentSelection(IsCtrlPressed());
 }
 
@@ -914,10 +847,38 @@ static void NavButtonClicked(NavFilesInFolderWnd* w, VirtMouseEvent* ev) {
     w->SetFocusTo(w->listBox);
 }
 
-void NavFilesInFolderWnd::CreateNavButtons(Color fg, Color bg) {
-    static const char* icons[NavBtnCount] = {gIconNavigateBack, gIconNavigateForward, gIconArrowUp, gIconHome};
+static void UpdateNavTips(NavFilesInFolderWnd* w) {
     Str tips[NavBtnCount] = {fmt("%s (Alt + Left)", Tr("Back")), fmt("%s (Alt + Right)", Tr("Forward")),
                              fmt("%s (Alt + Up, Backspace)", Tr("Up")), Tr("Home")};
+    for (int i = 0; i < NavBtnCount; i++) {
+        w->navBtns[i]->SetTooltip(tips[i]);
+    }
+}
+
+static void UpdateNavHints(VirtRichText* k) {
+    TempStr hints = fmt("(Kbd/%s) %s (Kbd/%s) %s (Kbd/%s) %s", Tr("Enter"), Tr("open in current tab"),
+                        Tr("Ctrl + Enter"), Tr("open in new tab"), Tr("Del"), Tr("delete file"));
+    k->Reset();
+    ParseTipInto(k, hints);
+}
+
+void NavFilesLanguageChanged() {
+    auto* w = gNavFilesWnd;
+    if (!w || !w->keyHints) {
+        return;
+    }
+    HwndSetText(w->hwnd, Tr("Navigate Files in Folder"));
+    w->UpdateDirLabel();
+    w->dirLabel->SetTooltip(Tr("Click to edit the path"));
+    EditSetCueText(w->filterEdit, Tr("Search"));
+    UpdateNavTips(w);
+    UpdateNavHints(w->keyHints);
+    WindowSetRtl(w, IsUIRtl());
+    w->DoLayout();
+}
+
+void NavFilesInFolderWnd::CreateNavButtons(Color fg, Color bg) {
+    static const char* icons[NavBtnCount] = {gIconNavigateBack, gIconNavigateForward, gIconArrowUp, gIconHome};
     int isz = RoundUp(DpiScale(16), 4);
     int pad = DpiScale(4);
     Color dis = ThemeWindowTextDisabledColor();
@@ -925,12 +886,12 @@ void NavFilesInFolderWnd::CreateNavButtons(Color fg, Color bg) {
         auto* b = new VirtIconButton();
         b->id = i + 1; // 0 is "no id"
         b->padding = Insets{pad, pad, pad, pad};
-        b->SetTooltip(tips[i]);
         b->pixmap = GetCachedPixmapForSvg(Str(icons[i]), isz, isz, fg, bg);
         b->pixmapDisabled = GetCachedPixmapForSvg(Str(icons[i]), isz, isz, dis, bg);
         b->onClick = MkFunc1(NavButtonClicked, this);
         navBtns[i] = b;
     }
+    UpdateNavTips(this);
 }
 
 // after activate: refresh dir listing and put focus on the list (Alt-Tab)
@@ -1149,7 +1110,6 @@ bool NavFilesInFolderWnd::Create(MainWindow* mainWin, Str filePath) {
         args.style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
         args.title = Tr("Navigate Files in Folder");
         args.font = GetFont();
-        args.icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(GetAppIconID()));
         args.isRtl = IsUIRtl();
         CreateCustom(args);
     }
@@ -1224,7 +1184,7 @@ bool NavFilesInFolderWnd::Create(MainWindow* mainWin, Str filePath) {
         c->dpi = GetDpi();
         c->font = font;
         c->padding = DpiScaledInsets(4, 0);
-        c->onDoubleClick = MkMethod0<NavFilesInFolderWnd, &NavFilesInFolderWnd::OnListDoubleClick>(this);
+        c->onDoubleClick = MkMethod1<NavFilesInFolderWnd, Point, &NavFilesInFolderWnd::OnListDoubleClick>(this);
         c->onChar = MkMethod1<NavFilesInFolderWnd, VirtCharEvent*, &NavFilesInFolderWnd::OnListChar>(this);
         c->onDrawItem =
             MkMethod1<NavFilesInFolderWnd, VirtListBox::DrawItemEvent*, &NavFilesInFolderWnd::DrawListBoxItem>(this);
@@ -1235,12 +1195,12 @@ bool NavFilesInFolderWnd::Create(MainWindow* mainWin, Str filePath) {
     {
         // one wrapping line of key-cap hints, like the command palette help
         // row; translators keep the key names in English
-        TempStr hints = fmt("(Kbd/%s) %s (Kbd/%s) %s (Kbd/%s) %s", Tr("Enter"), Tr("open in current tab"),
-                            Tr("Ctrl + Enter"), Tr("open in new tab"), Tr("Del"), Tr("delete file"));
         // the hints are secondary information, so they get a smaller font
         PlatformFont* helpFont = GetUserGuiFont({}, std::max(GetAppFontSize() - 2, 8));
         auto* k = new VirtRichText();
-        ParseTipInto(k, hints);
+        keyHints = k;
+        k->SetRtl(IsUIRtl());
+        UpdateNavHints(k);
         k->font = helpFont;
         k->SetColor(kColRichText, colTxt);
         k->SetColor(kColRichLink, colTxt);

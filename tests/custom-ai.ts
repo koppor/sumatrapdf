@@ -15,7 +15,7 @@ export async function testit(): Promise<void> {
   const server = { port: (await started).port! };
   const appdata = writeAppdata(
     "custom-ai",
-    `CustomAI [\n BaseURL = http://127.0.0.1:${server.port}/v1\n ApiKeyEnv = SUMATRA_CUSTOM_AI_TEST_KEY\n Model = fixture-model\n]\n`,
+    `CustomAI [\n BaseURL = http://127.0.0.1:${server.port}/v1\n ApiKeyEnv = SUMATRA_CUSTOM_AI_TEST_KEY\n ApiKey = unused-file-key\n Model = fixture-model\n]\n`,
   );
   try {
     await withControlledSumatra(
@@ -71,6 +71,39 @@ export async function testit(): Promise<void> {
       ["-appdata", directKey],
       { env: { ...process.env, SUMATRA_CUSTOM_AI_TEST_KEY: "" } },
     );
+    // Use a dummy fallback key only on loopback. Never contact the LAN.
+    const missingKey = "CustomAI.ApiKey or set the environment variable named by CustomAI.ApiKeyEnv";
+    for (const [name, url, setting, expected] of [
+      ["missing-key", `http://127.0.0.1:${server.port}/v1`, "", missingKey],
+      [
+        "missing-credential",
+        `http://127.0.0.1:${server.port}/${crypto.randomUUID()}`,
+        "UseCredentialManager = true\n ApiKey = unused-file-key",
+        "Windows credential",
+      ],
+      ["http-default", "http://192.168.31.209:3425/v1", "", "CustomAI.AllowInsecureHTTP"],
+      ["http-enabled", "http://192.168.31.209:3425/v1", "AllowInsecureHTTP = true", missingKey],
+      ["invalid-scheme", "ftp://example.org/v1", "AllowInsecureHTTP = true", "CustomAI.BaseURL"],
+      ["invalid-host", "http://user@example.org/v1", "AllowInsecureHTTP = true", "CustomAI.BaseURL"],
+    ]) {
+      const settings = writeAppdata(
+        `custom-ai-${name}`,
+        `CustomAI [\n BaseURL = ${url}\n ${setting}\n ApiKeyEnv = SUMATRA_CUSTOM_AI_TEST_KEY\n Model = fixture-model\n]\n`,
+      );
+      await withControlledSumatra(
+        EXE,
+        async (client) => {
+          const result = await client.request(ControlCommand.TestAIChat, [
+            kCustomAPIBackend,
+            tmpPath("document.pdf"),
+            name,
+          ]);
+          if (result[0] === 0 || !String(result[1]).includes(expected)) throw new Error(`${name}: ${result}`);
+        },
+        ["-appdata", settings],
+        { env: { ...process.env, SUMATRA_CUSTOM_AI_TEST_KEY: "" } },
+      );
+    }
   } finally {
     worker.postMessage("stop");
     const { unexpected } = await message();

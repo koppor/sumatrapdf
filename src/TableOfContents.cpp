@@ -6,6 +6,7 @@
 #include "base/File.h"
 #include "base/UITask.h"
 #include "base/Win.h"
+#include <vssym32.h>
 
 #include "gui/UIModels.h"
 #include "gui/Layout.h"
@@ -47,36 +48,35 @@
 
 // set tooltip for this item but only if the text isn't fully shown
 // TODO: I might have lost something in translation
-static void TocCustomizeTooltip(TreeView::GetTooltipEvent* ev) {
-    auto ti = ev->treeItem;
-    auto* nm = ev->info;
-    TocItem* tocItem = (TocItem*)ti;
+// returns false for a destination kind it doesn't know
+static bool TocTooltipText(TocItem* tocItem, str::Builder& infotip) {
     IPageDestination* link = tocItem->dest;
     if (!link) {
-        return;
+        return true;
     }
     Str path = link->GetValue();
     if (len(path) == 0) {
         path = tocItem->title;
     }
     if (len(path) == 0) {
-        return;
+        return true;
     }
     const auto* k = link->GetKind();
     // TODO: TocItem from Chm contain other types
     // we probably shouldn't set TocItem::dest there
     if (k == kindDestinationScrollTo) {
-        return;
+        return true;
     }
     if (k == kindDestinationNone) {
-        return;
+        return true;
     }
 
     bool isOk = IsLaunchLinkKind(k) || (k == kindDestinationLaunchEmbedded) || (k == kindDestinationMupdf) ||
-                (k == kindDestinationDjVu) || (k == kindDestinationAttachment) || (k == kindDestinationJsMenu);
-    ReportIf(!isOk);
-
-    str::Builder infotip;
+                (k == kindDestinationDjVu) || (k == kindDestinationAttachment) || (k == kindDestinationJsMenu) ||
+                IsTocFavoriteDest(link);
+    if (!isOk) {
+        return false;
+    }
 
     if (kindDestinationLaunchEmbedded == k || kindDestinationAttachment == k) {
         TempStr tmp = fmt(Tr("Attachment: %s").s, path);
@@ -84,7 +84,18 @@ static void TocCustomizeTooltip(TreeView::GetTooltipEvent* ev) {
     } else {
         infotip.Append(path);
     }
+    return true;
+}
 
+static void TocCustomizeTooltip(TreeView::GetTooltipEvent* ev) {
+    TocItem* tocItem = (TocItem*)ev->treeItem;
+    str::Builder infotip;
+    bool isOk = TocTooltipText(tocItem, infotip);
+    ReportIf(!isOk);
+    if (len(infotip) == 0) {
+        return;
+    }
+    auto* nm = ev->info;
     str::BufSet(nm->pszText, nm->cchTextMax, ToStr(infotip));
 }
 
@@ -110,6 +121,15 @@ bool TableOfContents_UnitTestSnapshotNamedDest() {
     delete snapshot;
     return ok;
 }
+
+bool TableOfContents_UnitTestFavoriteTooltip() {
+    TocItem* item = AllocTocItem(nullptr, StrL("My favorite"), 3);
+    item->dest = NewTocFavoriteDest(StrL("3"), PointF(), 3);
+    str::Builder infotip;
+    bool ok = TocTooltipText(item, infotip) && str::Eq(ToStr(infotip), StrL("My favorite"));
+    FreeTocItemRec(nullptr, item);
+    return ok;
+}
 #endif
 
 void GoToTocLink(GoToTocLinkData* d) {
@@ -133,7 +153,9 @@ void GoToTocLink(GoToTocLinkData* d) {
     // isn't unselected in UpdateTocSelection right again
     win->tocKeepSelection = true;
     if (d->dest) {
-        ctrl->HandleLink(d->dest, win->linkHandler);
+        if (!FollowTocFavorite(win, d->dest)) {
+            ctrl->HandleLink(d->dest, win->linkHandler);
+        }
     } else if (d->pageNo > 0) {
         ctrl->GoToPage(d->pageNo, true);
     }
@@ -277,6 +299,8 @@ void UpdateTocSelection(MainWindow* win, int currPageNo) {
     SetTocMultiHighlight(win, treeView, item);
 }
 
+static bool HasTocFilter(MainWindow* win);
+
 // expand the table of contents tree down to the entry matching the current
 // page, then select and scroll to it (issue #1998, like Explorer's
 // "Expand to current folder")
@@ -290,17 +314,29 @@ void ExpandTocToCurrentPage(MainWindow* win) {
         return;
     }
     TreeView* treeView = win->tocTreeView;
+    WindowTab* tab = win->CurrentTab();
+    TocTree* toc = tab ? tab->currToc : nullptr;
+    if (!toc) {
+        return;
+    }
     int currPageNo = win->ctrl->CurrentPageNo();
     TocItem* item = nullptr;
     if (win->ctrl->HasChapters()) {
         // unresolved chaptered items keep pageNo == -1; match by chapter first
-        item = TreeItemForChapter(treeView->treeModel, win->ctrl->CurrentLocation().chapter, currPageNo);
+        item = TreeItemForChapter(toc, win->ctrl->CurrentLocation().chapter, currPageNo);
     }
     if (!item) {
-        item = TreeItemForPageNo(treeView->treeModel, currPageNo);
+        item = TreeItemForPageNo(toc, currPageNo);
     }
     if (!item) {
         return;
+    }
+    // a filter can hide the item
+    if (HasTocFilter(win)) {
+        win->tocFilterEdit->SetText(StrL(""));
+    }
+    if (treeView->treeModel != toc) {
+        TocFilterChanged(win);
     }
     HTREEITEM hi = treeView->GetHandleByTreeItem((TreeItem)item);
     if (!hi) {
@@ -500,6 +536,13 @@ static void TocContextMenu(ContextMenuEvent* ev) {
 
     WindowTab* tab = win->CurrentTab();
     HMENU popup = BuildMenuFromDef(menuDefContextToc, CreatePopupMenu(), nullptr);
+    int bookmarkRevision = tab ? EnginePdfBookmarkRevision(tab->GetEngine()) : 0;
+    for (int i = 0; i < gPdfBookmarkCmdsCount; i++) {
+        int cmd = gPdfBookmarkCmds[i];
+        if (!CanEditPdfBookmark(win, dti, cmd)) {
+            MenuRemove(popup, cmd);
+        }
+    }
     if (!dti || !dti->child) {
         MenuRemove(popup, CmdTocExpandChapter);
         MenuRemove(popup, CmdTocCollapseChapter);
@@ -553,12 +596,12 @@ static void TocContextMenu(ContextMenuEvent* ev) {
         TempStr delText;
         if (win->ctrl->HasChapters()) {
             Location loc = win->ctrl->LocationFromPageNo(pageNo);
-            addText = fmt(Tr("Add chapter %d page %d to favorites").s, loc.chapter, loc.page);
-            delText = fmt(Tr("Remove chapter %d page %d from favorites").s, loc.chapter, loc.page);
+            addText = fmt(Tr("Add Chapter %d Page %d to Favorites").s, loc.chapter, loc.page);
+            delText = fmt(Tr("Remove Chapter %d Page %d from Favorites").s, loc.chapter, loc.page);
         } else {
-            TempStr pageLabel = win->ctrl->GetPageLabeTemp(pageNo);
-            addText = fmt(Tr("Add page %s to favorites").s, pageLabel);
-            delText = fmt(Tr("Remove page %s from favorites").s, pageLabel);
+            TempStr pageLabel = win->ctrl->GetPageLabelTemp(pageNo);
+            addText = fmt(Tr("Add Page %s to Favorites").s, pageLabel);
+            delText = fmt(Tr("Remove Page %s from Favorites").s, pageLabel);
         }
 
         if (isBookmarked) {
@@ -580,6 +623,12 @@ static void TocContextMenu(ContextMenuEvent* ev) {
     // the menu runs a message loop: DDE or a reload can close or replace the
     // document meanwhile, freeing filePath, dti, dest and tab
     if (!IsMainWindowValidAndNotClosing(win) || win->ctrl != ctrl || win->CurrentTab() != tab) {
+        return;
+    }
+    if (IsPdfBookmarkCommand(cmd)) {
+        if (tab && bookmarkRevision == EnginePdfBookmarkRevision(tab->GetEngine())) {
+            RunPdfBookmarkCommand(win, dti, cmd);
+        }
         return;
     }
     switch (cmd) {
@@ -657,7 +706,7 @@ void LoadTocTree(MainWindow* win) {
         win->tocFilterEdit->SetText(StrL(""));
     }
 
-    auto* tocTree = tab->ctrl ? tab->ctrl->GetToc() : nullptr;
+    auto* tocTree = LoadSidebarToc(tab);
     if (!tocTree || !tocTree->root || !tocTree->root->child) {
         return;
     }
@@ -668,7 +717,9 @@ void LoadTocTree(MainWindow* win) {
     // consider a ToC tree right-to-left if a more than half of the
     // alphabetic characters are in a right-to-left script
     int l2r = 0, r2l = 0;
-    GetLeftRightCounts(tocTree->root, l2r, r2l);
+    TocItem* first = tocTree->root->child;
+    TocItem* outline = HasTocFavoritesGroup(tocTree) ? first->next : first;
+    GetLeftRightCounts(outline ? outline : first, l2r, r2l);
     bool isRTL = r2l > l2r;
 
     TreeView* treeView = win->tocTreeView;
@@ -677,7 +728,7 @@ void LoadTocTree(MainWindow* win) {
 
     UpdateControlsColors(win);
     SetInitialExpandState(tocTree->root, tab->tocState);
-    AutoExpandTopLevelItems(tocTree->root->child);
+    AutoExpandTopLevelItems(outline);
 
     treeView->onCustomDraw = MkFunc1Void(OnTocCustomDraw);
     treeView->onMeasureLines = MkFunc1Void(OnTocMeasureLines);
@@ -737,6 +788,7 @@ void ReloadTocTree(WindowTab* tab) {
     int currPageNo = win->currPageNo;
 
     ClearTocBox(win);
+    win->currPageNo = currPageNo;
     LoadTocTree(win);
 
     if (!treeView || !tab->currToc) {
@@ -753,6 +805,25 @@ void ReloadTocTree(WindowTab* tab) {
     }
     // nothing matched (or nothing was selected): fall back to the current page
     UpdateTocSelection(win, currPageNo);
+}
+
+void RefreshTocFavorites(MainWindow* win) {
+    WindowTab* tab = win->CurrentTab();
+    if (!tab || !tab->ctrl || (!win->tocLoaded && !IsSidebarViewShown(win, SidebarView::Bookmarks))) {
+        return;
+    }
+    FileState* fs = GetFavByFilePath(tab->ctrl->GetFilePath());
+    if (!HasTocFavoritesGroup(tab->sidebarToc) && (!fs || len(*fs->favorites) == 0)) {
+        return;
+    }
+    if (tab->currToc) {
+        UpdateTocExpansionState(tab->tocState, win->tocTreeView, tab->currToc);
+    }
+    TempStr filter = win->tocFilterEdit ? win->tocFilterEdit->GetTextTemp() : Str{};
+    ReloadTocTree(tab);
+    if (len(filter) && win->tocFilterEdit && win->tocLoaded) {
+        win->tocFilterEdit->SetText(filter);
+    }
 }
 
 // TODO: use https://docs.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getobject?redirectedfrom=MSDN
@@ -793,7 +864,7 @@ static int TocPageReserveDx(MainWindow* win, TocItem* tocItem, Gfx& gfx, Platfor
     if (!gSettings->showTocPageNumbers || !win || !win->ctrl || tocItem->pageNo <= 0) {
         return 0;
     }
-    TempStr label = win->ctrl->GetPageLabeTemp(tocItem->pageNo);
+    TempStr label = win->ctrl->GetPageLabelTemp(tocItem->pageNo);
     if (len(label) == 0) {
         return 0;
     }
@@ -860,11 +931,8 @@ static void DrawTocItemPostPaint(TreeView::CustomDrawEvent* ev, MainWindow* win)
     // Focus ring / highlight-text only for the real tree selection.
     bool hasFocus = isTreeSelected && (GetFocus() == tv->hwnd);
     Color bgCol, txtCol;
-    ResolveTreeFilterItemColors(hdc, itemRect, tv->bgColor, tv->textColor, isSelected, hasFocus, &bgCol, &txtCol);
-    // Per-bookmark color from the document (when not the focused selection).
-    if (!(isTreeSelected && hasFocus) && tocItem->color != kColorUnset) {
-        txtCol = tocItem->color;
-    }
+    ResolveTreeFilterItemColors(tv->bgColor, tv->textColor, isSelected, hasFocus, &bgCol, &txtCol);
+    txtCol = TocItemTextColor(tocItem, bgCol, txtCol, hasFocus);
 
     // check win->ctrl directly, not IsDocLoaded(): a paint can arrive while
     // win->ctrl and CurrentTab()->ctrl transiently disagree (tab close/switch,
@@ -872,7 +940,7 @@ static void DrawTocItemPostPaint(TreeView::CustomDrawEvent* ev, MainWindow* win)
     bool showPage = gSettings->showTocPageNumbers && win && win->ctrl && tocItem->pageNo > 0;
     TempStr pageLabel{};
     if (showPage) {
-        pageLabel = win->ctrl->GetPageLabeTemp(tocItem->pageNo);
+        pageLabel = win->ctrl->GetPageLabelTemp(tocItem->pageNo);
         if (len(pageLabel) == 0) {
             showPage = false;
         }
@@ -920,6 +988,15 @@ static void DrawTocItemPostPaint(TreeView::CustomDrawEvent* ev, MainWindow* win)
 
     Rect drawRect = ToRect(drawRc);
     gfx.FillRect(drawRect, bgCol);
+    // Restore the Explorer hover background we just cleared along with the native
+    // title. Use the whole row for the theme bounds but leave the tree glyphs alone.
+    if (!isSelected && (cd->uItemState & CDIS_HOT)) {
+        if (HTHEME theme = OpenThemeData(tv->hwnd, L"TreeView")) {
+            RECT row = ToRECT(itemRect);
+            DrawThemeBackground(theme, hdc, TVP_TREEITEM, TREIS_HOT, &row, &drawRc);
+            CloseThemeData(theme);
+        }
+    }
 
     Rect titleRect = drawRect;
     titleRect.dx = std::max(0, titleRect.dx - pageReserve);
@@ -931,7 +1008,7 @@ static void DrawTocItemPostPaint(TreeView::CustomDrawEvent* ev, MainWindow* win)
         Rect wrapRect = {titleRect.x, drawRect.y + pad, titleRect.dx, drawRect.dy - pad};
         gfx.DrawText(tocItem->title, wrapRect, gfxTextWrap | gfxTextEllipsis, font, txtCol);
     } else if (filterActive) {
-        DrawTreeItemFilterHighlight(&gfx, titleRect, tocItem->title, words, bgCol, txtCol, font);
+        DrawTreeItemFilterHighlight(&gfx, titleRect, tocItem->title, words, bgCol, txtCol, font, false);
     } else {
         gfx.DrawText(tocItem->title, titleRect, gfxTextVCenter | gfxTextEllipsis, font, txtCol);
     }
@@ -994,21 +1071,16 @@ void OnTocCustomDraw(TreeView::CustomDrawEvent* ev) {
         bool hasFocus = isTreeSelected && (GetFocus() == tv->hwnd);
 
         LRESULT res = 0;
-        if (isSelected) {
-            // Theme-aware selection fill/text; strip CDIS_SELECTED so Explorer
-            // theme does not paint a light inactive selection over dark text.
+        if (isSelected || tocItem->color != kColorUnset) {
             Color bgCol, txtCol;
-            ResolveTreeFilterItemColors(cd->hdc, ToRect(cd->rc), tv->bgColor, tv->textColor, true, hasFocus, &bgCol,
-                                        &txtCol);
-            if (!(isTreeSelected && hasFocus) && tocItem->color != kColorUnset) {
-                txtCol = tocItem->color;
+            ResolveTreeFilterItemColors(tv->bgColor, tv->textColor, isSelected, hasFocus, &bgCol, &txtCol);
+            tvcd->clrText = TocItemTextColor(tocItem, bgCol, txtCol, hasFocus);
+            if (isSelected) {
+                // Keep Explorer from painting a light inactive selection over dark text.
+                tvcd->clrTextBk = bgCol;
+                cd->uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS);
+                res |= CDRF_NEWFONT;
             }
-            tvcd->clrText = txtCol;
-            tvcd->clrTextBk = bgCol;
-            cd->uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS);
-            res |= CDRF_NEWFONT;
-        } else if (tocItem->color != kColorUnset) {
-            tvcd->clrText = tocItem->color;
         }
         if (tocItem->fontFlags != 0) {
             UpdateFont(cd->hdc, tocItem->fontFlags);
@@ -1249,6 +1321,130 @@ static LRESULT CALLBACK WndProcTocFilterEdit(HWND hwnd, UINT msg, WPARAM wp, LPA
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
+// Keep TVS_DISABLEDRAGDROP: the native drag detector runs a nested message
+// loop. Capture editable rows ourselves and navigate only on a plain click.
+struct BookmarkDrag {
+    MainWindow* win;
+    HTREEITEM source = nullptr;
+    HTREEITEM target = nullptr;
+    POINT start{};
+    POINT pt{};
+    bool dragging = false;
+    PdfBookmarkEdit edit{};
+    RECT mark{};
+};
+
+static void UpdateBookmarkDrop(HWND hwnd, BookmarkDrag* drag, bool scroll) {
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    auto* tv = drag->win->tocTreeView;
+    HTREEITEM target = nullptr;
+    RECT mark{};
+    if (PtInRect(&client, drag->pt)) {
+        int edge = TreeView_GetItemHeight(hwnd);
+        if (scroll && (drag->pt.y < edge || drag->pt.y >= client.bottom - edge)) {
+            SendMessageW(hwnd, WM_VSCROLL, drag->pt.y < edge ? SB_LINEUP : SB_LINEDOWN, 0);
+        }
+        TVHITTESTINFO hit{};
+        hit.pt = drag->pt;
+        auto h = TreeView_HitTest(hwnd, &hit);
+        RECT row{};
+        if (h && TreeView_GetItemRect(hwnd, h, &row, FALSE)) {
+            int quarter = (row.bottom - row.top) / 4;
+            auto edit = PdfBookmarkEdit::MoveInto;
+            if (hit.pt.y < row.top + quarter) {
+                edit = PdfBookmarkEdit::MoveBefore;
+                row.bottom = row.top + 2;
+            } else if (hit.pt.y >= row.bottom - quarter) {
+                edit = PdfBookmarkEdit::MoveAfter;
+                row.top = row.bottom - 2;
+            }
+            if (CanDropPdfBookmark((TocItem*)tv->GetTreeItemByHandle(drag->source),
+                                   (TocItem*)tv->GetTreeItemByHandle(h), edit)) {
+                target = h;
+                mark = row;
+                drag->edit = edit;
+            }
+        }
+    }
+    if (!EqualRect(&mark, &drag->mark)) {
+        InvalidateRect(hwnd, &drag->mark, FALSE);
+        InvalidateRect(hwnd, &mark, FALSE);
+    }
+    drag->mark = mark;
+    drag->target = target;
+    SetCursor(LoadCursorW(nullptr, target ? IDC_HAND : IDC_NO));
+}
+
+static LRESULT CALLBACK BookmarkDragProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    auto* drag = (BookmarkDrag*)data;
+    auto* win = drag->win;
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, BookmarkDragProc, id);
+        delete drag;
+    } else if (msg == WM_LBUTTONDOWN && !HasTocFilter(win) && !(wp & (MK_SHIFT | MK_CONTROL))) {
+        TVHITTESTINFO hit{};
+        hit.pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        auto h = TreeView_HitTest(hwnd, &hit);
+        if (h && (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT))) {
+            auto* item = (TocItem*)win->tocTreeView->GetTreeItemByHandle(h);
+            if (CanDragPdfBookmark(win, item)) {
+                SetFocus(hwnd);
+                drag->source = h;
+                drag->start = hit.pt;
+                SetCapture(hwnd);
+                return 0;
+            }
+        }
+    } else if (drag->source) {
+        if (msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED || msg == TVM_DELETEITEM ||
+            (msg == WM_KEYDOWN && wp == VK_ESCAPE)) {
+            KillTimer(hwnd, id);
+            InvalidateRect(hwnd, &drag->mark, FALSE);
+            *drag = BookmarkDrag{win};
+            if (GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+            if (msg == WM_KEYDOWN) {
+                return 0;
+            }
+        } else if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP) {
+            drag->pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (!drag->dragging && (abs(drag->pt.x - drag->start.x) >= GetSystemMetrics(SM_CXDRAG) ||
+                                    abs(drag->pt.y - drag->start.y) >= GetSystemMetrics(SM_CYDRAG))) {
+                drag->dragging = true;
+                SetTimer(hwnd, id, 100, nullptr);
+            }
+            if (drag->dragging) {
+                UpdateBookmarkDrop(hwnd, drag, false);
+            }
+            if (msg == WM_LBUTTONUP) {
+                BookmarkDrag drop = *drag;
+                ReleaseCapture(); // WM_CAPTURECHANGED clears the drag before the tree is rebuilt
+                auto* tv = win->tocTreeView;
+                auto* source = (TocItem*)tv->GetTreeItemByHandle(drop.source);
+                if (!drop.dragging) {
+                    TreeView_SelectItem(hwnd, drop.source);
+                    GoToTocTreeItem(win, source, true);
+                } else if (drop.target) {
+                    DropPdfBookmark(win, source, (TocItem*)tv->GetTreeItemByHandle(drop.target), drop.edit);
+                }
+            }
+            return 0;
+        } else if (msg == WM_TIMER && wp == id && drag->dragging) {
+            UpdateBookmarkDrop(hwnd, drag, true);
+            return 0;
+        } else if (msg == WM_PAINT && drag->target) {
+            LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+            HDC dc = GetDC(hwnd);
+            FrameRect(dc, &drag->mark, GetSysColorBrush(COLOR_HIGHLIGHT));
+            ReleaseDC(hwnd, dc);
+            return result;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 // The Bookmarks and Thumbnails views; a sidebar panel shows them (SidebarPanel.cpp)
 // the visible bookmark rows, for tests: "OK rowDy=18 width=240 wrap=1", then
 // "row y=0 dy=36 title=..." each (#1139)
@@ -1308,6 +1504,7 @@ void CreateToc(MainWindow* win) {
     treeView->Create(args);
     ReportIf(!treeView->hwnd);
     win->tocTreeView = treeView;
+    SetWindowSubclass(treeView->hwnd, BookmarkDragProc, NextSubclassId(), (DWORD_PTR) new BookmarkDrag{win});
 
     // the filter edit over the tree, which takes the remaining height
     auto* vbox = new VBox();

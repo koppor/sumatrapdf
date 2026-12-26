@@ -7,6 +7,25 @@ extern bool gLaserPointer;
 extern bool gDisableInteractiveInverseSearch;
 bool IsPointInSelection(MainWindow* win, Point pt);
 int ScrollLineAmount(int configuredAmount);
+
+// One per document canvas. Reset at the end of a precision touchpad gesture.
+struct TouchpadScroll {
+    enum class Direction {
+        Pending,
+        Vertical,
+        Horizontal,
+        Diagonal
+    };
+    Direction direction = Direction::Pending;
+    PointF pending{};
+    float turn = 0;
+
+    PointF Filter(PointF delta, bool ending, bool inertia = false);
+};
+
+void SmoothScrollMotion(double& pos, double& velocity, double target, double dtMs);
+void StartOrUpdateSmoothScrollY(MainWindow* win, int targetY);
+bool SmoothScrollStep(MainWindow* win, double dtMs);
 bool IsLineEndpointHandle(ResizeHandle handle);
 bool IsVertexHandle(ResizeHandle handle);
 bool IsPolyVertexType(AnnotationType tp);
@@ -19,6 +38,7 @@ extern bool gShowFitContentArea;
 Color ColorForPdfPageBox(PdfPageBoxKind kind);
 Point PdfPageBoxLabelPos(const Rect& r, PdfPageBoxKind kind);
 bool IsFullPageImage(DisplayModel* dm, IPageElement* el, int pageNo);
+void ZoomByMouseWheel(MainWindow* win, int delta, Point pt);
 int WheelPageTurnDir(MainWindow* win, int delta, int turnDelta);
 
 template <typename T>
@@ -35,4 +55,7 @@ void CanvasStartTimer(MainWindow* win, int id, int ms);
 void CanvasKillTimer(MainWindow* win, int id);
 void CanvasTrackMouseLeave(MainWindow* win);
 void CanvasRelayoutAutoScroll(MainWindow* win);
+// the frames that advance a smooth scroll with SmoothScrollStep()
+void CanvasStartSmoothScrollFrames(MainWindow* win);
+void StopSmoothScroll(MainWindow* win);
 bool CanvasClientToScreen(MainWindow* win, Rect r, Rect& out);

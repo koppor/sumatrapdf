@@ -48,6 +48,9 @@ static fz_image* FzImageFromRgbData(fz_context* ctx, u8* data, int width, int he
         fz_drop_pixmap(ctx, pixmap);
     }
     fz_catch(ctx) {
+        if (!pixmap) {
+            fz_free(ctx, data);
+        }
         fz_report_error(ctx);
         fz_rethrow(ctx);
     }
@@ -147,6 +150,9 @@ PdfCreator::PdfCreator() {
 }
 
 PdfCreator::~PdfCreator() {
+    if (!ctx) {
+        return;
+    }
     pdf_drop_document(ctx, doc);
     fz_flush_warnings(ctx);
     fz_drop_context_windows(ctx);
@@ -372,15 +378,15 @@ bool PdfCreator::SaveToFile(Str filePath) const {
 // 1) Embed original bytes when MuPDF can re-wrap them (JPEG, PNG, …).
 // 2) Else (WebP, JXL, HEIC, …) render the page at native resolution.
 // Pages that fail every path are skipped.
-bool PdfCreator::SaveImageCollectionAsPdf(Str pdfFileName, EngineBase* engine) {
+bool PdfCreator::SaveImageCollectionAsPdf(Str pdfFileName, EngineBase* engine, AtomicInt* cancelled) {
     if (!engine || !engine->isImageCollection || engine->PageCount() <= 0) {
         return false;
     }
     EnsureFullLayout(engine);
 
     PdfCreator* c = new PdfCreator();
+    AutoDelete cleanup(c);
     if (!c->ctx || !c->doc) {
-        delete c;
         return false;
     }
 
@@ -392,6 +398,9 @@ bool PdfCreator::SaveImageCollectionAsPdf(Str pdfFileName, EngineBase* engine) {
     int pagesAdded = 0;
     int nPages = engine->PageCount();
     for (int i = 1; i <= nPages; i++) {
+        if (cancelled && AtomicIntGet(cancelled)) {
+            return false;
+        }
         bool pageOk = false;
 
         Str data = EngineImagesGetImageData(engine, i);
@@ -428,15 +437,12 @@ bool PdfCreator::SaveImageCollectionAsPdf(Str pdfFileName, EngineBase* engine) {
         }
     }
 
-    if (pagesAdded == 0) {
-        delete c;
+    if (pagesAdded == 0 || (cancelled && AtomicIntGet(cancelled))) {
         return false;
     }
 
     c->CopyProperties(engine);
-    bool ok = c->SaveToFile(pdfFileName);
-    delete c;
-    return ok;
+    return c->SaveToFile(pdfFileName);
 }
 
 // A PDF with a page per image, in the order given; mupdf's decoders first
@@ -454,7 +460,9 @@ ImagesPdfResult PdfCreator::SaveImagesAsPdf(const StrVec& paths, Str dest, int* 
         }
         str::Free(data);
         if (!ok) {
-            *badIdxOut = i;
+            if (badIdxOut) {
+                *badIdxOut = i;
+            }
             return ImagesPdfResult::BadImage;
         }
     }

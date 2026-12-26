@@ -39,6 +39,7 @@
 #include "TableOfContents.h"
 #include "StressTesting.h"
 #include "ExternalViewers.h"
+#include "PdfTools.h"
 #include "CommandAvailability.h"
 #include "HomePage.h"
 #include "MainWindow.h"
@@ -210,35 +211,62 @@ bool IsWindowTabValid(WindowTab* tab) {
 }
 
 // A posted task runs after the window or tab may have been closed and freed.
-// These post fn(ptr) and drop it if ptr is gone by then, so the task never
-// sees a dangling pointer.
-struct PostedForPtr {
-    void* ptr = nullptr;
-    void (*fn)(void*) = nullptr;
+// The same address may have been reused before the callback runs.
+template <typename T>
+struct PostedForObject {
+    T* ptr;
+    u64 lifetimeId;
+    void (*fn)(T*);
 };
 
-static void RunPostedForWindow(PostedForPtr* d) {
-    if (IsMainWindowValid((MainWindow*)d->ptr)) {
+static void RunPostedForWindow(PostedForObject<MainWindow>* d) {
+    if (IsMainWindowValid(d->ptr) && d->ptr->lifetimeId == d->lifetimeId) {
         d->fn(d->ptr);
     }
     delete d;
 }
 
-static void RunPostedForTab(PostedForPtr* d) {
-    if (IsWindowTabValid((WindowTab*)d->ptr)) {
+static void RunPostedForTab(PostedForObject<WindowTab>* d) {
+    // lifetimeId 0 = posted from a non-ui thread (PostForTabFromThread), where
+    // the id couldn't be read: check only that the address names a live tab
+    if (IsWindowTabValid(d->ptr) && (d->lifetimeId == 0 || d->ptr->lifetimeId == d->lifetimeId)) {
         d->fn(d->ptr);
     }
     delete d;
 }
 
 void PostForWindow(MainWindow* win, void (*fn)(MainWindow*), Kind kind) {
-    auto d = new PostedForPtr{win, (void (*)(void*))fn};
-    uitask::Post(MkFunc0(RunPostedForWindow, d), kind);
+    if (uitask::IsMainUIThread() && IsMainWindowValid(win)) {
+        PostForWindow(win, win->lifetimeId, fn, kind);
+    }
+}
+
+void PostForWindow(MainWindow* win, u64 lifetimeId, void (*fn)(MainWindow*), Kind kind) {
+    auto* d = new PostedForObject<MainWindow>{win, lifetimeId, fn};
+    if (!uitask::Post(MkFunc0(RunPostedForWindow, d), kind)) {
+        delete d;
+    }
 }
 
 void PostForTab(WindowTab* tab, void (*fn)(WindowTab*), Kind kind) {
-    auto d = new PostedForPtr{tab, (void (*)(void*))fn};
-    uitask::Post(MkFunc0(RunPostedForTab, d), kind);
+    if (!uitask::IsMainUIThread() || !IsWindowTabValid(tab)) {
+        return;
+    }
+    auto* d = new PostedForObject<WindowTab>{tab, tab->lifetimeId, fn};
+    if (!uitask::Post(MkFunc0(RunPostedForTab, d), kind)) {
+        delete d;
+    }
+}
+
+// Post from a non-ui thread (e.g. the file watcher). The tab may already be
+// freed, so it is not dereferenced here; dispatch runs fn only if the address
+// still names a live tab (a new tab reusing the address is indistinguishable
+// without a lifetime id, as before the ids existed).
+void PostForTabFromThread(WindowTab* tab, void (*fn)(WindowTab*), Kind kind) {
+    auto* d = new PostedForObject<WindowTab>{tab, 0, fn};
+    if (!uitask::Post(MkFunc0(RunPostedForTab, d), kind)) {
+        delete d;
+    }
 }
 
 void LinkHandler::GoToPage(int pageNo, bool addNavPoint) {
@@ -272,6 +300,14 @@ void LinkHandler::ScrollTo(int pageNo, RectF rect, float zoom) {
     }
     win->ctrl->ScrollTo(pageNo, rect, zoom);
     ShowLinkDestHighlight(win, pageNo, rect);
+}
+
+void LinkHandler::MarkDestination(int pageNo, RectF rect) {
+    if (!win || !win->ctrl || !win->IsDocLoaded()) {
+        return;
+    }
+    // the document asks for it, as Acrobat shows it: not up to HighlightLinkDestination
+    ShowLinkDestHighlight(win, pageNo, rect, true);
 }
 
 void LinkHandler::LaunchURL(Str uri) {
@@ -466,6 +502,9 @@ AppCommandCtx NewAppCommandCtx(MainWindow* win, Point cursorPos) {
         EngineBase* engine = ctx.tab->GetEngine();
         ctx.isCbx = engine && engine->kind == kindEngineComicBooks;
         ctx.isImageCollection = engine && engine->isImageCollection;
+        ctx.hasRecognizedImageText = ctx.isImageCollection && engine->CanSelectPageText();
+        ctx.canRecognizePages = CanRecognizePages(ctx.tab);
+        ctx.ocrSearchEnabled = ctx.canRecognizePages && ctx.tab->searchScannedPages;
         ctx.isEpub = IsEpubDoc(ctx.tab);
         ctx.isReflowable = engine && engine->isReflowable;
         ctx.engineKind = ctx.tab->GetEngineType();
@@ -476,13 +515,17 @@ AppCommandCtx NewAppCommandCtx(MainWindow* win, Point cursorPos) {
         ctx.isPdf = IsPdfDoc(ctx.tab);
         if (ctx.isPdf && engine) {
             ctx.isPdfEncrypted = EngineMupdfIsEncrypted(engine);
+            ctx.isPdfRestricted = EngineMupdfHasRestrictions(engine);
         }
         ctx.canContinueReadAloud = CanContinueReadAloud(ctx.tab);
         ctx.hideAnnotations = ctx.tab->hideAnnotations;
         ctx.selectedAnnotation = ctx.tab->selectedAnnotation;
     }
 
-    ctx.isSpeaking = TtsIsSpeaking();
+    ctx.isSpeaking = ReadAloudIsPlaying();
+    ctx.pageOcrRunning = IsPageOcrRunning(win);
+    ctx.hasOcrReport = GetOcrBatchReport(ctx.tab) != nullptr;
+    ctx.hasScannedRegionText = HasScannedRegionText(win);
     ctx.aiChatAvailable = IsAIChatAvailable();
     ctx.aiChatSupported = IsAIChatSupportedForTab(ctx.tab);
     ctx.grokInstalled = IsBackendInstalled(AIChatBackend::Grok);
@@ -496,6 +539,7 @@ AppCommandCtx NewAppCommandCtx(MainWindow* win, Point cursorPos) {
         ctx.isSinglePage = IsSingle(win->ctrl->GetDisplayMode());
         ctx.pageCount = win->ctrl->PageCount();
         ctx.hasToc = win->ctrl->HasToc();
+        ctx.hasSidebarToc = ctx.hasToc || HasTocForTab(ctx.tab);
     }
 
     DisplayModel* dm = win->AsFixed();
@@ -506,7 +550,8 @@ AppCommandCtx NewAppCommandCtx(MainWindow* win, Point cursorPos) {
         ctx.hasDrawnRectSelection = ctx.hasSelection && IsDrawnRectSelection(win);
         ctx.supportsAnnots = EngineSupportsAnnotations(engine);
         ctx.hasUnsavedAnnotations = EngineHasUnsavedAnnotations(engine);
-        ctx.hasTrimmedPages = !dm->GetUserCrop().IsEmpty() || dm->GetTrimEmptyMargins();
+        ctx.hasManualCrop = dm->HasUserCrop();
+        ctx.hasTrimmedPages = dm->HasSaveableTrim();
         ctx.hasRedactMarks = EngineHasRedactMarksNoWait(engine);
         ctx.hasUserRedactMarks = EngineHasUserRedactMarks(engine);
         ctx.canUndo = EngineCanUndoRedo(engine, UndoDir::Undo, EngineWait::NoWait);

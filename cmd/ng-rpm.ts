@@ -44,6 +44,8 @@ function spec(ver: string, stage: string, files: string[]): string {
     `URL: ${homepage}`,
     `Packager: ${maintainer}`,
     "Recommends: xdg-utils",
+    // HTML and CHM files as web pages; gpui loads it when it is there
+    "Suggests: webkit2gtk4.1",
     "",
     "%description",
     ...description,
@@ -66,7 +68,7 @@ async function main(opts: PkgOptions): Promise<void> {
     const stage = join(tmp, "stage");
     mkdirSync(stage);
     const debugTmp = join(tmp, "sumatrapdf.debug");
-    const files = stageUsr(exe, stage, debugTmp);
+    const files = stageUsr(exe, stage, debugTmp, "rpm");
     const top = join(tmp, "rpmbuild");
     const specPath = join(tmp, `${pkgName}.spec`);
     writeFileSync(specPath, spec(ver, stage, files));

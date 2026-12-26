@@ -28,6 +28,7 @@
 #include "AnnotFilterToolbar.h"
 #include "AppHelpersCommon.h"
 #include "AnnotFilterToolbarCommon.h"
+#include "AnnotationsExport.h"
 
 WindowTab* FilterTab(AnnotFilterToolbarBase* f) {
     return f && f->win ? f->win->CurrentTab() : nullptr;
@@ -68,23 +69,106 @@ void AnnotListMenuItems(MainWindow* win, Annotation* annot, int nSel, Vec<AnnotL
     if (nSel == 1 && type != AnnotationType::Widget && win->pdfAnnotationsToolbarEnabled) {
         AnnotListMenuItem edit;
         edit.id = AnnotListMenu::Edit;
-        edit.title = type == AnnotationType::FreeText ? Tr("Edit text") : Tr("Edit Note");
+        edit.title = type == AnnotationType::FreeText ? Tr("Edit Text") : Tr("Edit Note");
         VecAppend(out, edit);
     }
 
     AnnotListMenuItem del;
     del.id = AnnotListMenu::Delete;
-    del.title = nSel > 1 ? fmt(Tr("Delete %d annotations").s, nSel) : Tr("Delete Annotation");
+    del.title = nSel > 1 ? fmt(Tr("Delete %d Annotations").s, nSel) : Tr("Delete Annotation");
     VecAppend(out, del);
+}
+
+// the Save button's label names the file. A long name is cut in the middle so
+// it can't widen the list window off screen (#6582):
+// "Save changes to Samsung A175F…rus.pdf"
+TempStr AnnotSaveLabelTemp(WindowTab* tab) {
+    constexpr int kMaxNameChars = 28;
+    TempStr name = tab ? path::GetBaseNameTemp(tab->filePath) : TempStr{};
+    if (len(name) == 0) {
+        return str::DupTemp(Tr("Save changes to existing PDF"));
+    }
+    int n = Utf8CodepointCount(name);
+    if (n > kMaxNameChars) {
+        int nEnd = kMaxNameChars / 2;
+        int nStart = kMaxNameChars - nEnd - 1;
+        Str start = Utf8SliceByCodepoints(name, 0, nStart);
+        Str end = Utf8SliceByCodepoints(name, n - nEnd, nEnd);
+        name = fmt("%s…%s", start, end);
+    }
+    return fmt(Tr("Save changes to %s").s, name);
 }
 
 void ToggleFloatingAnnotList(MainWindow* win) {
     if (!win) {
         return;
     }
+    if (WindowTab* tab = win->CurrentTab()) {
+        tab->pendingAutoOpenAnnotList = false;
+    }
     if (IsFloatingAnnotListVisible(win)) {
         HideAnnotFilterWindow(win);
         return;
     }
     ShowAnnotFilterWindow(win);
+}
+
+void StartAutoOpenAnnotList(WindowTab* tab) {
+    tab->pendingAutoOpenAnnotList = false;
+    if (!gSettings->showAnnotationWindowOnOpen) {
+        return;
+    }
+
+    MainWindow* win = tab->win;
+    if (IsFloatingAnnotListVisible(win)) {
+        HideAnnotFilterWindow(win);
+    }
+    if (!EngineSupportsAnnotations(tab->GetEngine())) {
+        return;
+    }
+
+    tab->pendingAutoOpenAnnotList = true;
+    StartLoadingAnnotationsForUi(tab);
+    // The priority pages may already contain an annotation, with no callback pending.
+    PostForTab(tab, MaybeAutoOpenAnnotList, "AutoOpenAnnotList");
+}
+
+void MaybeAutoOpenAnnotList(WindowTab* tab) {
+    MainWindow* win = tab->win;
+    if (!tab->pendingAutoOpenAnnotList || !IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab)) {
+        return;
+    }
+
+    EngineBase* engine = tab->GetEngine();
+    if (!gSettings->showAnnotationWindowOnOpen || !EngineSupportsAnnotations(engine)) {
+        tab->pendingAutoOpenAnnotList = false;
+        return;
+    }
+
+    Vec<Annotation*> annots;
+    EngineMupdfGetLoadedAnnotations(engine, annots);
+    if (len(annots) == 0) {
+        tab->pendingAutoOpenAnnotList = !EngineMupdfAnnotsLoadDone(engine);
+        return;
+    }
+
+    tab->pendingAutoOpenAnnotList = false;
+    if (!IsFloatingAnnotListVisible(win)) {
+        EnablePdfAnnotationsToolbar(win);
+        ShowAnnotFilterWindow(win);
+    }
+}
+
+// for tests: AnnotationsWindowFollowPage, the row at the top of the list and
+// what the first rows show after their type (the comment or the marked text)
+TempStr AnnotFilterFollowStateTemp(AnnotFilterToolbarBase* f, int topRow) {
+    str::Builder out;
+    out.Append(fmt("follow=%d topRow=%d rowText=", gSettings->annotationsWindowFollowPage ? 1 : 0, topRow));
+    int n = f ? std::min(len(f->visibleAnnots), 8) : 0;
+    for (int i = 0; i < n; i++) {
+        TempStr text = str::NormalizeWSTemp(AnnotListRowTextTemp(f->visibleAnnots[i]));
+        out.Append(fmt(i > 0 ? "|%s" : "%s", str::ReplaceTemp(text, StrL("|"), StrL("/"))));
+    }
+    out.Append(StrL("\n"));
+    return ToStrTemp(out);
 }

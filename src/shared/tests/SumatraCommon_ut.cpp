@@ -5,6 +5,8 @@
 #include "base/CmdLineArgs.h"
 #include "base/File.h"
 #include "base/Http.h"
+#include "base/SettingsUtil.h"
+#include "base/Timer.h"
 
 #include "gui/UIModels.h"
 
@@ -30,11 +32,13 @@
 #include "gui/PlatformFont.h"
 #include "gui/PlatformText.h"
 #include "HtmlFormatter.h"
+#include "SumatraConfig.h"
 #if OS_WIN
 #include "base/ScopedWin.h"
 #include "SumatraDialogs.h"
 #include "Print.h"
 #endif
+#include "SumatraLog.h"
 
 struct OpenDdeArgs {
     bool parsed = false;
@@ -83,6 +87,53 @@ void RestrictedUseConfigTest() {
         utassert(roundTrip.items[i].enabled == cfg.items[i].enabled);
     }
     utassert(str::Eq(roundTrip.linkProtocols, StrL("https")));
+    int crashIdx = RestrictedUseFeatureCount() - 1;
+    utassert(str::Eq(RestrictedUseFeatureName(crashIdx), StrL("CrashReports")));
+    utassert(!roundTrip.items[crashIdx].enabled);
+    LoadRestrictedUseConfig(cfg, StrL("[Policies]\nInternetAccess = 1\nCrashReports = 1\n"), RestrictedUseFile::Exists);
+    utassert(cfg.items[0].enabled && cfg.items[crashIdx].enabled);
+}
+
+void CustomAIContextSettingsTest() {
+    Str old = StrL("CustomAI [\n IncludeCurrentPage = true\n FutureField = preserved\n]\n");
+    Settings* settings = NewSettings(old);
+    utassert(str::Eq(settings->customAI.context, StrL("current page")));
+    Str saved = SerializeSettings(settings, old, SerializeOpt::All);
+    utassert(!str::Contains(saved, StrL("IncludeCurrentPage")));
+    utassert(str::Contains(saved, StrL("Context = current page")));
+    utassert(str::Contains(saved, StrL("FutureField = preserved")));
+    str::Free(saved);
+    DeleteSettings(settings);
+
+    settings = NewSettings(StrL("CustomAI [\n IncludeCurrentPage = true\n Context = none\n]\n"));
+    utassert(str::Eq(settings->customAI.context, StrL("none")));
+    DeleteSettings(settings);
+}
+
+void CrashReportSettingsTest() {
+    Settings* settings =
+        NewSettings(StrL("OnlineApiKey = test-web-key\nDefaultPasswords = test-password\n"
+                         "CustomAI [\n  ApiKey = test-custom-ai-key\n  ApiKeyEnv = TEST_CUSTOM_AI_KEY\n]\n"
+                         "SessionData [\n  [\n    TabStates [\n      [\n"
+                         "        FilePath = C:/test/session.pdf\n      ]\n    ]\n  ]\n]\n"));
+    Str all = SerializeSettings(settings, {}, SerializeOpt::All);
+    Str report = SerializeSettings(settings, {}, SerializeOpt::NoSecrets);
+    utassert(str::Contains(all, StrL("test-web-key")));
+    utassert(str::Contains(all, StrL("test-password")));
+    utassert(str::Contains(all, StrL("test-custom-ai-key")));
+    utassert(!str::Contains(report, StrL("test-web-key")));
+    utassert(!str::Contains(report, StrL("test-password")));
+    utassert(!str::Contains(report, StrL("test-custom-ai-key")));
+    utassert(str::Contains(report, StrL("TEST_CUSTOM_AI_KEY")));
+    utassert(str::Contains(report, StrL("session.pdf")));
+    utassert(!settings->disableCrashReports);
+    utassert(settings->checkForUpdates);
+    auto* disabled = NewSettings(StrL("DisableCrashReports = true\nCheckForUpdates = true\n"));
+    utassert(disabled->disableCrashReports && disabled->checkForUpdates);
+    DeleteSettings(disabled);
+    str::Free(all);
+    str::Free(report);
+    DeleteSettings(settings);
 }
 
 void BenchRangeTest() {
@@ -220,17 +271,41 @@ void UpdateCheckDecisionTest() {
     TempStr portable = InstallerUpgradeArgsTemp(false, true, StrL("C:/SumatraPDF.exe"));
     utassert(str::Eq(portable, StrL(" -sleep-ms 2000 -exit-when-done -update-self-to \"C:/SumatraPDF.exe\"")));
     utassert(str::Eq(portable, InstallerUpgradeArgsTemp(false, false, StrL("C:/SumatraPDF.exe"))));
+
+    // ng on Linux: package.txt and the update info's Package-<key> lines
+    TempStr key;
+    utassert(ParseLinuxPackageInfo(StrL("Kind: deb\nKey: ubuntu24.04-x86_64\n"), &key) == LinuxPkgKind::Deb);
+    utassert(str::Eq(key, StrL("ubuntu24.04-x86_64")));
+    utassert(ParseLinuxPackageInfo(StrL("Key: appimage-x86_64\r\nKind: appimage\r\n"), &key) == LinuxPkgKind::AppImage);
+    utassert(str::Eq(key, StrL("appimage-x86_64")));
+    utassert(ParseLinuxPackageInfo(StrL("Kind: snap\nKey: x\n"), &key) == LinuxPkgKind::None);
+    utassert(ParseLinuxPackageInfo(StrL("Kind: deb\n"), &key) == LinuxPkgKind::None);
+    // the key goes into a lookup and a log: nothing but [a-z0-9._-]
+    utassert(ParseLinuxPackageInfo(StrL("Kind: deb\nKey: ../x y\n"), &key) == LinuxPkgKind::None);
+    utassert(LinuxPkgInstallsItself(LinuxPkgKind::Rpm) && !LinuxPkgInstallsItself(LinuxPkgKind::Tar));
+
+    Str info = StrL(
+        "[SumatraPDF]\nLatest: 26.12.08\n"
+        "Package-ubuntu24.04-x86_64: https://www.sumatrapdfreader.org/dlng/linux/26.12.08/a.deb\n"
+        "Package-ubuntu24.04-x86_64-Sha256: abcd\n"
+        "Package-tar-x86_64: https://www.sumatrapdfreader.org/dlng/linux/26.12.08/a.tar.xz\n");
+    TempStr pkgUrl;
+    TempStr pkgSha;
+    utassert(FindLinuxPackage(info, StrL("ubuntu24.04-x86_64"), &pkgUrl, &pkgSha));
+    utassert(str::Eq(pkgUrl, StrL("https://www.sumatrapdfreader.org/dlng/linux/26.12.08/a.deb")));
+    utassert(str::Eq(pkgSha, StrL("abcd")));
+    utassert(FindLinuxPackage(info, StrL("tar-x86_64"), &pkgUrl, &pkgSha) && len(pkgSha) == 0);
+    utassert(!FindLinuxPackage(info, StrL("fedora45-x86_64"), &pkgUrl, &pkgSha));
 }
 
 void ControlFrameActionTest() {
-    utassert(ControlFrameActionFor((u16)ControlFrameCmd::WaitRenderIdle) == ControlFrameAction::WaitRenderIdle);
-    utassert(ControlFrameActionFor((u16)ControlFrameCmd::WaitSessionRestored) ==
-             ControlFrameAction::WaitSessionRestored);
-    utassert(ControlFrameActionFor((u16)ControlFrameCmd::Quit) == ControlFrameAction::RunOnUi);
-    utassert(ControlFrameActionFor((u16)ControlFrameCmd::CrashMe) == ControlFrameAction::RunOnUi);
+    utassert(ControlFrameActionFor((u16)ControlCmd::WaitRenderIdle) == ControlFrameAction::WaitRenderIdle);
+    utassert(ControlFrameActionFor((u16)ControlCmd::WaitSessionRestored) == ControlFrameAction::WaitSessionRestored);
+    utassert(ControlFrameActionFor((u16)ControlCmd::Quit) == ControlFrameAction::RunOnUi);
+    utassert(ControlFrameActionFor((u16)ControlCmd::CrashMe) == ControlFrameAction::RunOnUi);
     utassert(ControlFrameActionFor(1) == ControlFrameAction::RunOnUi);
-    utassert(ControlCmdEndsListener((u16)ControlFrameCmd::Quit));
-    utassert(!ControlCmdEndsListener((u16)ControlFrameCmd::CrashMe));
+    utassert(ControlCmdEndsListener((u16)ControlCmd::Quit));
+    utassert(!ControlCmdEndsListener((u16)ControlCmd::CrashMe));
     utassert(!ControlCmdEndsListener(11));
 }
 
@@ -423,6 +498,31 @@ void ParseFileArgsTest() {
 
 #if OS_WIN
 void ParseCommandLineTest() {
+    {
+        Flags i;
+        WStr cmd =
+            WStrL(L"SumatraPDF.exe -sendmeafile-url http://localhost:8080 -sendmeafile-api-key test-key foo.pdf");
+        ParseFlags(GetPermArena(), cmd, i);
+        utassert(str::Eq(i.sendMeAFileUrl, StrL("http://localhost:8080")));
+        utassert(str::Eq(i.sendMeAFileApiKey, StrL("test-key")));
+        utassert(len(i.fileNames) == 1 && str::Eq(i.fileNames[0], StrL("foo.pdf")));
+        utassert(!str::Contains(CommandLineForLog(ToUtf8Temp(cmd)), StrL("test-key")));
+
+        SetSendMeAFileOverrides(i.sendMeAFileUrl, i.sendMeAFileApiKey);
+        utassert(str::Eq(SendMeAFileUrl(), i.sendMeAFileUrl));
+        utassert(str::Eq(SendMeAFileUploadKeyTemp(), i.sendMeAFileApiKey));
+        SetSendMeAFileOverrides({}, {});
+        utassert(str::Eq(SendMeAFileUrl(), StrL("https://sendmeafile.arslexis.io")));
+    }
+
+    {
+        Flags i;
+        ParseFlags(GetPermArena(), WStrL(L"SumatraPDF.exe -sendmeafile-api-key -for-testing -sendmeafile-url"), i);
+        utassert(i.forTesting);
+        utassert(len(i.sendMeAFileApiKey) == 0 && len(i.sendMeAFileUrl) == 0);
+        utassert(len(i.fileNames) == 0);
+    }
+
     {
         Flags i;
         ParseFlags(GetPermArena(), L"SumatraPDF.exe -install -no-desktop-shortcut", i);
@@ -697,6 +797,139 @@ void SumatraPDFWebTest() {
 
     utassert(!ParseOnlineFiles(StrL("{\"files\":[{\"name\":"), files));
     utassert(len(files) == 0);
+
+    utassert(!ParseOnlineFiles(StrL("{\"files\":[{\"name\":\"a.pdf\",\"size\":1.5}]}"), files));
+    utassert(!ParseOnlineFiles(StrL("{\"files\":[{\"name\":\"a.pdf\",\"size\":-1}]}"), files));
+    utassert(!ParseOnlineFiles(StrL("{\"files\":[{\"name\":\"a.pdf\",\"size\":9223372036854775808}]}"), files));
+    utassert(len(files) == 0);
+}
+
+struct TestStreamReply {
+    str::Builder data;
+    int status = 0;
+    int statusCalls = 0;
+    int dataCalls = 0;
+    AtomicBool gotData = false;
+    bool statusBeforeData = true;
+    bool stopAfterFirstChunk = false;
+
+    HttpStreamCallbacks Callbacks() {
+        return {
+            this,
+            [](void* ctx, int status) {
+                auto* reply = (TestStreamReply*)ctx;
+                reply->status = status;
+                reply->statusCalls++;
+            },
+            [](void* ctx, Str bytes) {
+                auto* reply = (TestStreamReply*)ctx;
+                reply->statusBeforeData &= reply->statusCalls == 1;
+                reply->data.Append(bytes);
+                reply->dataCalls++;
+                AtomicBoolSet(&reply->gotData, true);
+                return !reply->stopAfterFirstChunk;
+            },
+        };
+    }
+};
+
+struct SlowStreamRun {
+    HttpStreamCancel cancel;
+    TestStreamReply reply;
+    Str url;
+    bool ok = true;
+
+    ~SlowStreamRun() { str::Free(url); }
+};
+
+static void RunSlowStream(SlowStreamRun* run) {
+    run->ok = HttpPostStream(run->url, Str(), StrL("{}"), run->reply.Callbacks(), run->cancel);
+}
+
+static void CountProgress(int* calls, HttpProgress* p) {
+    *calls += 1;
+    utassert(p->nDownloaded > 0);
+}
+
+// HttpGet / HttpGetToFile: any url (no origin check), redirects followed
+static void HttpGetTest(Str base) {
+#if OS_WIN
+    HttpRsp* rsp = HttpGet(fmt("%s/public-redirect", base));
+    AutoDelete delRsp(rsp);
+    utassert(rsp->ok);
+    utassert(rsp->httpStatusCode == 200 && len(rsp->data) == 100000);
+    HttpRsp* missing = HttpGet(fmt("%s/nope", base));
+    AutoDelete delMissing(missing);
+    utassert(!missing->ok);
+    utassert(missing->httpStatusCode != 200);
+    // no limit: all of a body over 1 MiB, not its first 1 MiB (#6670)
+    HttpRsp* big = HttpGet(fmt("%s/public-2mb", base));
+    AutoDelete delBig(big);
+    utassert(big->ok);
+    utassert(len(big->data) == (2 << 20));
+    // over the limit: an error, not a short body that says it worked
+    HttpRsp* capped = HttpGet(fmt("%s/public-2mb", base), 1 << 20);
+    AutoDelete delCapped(capped);
+    utassert(!capped->ok);
+    utassert(capped->error == ERROR_FILE_TOO_LARGE);
+    HttpRsp* exact = HttpGet(fmt("%s/public", base), 100000);
+    AutoDelete delExact(exact);
+    utassert(exact->ok);
+    utassert(len(exact->data) == 100000);
+
+    TempStr dest = GetTempFilePathTemp(StrL("sumatra-get-"));
+    int calls = 0;
+    auto cb = MkFunc1(CountProgress, &calls);
+    utassert(HttpGetToFile(fmt("%s/public-redirect", base), dest, cb));
+    utassert(file::GetSize(dest) == 100000);
+    utassert(calls > 0);
+    // over maxSize: fails and leaves no file
+    file::Delete(dest);
+    utassert(!HttpGetToFile(fmt("%s/public", base), dest, cb, 1000));
+    utassert(file::GetSize(dest) < 0);
+    utassert(!HttpGetToFile(fmt("%s/nope", base), dest, cb));
+    utassert(file::GetSize(dest) < 0);
+#else
+    (void)base;
+#endif
+}
+
+// HttpPostStream: ordered callbacks, early stop, and canceling a stalled reply.
+static void HttpStreamTest(Str base) {
+    Str url = fmt("%s/stream", base);
+    {
+        HttpStreamCancel cancel;
+        TestStreamReply reply;
+        utassert(HttpPostStream(url, Str(), StrL("{}"), reply.Callbacks(), cancel));
+        utassert(reply.status == 200 && reply.statusCalls == 1 && reply.statusBeforeData);
+        utassert(str::Eq(ToStr(reply.data), StrL("abc")));
+    }
+    {
+        HttpStreamCancel cancel;
+        TestStreamReply reply;
+        reply.stopAfterFirstChunk = true;
+        utassert(!HttpPostStream(url, Str(), StrL("{}"), reply.Callbacks(), cancel));
+        utassert(reply.statusCalls == 1 && reply.statusBeforeData && reply.dataCalls == 1);
+    }
+
+    auto* run = new SlowStreamRun();
+    run->url = str::Dup(fmt("%s/slowstream", base));
+    ThreadHandle th = StartThread(MkFunc0(RunSlowStream, run), StrL("SlowStreamTest"));
+    // let the first piece arrive, then cancel the read that waits for more
+    for (int i = 0; i < 100 && !AtomicBoolGet(&run->reply.gotData); i++) {
+        SleepInMs(20);
+    }
+    utassert(AtomicBoolGet(&run->reply.gotData));
+    TimeStamp start = TimeGet();
+    run->cancel.Cancel();
+    bool joined = JoinThread(&th, 5000);
+    utassert(joined);
+    utassert(TimeSinceInMs(start) < 3000);
+    if (joined) {
+        utassert(!run->ok);
+        utassert(str::Eq(ToStr(run->reply.data), StrL("x")));
+        delete run;
+    }
 }
 
 // Run by tests/ad-hoc-http-transfer.ts, which serves 127.0.0.1:9332 and sets
@@ -714,67 +947,94 @@ void HttpTransferTest() {
     utassert(!OnlineURLAllowed(StrL("http://127.0.0.1:9333/x")));
     utassert(!OnlineURLAllowed(StrL("http://127.0.0.1:9332@evil.example/x")));
 
-    HttpRsp rsp;
-    utassert(!HttpGetWithHeaders(StrL("http://127.0.0.1:9333/api/files"), kAuth, &rsp));
-    utassert(rsp.error != 0 && rsp.httpStatusCode == (DWORD)-1);
+    HttpRsp* rsp = HttpGetWithHeaders(StrL("http://127.0.0.1:9333/api/files"), kAuth);
+    AutoDelete delRsp(rsp);
+    utassert(!rsp->ok);
+    utassert(rsp->error != 0 && rsp->httpStatusCode == (DWORD)-1);
 
-    HttpRsp noAuth;
-    utassert(!HttpGetWithHeaders(fmt("%s/api/files", kBase), Str(), &noAuth));
-    utassert(noAuth.httpStatusCode == 401 && noAuth.error == 0);
+    HttpRsp* noAuth = HttpGetWithHeaders(fmt("%s/api/files", kBase), Str());
+    AutoDelete delNoAuth(noAuth);
+    utassert(!noAuth->ok);
+    utassert(noAuth->httpStatusCode == 401 && noAuth->error == 0);
 
-    HttpRsp list;
-    utassert(HttpGetWithHeaders(fmt("%s/api/files", kBase), kAuth, &list));
-    utassert(list.httpStatusCode == 200 && list.error == 0);
-    utassert(str::IndexOf(ToStr(list.data), StrL("\"files\"")) >= 0);
+    HttpRsp* list = HttpGetWithHeaders(fmt("%s/api/files", kBase), kAuth);
+    AutoDelete delList(list);
+    utassert(list->ok);
+    utassert(list->httpStatusCode == 200 && list->error == 0);
+    utassert(str::IndexOf(ToStr(list->data), StrL("\"files\"")) >= 0);
 
-    HttpRsp redir;
-    utassert(!HttpGetWithHeaders(fmt("%s/redirect", kBase), kAuth, &redir));
-    utassert(redir.httpStatusCode == 302);
+    // a body cut short after the status line is a failure
+    HttpRsp* cut = HttpGetWithHeaders(fmt("%s/truncated", kBase), kAuth);
+    AutoDelete delCut(cut);
+    utassert(!cut->ok);
+    utassert(cut->error != 0);
+    HttpRsp* cutPost = HttpPostUrlNoRedirect(fmt("%s/truncated", kBase), kBlob, kAuth, Str());
+    AutoDelete delCutPost(cutPost);
+    utassert(!cutPost->ok);
+    utassert(cutPost->error != 0);
+    HttpRsp* cutPost2 = HttpPostUrl(fmt("%s/truncated", kBase), kBlob, kAuth, Str());
+    AutoDelete delCutPost2(cutPost2);
+    utassert(!cutPost2->ok);
+    utassert(cutPost2->error != 0);
+
+    HttpRsp* redir = HttpGetWithHeaders(fmt("%s/redirect", kBase), kAuth);
+    AutoDelete delRedir(redir);
+    utassert(!redir->ok);
+    utassert(redir->httpStatusCode == 302);
 
     Str payload = StrL("0123456789abcdef");
-    HttpRsp up;
-    utassert(HttpPostUrlNoRedirect(fmt("%s/upload?name=a", kBase), kBlob, kAuth, payload, &up));
-    utassert(up.httpStatusCode == 200);
-    Str echo = ToStr(up.data);
+    HttpRsp* up = HttpPostUrlNoRedirect(fmt("%s/upload?name=a", kBase), kBlob, kAuth, payload);
+    AutoDelete delUp(up);
+    utassert(up->ok);
+    utassert(up->httpStatusCode == 200);
+    Str echo = ToStr(up->data);
     utassert(str::IndexOf(echo, StrL("\"len\":16")) >= 0);
     utassert(str::IndexOf(echo, StrL("\"ct\":\"application/octet-stream\"")) >= 0);
     utassert(str::IndexOf(echo, StrL("\"auth\":\"Bearer tk-123\"")) >= 0);
 
-    HttpRsp up401;
-    utassert(!HttpPostUrlNoRedirect(fmt("%s/upload?name=a", kBase), kBlob, Str(), payload, &up401));
-    utassert(up401.httpStatusCode == 401);
+    HttpRsp* up401 = HttpPostUrlNoRedirect(fmt("%s/upload?name=a", kBase), kBlob, Str(), payload);
+    AutoDelete delUp401(up401);
+    utassert(!up401->ok);
+    utassert(up401->httpStatusCode == 401);
 
-    HttpRsp upRedir;
-    utassert(!HttpPostUrlNoRedirect(fmt("%s/redirect", kBase), kBlob, kAuth, Str(), &upRedir));
-    utassert(upRedir.httpStatusCode == 302);
+    HttpRsp* upRedir = HttpPostUrlNoRedirect(fmt("%s/redirect", kBase), kBlob, kAuth, Str());
+    AutoDelete delUpRedir(upRedir);
+    utassert(!upRedir->ok);
+    utassert(upRedir->httpStatusCode == 302);
 
     TempStr dest = GetTempFilePathTemp(StrL("sumatra-dl-"));
     utassert(len(dest) > 0);
     TempStr part = str::JoinTemp(dest, StrL(".part"));
-    HttpRsp dl;
-    utassert(HttpDownloadWithHeaders(fmt("%s/file", kBase), kAuth, dest, &dl));
-    utassert(dl.httpStatusCode == 200 && dl.error == 0);
+    HttpRsp* dl = HttpDownloadWithHeaders(fmt("%s/file", kBase), kAuth, dest);
+    AutoDelete delDl(dl);
+    utassert(dl->ok);
+    utassert(dl->httpStatusCode == 200 && dl->error == 0);
     utassert(file::GetSize(dest) == 100000);
     utassert(file::GetSize(part) < 0);
 
     // a failed download keeps the last good copy
-    HttpRsp dl404;
-    utassert(!HttpDownloadWithHeaders(fmt("%s/missing", kBase), kAuth, dest, &dl404));
-    utassert(dl404.httpStatusCode == 404);
+    HttpRsp* dl404 = HttpDownloadWithHeaders(fmt("%s/missing", kBase), kAuth, dest);
+    AutoDelete delDl404(dl404);
+    utassert(!dl404->ok);
+    utassert(dl404->httpStatusCode == 404);
     utassert(file::GetSize(dest) == 100000);
 
-    HttpRsp dlRedir;
-    utassert(!HttpDownloadWithHeaders(fmt("%s/redirect", kBase), kAuth, dest, &dlRedir));
-    utassert(dlRedir.httpStatusCode == 302);
+    HttpRsp* dlRedir = HttpDownloadWithHeaders(fmt("%s/redirect", kBase), kAuth, dest);
+    AutoDelete delDlRedir(dlRedir);
+    utassert(!dlRedir->ok);
+    utassert(dlRedir->httpStatusCode == 302);
     utassert(file::GetSize(dest) == 100000);
 
-    HttpRsp dlBig;
-    utassert(!HttpDownloadWithHeaders(fmt("%s/big", kBase), kAuth, dest, &dlBig));
-    utassert(dlBig.error == kErrTooLarge);
+    HttpRsp* dlBig = HttpDownloadWithHeaders(fmt("%s/big", kBase), kAuth, dest);
+    AutoDelete delDlBig(dlBig);
+    utassert(!dlBig->ok);
+    utassert(dlBig->error == kErrTooLarge);
     utassert(file::GetSize(dest) == 100000);
     utassert(file::GetSize(part) < 0);
 
     file::Delete(dest);
+    HttpStreamTest(kBase);
+    HttpGetTest(kBase);
 }
 
 // a 2x2 RGBA PNG
@@ -805,6 +1065,36 @@ void HtmlImageCacheTest() {
     DeleteHtmlImageCache(cache);
 }
 
+// a page narrower than one character still lays out every character (used to hang)
+void HtmlFormatterNarrowPageTest() {
+#if OS_WIN
+    ScopedGdiPlus gdiPlus;
+#endif
+    Arena* arena = ArenaNew();
+    HtmlFormatterArgs args;
+    args.pageDx = 2;
+    args.pageDy = 1000;
+    args.SetFontName(WStrL(L"Georgia"));
+    args.fontSize = 12;
+    args.textAllocator = arena;
+    args.htmlStr = StrL("<p>Hello</p>");
+
+    HtmlFormatter formatter(&args);
+    Vec<HtmlPage*>* pages = formatter.FormatAllPages();
+    str::Builder text;
+    for (HtmlPage* page : *pages) {
+        for (DrawInstr& di : page->instructions) {
+            if (di.type == DrawInstrType::String) {
+                text.Append(di.str);
+            }
+        }
+    }
+    utassert(str::Eq(ToStr(text), StrL("Hello")));
+    DeleteVecMembers(*pages);
+    delete pages;
+    ArenaDelete(arena);
+}
+
 // the classic dialog, -print-to and the Windows 11 dialog all start from
 // PrinterDefaults (the Windows 11 one used to ignore PrintDpi)
 // orig only: ng's test_util doesn't link Print.cpp
@@ -823,6 +1113,37 @@ void PrintAdvancedDefaultsTest() {
     SetPrintAdvancedDefaults(&advanced);
     utassert(advanced.dpiOverride == 300);
     utassert(!advanced.autoRotate);
+    utassert(advanced.align == PrintAlignAdv::Center);
+
+    // 1000x2000 paper with a margin of 50, a 400x600 page
+    Size paper(1000, 2000);
+    Rect printable(50, 50, 900, 1900);
+    SizeF page(400, 600);
+    // the printed page's position on the paper
+    auto place = [&](RectF content) {
+        Point pt = PlacePrintedPage(advanced, paper, printable, page, content);
+        return Point(pt.x + printable.x, pt.y + printable.y);
+    };
+    RectF full(0, 0, 400, 600);
+    RectF inner(100, 30, 200, 300);
+    utassert(place(full) == Point(300, 700));
+    utassert(ParsePrintAlign(StrL("top"), &advanced.align));
+    // only what is drawn has to stay out of the paper's margin
+    utassert(place(full) == Point(300, 50));
+    utassert(place(inner) == Point(300, 20));
+    utassert(ParsePrintAlign(StrL("TopLeft"), &advanced.align));
+    utassert(place(full) == Point(50, 50));
+    utassert(place(inner) == Point(0, 20));
+    utassert(!ParsePrintAlign(StrL("bottom"), &advanced.align));
+    utassert(advanced.align == PrintAlignAdv::TopLeft);
+    advanced.centerHorizontally = true;
+    utassert(place(full) == Point(300, 50));
+    // 1:1 is at the corner of the paper
+    advanced.align = PrintAlignAdv::Center;
+    advanced.scale = PrintScaleAdv::None;
+    utassert(place(full) == Point(300, 0));
+    advanced.centerHorizontally = false;
+    utassert(place(full) == Point(0, 0));
 
     gSettings->printerDefaults.printDpi = prevDpi;
     gSettings->printerDefaults.autoRotate = prevAutoRotate;

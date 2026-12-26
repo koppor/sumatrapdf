@@ -3,6 +3,7 @@
 
 #include "gui/GpuiBridge.h"
 
+#include "Accelerators.h"
 #include "Menu.h"
 #include "Theme.h"
 #include "gui/DialogWidgets.h"
@@ -10,16 +11,115 @@
 #include "SumatraLog.h"
 
 float DialogScrollToRow(float scrollY, int row, int nRows, float rowDy, float viewDy) {
-    float maxY = std::max(0.f, (float)nRows * rowDy - viewDy);
     if (row >= 0 && row < nRows) {
-        float top = (float)row * rowDy;
-        if (top < scrollY) {
-            scrollY = top;
-        } else if (top + rowDy > scrollY + viewDy) {
-            scrollY = top + rowDy - viewDy;
+        return gp::VirtualListScrollToRow(nRows, rowDy, row, scrollY, viewDy, gp::ScrollStrategy::Top);
+    }
+    float maxY = std::max(0.f, (float)nRows * rowDy - viewDy);
+    return std::max(0.f, std::min(scrollY, maxY));
+}
+
+// a dialog's content is being built that will go through MirrorDialogForRtl()
+static bool gMirrorRows = false;
+
+static void MirrorEl(gp::El* el, bool parentMirrored) {
+    if (el->input) {
+        return; // aligns its text itself
+    }
+    if (el->lifecycle && el->lifecycle->fontRanges.dir == gp::TextDir::Ltr) {
+        return; // reads left-to-right in any language, like a logo
+    }
+    gp::Style& st = el->style;
+    bool isRow = st.display == gp::Display::Flex && st.dir == gp::FlexDir::Row && el->first;
+    bool isAware = st.display == gp::Display::Flex && st.dir == gp::FlexDir::RowReverse;
+    if (!isAware && (isRow || parentMirrored)) {
+        std::swap(st.pad.left, st.pad.right);
+        std::swap(st.margin.left, st.margin.right);
+    }
+    if (isRow) {
+        st.dir = gp::FlexDir::RowReverse;
+        // Start and End are edges, not ends of the reversed row
+        if (st.justify == gp::Justify::End) {
+            st.justify = gp::Justify::Start;
+        } else if (st.justify == gp::Justify::Start) {
+            st.justify = gp::Justify::Normal;
+        }
+    } else if (st.display == gp::Display::Flex && st.dir == gp::FlexDir::Col) {
+        if (st.align == gp::FlexAlign::Start) {
+            st.align = gp::FlexAlign::End;
+        } else if (st.align == gp::FlexAlign::End) {
+            st.align = gp::FlexAlign::Start;
         }
     }
-    return std::max(0.f, std::min(scrollY, maxY));
+    if (el->kind == gp::ElKind::Text) {
+        if (st.textAlign == 0) {
+            el->TextRight();
+        }
+        if (HasRtlLetter(FromGpui(el->text))) {
+            el->TextDirection(gp::TextDir::Rtl);
+        }
+    }
+    for (gp::El* c = el->first; c; c = c->next) {
+        MirrorEl(c, isRow);
+    }
+}
+
+// Turns a dialog's tree, built left-to-right, right-to-left (#6785): orig's
+// LayoutSetRtl. gpui's own controls and rows made with FlexRowDir() already are,
+// and what is placed by coordinates stays where it is.
+void MirrorDialogForRtl(gp::El* el) {
+    MirrorEl(el, false);
+}
+
+void MirrorDialogRows(bool mirror) {
+    gMirrorRows = mirror;
+}
+
+gp::El* BuildForDirection(gp::El* (*build)(MainWindow*, gp::Ctx*), MainWindow* win, gp::Ctx* cx) {
+    bool mirror = gp::LayoutIsRtl(cx->app);
+    MirrorDialogRows(mirror);
+    gp::El* el = build(win, cx);
+    MirrorDialogRows(false);
+    if (el && mirror) {
+        MirrorDialogForRtl(el);
+    }
+    return el;
+}
+
+// a list builds its rows after the dialog's tree was mirrored
+struct MirroredRows {
+    gp::VirtualRowFn row;
+    void* user;
+};
+
+static gp::El* MirroredRow(void* user, gp::Ctx* cx, int i) {
+    auto* rows = (MirroredRows*)user;
+    gp::El* el = rows->row(rows->user, cx, i);
+    if (el) {
+        MirrorEl(el, false);
+    }
+    return el;
+}
+
+// viewH of 0 fills the parent. sizes is per-row height when the rows are not all rowH.
+gp::El* VirtualRows(gp::Ctx* cx, gp::Str id, int count, float rowH, float viewH, float scrollY, gp::VirtualRowFn row,
+                    void* user, const float* sizes) {
+    if (gMirrorRows) {
+        auto* rows = gp::ArenaNew<MirroredRows>(cx->a);
+        rows->row = row;
+        rows->user = user;
+        row = MirroredRow;
+        user = rows;
+    }
+    gp::VirtualListOpts o;
+    o.count = count;
+    o.rowH = rowH;
+    o.viewH = viewH;
+    o.scrollY = scrollY;
+    o.axis = gp::ScrollAxis::Vertical;
+    o.sizes = sizes;
+    o.row = row;
+    o.user = user;
+    return gp::VirtualList::New(cx, id, o)->ScrollFromPath();
 }
 
 float DialogListViewDy(int nRows, float rowDy, float minDy, float maxDy, float borderDy) {
@@ -34,9 +134,10 @@ static gp::Entity<gp::PopupMenuState> gFitPopup;
 static int gFitPopupFrames = 0;
 
 // orig's TrackPopupMenu keeps a menu on the screen: one that doesn't fit right
-// of / below the point opens left of / above it. gpui puts a menu where it is
-// told to, so one opened near the window's right or bottom edge was cut off.
-// Its size is only known once it was painted, so it moves on its second frame.
+// of / below the point opens left of / above it. The size is only known once
+// it was painted, so AnchoredCornerResolve runs on the second frame. st->x/y
+// are relative to the element that opened the menu; the resolver works in
+// window coordinates, and the delta is applied back.
 static void FitPopupInWindow(gp::Ctx* cx, gp::PopupMenuState* st) {
     if (!st->open || !cx->win) {
         gFitPopup = {};
@@ -53,14 +154,23 @@ static void FitPopupInWindow(gp::Ctx* cx, gp::PopupMenuState* st) {
     if (b.w <= 0 || b.h <= 0) {
         return;
     }
-    float dx = 0;
-    float dy = 0;
-    if (b.x + b.w > ws.dipW) {
-        dx = -std::min(b.w, b.x);
+    bool overX = b.x + b.w > ws.dipW;
+    bool overY = b.y + b.h > ws.dipH;
+    if (!overX && !overY) {
+        return;
     }
-    if (b.y + b.h > ws.dipH) {
-        dy = -std::min(b.h, b.y);
+    gp::Anchor anchor = gp::Anchor::TopLeft;
+    if (overX && overY) {
+        anchor = gp::Anchor::BottomRight;
+    } else if (overX) {
+        anchor = gp::Anchor::TopRight;
+    } else {
+        anchor = gp::Anchor::BottomLeft;
     }
+    gp::AnchoredPosition pos =
+        gp::AnchoredCornerResolve(anchor, gp::Point{b.x, b.y}, gp::Size{b.w, b.h}, gp::Size{ws.dipW, ws.dipH}, 0);
+    float dx = pos.bounds.x - b.x;
+    float dy = pos.bounds.y - b.y;
     if (dx == 0 && dy == 0) {
         return;
     }
@@ -73,7 +183,7 @@ gpc::PopupMenu* TrackPopup(gp::Ctx* cx, gpc::PopupMenu* menu) {
     if (!menu || !menu->state.IsValid()) {
         return menu;
     }
-    if (gFitPopup.id == menu->state.id) {
+    if (!gp::LayoutIsRtl(cx->app) && gFitPopup.id == menu->state.id) {
         if (gp::PopupMenuState* st = menu->state.Get(cx)) {
             FitPopupInWindow(cx, st);
         }
@@ -116,6 +226,27 @@ static gpc::SelectState* OpenTrackedSelect(gp::Ctx* cx) {
         }
     }
     return nullptr;
+}
+
+// GPUI positions RTL menus from a window point. When we open a popup
+// ourselves (after selecting the clicked item), we only have local coordinates.
+gp::El* BuildContextMenu(gpc::ContextMenu* context) {
+    gp::Ctx* cx = context->cx;
+    auto* menu = context->menu;
+    if (gp::LayoutIsRtl(cx->app) && menu && gFitPopup.id == menu->state.id) {
+        gFitPopup = {};
+        auto* popup = menu->state.Get(cx);
+        auto* state = context->state.Get(cx);
+        if (state && popup && popup->open) {
+            for (const gp::FocusRect& trigger : cx->win->focusEls) {
+                if (trigger.id == popup->triggerFocus.id) {
+                    state->windowPosition = {trigger.bounds.x + popup->x, trigger.bounds.y + popup->y};
+                    break;
+                }
+            }
+        }
+    }
+    return context->IntoEl();
 }
 
 void OpenPopupMenuAt(gp::Ctx* cx, gp::Entity<gp::PopupMenuState> menu, float x, float y) {
@@ -227,6 +358,24 @@ static DialogSelect* OpenCombo();
 
 bool IsTrackedPopupOpen(gp::Ctx* cx) {
     return OpenTrackedPopup(cx) != nullptr || OpenTrackedSelect(cx) != nullptr || OpenCombo() != nullptr;
+}
+
+// an open popup menu and its open submenus, in window dips as last laid out
+void AppendPopupMenuBounds(gp::Ctx* cx, gp::PopupMenuState* st, Vec<gp::Bounds>& out) {
+    if (!st || !st->open) {
+        return;
+    }
+    VecAppend(out, st->bounds);
+    int sub = st->openSubmenu;
+    if (sub >= 0 && sub < len(st->rows)) {
+        AppendPopupMenuBounds(cx, st->rows[sub].submenuState.Get(cx), out);
+    }
+}
+
+void TrackedPopupBounds(gp::Ctx* cx, Vec<gp::Bounds>& out) {
+    for (auto& e : gTrackedPopups) {
+        AppendPopupMenuBounds(cx, e.Get(cx), out);
+    }
 }
 
 bool IsTrackedPopupOpenInApp(gp::App* app) {
@@ -487,14 +636,20 @@ void DialogComboView::OnListScroll(DialogComboView* self, gp::Ctx* cx, const gp:
 }
 
 // win32's combo box: Up / Down in the edit step through the list, F4 and
-// Alt + Down / Up drop or close it, Enter and Esc close a dropped list
+// Alt + Down / Up drop or close it, Enter and Esc close a dropped list.
+// orig translates accelerators before the combo sees a key, and F4 is one an
+// edit lets through: an F4 bound in Shortcuts runs instead of dropping (#6706)
 void DialogComboView::OnKey(DialogComboView* self, gp::Ctx* cx, const gp::KeyEvent* ev) {
     DialogSelect* dd = self->owner;
     if (!dd || !dd->comboEdit || !gp::FocusHandleIsFocused(cx->win, dd->comboEdit->focus)) {
         return;
     }
     bool isArrow = ev->vk == gp::KeyDown || ev->vk == gp::KeyUp;
-    bool toggles = (ev->vk == 0x73 /* F4 */ && !ev->alt && !ev->ctrl) || (isArrow && ev->alt);
+    bool isF4 = ev->vk == 0x73 /* F4 */ && !ev->alt && !ev->ctrl;
+    if (isF4 && SafeAcceleratorCmd((u16)ev->vk, false, ev->shift, false, ev->platform) != 0) {
+        return;
+    }
+    bool toggles = isF4 || (isArrow && ev->alt);
     if (toggles) {
         ComboSetOpen(dd, !dd->comboOpen);
     } else if (isArrow && !ev->ctrl && !ev->shift) {
@@ -555,6 +710,7 @@ gp::El* DialogSelect::BuildCombo(gp::Ctx* cx, Str id, gp::InputState* edit, floa
                         ->Disabled(disabled)
                         ->W(gp::kFill)
                         ->IntoEl();
+    EditStyle(cx, field, edit, EditLook::Combo);
     if (dy > 0) {
         field->H(dy);
     }
@@ -569,11 +725,11 @@ gp::El* DialogSelect::BuildCombo(gp::Ctx* cx, Str id, gp::InputState* edit, floa
                              ->WithSize(gp::UiSize::Small)
                              ->Disabled(disabled || len(titles) == 0)
                              ->OnClick(gp::ListenTo(view, &DialogComboView::OnArrow));
-    // drawn inside the field's right end
+    // drawn inside the field's far end
     float arrowDy = comboBounds.h > 2 ? comboBounds.h - 2 : 22;
     box->Child(gp::Div(cx->a)
                    ->Absolute()
-                   ->Right(1)
+                   ->InsetE(1, cx->app)
                    ->Top(1)
                    ->H(arrowDy)
                    ->FlexRow()
@@ -734,17 +890,27 @@ bool DlgDefaultOnEnter(gp::Ctx* cx, bool editFocused) {
     return false;
 }
 
+static void DlgAccelsForget(gp::Window* win) {
+    for (int i = len(gDlgAccels) - 1; i >= 0; i--) {
+        if (gDlgAccels[i].win == win) {
+            VecRemoveAt(gDlgAccels, i);
+        }
+    }
+}
+
 void DlgAccelBeginFrame(gp::Window* win) {
     DlgDefaultsBeginFrame(win);
     if (len(gDlgAccels) == 0) {
         // no dialog was up: win32 forgets the cue state with the dialog
         gDlgCues = false;
     }
-    for (int i = len(gDlgAccels) - 1; i >= 0; i--) {
-        if (gDlgAccels[i].win == win) {
-            VecRemoveAt(gDlgAccels, i);
-        }
-    }
+    DlgAccelsForget(win);
+}
+
+// a closed window's entries point into its freed frame and dialog state
+void DlgAccelWindowClosed(gp::Window* win) {
+    DlgDefaultsBeginFrame(win);
+    DlgAccelsForget(win);
 }
 
 void DlgAccelOnAlt() {
@@ -831,7 +997,7 @@ gp::El* DlgAccelUnderline(gp::Ctx* cx, gp::El* el, gp::Str text) {
     }
     const DlgAccel* acc = nullptr;
     for (const DlgAccel& a : gDlgAccels) {
-        if (a.text.s == text.s) {
+        if (a.win == cx->win && a.text.s == text.s) {
             acc = &a;
         }
     }
@@ -1004,6 +1170,19 @@ gp::El* DlgGhostButton(gp::Ctx* cx, gp::Str id, Str label, gp::Listener onClick,
     }
     b->Child(gp::TextEl(cx->a, text)->Font(fontPx)->Fg(ToGpui(colText)));
     return DlgAccelUnderline(cx, b, text);
+}
+
+// Gives a gpc::Input / Textarea's field (what IntoEl() returns) orig's edit border.
+// gpui's own look darkens the border and draws a ring around it while focused;
+// orig's edits look the same with and without focus, except an editable
+// DropDown, whose border turns the highlight color (blue).
+gp::El* EditStyle(gp::Ctx* cx, gp::El* field, gp::InputState* edit, EditLook look, float radius) {
+    Color col = ThemeEdgeColor();
+    bool focused = edit && cx->win && gp::FocusHandleIsFocused(cx->win, edit->focus);
+    if (look == EditLook::Combo && focused) {
+        col = SysHighlightBgColor();
+    }
+    return field->Border(1, ToGpui(col))->Radius(radius)->FocusRing(false);
 }
 
 gp::El* DlgUnderlineInput(gp::Ctx* cx, gp::Str id, gp::InputState* edit, float fontPx, Color underline, bool masked,

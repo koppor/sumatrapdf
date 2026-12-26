@@ -72,6 +72,8 @@ struct ToolWindowDesc {
     void (*onDropFiles)(MainWindow* owner, const Str* paths, int n, PointF pt) = nullptr;
     // the content; fills the window
     gpui::El* (*build)(MainWindow* owner, gpui::Ctx* cx) = nullptr;
+    // the content follows the UI direction by itself; else it is mirrored for it
+    bool handlesRtl = false;
     // a key the content's own listeners did not take; true when handled
     bool (*onKey)(MainWindow* owner, gpui::Ctx* cx, const gpui::KeyEvent* ev) = nullptr;
     // a key before the focused element (a text field) sees it; true to take it
@@ -183,6 +185,7 @@ float ToolWindowSetUiFontPx(gpui::Ctx* cx, float px);
 // too, and they are closed before it is
 void ToolWindowsInvalidateFor(MainWindow* win);
 void ToolWindowsCloseFor(MainWindow* win);
+void ToolWindowsRestoreLostFocus(MainWindow* win);
 #if OS_WIN
 // NativeWindow.cpp claims gpui windows by class name; these are not frames
 bool ToolWindowOwnsHwnd(HWND hwnd);

@@ -12,9 +12,11 @@
 // calls that reach the frame and canvas windows, which are not hosts yet.
 
 struct MainWindow;
+struct WindowBase;
 struct PlatformFont;
 struct VirtCtrl;
 struct VirtText;
+struct ToolbarPageTotal;
 struct VirtHost;
 struct VirtIconButton;
 struct Edit;
@@ -26,8 +28,8 @@ void ReCreateToolbar(MainWindow* win);
 void DestroyToolbar(MainWindow* win);
 void ToolbarUpdateStateForWindow(MainWindow*, bool setButtonsVisibility);
 void UpdateToolbarButtonsToolTipsForWindow(MainWindow*);
-void UpdateToolbarFindText(MainWindow*);
 void UpdateToolbarPageText(MainWindow*, int pageCount, bool updateOnly = false);
+void UpdateToolbarZoomText(MainWindow*);
 void UpdateFindbox(MainWindow*);
 void SetToolbarButtonEnableState(MainWindow*, int cmdId, bool isEnabled);
 bool ShouldShowToolbar(MainWindow*);
@@ -35,6 +37,7 @@ bool ShouldOverlayToolbar(MainWindow*);
 void ShowOrHideToolbar(MainWindow*);
 void PositionOverlayToolbar(MainWindow*);
 void UpdateOverlayToolbarForMouse(MainWindow*);
+Rect OverlayToolbarShownRect(MainWindow*);
 void RevealOverlayToolbar(MainWindow*);
 
 // delay before the overlay toolbar hides after the mouse moves away
@@ -74,6 +77,8 @@ struct ToolbarHoverBuildEvent {
     int cmdId = 0;
     // out: the drop-down's content; the drop-down takes ownership
     ILayout* layout = nullptr;
+    // Configure View has native child controls and supplies its own popup.
+    WindowBase* viewPopup = nullptr;
     // out: optional. Hang the drop-down off the middle of the button, instead
     // of lining its left edge up with the button's
     bool centerOnButton = false;
@@ -89,6 +94,8 @@ ILayout* NewToolbarHoverMenu(MainWindow*, const Vec<ToolbarHoverMenuItem>&);
 // surrounds the middle, the last one the two ends
 ILayout* NewToolbarHoverStrip(MainWindow*, const Vec<ToolbarHoverMenuItem>&);
 void HideToolbarHoverDropdown(MainWindow*);
+// leaves any other drop-down, and one waiting to open, alone
+void HideConfigureViewDropdown(MainWindow*);
 
 // the markup buttons' color drop-down, under a rect that is not a toolbar
 // button (the annotation edit toolbar's color chips). withNone adds a swatch
@@ -143,7 +150,9 @@ struct ToolbarVirt {
     Wrap* buttonRow = nullptr;
     VirtText* pageLabel = nullptr;
     VirtText* pageLabel2 = nullptr; // "Page:" before pageEdit, only for HasChapters() docs
-    VirtText* pageTotal = nullptr;
+    ToolbarPageTotal* pageTotal = nullptr;
+    // the zoom between Zoom Out and Zoom In, e.g. "125%"
+    VirtButton* zoomText = nullptr;
     VirtText* chapterTotal = nullptr; // only for HasChapters() docs
     PlatformFont* platformFont = nullptr;
     int iconSize = 0;
@@ -154,6 +163,7 @@ struct ToolbarVirt {
     // what the drop-down that is up is showing; empty when none is
     Vec<ToolbarHoverItemState> hoverItems;
     VirtHost* hoverHost = nullptr;
+    WindowBase* viewPopup = nullptr;
     int hoverCmdId = 0;
     int hoverPendingCmdId = 0;
     // right-click opened this; don't close it just because the cursor isn't on the button

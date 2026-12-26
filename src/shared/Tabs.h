@@ -45,6 +45,7 @@ void MoveTab(MainWindow* win, int dir);
 // ShowPageNumberInTabs is on
 TempStr TabPageSuffixTemp(WindowTab* tab);
 void UpdateTabPageText(WindowTab* tab);
+void TabsLanguageChanged(MainWindow* win);
 bool TabIsDirty(WindowTab* tab);
 
 // is the tab bar shown at all (orig's UpdateTabWidth)
@@ -57,6 +58,7 @@ void CollectTabsToClose(MainWindow* win, WindowTab* currTab, Vec<WindowTab*>& to
 void CloseCollectedTabs(MainWindow* win, const Vec<WindowTab*>& toClose);
 WindowTab* NewSessionTab(MainWindow* win, TabState* state);
 WindowTab* NewMissingSessionTab(MainWindow* win, TabState* state);
+bool IsMissingTemporaryFile(Str path);
 void CloseMissingFileTabs(MainWindow* win);
 // the tab's right-click menu; the caller owns the model
 MenuModel* BuildTabContextMenu(MainWindow* win, WindowTab* tabUnderMouse);

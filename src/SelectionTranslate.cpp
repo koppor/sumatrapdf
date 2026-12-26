@@ -40,7 +40,7 @@
 //   Translation                           (once there is one)
 //   the translation
 //   ---------------------------------------------- hairline
-//   Translate with   [Google               v]
+//   Translate with   [Custom AI            v] [Settings...]
 //   From:  [auto     v]   To:  [English     v]
 //                             [Close] [Translate]
 constexpr int kTranslateTextPadDy = 4;
@@ -58,13 +58,14 @@ struct SelectionTranslateWnd : WindowBase {
     VirtText* staticToLabel = nullptr;
     DropDown* dropDstLang = nullptr;
     VirtButton* btnTranslate = nullptr;
+    VirtButton* btnSettings = nullptr;
     VirtButton* btnClose = nullptr;
     VirtText* staticResultLabel = nullptr;
     Edit* editResult = nullptr;
     // the translation's section and the hairline over it, shown with it
     ILayout* resultBox = nullptr;
 
-    // engine pre-selected in the dropdown when the dialog opens
+    // currently selected engine
     TranslateEngine engine = TranslateEngine::Google;
     // AI backend of the in-flight translation (for error formatting)
     AIChatBackend backend = AIChatBackend::Grok;
@@ -80,6 +81,7 @@ struct SelectionTranslateWnd : WindowBase {
     // the label changes width ("Translate" / "Translating..."), so the row is
     // laid out again
     void SetTranslateButtonText(Str);
+    void OnEngineChanged();
     void UpdateTranslateButtonState();
     void ShowTranslationResult(Str text, bool isError);
     void StartTranslation(VirtMouseEvent* ev = nullptr);
@@ -101,15 +103,8 @@ struct SelectionTranslateTaskData {
     // translation thread runs, so remember only its HWND, never the object.
     // OnTranslateDone re-validates the HWND against gSelectionTranslateWnd.
     HWND hwndDlg = nullptr;
-    AIChatBackend backend = AIChatBackend::Grok;
-    Str srcLang;
-    Str dstLang;
-    Str text;
-    ~SelectionTranslateTaskData() {
-        str::Free(srcLang);
-        str::Free(dstLang);
-        str::Free(text);
-    }
+    // prepared on the UI thread, which reads gSettings
+    TranslationJob job;
 };
 
 struct SelectionTranslateDoneData {
@@ -158,19 +153,12 @@ TempStr OsDefaultDestinationLanguageTemp() {
     return StrL("English");
 }
 
-static void ReadPipeToStrBuilder(HANDLE hPipe, str::Builder& out) {
-    char buf[4096];
-    DWORD bytesRead = 0;
-    while (ReadFile(hPipe, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0) {
-        out.Append(Str(buf, (int)bytesRead));
-    }
-}
-
-static void PopulateEngineDropDown(DropDown* dd, TranslateEngine selected) {
+static void PopulateEngineDropDown(DropDown* dd, TranslateEngine selected, bool canConfigure) {
     StrVec items;
     int selIdx = 0;
     for (TranslateEngine engine : gAllEngines) {
-        if (!IsEngineAvailable(engine)) {
+        // Make setup reachable even before the first Custom AI URL has been saved.
+        if (!IsEngineAvailable(engine) && !(canConfigure && engine == TranslateEngine::CustomAI)) {
             continue;
         }
         if (engine == selected) {
@@ -195,12 +183,9 @@ TranslateRun RunTranslateCli(Str cmdLine, Str cwd, str::Builder& output) {
         return TranslateRun::LaunchFailed;
     }
 
-    ReadPipeToStrBuilder(launch.hReadPipe, output);
-    CloseHandle(launch.hReadPipe);
+    bool exited = AIChatReadUntilExit(launch.hReadPipe, launch.hProcess, 5 * 60 * 1000, output);
     launch.hReadPipe = nullptr;
-
-    DWORD waitRes = WaitForSingleObject(launch.hProcess, 5 * 60 * 1000);
-    if (waitRes == WAIT_TIMEOUT) {
+    if (!exited) {
         TerminateProcess(launch.hProcess, 1);
         AIChatCloseProcess(&launch.hProcess, false);
         return TranslateRun::TimedOut;
@@ -209,7 +194,7 @@ TranslateRun RunTranslateCli(Str cmdLine, Str cwd, str::Builder& output) {
     return TranslateRun::Done;
 }
 
-// backend: 0=Claude, 1=Grok, 2=Codex, 3=AntiGravity
+// backend: 0=Claude, 1=Grok, 2=Codex, 3=AntiGravity, 4=Custom AI
 TempStr SelectionTranslateResultTemp(int backend, Str srcLang, Str dstLang, Str text, int* exitCode) {
     AIChatBackend chatBackend = AIChatBackend::Grok;
     if (backend == 0) {
@@ -218,6 +203,8 @@ TempStr SelectionTranslateResultTemp(int backend, Str srcLang, Str dstLang, Str 
         chatBackend = AIChatBackend::Codex;
     } else if (backend == 3) {
         chatBackend = AIChatBackend::AntiGravity;
+    } else if (backend == 4) {
+        chatBackend = AIChatBackend::CustomAPI;
     }
     Str msg;
     bool ok = RunTranslation(chatBackend, srcLang, dstLang, text, msg);
@@ -234,7 +221,8 @@ TempStr SelectionTranslateResultTemp(int backend, Str srcLang, Str dstLang, Str 
 void SelectionTranslateWnd::UpdateFont() {
     SetFont(DlgUiFont(kToolDlgTextFontPx));
     HwndSetFontForWindowAndItsChildren(hwnd, GetHFont());
-    VirtText* virts[] = {staticPrompt, staticFromLabel, staticToLabel, staticResultLabel, btnTranslate, btnClose};
+    VirtText* virts[] = {staticPrompt, staticFromLabel, staticToLabel, staticResultLabel,
+                         btnTranslate, btnSettings,     btnClose};
     for (VirtText* w : virts) {
         if (w) {
             w->font = font;
@@ -306,6 +294,19 @@ void SelectionTranslateWnd::OnGetMinMaxInfo(WindowBase::GetMinMaxInfoEvent* ev) 
     ev->mmi->ptMinTrackSize.y = r.bottom - r.top;
 }
 
+void SelectionTranslateWnd::OnEngineChanged() {
+    int i = CbGetCurrentSelection(dropEngine);
+    if (i < 0) {
+        return;
+    }
+    engine = EngineFromName(dropEngine->items[i]);
+    if (btnSettings) {
+        btnSettings->SetIsVisible(engine == TranslateEngine::CustomAI);
+        Relayout();
+        HwndInvalidate(hwnd, true);
+    }
+}
+
 void SelectionTranslateWnd::UpdateTranslateButtonState() {
     if (!btnTranslate) {
         return;
@@ -347,6 +348,14 @@ void SelectionTranslateWnd::StartTranslation(VirtMouseEvent*) {
     if (translating) {
         return;
     }
+    if (engine == TranslateEngine::CustomAI && !IsEngineAvailable(engine)) {
+        // Read the controls after the modal loop, which may reset temporary strings.
+        HWND owner = hwnd;
+        ShowCustomAISettings(owner);
+        if (!IsWindow(owner) || !IsEngineAvailable(TranslateEngine::CustomAI)) {
+            return;
+        }
+    }
     TempStr srcLang = dropSrcLang ? dropSrcLang->GetTextTemp() : TempStr{};
     TempStr dstLang = dropDstLang ? dropDstLang->GetTextTemp() : TempStr{};
     TempStr text = editSrcText ? editSrcText->GetTextTemp() : TempStr{};
@@ -354,7 +363,7 @@ void SelectionTranslateWnd::StartTranslation(VirtMouseEvent*) {
         return;
     }
 
-    TranslateEngine curEngine = ResolveEngine(dropEngine ? EngineFromName(dropEngine->GetTextTemp()) : engine);
+    TranslateEngine curEngine = ResolveEngine(engine);
     MaybeSaveTranslatePrefs(curEngine, srcLang, dstLang);
 
     if (!EngineIsAI(curEngine)) {
@@ -369,6 +378,10 @@ void SelectionTranslateWnd::StartTranslation(VirtMouseEvent*) {
 
     backend = BackendFromEngine(curEngine);
     translating = true;
+    dropEngine->SetIsEnabled(false);
+    if (btnSettings) {
+        SetDlgButtonEnabled(btnSettings, DlgButtonStyle::Ghost, false);
+    }
     if (editSrcText) {
         editSrcText->SetIsEnabled(false);
     }
@@ -396,15 +409,22 @@ void SelectionTranslateWnd::StartTranslation(VirtMouseEvent*) {
 
     auto* task = new SelectionTranslateTaskData();
     task->hwndDlg = hwnd;
-    task->backend = backend;
-    task->srcLang = str::Dup(srcLang);
-    task->dstLang = str::Dup(dstLang);
-    task->text = str::Dup(text);
+    Str error;
+    if (!PrepareTranslation(backend, srcLang, dstLang, text, task->job, error)) {
+        delete task;
+        OnTranslationFinished(false, error);
+        str::Free(error);
+        return;
+    }
     RunAsync(MkFunc0(SelectionTranslateThread, task), StrL("SelectionTranslate"));
 }
 
 void SelectionTranslateWnd::OnTranslationFinished(bool ok, Str msg) {
     translating = false;
+    dropEngine->SetIsEnabled(true);
+    if (btnSettings) {
+        SetDlgButtonEnabled(btnSettings, DlgButtonStyle::Ghost, true);
+    }
     if (editSrcText) {
         editSrcText->SetIsEnabled(true);
     }
@@ -438,7 +458,7 @@ static void OnTranslateDone(SelectionTranslateDoneData* data) {
 static void SelectionTranslateThread(SelectionTranslateTaskData* data) {
     AutoDelete del(data);
     Str result;
-    bool ok = RunTranslation(data->backend, data->srcLang, data->dstLang, data->text, result);
+    bool ok = RunTranslationJob(data->job, result);
     if (!ok && len(result) == 0) {
         result = str::Dup(Tr("Translation failed."));
     }
@@ -491,12 +511,13 @@ bool SelectionTranslateWnd::Create(HWND owner, Str selText, Str title) {
         CreateCustomArgs args;
         args.title = title;
         args.visible = false;
+        // it disables the owner like a modal dialog, so it must stay in front of it
+        args.owner = owner;
         // resizable: thick frame; CLIPCHILDREN avoids flicker while resizing
         args.style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
         args.font = fontText;
         args.isRtl = isRtl;
         args.bgColor = colBg;
-        args.icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(GetAppIconID()));
         CreateCustom(args);
     }
     if (!hwnd) {
@@ -581,10 +602,17 @@ bool SelectionTranslateWnd::Create(HWND owner, Str selText, Str title) {
         staticPrompt = label(Tr("Translate with"));
         engineRow->AddChild(staticPrompt);
         dropEngine = newDropDown(false);
-        PopulateEngineDropDown(dropEngine, engine);
+        bool canConfigure = IsAIChatAllowed() && HasPermission(Perm::SavePreferences);
+        PopulateEngineDropDown(dropEngine, engine, canConfigure);
         dropEngine->onSelectionChanged =
-            MkMethod0<SelectionTranslateWnd, &SelectionTranslateWnd::UpdateTranslateButtonState>(this);
+            MkMethod0<SelectionTranslateWnd, &SelectionTranslateWnd::OnEngineChanged>(this);
         engineRow->AddChild(dropEngine, 1);
+        if (canConfigure) {
+            btnSettings = NewDlgButton(hwnd, Tr("Settings..."), font, DlgButtonStyle::Ghost, false);
+            btnSettings->onClick = MkFunc0(ShowCustomAISettings, hwnd);
+            btnSettings->SetIsVisible(engine == TranslateEngine::CustomAI);
+            engineRow->AddChild(btnSettings);
+        }
         box->AddChild(engineRow);
 
         HBox* langRow = NewDlgFieldRow();
@@ -677,4 +705,107 @@ void ShowSelectionTranslateDialog(WindowTab* tab, TranslateEngine engineIn) {
 
     gSelectionTranslateWnd = wnd;
     HwndToForeground(wnd->hwnd);
+}
+
+// --- the translation tip (Alt+T): a tooltip above the selection ---
+
+static Tooltip* gTipCtrl = nullptr;
+static HWND gTipFrame = nullptr;
+static UINT_PTR gTipTimer = 0;
+// how often to check that the frame is still the active window
+constexpr UINT kTipFocusCheckMs = 250;
+// a translation is longer than a link tooltip
+constexpr int kTipMaxLen = 4096;
+constexpr int kTipGap = 6;
+
+static void DestroyTipCtrl() {
+    if (gTipTimer) {
+        KillTimer(nullptr, gTipTimer);
+        gTipTimer = 0;
+    }
+    delete gTipCtrl;
+    gTipCtrl = nullptr;
+    gTipFrame = nullptr;
+}
+
+// the tooltip is a topmost window: it must not stay over another app
+static void CALLBACK TipFocusTimerProc(HWND, UINT, UINT_PTR, DWORD) {
+    if (IsTranslateTipVisible() && GetForegroundWindow() == gTipFrame) {
+        return;
+    }
+    CloseTranslateTip();
+    // also when the frame is gone, so CloseTranslateTip() couldn't hide the tip
+    DestroyTipCtrl();
+}
+
+void TranslateTipShowUI(MainWindow* win) {
+    Str text;
+    Rect anchor;
+    if (!TranslateTipFor(win, text, anchor)) {
+        return;
+    }
+    if (gTipCtrl && gTipFrame != win->hwndFrame) {
+        DestroyTipCtrl();
+    }
+    if (!gTipCtrl) {
+        gTipCtrl = new Tooltip();
+        Tooltip::CreateArgs args;
+        args.parent = win->hwndCanvas;
+        args.font = GetAppFont();
+        gTipCtrl->Create(args);
+        gTipFrame = win->hwndFrame;
+        gTipTimer = SetTimer(nullptr, 0, kTipFocusCheckMs, TipFocusTimerProc);
+    }
+    // below the selection first, to measure the tip
+    int gap = DpiScaleByDpi(DpiGetForHwnd(win->hwndFrame), kTipGap);
+    POINT topLeft = {anchor.x, anchor.y};
+    ClientToScreen(win->hwndCanvas, &topLeft);
+    Point below = {topLeft.x, topLeft.y + anchor.dy + gap};
+    gTipCtrl->SetSingleAt(text, anchor, below, true, 0, kTipMaxLen);
+    // then above it, where it covers the text already read, if it fits there
+    RECT rc;
+    if (!GetWindowRect(gTipCtrl->hwnd, &rc)) {
+        return;
+    }
+    int dy = rc.bottom - rc.top;
+    Rect work = GetWorkAreaRect(Rect(topLeft.x, topLeft.y, anchor.dx, anchor.dy), win->hwndFrame);
+    int y = topLeft.y - gap - dy;
+    if (y >= work.y) {
+        SetWindowPos(gTipCtrl->hwnd, nullptr, rc.left, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void TranslateTipHideUI(MainWindow*) {
+    DestroyTipCtrl();
+}
+
+// Clicks, the wheel and keys anywhere in the app, before their usual handling.
+// They can move the text under the tip, so they close it. Returns true for
+// the Esc that only closed it.
+bool TranslateTipPreTranslate(const MSG& msg) {
+    if (!IsTranslateTipVisible()) {
+        return false;
+    }
+    UINT m = msg.message;
+    if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) {
+        return TranslateTipOnKey((int)msg.wParam, IsCtrlPressed());
+    }
+    bool isClick = m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_XBUTTONDOWN ||
+                   m == WM_NCLBUTTONDOWN || m == WM_NCRBUTTONDOWN || m == WM_NCMBUTTONDOWN;
+    bool isWheel = m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL;
+    if (isClick || isWheel) {
+        CloseTranslateTip();
+    }
+    return false;
+}
+
+TempStr TranslateTipUITextTemp(MainWindow* win) {
+    if (!gTipCtrl || gTipFrame != win->hwndFrame || !IsWindowVisible(gTipCtrl->hwnd)) {
+        return {};
+    }
+    return str::DupTemp(gTipCtrl->lastText);
+}
+
+bool IsSelectionTranslateDialogOpen() {
+    return gSelectionTranslateWnd && IsWindowVisible(gSelectionTranslateWnd->hwnd);
 }

@@ -59,6 +59,14 @@ void ReadAloudHighlightTimerStop(MainWindow* win) {
 }
 
 void PaintReadAloudHighlight(MainWindow* win, Gfx* gfx) {
+    Vec<Rect> narrationRects;
+    if (ReadAloudNarrationRects(win, narrationRects)) {
+        if (len(narrationRects) > 0) {
+            gfx->FillRects(narrationRects.els, len(narrationRects),
+                           GetPrefsColor(gSettings->readAloudSentenceColor)->col);
+        }
+        return;
+    }
     if (!TtsIsSpeaking()) {
         gReadAloudPaintLogState = 0;
         return;
@@ -293,7 +301,7 @@ void ReadAloudPlaybackBar::BuildLayout() {
 }
 
 void ReadAloudPlaybackBar::SyncLabels() {
-    showResume = sessionTab && CanContinueReadAloud(sessionTab) && !TtsIsSpeaking();
+    showResume = sessionTab && CanContinueReadAloud(sessionTab) && !ReadAloudIsPlaying();
     btnPause->SetText(showResume ? Tr("Resume") : Tr("Pause"));
     if (!speedSlider->IsAdjusting()) {
         speedSlider->SetValue(ReadAloudClosestSpeedIdx(), false);
@@ -427,6 +435,16 @@ void ReadAloudPlaybackBarForgetTab(MainWindow* win, WindowTab* tab) {
     }
 }
 
+void ReadAloudLanguageChanged(MainWindow* win) {
+    auto* bar = win->readAloudPlaybackBar;
+    if (bar && bar->btnStop) {
+        bar->btnStop->SetText(Tr("Stop"));
+        WindowSetRtl(bar, IsUIRtl());
+        bar->UpdateLayout(true);
+        HwndInvalidate(bar->hwnd);
+    }
+}
+
 void ReadAloudPlaybackBarRelayout(HWND hwndCanvas) {
     MainWindow* win = FindMainWindowByHwnd(hwndCanvas);
     if (!win || !win->readAloudPlaybackBar || !win->readAloudPlaybackBar->hwnd) {
@@ -475,7 +493,8 @@ TempStr ReadAloudPlaybackBarStateTemp(int* exitCodeOut) {
     Vec<TtsVoiceInfo> voices = TtsGetVoices();
     int nVoices = len(voices);
     TtsFreeVoices(voices);
-    out.Append(fmt("voices=%d speaking=%d\n", nVoices, (int)TtsIsSpeaking()));
+    out.Append(fmt("voices=%d speaking=%d\n", nVoices, (int)ReadAloudIsPlaying()));
+    out.Append(ReadAloudNarrationStateTemp());
 
     // the spoken word's page, and its chapter location in the view's numbering
     WindowTab* srcTab = GetReadAloudSourceTab();
@@ -580,6 +599,7 @@ HMENU GetReadAloudContextSubmenu() {
 void ReadAloudSetSpeed(float speed) {
     TtsSetSpeed(speed);
     gSettings->readAloudSpeed = TtsGetSpeed();
+    ReadAloudSetNarrationRate(gSettings->readAloudSpeed);
     dbgtts("SetSpeed: %s\n", ReadAloudSpeedLabelTemp(TtsGetSpeed()));
     ScheduleSaveSettings();
     RelayoutVisiblePlaybackBars();
@@ -607,7 +627,7 @@ static void BuildReadAloudVoiceMenuItems(HMENU voiceMenu) {
         defaultFlags |= MF_CHECKED;
     }
 
-    AppendMenuW(voiceMenu, defaultFlags, CmdTtsVoiceDefault, CWStrTemp(Tr("System default")));
+    AppendMenuW(voiceMenu, defaultFlags, CmdTtsVoiceDefault, CWStrTemp(Tr("System Default")));
     AppendMenuW(voiceMenu, MF_SEPARATOR, 0, nullptr);
 
     Vec<TtsVoiceInfo> voices = TtsGetVoices();
@@ -645,7 +665,7 @@ static void BuildReadAloudVoiceMenuItems(HMENU voiceMenu) {
 
 static void BuildReadAloudMenuItems(HMENU menu, MainWindow* win, bool includeCursorItem, bool canReadFromCursor) {
     WindowTab* currTab = win ? win->CurrentTab() : nullptr;
-    bool isSpeaking = TtsIsSpeaking();
+    bool isSpeaking = ReadAloudIsPlaying();
     bool canContinue = CanContinueReadAloud(currTab);
     bool hasSelection = currTab && win->showSelection && currTab->selectionOnPage && len(*currTab->selectionOnPage) > 0;
 
@@ -661,10 +681,10 @@ static void BuildReadAloudMenuItems(HMENU menu, MainWindow* win, bool includeCur
     }
     AppendMenuW(menu, stopFlags, CmdTtsMenuStopReading, CWStrTemp(Tr("Stop Reading")));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, CmdTtsMenuReadCurrentPage, CWStrTemp(Tr("Start Reading From Top")));
+    AppendMenuW(menu, MF_STRING, CmdTtsMenuReadCurrentPage, CWStrTemp(Tr("Start Reading from Top")));
     if (includeCursorItem) {
         AppendMenuW(menu, canReadFromCursor ? MF_STRING : MF_STRING | MF_GRAYED, CmdTtsMenuReadFromCursor,
-                    CWStrTemp(Tr("Start Reading From Cursor Position")));
+                    CWStrTemp(Tr("Start Reading from Cursor Position")));
     }
     AppendMenuW(menu, hasSelection ? MF_STRING : MF_STRING | MF_GRAYED, CmdTtsMenuReadSelection,
                 CWStrTemp(Tr("Start Reading Selection")));
@@ -695,7 +715,7 @@ static void BuildReadAloudMenuItems(HMENU menu, MainWindow* win, bool includeCur
     if (gSettings->toolbarShowReadAloud) {
         showFlags |= MF_CHECKED;
     }
-    AppendMenuW(menu, showFlags, CmdToggleToolbarShowReadAloud, CWStrTemp(Tr("Show In Toolbar")));
+    AppendMenuW(menu, showFlags, CmdToggleToolbarShowReadAloud, CWStrTemp(Tr("Show in Toolbar")));
 }
 
 void RebuildReadAloudMenu(MainWindow* win, HMENU menu, bool includeCursorItem, bool canReadFromCursor) {

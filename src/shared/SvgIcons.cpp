@@ -80,18 +80,6 @@ const char* gIconLayoutSinglePage =
   <rect x="4" y="4" width="16" height="16" rx="2" />
 </svg>)";
 
-// https://github.com/tabler/tabler-icons/blob/main/icons/outline/chevron-left.svg
-const char* gIconSearchPrev =
-    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
-  <polyline points="15 6 9 12 15 18" />
-</svg>)";
-
-// https://github.com/tabler/tabler-icons/blob/main/icons/outline/chevron-right.svg
-const char* gIconSearchNext =
-    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
-  <polyline points="9 6 15 12 9 18" />
-</svg>)";
-
 // https://github.com/tabler/tabler-icons/blob/main/icons/outline/letter-case.svg
 const char* gIconMatchCase =
     R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
@@ -187,6 +175,12 @@ const char* gIconTranslate =
   <path d="M19.1 18h-6.2" />
 </svg>)";
 
+const char* gIconOcr =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3" />
+  <path d="M7 8h10M7 12h10M7 16h6" />
+</svg>)";
+
 const char* gIconSpeak =
     R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
   <path d="M15 8a5 5 0 0 1 0 8" />
@@ -229,6 +223,15 @@ const char* gIconRedo =
   <path d="M20 9h-10a5 5 0 0 0 0 10h6" />
 </svg>)";
 
+// https://github.com/tabler/tabler-icons/blob/main/icons/outline/message-chatbot.svg
+const char* gIconAIChat =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M18 4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5l-5 3v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12z" />
+  <path d="M9.5 9h.01" />
+  <path d="M14.5 9h.01" />
+  <path d="M9.5 13a3.5 3.5 0 0 0 5 0" />
+</svg>)";
+
 // https://github.com/tabler/tabler-icons/blob/main/icons/outline/search.svg
 const char* gIconSearch =
     R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
@@ -244,12 +247,6 @@ const char* gIconFindAnnotation =
   <line x1="3" y1="6" x2="20" y2="6" />
   <line x1="3" y1="12" x2="8" y2="12" />
   <line x1="3" y1="18" x2="8" y2="18" />
-</svg>)";
-
-// https://github.com/tabler/tabler-icons/blob/main/icons/outline/command.svg
-const char* gIconCommandPalette =
-    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M7 9a2 2 0 1 1 2 -2v10a2 2 0 1 1 -2 -2h10a2 2 0 1 1 -2 2v-10a2 2 0 1 1 2 2h-10" />
 </svg>)";
 
 // https://github.com/tabler/tabler-icons/blob/main/icons/outline/chevron-up.svg
@@ -299,6 +296,12 @@ const char* gIconHomeList =
   <line x1="5" y1="6" x2="5" y2="6.01" />
   <line x1="5" y1="12" x2="5" y2="12.01" />
   <line x1="5" y1="18" x2="5" y2="18.01" />
+</svg>)";
+
+const char* gIconSidebar =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="2" />
+  <path d="M9 4v16m-4-12h2m-2 4h2m-2 4h2" />
 </svg>)";
 
 // https://github.com/tabler/tabler-icons/blob/main/icons/outline/bookmark.svg
@@ -370,6 +373,34 @@ const char* gIconEye =
   <path d="M21 12c-2.4 4 -5.4 6 -9 6c-3.6 0 -6.6 -2 -9 -6c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6" />
 </svg>)";
 
+// https://github.com/tabler/tabler-icons/blob/main/icons/outline/settings.svg
+const char* gIconSettings =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+  <path stroke="currentColor" d="M10.3 4.3c.5-1.7 3-1.7 3.4 0a1.7 1.7 0 0 0 2.5 1c1.6-.9 3.4 1 2.4 2.5a1.7 1.7 0 0 0 1 2.5c1.8.5 1.8 3 0 3.4a1.7 1.7 0 0 0-1 2.5c1 1.6-.8 3.4-2.4 2.4a1.7 1.7 0 0 0-2.5 1c-.5 1.8-3 1.8-3.4 0a1.7 1.7 0 0 0-2.5-1c-1.6 1-3.4-.8-2.4-2.4a1.7 1.7 0 0 0-1-2.5c-1.8-.5-1.8-3 0-3.4a1.7 1.7 0 0 0 1-2.5c-1-1.6.8-3.4 2.4-2.4 1 .6 2.2 0 2.5-1.2M9 12a3 3 0 1 0 6 0 3 3 0 0 0-6 0"/>
+</svg>)";
+
+// tabler "list-details"
+const char* gIconListDetails =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M13 5h8" />
+  <path d="M13 9h5" />
+  <path d="M13 15h8" />
+  <path d="M13 19h5" />
+  <path d="M3 4m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+  <path d="M3 14m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+</svg>)";
+
+// tabler "current-location"
+const char* gIconCurrentLocation =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 12m-3 0a3 3 0 1 0 6 0a3 3 0 1 0 -6 0" />
+  <path d="M12 12m-8 0a8 8 0 1 0 16 0a8 8 0 1 0 -16 0" />
+  <path d="M12 2l0 2" />
+  <path d="M12 20l0 2" />
+  <path d="M20 12l2 0" />
+  <path d="M2 12l2 0" />
+</svg>)";
+
 // tabler "help-circle"
 const char* gIconHelpCircle =
     R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
@@ -425,6 +456,15 @@ const char* gIconAnnotText =
   <path d="M15 20v-4h4" />
   <path d="M8 8h8" />
   <path d="M8 12h6" />
+</svg>)";
+
+// https://github.com/tabler/tabler-icons/blob/main/icons/outline/message.svg
+// a speech bubble: a highlight with a comment
+const char* gIconAnnotComment =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 9h8" />
+  <path d="M8 13h6" />
+  <path d="M18 4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5l-5 3v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12z" />
 </svg>)";
 
 const char* gIconAnnotFreeText =
@@ -508,6 +548,25 @@ const char* gIconAnnotFileAttachment =
   <path d="M15 7l-6.5 6.5a1.5 1.5 0 0 0 3 3l6.5 -6.5a3 3 0 0 0 -6 -6l-6.5 6.5a4.5 4.5 0 0 0 9 9l6.5 -6.5" />
 </svg>)";
 
+// the eraser's circle over a wavy stroke
+const char* gIconInkEraser =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="15" cy="9" r="6" />
+  <path d="M13 7l4 4m0 -4l-4 4" />
+  <path d="M3 19c1.500 -3 3.500 -3 5 0s3.500 3 5 0s3.500 -3 5 0" />
+</svg>)";
+
+// revision cloud borders: a rectangle scalloped small and large
+const char* gIconCloudSmall =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4.5 7a1.25 1.25 0 0 1 2.5 0a1.25 1.25 0 0 1 2.5 0a1.25 1.25 0 0 1 2.5 0a1.25 1.25 0 0 1 2.5 0a1.25 1.25 0 0 1 2.5 0a1.25 1.25 0 0 1 2.5 0a1.25 1.25 0 0 1 0 2.5a1.25 1.25 0 0 1 0 2.5a1.25 1.25 0 0 1 0 2.5a1.25 1.25 0 0 1 0 2.5a1.25 1.25 0 0 1 -2.5 0a1.25 1.25 0 0 1 -2.5 0a1.25 1.25 0 0 1 -2.5 0a1.25 1.25 0 0 1 -2.5 0a1.25 1.25 0 0 1 -2.5 0a1.25 1.25 0 0 1 -2.5 0a1.25 1.25 0 0 1 0 -2.5a1.25 1.25 0 0 1 0 -2.5a1.25 1.25 0 0 1 0 -2.5a1.25 1.25 0 0 1 0 -2.5z" />
+</svg>)";
+
+const char* gIconCloudLarge =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4.5 7a2.5 2.5 0 0 1 5 0a2.5 2.5 0 0 1 5 0a2.5 2.5 0 0 1 5 0a2.5 2.5 0 0 1 0 5a2.5 2.5 0 0 1 0 5a2.5 2.5 0 0 1 -5 0a2.5 2.5 0 0 1 -5 0a2.5 2.5 0 0 1 -5 0a2.5 2.5 0 0 1 0 -5a2.5 2.5 0 0 1 0 -5z" />
+</svg>)";
+
 const char* gIconTrash =
     R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke-width="1" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
   <line x1="4" y1="7" x2="20" y2="7" />
@@ -539,6 +598,9 @@ static fz_pixmap* RenderSvgToFzPixmap(fz_context* ctx, Str svgData, int dx, int 
         float svgWidth = 0;
         float svgHeight = 0;
         list = fz_new_display_list_from_svg(ctx, buf, nullptr, nullptr, &svgWidth, &svgHeight);
+        if (svgWidth <= 0.f || svgHeight <= 0.f) {
+            fz_throw(ctx, FZ_ERROR_GENERIC, "empty svg");
+        }
         pixmap = fz_new_pixmap_with_bbox(ctx, fz_device_rgb(ctx), fz_make_irect(0, 0, dx, dy), nullptr, 1);
         fz_clear_pixmap(ctx, pixmap);
         dev = fz_new_draw_device(ctx, fz_scale((float)dx / svgWidth, (float)dy / svgHeight), pixmap);
@@ -626,7 +688,6 @@ struct SvgPixmapCacheEntry {
     int dx = 0;
     int dy = 0;
     Color fg = 0;
-    Color bg = 0;
     Pixmap* pixmap = nullptr; // owned
 
     ~SvgPixmapCacheEntry() {
@@ -637,20 +698,18 @@ struct SvgPixmapCacheEntry {
 
 static SvgPixmapCacheEntry* gSvgPixmapCache = nullptr;
 
-// Render `svg` at dx×dy in fg/bg (theme text/control colors if unset).
+// Render `svg` at dx×dy in fg (theme text color if unset; bg is unused).
 // The Pixmap belongs to the cache and stays valid until the app exits.
 Pixmap* GetCachedPixmapForSvg(Str svg, int dx, int dy, Color fg, Color bg) {
+    (void)bg;
     if (str::IsEmptyOrWhiteSpace(svg) || dx <= 0 || dy <= 0) {
         return nullptr;
     }
     if (fg == kColorUnset) {
         fg = ThemeWindowTextColor();
     }
-    if (bg == kColorUnset) {
-        bg = ThemeControlBackgroundColor();
-    }
     for (SvgPixmapCacheEntry* e = gSvgPixmapCache; e; e = e->next) {
-        if (e->dx == dx && e->dy == dy && e->fg == fg && e->bg == bg && str::Eq(e->svg, svg)) {
+        if (e->dx == dx && e->dy == dy && e->fg == fg && str::Eq(e->svg, svg)) {
             return e->pixmap;
         }
     }
@@ -663,7 +722,6 @@ Pixmap* GetCachedPixmapForSvg(Str svg, int dx, int dy, Color fg, Color bg) {
     e->dx = dx;
     e->dy = dy;
     e->fg = fg;
-    e->bg = bg;
     e->pixmap = px;
     ListInsertFront(&gSvgPixmapCache, e);
     return px;

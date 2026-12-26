@@ -456,8 +456,102 @@ static void PixmapToBgrTest() {
     utassert(PixmapToBgr(nullptr) == nullptr);
 }
 
+// a DDE client's buffer may lack the terminating NUL
+static void HGLOBALToStrTest() {
+    constexpr int kLen = 37;
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, kLen);
+    utassert(h);
+    char* mem = (char*)GlobalLock(h);
+    memset(mem, 'x', kLen);
+    GlobalUnlock(h);
+    TempStr s = HGLOBALToStrTemp(h, false);
+    utassert(len(s) == kLen);
+    GlobalFree(h);
+
+    h = GlobalAlloc(GMEM_MOVEABLE, kLen * sizeof(WCHAR));
+    utassert(h);
+    WCHAR* wmem = (WCHAR*)GlobalLock(h);
+    for (int i = 0; i < kLen; i++) {
+        wmem[i] = L'y';
+    }
+    GlobalUnlock(h);
+    s = HGLOBALToStrTemp(h, true);
+    utassert(len(s) == kLen);
+    GlobalFree(h);
+}
+
+// A DoubleBuffer whose rect doesn't start at 0,0 draws in the target's
+// coordinates (its DC has an offsetting world transform); Flush must copy
+// what was drawn, not the area left of / above it.
+static void DoubleBufferOffsetFlushTest() {
+    const COLORREF red = RGB(255, 0, 0);
+    const COLORREF white = RGB(255, 255, 255);
+    Rect rc(10, 20, 30, 40);
+    DoubleBuffer buf(GetDesktopWindow(), rc);
+    HDC hdcBuf = buf.GetDC();
+    utassert(hdcBuf != nullptr);
+    RECT drawRc = ToRECT(rc);
+    HBRUSH redBrush = CreateSolidBrush(red);
+    FillRect(hdcBuf, &drawRc, redBrush);
+
+    HDC hdcScreen = GetDC(nullptr);
+    HDC hdcTarget = CreateCompatibleDC(hdcScreen);
+    HBITMAP bmp = CreateCompatibleBitmap(hdcScreen, 64, 64);
+    ReleaseDC(nullptr, hdcScreen);
+    HGDIOBJ prevBmp = SelectObject(hdcTarget, bmp);
+    RECT all = {0, 0, 64, 64};
+    HBRUSH whiteBrush = CreateSolidBrush(white);
+    FillRect(hdcTarget, &all, whiteBrush);
+
+    buf.Flush(hdcTarget);
+    utassert(GetPixel(hdcTarget, 10, 20) == red);
+    utassert(GetPixel(hdcTarget, 39, 59) == red);
+    utassert(GetPixel(hdcTarget, 9, 20) == white);
+    utassert(GetPixel(hdcTarget, 40, 59) == white);
+
+    SelectObject(hdcTarget, prevBmp);
+    DeleteObject(bmp);
+    DeleteDC(hdcTarget);
+    DeleteObject(whiteBrush);
+    DeleteObject(redBrush);
+}
+
+// a dropped file's path can be longer than MAX_PATH
+static void DragQueryFileTest() {
+    WCHAR longPath[600]{};
+    for (int i = 0; i < dimofi(longPath) - 1; i++) {
+        longPath[i] = i % 50 == 0 ? L'\\' : L'a';
+    }
+    const WCHAR* shortPath = L"c:\\b.pdf";
+    size_t nLong = dimof(longPath);
+    size_t nShort = wcslen(shortPath) + 1;
+    // DROPFILES, the zero-terminated paths and one more zero
+    size_t size = sizeof(DROPFILES) + ((nLong + nShort + 1) * sizeof(WCHAR));
+    HGLOBAL mem = GlobalAlloc(GHND, size);
+    utassert(mem);
+    auto* df = (DROPFILES*)GlobalLock(mem);
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    WCHAR* s = (WCHAR*)(df + 1);
+    memcpy(s, longPath, nLong * sizeof(WCHAR));
+    memcpy(s + nLong, shortPath, nShort * sizeof(WCHAR));
+    GlobalUnlock(mem);
+
+    HDROP hDrop = (HDROP)mem;
+    utassert(str::Eq(DragQueryFileTemp(hDrop, 0), ToUtf8Temp(longPath)));
+    utassert(str::Eq(DragQueryFileTemp(hDrop, 1), StrL("c:\\b.pdf")));
+    utassert(len(DragQueryFileTemp(hDrop, 2)) == 0);
+    GlobalFree(mem);
+}
+
 void WinUtilTest() {
     ScopedCom comScope;
+
+    DragQueryFileTest();
+
+    DoubleBufferOffsetFlushTest();
+
+    HGLOBALToStrTest();
 
     QuoteCmdLineArgTest();
     RecolorLinkAaTest();

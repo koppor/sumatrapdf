@@ -3,6 +3,8 @@
 
 #include "base/Base.h"
 #if OS_WIN
+#include <ktmw32.h>
+
 #include "base/File.h"
 #include "base/Win.h"
 #include "base/DirScan.h"
@@ -11,9 +13,108 @@
 #include "SumatraConfig.h"
 #include "Version.h"
 #include "AppTools.h"
+#include "Translations.h"
 #include "Installer.h"
 
+#pragma comment(lib, "KtmW32.lib")
+
 // All registry manipulation needed for installer / uninstaller
+
+LSTATUS gTestRegTransactionError = ERROR_SUCCESS;
+
+static LSTATUS CreateKeyTransacted(HKEY root, const WCHAR* path, HANDLE transaction, HKEY* hkey) {
+    if (gTestRegTransactionError != ERROR_SUCCESS) {
+        return gTestRegTransactionError;
+    }
+    return RegCreateKeyTransactedW(root, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, hkey, nullptr, transaction,
+                                   nullptr);
+}
+
+struct InstallRegWriter {
+    HKEY root;
+    HANDLE transaction = nullptr;
+    bool ok = true;
+    // for keys shared with other apps, which can be locked down (access
+    // denied): a failed write only loses that value
+    bool bestEffort = false;
+
+    void Set(Str key, Str name, DWORD type, const void* data, DWORD size);
+    void String(Str key, Str name, Str value);
+    void Dword(Str key, Str name, DWORD value);
+    void None(Str key, Str name);
+    void Delete(Str key, Str name);
+    void Record(Str key, Str name, LSTATUS status);
+};
+
+void InstallRegWriter::Record(Str key, Str name, LSTATUS status) {
+    if (status != ERROR_SUCCESS && !bestEffort) {
+        ok = false;
+    }
+    if (gLogRegistryCalls || status != ERROR_SUCCESS) {
+        logf("Installer registry: %s, %s, %s => %d%s\n", RegKeyNameTemp(root), key, name, (int)status,
+             bestEffort ? StrL(" (ignored)") : StrL(""));
+    }
+}
+
+void InstallRegWriter::Set(Str key, Str name, DWORD type, const void* data, DWORD size) {
+    if (transaction && !ok) {
+        return;
+    }
+    HKEY hkey = nullptr;
+    WCHAR* path = CWStrTemp(key);
+    LSTATUS status = ERROR_CALL_NOT_IMPLEMENTED;
+    if (transaction) {
+        status = CreateKeyTransacted(root, path, transaction, &hkey);
+        // Wine, or a hive whose transaction resource manager is down (its
+        // transaction log is damaged) or can't start (another program has the
+        // log files open). Fails on the first write, so there is nothing to
+        // roll back.
+        if (status == ERROR_CALL_NOT_IMPLEMENTED || status == ERROR_RM_NOT_ACTIVE ||
+            status == ERROR_SHARING_VIOLATION) {
+            logf("Installer registry: no transactions (%d), writing without one\n", (int)status);
+            transaction = nullptr;
+        }
+    }
+    if (!transaction) {
+        status = RegCreateKeyExW(root, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hkey, nullptr);
+    }
+    if (status == ERROR_SUCCESS) {
+        status = RegSetValueExW(hkey, CWStrTemp(name), 0, type, (const BYTE*)data, size);
+        RegCloseKey(hkey);
+    }
+    Record(key, name, status);
+}
+
+void InstallRegWriter::String(Str key, Str name, Str value) {
+    int cch;
+    WCHAR* wide = CWStrTemp(value, cch);
+    Set(key, name, REG_SZ, wide, (DWORD)(cch + 1) * sizeof(WCHAR));
+}
+
+void InstallRegWriter::Dword(Str key, Str name, DWORD value) {
+    Set(key, name, REG_DWORD, &value, sizeof(value));
+}
+
+void InstallRegWriter::None(Str key, Str name) {
+    Set(key, name, REG_NONE, nullptr, 0);
+}
+
+void InstallRegWriter::Delete(Str key, Str name) {
+    if (transaction && !ok) {
+        return;
+    }
+    HKEY hkey;
+    WCHAR* path = CWStrTemp(key);
+    LSTATUS status = transaction ? RegOpenKeyTransactedW(root, path, 0, KEY_SET_VALUE, &hkey, transaction, nullptr)
+                                 : RegOpenKeyExW(root, path, 0, KEY_SET_VALUE, &hkey);
+    if (status == ERROR_SUCCESS) {
+        status = RegDeleteValueW(hkey, CWStrTemp(name));
+        RegCloseKey(hkey);
+    }
+    if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) {
+        Record(key, name, status);
+    }
+}
 
 // Extensions registered for Open With and their icon resource IDs.
 // Negative icon indices select resources by ID in SumatraPDF.rc.
@@ -69,10 +170,23 @@ static bool HasOurOpenWithEntry(HKEY hkey, Str ext) {
     return HasRegistryValue(hkey, key, progID);
 }
 
-static bool HasAllOurOpenWithEntries(HKEY hkey) {
+constexpr Str kOpenCommandSuffix = StrL("\\shell\\open\\command");
+
+static TempStr OpenWithCommandTemp(Str exePath) {
+    return fmt("\"%s\" \"%%1\"", exePath);
+}
+
+static bool HasCompleteOpenWith(HKEY root, Str command) {
     for (const auto& type : gSupportedExts) {
         Str ext = type.ext;
-        if (IsExtUsable(ext) && !HasOurOpenWithEntry(hkey, ext)) {
+        if (!IsExtUsable(ext)) {
+            continue;
+        }
+        if (!HasOurOpenWithEntry(root, ext)) {
+            return false;
+        }
+        TempStr key = str::JoinTemp(StrL("Software\\Classes\\"), StrL(kAppName), ext, kOpenCommandSuffix);
+        if (!str::EqI(ReadRegStrTemp(root, key, {}), command)) {
             return false;
         }
     }
@@ -96,64 +210,79 @@ static i64 GetDirSize(Str dir) {
     return totalSize;
 }
 
-bool WriteUninstallerRegistryInfo(HKEY hkey, bool allUsers, Str installDir) {
-    logf("WriteUninstallerRegistryInfo(hKey: %s, allUsers: %d, installDir: '%s')\n", RegKeyNameTemp(hkey),
-         (int)allUsers, installDir);
-    bool ok = true;
-
+static void WriteUninstallerInfo(InstallRegWriter& reg, Str installDir, DesktopShortcut shortcut) {
     TempStr installedExePath = path::JoinTemp(installDir, Str(kExeName));
     TempStr installDate = GetInstallDateTemp();
     // uninstaller is the same executable with a different flag
     TempStr uninstallCmdLine = fmt("\"%s\" -uninstall", installedExePath);
-    if (allUsers) {
+    if (reg.root == HKEY_LOCAL_MACHINE) {
         uninstallCmdLine = str::JoinTemp(uninstallCmdLine, StrL(" -all-users"));
     }
 
     TempStr regPathUninst = GetRegPathUninstTemp(StrL(kAppName));
     // path to installed executable (or "$path,0" to force the first icon)
-    ok &= LoggedWriteRegStr(hkey, regPathUninst, StrL("DisplayIcon"), installedExePath);
-    ok &= LoggedWriteRegStr(hkey, regPathUninst, StrL("DisplayName"), StrL(kAppName));
+    reg.String(regPathUninst, StrL("DisplayIcon"), installedExePath);
+    reg.String(regPathUninst, StrL("DisplayName"), StrL(kAppName));
     // version format: "1.2"
-    ok &= LoggedWriteRegStr(hkey, regPathUninst, StrL("DisplayVersion"), currentVersion);
+    reg.String(regPathUninst, StrL("DisplayVersion"), currentVersion);
     // non-recursive because we don't want to count space used for thumbnails
     // which is in installDir for local install
     DWORD size = (DWORD)(GetDirSize(installDir) / 1024);
     // size of installed directory after copying files
-    ok &= LoggedWriteRegDWORD(hkey, regPathUninst, StrL("EstimatedSize"), size);
+    reg.Dword(regPathUninst, StrL("EstimatedSize"), size);
     // current date as YYYYMMDD
-    ok &= LoggedWriteRegStr(hkey, regPathUninst, StrL("InstallDate"), installDate);
-    ok &= LoggedWriteRegStr(hkey, regPathUninst, StrL("InstallLocation"), installDir);
-    ok &= LoggedWriteRegDWORD(hkey, regPathUninst, StrL("NoModify"), 1);
-    ok &= LoggedWriteRegDWORD(hkey, regPathUninst, StrL("NoRepair"), 1);
-    ok &= LoggedWriteRegStr(hkey, regPathUninst, StrL("Publisher"), StrL(kPublisherStr));
+    reg.String(regPathUninst, StrL("InstallDate"), installDate);
+    reg.String(regPathUninst, StrL("InstallLocation"), installDir);
+    reg.Dword(regPathUninst, StrL("NoModify"), 1);
+    reg.Dword(regPathUninst, StrL("NoRepair"), 1);
+    reg.String(regPathUninst, StrL("Publisher"), StrL(kPublisherStr));
     // command line for uninstaller
-    ok &= LoggedWriteRegStr(hkey, regPathUninst, StrL("UninstallString"), uninstallCmdLine);
+    reg.String(regPathUninst, StrL("UninstallString"), uninstallCmdLine);
     TempStr uninstallCmdLineSilent = str::JoinTemp(uninstallCmdLine, StrL(" -silent"));
-    ok &= LoggedWriteRegStr(hkey, regPathUninst, StrL("QuietUninstallString"), uninstallCmdLineSilent);
-    ok &= LoggedWriteRegStr(hkey, regPathUninst, StrL("URLInfoAbout"), StrL("https://www.sumatrapdfreader.org/"));
-    ok &= LoggedWriteRegStr(hkey, regPathUninst, StrL("URLUpdateInfo"),
-                            StrL("https://www.sumatrapdfreader.org/docs/Version-history.html"));
-    if (!ok) {
-        log(StrL("WriteUninstallerRegistryInfo() failed\n"));
+    reg.String(regPathUninst, StrL("QuietUninstallString"), uninstallCmdLineSilent);
+    reg.String(regPathUninst, StrL("URLInfoAbout"), StrL("https://www.sumatrapdfreader.org/"));
+    reg.String(regPathUninst, StrL("URLUpdateInfo"),
+               StrL("https://www.sumatrapdfreader.org/docs/Version-history.html"));
+    reg.Dword(regPathUninst, StrL(kRegDesktopShortcut), shortcut == DesktopShortcut::Create ? 1 : 0);
+}
+
+constexpr Str kRegRegisteredApps = StrL("SOFTWARE\\RegisteredApplications");
+
+static TempStr CapabilitiesPathTemp() {
+    return fmt("SOFTWARE\\%s\\Capabilities", StrL(kAppName));
+}
+
+static bool HasDefaultPrograms(HKEY root) {
+    TempStr capabilities = CapabilitiesPathTemp();
+    Str app = StrL(kAppName);
+    if (!str::EqI(ReadRegStrTemp(root, kRegRegisteredApps, app), capabilities) ||
+        !str::EqI(ReadRegStrTemp(root, capabilities, StrL("ApplicationName")), app) ||
+        len(ReadRegStrTemp(root, capabilities, StrL("ApplicationDescription"))) == 0) {
+        return false;
     }
-    return ok;
+
+    TempStr associations = str::JoinTemp(capabilities, StrL("\\FileAssociations"));
+    for (const auto& type : gSupportedExts) {
+        Str ext = type.ext;
+        if (IsExtUsable(ext) && !str::EqI(ReadRegStrTemp(root, associations, ext), str::JoinTemp(app, ext))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/cc144154(v=vs.85).aspx
 // http://www.tenforums.com/software-apps/23509-how-add-my-own-program-list-default-programs.html#post407794
-static bool RegisterForDefaultPrograms(HKEY hkey, Str installedExePath) {
-    bool ok = true;
-
-    // L"SOFTWARE\\SumatraPDF\\Capabilities"
-    TempStr appCapabilityPath = str::JoinTemp(StrL("SOFTWARE\\"), StrL(kAppName), StrL("\\Capabilities"));
+static void RegisterForDefaultPrograms(InstallRegWriter& reg, Str installedExePath) {
+    TempStr appCapabilityPath = CapabilitiesPathTemp();
 
     Str desc = StrL("SumatraPDF is a PDF reader.");
-    ok &= LoggedWriteRegStr(hkey, appCapabilityPath, StrL("ApplicationDescription"), desc);
+    reg.String(appCapabilityPath, StrL("ApplicationDescription"), desc);
     // ApplicationName must match the RegisteredApplications value name (kAppName).
-    ok &= LoggedWriteRegStr(hkey, appCapabilityPath, StrL("ApplicationName"), StrL(kAppName));
+    reg.String(appCapabilityPath, StrL("ApplicationName"), StrL(kAppName));
     // icon shown next to the app in Settings > Default Apps
     TempStr appIcon = str::JoinTemp(StrL("\""), installedExePath, StrL("\",0"));
-    ok &= LoggedWriteRegStr(hkey, appCapabilityPath, StrL("ApplicationIcon"), appIcon);
+    reg.String(appCapabilityPath, StrL("ApplicationIcon"), appIcon);
 
     // L"SOFTWARE\\SumatraPDF\\Capabilities\\FileAssociations"
     TempStr keyAssoc = str::JoinTemp(appCapabilityPath, StrL("\\FileAssociations"));
@@ -167,22 +296,20 @@ static bool RegisterForDefaultPrograms(HKEY hkey, Str installedExePath) {
         // (e.g. "SumatraPDF.pdf"); Default Apps UI hides the app if the
         // FileAssociations ProgID can't be resolved under HKCR
         TempStr progIDName = str::JoinTemp(StrL(kAppName), ext);
-        ok &= LoggedWriteRegStr(hkey, keyAssoc, ext, progIDName);
+        reg.String(keyAssoc, ext, progIDName);
     }
 
-    ok &= LoggedWriteRegStr(hkey, StrL("SOFTWARE\\RegisteredApplications"), StrL(kAppName), appCapabilityPath);
-    return ok;
+    reg.String(kRegRegisteredApps, StrL(kAppName), appCapabilityPath);
 }
 
 // Register per-extension ProgIDs and their OpenWithProgids entries.
 // Use the same registry root for both so either per-user or all-users works.
-static bool RegisterForOpenWith(HKEY hkey, Str installedExePath) {
+static void RegisterForOpenWith(InstallRegWriter& reg, Str installedExePath) {
     TempStr exePathQuoted = str::JoinTemp(StrL("\""), installedExePath, StrL("\""));
-    TempStr cmdOpen = str::JoinTemp(exePathQuoted, StrL(" \"%1\""));
+    TempStr cmdOpen = OpenWithCommandTemp(installedExePath);
     TempStr cmdPrint = str::JoinTemp(exePathQuoted, StrL(" -print-to-default \"%1\""));
     TempStr cmdPrintTo = str::JoinTemp(exePathQuoted, StrL(" -print-to \"%2\" \"%1\""));
     TempStr key;
-    bool ok = true;
     for (const auto& type : gSupportedExts) {
         Str ext = type.ext;
         if (!IsExtUsable(ext)) {
@@ -196,37 +323,39 @@ static bool RegisterForOpenWith(HKEY hkey, Str installedExePath) {
         // Windows generates for the file type, so non-English systems wrongly show
         // English names in Explorer's "Type" column (issue #3323). Delete any value
         // a previous version wrote so Windows falls back to the localized name.
-        ok &= LoggedDeleteRegValue(hkey, progIDKey, {});
+        reg.Delete(progIDKey, {});
 
         TempStr iconPath = fmt("%s,-%d", exePathQuoted, type.iconId);
 
         key = str::JoinTemp(progIDKey, StrL("\\Application"));
-        ok &= LoggedWriteRegStr(hkey, key, StrL("ApplicationCompany"), StrL("Krzysztof Kowalczyk"));
-        ok &= LoggedWriteRegStr(hkey, key, StrL("ApplicationName"), StrL(kAppName));
+        reg.String(key, StrL("ApplicationCompany"), StrL("Krzysztof Kowalczyk"));
+        reg.String(key, StrL("ApplicationName"), StrL(kAppName));
 
         key = str::JoinTemp(progIDKey, StrL("\\DefaultIcon"));
-        ok &= LoggedWriteRegStr(hkey, key, {}, iconPath);
+        reg.String(key, {}, iconPath);
 
         key = str::JoinTemp(progIDKey, StrL("\\shell\\open"));
-        ok &= LoggedWriteRegStr(hkey, key, StrL("Icon"), iconPath);
-        ok &= LoggedWriteRegStr(hkey, key, StrL("MultiSelectModel"), StrL("Player"));
+        reg.String(key, StrL("Icon"), iconPath);
+        reg.String(key, StrL("MultiSelectModel"), StrL("Player"));
 
-        key = str::JoinTemp(progIDKey, StrL("\\shell\\open\\command"));
-        ok &= LoggedWriteRegStr(hkey, key, {}, cmdOpen);
+        key = str::JoinTemp(progIDKey, kOpenCommandSuffix);
+        reg.String(key, {}, cmdOpen);
 
         // for PDF also register for Print/PrintTo shell actions
         if (str::Eq(ext, StrL(".pdf"))) {
             key = str::JoinTemp(progIDKey, StrL("\\shell\\Print\\command"));
-            ok &= LoggedWriteRegStr(hkey, key, {}, cmdPrint);
+            reg.String(key, {}, cmdPrint);
 
             key = str::JoinTemp(progIDKey, StrL("\\shell\\PrintTo\\command"));
-            ok &= LoggedWriteRegStr(hkey, key, {}, cmdPrintTo);
+            reg.String(key, {}, cmdPrintTo);
         }
 
+        // OpenWithProgids belongs to the extension and is shared with other apps.
         key = str::JoinTemp(StrL("Software\\Classes\\"), ext, StrL("\\OpenWithProgids"));
-        ok &= LoggedWriteRegNone(hkey, key, progIDName);
+        reg.bestEffort = true;
+        reg.None(key, progIDName);
+        reg.bestEffort = false;
     }
-    return ok;
 }
 
 #define kRegExplorerPdfExt "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.pdf"
@@ -236,28 +365,72 @@ static TempStr GetRegClassesAppsTemp(Str appName) {
     return str::JoinTemp(StrL("Software\\Classes\\Applications\\"), appName, StrL(".exe"));
 }
 
-// http://msdn.microsoft.com/en-us/library/cc144148(v=vs.85).aspx
-bool WriteExtendedFileExtensionInfo(HKEY hkey, Str installedExePath) {
-    logf("WriteExtendedFileExtensionInfo('%s')\n", RegKeyNameTemp(hkey));
-    bool ok = true;
-    TempStr key;
+InstallRegResult InstallRegistryInfo(HKEY root, Str installDir, DesktopShortcut shortcut) {
+    // Closing the transaction without a commit rolls back all of its changes.
+    AutoCloseHandle transaction(CreateTransaction(nullptr, nullptr, TRANSACTION_DO_NOT_PROMOTE, 0, 0, 0, nullptr));
+    if (!transaction.IsValid()) {
+        LogLastError();
+        return InstallRegResult::UninstallInfoFailed;
+    }
 
+    InstallRegWriter reg{root, transaction};
+    WriteUninstallerInfo(reg, installDir, shortcut);
+    if (!reg.ok) {
+        return InstallRegResult::UninstallInfoFailed;
+    }
+
+    TempStr exePath = path::JoinTemp(installDir, Str(kExeName));
     if (IsWindows10OrGreater()) {
-        ok &= RegisterForDefaultPrograms(hkey, installedExePath);
+        RegisterForDefaultPrograms(reg, exePath);
     }
-    ok &= RegisterForOpenWith(hkey, installedExePath);
+    RegisterForOpenWith(reg, exePath);
 
-    // in case these values don't exist yet (we won't delete these at uninstallation)
-    ok &= LoggedWriteRegStr(hkey, StrL(kRegClassesPdf), StrL("Content Type"), StrL("application/pdf"));
-    key = StrL(R"(Software\Classes\MIME\Database\Content Type\application/pdf)");
-    ok &= LoggedWriteRegStr(hkey, key, StrL("Extension"), StrL(".pdf"));
-
-    if (!ok) {
-        log(StrL("WriteExtendedFileExtensionInfo() failed\n"));
+    // These shared MIME values are retained by the uninstaller.
+    reg.bestEffort = true;
+    reg.String(StrL(kRegClassesPdf), StrL("Content Type"), StrL("application/pdf"));
+    reg.String(StrL(R"(Software\Classes\MIME\Database\Content Type\application/pdf)"), StrL("Extension"), StrL(".pdf"));
+    reg.bestEffort = false;
+    if (!reg.ok) {
+        return InstallRegResult::AssociationsFailed;
+    }
+    if (reg.transaction && !CommitTransaction(reg.transaction)) {
+        LogLastError();
+        return InstallRegResult::CommitFailed;
     }
 
-    ShellNotifyAssociationsChanged();
-    return ok;
+    return InstallRegResult::Complete;
+}
+
+// Checks access without changing anything. A process can say it's elevated and
+// still not be an administrator (e.g. a standard user with UAC turned off).
+bool CanWriteInstallRegistry(HKEY root) {
+    TempStr key = GetRegPathUninstTemp(StrL(kAppName));
+    HKEY hkey;
+    LSTATUS status = RegOpenKeyExW(root, CWStrTemp(key), 0, KEY_SET_VALUE, &hkey);
+    if (status == ERROR_FILE_NOT_FOUND) {
+        // no previous install: will have to create the key
+        status = RegOpenKeyExW(root, CWStrTemp(path::GetDirTemp(key)), 0, KEY_CREATE_SUB_KEY, &hkey);
+    }
+    if (status == ERROR_SUCCESS) {
+        RegCloseKey(hkey);
+    }
+    logf("CanWriteInstallRegistry: %s => %d, elevated: %d, admin: %d\n", RegKeyNameTemp(root), (int)status,
+         (int)IsProcessRunningElevated(), (int)IsProcessAdmin());
+    // other errors are for InstallRegistryInfo() to report
+    return status != ERROR_ACCESS_DENIED;
+}
+
+Str InstallRegError(InstallRegResult result) {
+    switch (result) {
+        case InstallRegResult::UninstallInfoFailed:
+        case InstallRegResult::CommitFailed:
+            return Tr("Failed to write the uninstallation information to the registry");
+        case InstallRegResult::AssociationsFailed:
+            return Tr("Failed to write the extended file extension information to the registry");
+        case InstallRegResult::Complete:
+            return {};
+    }
+    return {};
 }
 
 bool RemoveUninstallerRegistryInfo(HKEY hkey) {
@@ -286,11 +459,11 @@ static void UnregisterFromBeingDefaultViewer(HKEY hkey) {
     // the following settings overrule HKEY_CLASSES_ROOT\.pdf
     TempStr buf = LoggedReadRegStrTemp(hkey, StrL(kRegExplorerPdfExt), StrL("ProgId"));
     if (str::Eq(buf, StrL(kAppName))) {
-        LoggedDeleteRegKey(hkey, StrL(kRegExplorerPdfExt "ProgId"), true);
+        LoggedDeleteRegValue(hkey, StrL(kRegExplorerPdfExt), StrL("ProgId"));
     }
     buf = LoggedReadRegStrTemp(hkey, StrL(kRegExplorerPdfExt), StrL("Application"));
     if (str::EqI(buf, Str(kExeName))) {
-        LoggedDeleteRegKey(hkey, StrL(kRegExplorerPdfExt "Application"), true);
+        LoggedDeleteRegValue(hkey, StrL(kRegExplorerPdfExt), StrL("Application"));
     }
     buf = LoggedReadRegStrTemp(hkey, StrL(kRegExplorerPdfExt "\\UserChoice"), StrL("ProgId"));
     if (str::Eq(buf, StrL(kAppName))) {
@@ -318,8 +491,7 @@ static bool DeleteEmptyRegKey(HKEY root, Str keyName) {
     return isEmpty;
 }
 
-void RemoveInstallRegistryKeys(HKEY hkey) {
-    logf("RemoveInstallRegistryKeys(%s)\n", RegKeyNameTemp(hkey));
+static void RemoveLegacyInstallKeys(HKEY hkey) {
     UnregisterFromBeingDefaultViewer(hkey);
 
     // those are registry keys written before 3.4
@@ -355,6 +527,11 @@ void RemoveInstallRegistryKeys(HKEY hkey) {
             }
         }
     }
+}
+
+void RemoveInstallRegistryKeys(HKEY hkey) {
+    logf("RemoveInstallRegistryKeys(%s)\n", RegKeyNameTemp(hkey));
+    RemoveLegacyInstallKeys(hkey);
 
     // those were introduced in 3.4
     for (const auto& type : gSupportedExts) {
@@ -369,14 +546,40 @@ void RemoveInstallRegistryKeys(HKEY hkey) {
     }
 
     // delete keys written in ListAsDefaultProgramWin10()
-    LoggedDeleteRegValue(hkey, StrL("SOFTWARE\\RegisteredApplications"), StrL(kAppName));
-    TempStr keyName = fmt("SOFTWARE\\%s\\Capabilities", StrL(kAppName));
+    LoggedDeleteRegValue(hkey, kRegRegisteredApps, StrL(kAppName));
+    TempStr keyName = CapabilitiesPathTemp();
     LoggedDeleteRegKey(hkey, keyName);
 
     ShellNotifyAssociationsChanged();
 }
 
-// Restore missing Open With entries that other apps may remove.
+void RemovePreviousInstallRegistry(HKEY installed, bool wasAllUsers) {
+    RemoveLegacyInstallKeys(installed);
+    if (installed != HKEY_LOCAL_MACHINE && wasAllUsers) {
+        RemoveInstallRegistryKeys(HKEY_LOCAL_MACHINE);
+        RemoveUninstallerRegistryInfo(HKEY_LOCAL_MACHINE);
+    }
+    if (installed != HKEY_CURRENT_USER) {
+        RemoveInstallRegistryKeys(HKEY_CURRENT_USER);
+        RemoveUninstallerRegistryInfo(HKEY_CURRENT_USER);
+    }
+    ShellNotifyAssociationsChanged();
+}
+
+bool RepairFileAssociations(HKEY root, Str exePath) {
+    bool repairOpenWith = !HasCompleteOpenWith(root, OpenWithCommandTemp(exePath));
+    bool repairDefaultPrograms = IsWindows10OrGreater() && !HasDefaultPrograms(root);
+    InstallRegWriter reg{root};
+    if (repairOpenWith) {
+        RegisterForOpenWith(reg, exePath);
+    }
+    if (repairDefaultPrograms) {
+        RegisterForDefaultPrograms(reg, exePath);
+    }
+    return repairOpenWith || repairDefaultPrograms;
+}
+
+// Restore missing Open With and Default apps registration.
 // Only installed copies register; machine entries require an all-users install.
 void ReRegisterFileAssociations() {
     if (!IsOurExeInstalled()) {
@@ -394,14 +597,7 @@ void ReRegisterFileAssociations() {
             !HasRegistryValue(hkey, GetRegPathUninstTemp(StrL(kAppName)), StrL("InstallLocation"))) {
             continue;
         }
-        if (HasAllOurOpenWithEntries(hkey)) {
-            continue;
-        }
-        RegisterForOpenWith(hkey, exePath);
-        if (IsWindows10OrGreater()) {
-            RegisterForDefaultPrograms(hkey, exePath);
-        }
-        didRegister = true;
+        didRegister |= RepairFileAssociations(hkey, exePath);
     }
 
     if (didRegister) {
@@ -453,8 +649,8 @@ static bool IsSumatraDefaultForExt(Str ext) {
         // RegisteredApplications name is StrL(kAppName) ("SumatraPDF")
         BOOL isDefault = FALSE;
         hr = aar->QueryAppIsDefault(extW, AT_FILEEXTENSION, AL_EFFECTIVE, appNameW, &isDefault);
-        if (SUCCEEDED(hr)) {
-            return isDefault != FALSE;
+        if (SUCCEEDED(hr) && isDefault) {
+            return true;
         }
 
         LPWSTR assoc = nullptr;
@@ -523,30 +719,69 @@ void LogNonDefaultRegisteredExtensions() {
     }
 }
 
-// Extensions we registered for Open With where something else is explicitly the
-// default (UserChoice points at another ProgId). Used by the home-page bottom bar.
-void CollectNonDefaultRegisteredExtensions(StrVec& out) {
+enum class AssociationScope {
+    ExplicitChoice,
+    AllRegistered
+};
+
+static void CollectOtherDefaults(StrVec& out, AssociationScope scope) {
     out.Reset();
     if (!IsOurExeInstalled()) {
         return;
     }
     for (const auto& type : gSupportedExts) {
         Str ext = type.ext;
-        if (HaveRegisteredOpenWithForExt(ext) && !IsSumatraDefaultForExt(ext)) {
-            // only list types with an explicit UserChoice that isn't us — otherwise
-            // every registered format (e.g. .tga) would show after a fresh install
+        if (scope == AssociationScope::ExplicitChoice) {
             TempStr userChoice = ReadUserChoiceProgIdTemp(ext);
-            if (len(userChoice) > 0 && !IsOurProgId(userChoice, ext)) {
-                out.Append(ext);
+            if (len(userChoice) == 0 || IsOurProgId(userChoice, ext)) {
+                continue;
             }
         }
+        if (HaveRegisteredOpenWithForExt(ext) && !IsSumatraDefaultForExt(ext)) {
+            out.Append(ext);
+        }
     }
+}
+
+void CollectNonDefaultRegisteredExtensions(StrVec& out) {
+    CollectOtherDefaults(out, AssociationScope::ExplicitChoice);
+}
+
+void CollectAvailableFileTypes(StrVec& out) {
+    CollectOtherDefaults(out, AssociationScope::AllRegistered);
+}
+
+// Windows exposes the per-extension default app picker through this shell COM server.
+struct __declspec(uuid("6A283FE2-ECFA-4599-91C4-E80957137B26")) IOpenWithLauncher : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Launch(HWND owner, const WCHAR* extension, int flags) = 0;
+};
+
+static bool OpenDefaultAppPicker(HWND owner, Str ext) {
+    TempStr value = ReadRegStrTemp(HKEY_LOCAL_MACHINE, StrL("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OpenWith"),
+                                   StrL("OpenWithLauncher"));
+    CLSID clsid{};
+    if (len(value) == 0 || FAILED(CLSIDFromString(CWStrTemp(value), &clsid))) {
+        return false;
+    }
+
+    AutoReleaseComPtr<IOpenWithLauncher> picker;
+    HRESULT hr = CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&picker));
+    if (FAILED(hr)) {
+        return false;
+    }
+    CoAllowSetForegroundWindow(picker, nullptr);
+    constexpr int kChooseDefaultForExtension = 0x2004;
+    hr = picker->Launch(owner, CWStrTemp(ext), kChooseDefaultForExtension);
+    return SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED);
 }
 
 // Open the OS UI to pick/set the default app for ext (".pdf" or "pdf").
 void LaunchDefaultAppDialogForExtension(HWND hwnd, Str extIn) {
     TempStr ext = NormalizeExtTemp(extIn);
     if (len(ext) == 0) {
+        return;
+    }
+    if (OpenDefaultAppPicker(hwnd, ext)) {
         return;
     }
 
@@ -558,16 +793,16 @@ void LaunchDefaultAppDialogForExtension(HWND hwnd, Str extIn) {
     info.pcszFile = CWStrTemp(sample);
     info.oaifInFlags = OAIF_FORCE_REGISTRATION | OAIF_REGISTER_EXT | OAIF_ALLOW_REGISTRATION;
     HRESULT hr = SHOpenWithDialog(hwnd, &info);
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
         return;
     }
 
     // Fall back to Settings > Default apps, preferably focused on our app entry
     // (Win11 registeredAppUser / registeredAppMachine deep link).
     TempStr uri;
-    if (HasRegistryValue(HKEY_CURRENT_USER, StrL("SOFTWARE\\RegisteredApplications"), StrL(kAppName))) {
+    if (HasRegistryValue(HKEY_CURRENT_USER, kRegRegisteredApps, StrL(kAppName))) {
         uri = fmt("ms-settings:defaultapps?registeredAppUser=%s", StrL(kAppName));
-    } else if (HasRegistryValue(HKEY_LOCAL_MACHINE, StrL("SOFTWARE\\RegisteredApplications"), StrL(kAppName))) {
+    } else if (HasRegistryValue(HKEY_LOCAL_MACHINE, kRegRegisteredApps, StrL(kAppName))) {
         uri = fmt("ms-settings:defaultapps?registeredAppMachine=%s", StrL(kAppName));
     } else {
         uri = StrL("ms-settings:defaultapps");

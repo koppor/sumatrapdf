@@ -311,11 +311,15 @@ bool FindWindowOnKeyDown(MainWindow* win, int vk, bool ctrl, bool shift, bool al
     FindWindowUI* ui = win->findWindow->ui;
     bool historyDropped = editFocused && ui && ui->ddHistory.comboOpen;
     switch (vk) {
-        case VK_F3:
-            if (ctrl || alt) {
+        case VK_F3: {
+            // only when it is bound to them: Shortcuts can bind it to another
+            // command, which the caller runs (#6722)
+            int cmd = SafeAcceleratorCmd(VK_F3, ctrl, shift, alt, false, GetMarkupSelection(win));
+            if (cmd != CmdFindNext && cmd != CmdFindPrev) {
                 return false;
             }
-            return FindWindowNextOrPrev(win, !shift);
+            return FindWindowNextOrPrev(win, cmd == CmdFindNext);
+        }
         case VK_DOWN:
         case VK_UP:
         case VK_NEXT:
@@ -581,6 +585,14 @@ static bool FindToolOnKey(MainWindow* win, gp::Ctx*, const gp::KeyEvent* ev) {
         AppShellInvalidate(win);
         return true;
     }
+    // This window is not the frame, so the keymap doesn't run shortcuts here.
+    // orig gives it the edit table (FindAcceleratorsForHwnd): a shortcut on a
+    // key that doesn't type or edit text, e.g. F13, runs its command.
+    int cmd = SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform, GetMarkupSelection(win));
+    if (cmd != 0) {
+        ExecuteCmd(win, cmd);
+        return true;
+    }
     return false;
 }
 
@@ -631,6 +643,7 @@ static void FindWindowOpenToolWindow(MainWindow* win) {
     }
     ToolWindowDesc desc;
     desc.name = "find";
+    desc.handlesRtl = true;
     desc.title = FindToolTitle;
     desc.frame = ToolWinFrame::Caption;
     desc.resize = ToolWinResize::Resizable;
@@ -808,66 +821,68 @@ static void ResultHighlightWords(MainWindow* win, StrVec& out) {
     }
 }
 
-static gp::El* BuildResults(MainWindow* win, gp::Ctx* cx) {
-    FindWindowWnd* w = Wnd(win);
+struct FindRowsUser {
+    MainWindow* win = nullptr;
+    FindWindowWnd* w = nullptr;
+    float rowDy = 0;
+    gp::Listener click = {};
+};
+
+static gp::El* FindResultRow(void* user, gp::Ctx* cx, int i) {
+    auto* u = (FindRowsUser*)user;
+    MainWindow* win = u->win;
+    if (!win || i < 0 || i >= len(win->findMatches)) {
+        return nullptr;
+    }
     const gp::Theme& th = gp::ThemeNow(cx->app);
-    float rowDy = (float)DpiScale(kFindWinRowDy);
     StrVec words;
     ResultHighlightWords(win, words);
+    const FindMatch& fm = win->findMatches[i];
+    gp::El* row = gp::Div(cx->a)
+                      ->FlexRowDir(cx->app)
+                      ->W(gp::kFill)
+                      ->H(u->rowDy)
+                      ->ItemsCenter()
+                      ->PadX(6)
+                      ->Gap(10)
+                      ->Cursor(gp::CursorKind::Pointer)
+                      ->PathClick(GpuiDup(cx->a, fmt("find-res-%d", i)))
+                      ->OnClick(gp::ListenerArg(u->click, i));
+    if (i == u->w->sel) {
+        row->Bg(th.selection);
+    } else {
+        row->HoverBg(th.tokens.muted);
+    }
+    // snippet on the left with the matched term highlighted, the page label
+    // in a fixed-width right column so it doesn't move as rows change
+    row->Child(FilterHighlightText(cx, fm.snippet, words, th.foreground, 13)->Flex1()->MinW(0)->ClipX());
+    // the page label sits in a fixed-width right column so the right edge
+    // stays stable as the rows change (orig's pageColDx)
+    TempStr pageStr = win->ctrl ? win->ctrl->GetPageLabelTemp(fm.startPage) : fmt("%d", fm.startPage);
+    row->Child(gp::Div(cx->a)
+                   ->FlexRowDir(cx->app)
+                   ->JustifyEnd()
+                   ->W((float)DpiScale(kFindWinPageColDx))
+                   ->Shrink0()
+                   ->Child(gp::TextEl(cx->a, GpuiDup(cx->a, pageStr))->Font(12)->Fg(th.mutedFg)));
+    return row;
+}
 
+static gp::El* BuildResults(MainWindow* win, gp::Ctx* cx) {
+    FindWindowWnd* w = Wnd(win);
+    float rowDy = (float)DpiScale(kFindWinRowDy);
     int n = len(win->findMatches);
-    float viewH = w->ui->listView.h > 0 ? w->ui->listView.h : 200;
-    int first = std::max(0, (int)(w->scrollY / rowDy) - 2);
-    int end = std::min(n, (int)((w->scrollY + viewH) / rowDy) + 3);
-    gp::El* list = gp::Div(cx->a)->FlexCol()->W(gp::kFill);
-    if (first > 0) {
-        list->Child(gp::Div(cx->a)->W(gp::kFill)->H((float)first * rowDy));
-    }
-    gp::Listener click = gp::ListenTo(w->ui->view, &FindWindowView::OnRow, 0);
-    for (int i = first; i < end; i++) {
-        const FindMatch& fm = win->findMatches[i];
-        gp::El* row = gp::Div(cx->a)
-                          ->FlexRow()
-                          ->W(gp::kFill)
-                          ->H(rowDy)
-                          ->ItemsCenter()
-                          ->PadX(6)
-                          ->Gap(10)
-                          ->Cursor(gp::CursorKind::Pointer)
-                          ->PathClick(GpuiDup(cx->a, fmt("find-res-%d", i)))
-                          ->OnClick(gp::ListenerArg(click, i));
-        if (i == w->sel) {
-            row->Bg(th.selection);
-        } else {
-            row->HoverBg(th.tokens.muted);
-        }
-        // snippet on the left with the matched term highlighted, the page label
-        // in a fixed-width right column so it doesn't move as rows change
-        row->Child(FilterHighlightText(cx, fm.snippet, words, th.foreground, 13)->Flex1()->MinW(0)->ClipX());
-        // the page label sits in a fixed-width right column so the right edge
-        // stays stable as the rows change (orig's pageColDx)
-        TempStr pageStr = win->ctrl ? win->ctrl->GetPageLabeTemp(fm.startPage) : fmt("%d", fm.startPage);
-        row->Child(gp::Div(cx->a)
-                       ->FlexRow()
-                       ->JustifyEnd()
-                       ->W((float)DpiScale(kFindWinPageColDx))
-                       ->Shrink0()
-                       ->Child(gp::TextEl(cx->a, GpuiDup(cx->a, pageStr))->Font(12)->Fg(th.mutedFg)));
-        list->Child(row);
-    }
-    if (end < n) {
-        list->Child(gp::Div(cx->a)->W(gp::kFill)->H((float)(n - end) * rowDy));
-    }
-    return gp::Div(cx->a)
-        ->FlexCol()
+    auto* rows = gp::ArenaNew<FindRowsUser>(cx->a);
+    rows->win = win;
+    rows->w = w;
+    rows->rowDy = rowDy;
+    rows->click = gp::ListenTo(w->ui->view, &FindWindowView::OnRow, 0);
+    return VirtualRows(cx, GStrL("find-results"), n, rowDy, 0, w->scrollY, FindResultRow, rows)
         ->Flex1()
         ->W(gp::kFill)
         ->MinH(0)
-        ->ScrollY(w->scrollY)
-        ->ScrollFromPath()
         ->OnScroll(gp::ListenTo(w->ui->view, &FindWindowView::OnScroll))
-        ->BoundsOut(&w->ui->listView)
-        ->Child(list);
+        ->BoundsOut(&w->ui->listView);
 }
 
 gp::El* FindWindowBuild(MainWindow* win, gp::Ctx* cx) {
@@ -916,7 +931,7 @@ static gp::El* FindWindowContentEl(MainWindow* win, gp::Ctx* cx, bool ownWindow)
     float pad = (float)DpiScale(kFindWinPadding);
     float gap = (float)DpiScale(kFindWinGap);
     gp::El* card = gp::Div(cx->a)->FlexCol()->Gap(gap)->Pad(pad);
-    gp::El* header = gp::Div(cx->a)->FlexRow()->ItemsCenter()->Gap(gap)->W(gp::kFill)->Shrink0();
+    gp::El* header = gp::Div(cx->a)->FlexRowDir(cx->app)->ItemsCenter()->Gap(gap)->W(gp::kFill)->Shrink0();
     if (ownWindow) {
         card->W(gp::kFill)->Flex1()->MinH(0);
     } else {
@@ -988,15 +1003,17 @@ static gp::El* FindWindowContentEl(MainWindow* win, gp::Ctx* cx, bool ownWindow)
     card->Child(header);
 
     int nPages = win->ctrl ? std::max(win->ctrl->PageCount(), 1) : 1;
-    gp::El* pagesRow = gp::Div(cx->a)->FlexRow()->ItemsCenter()->Gap(gap)->W(gp::kFill)->Shrink0();
+    gp::El* pagesRow = gp::Div(cx->a)->FlexRowDir(cx->app)->ItemsCenter()->Gap(gap)->W(gp::kFill)->Shrink0();
     pagesRow->Child(gp::TextEl(cx->a, GpuiDup(cx->a, fmt(Tr("Limit to pages 1-%d:").s, nPages)))
                         ->Font(13)
                         ->Fg(th.foreground)
                         ->Shrink0());
-    pagesRow->Child(gpc::Input::New(cx, GStrL("find-win-pages"), pages)
-                        ->WithSize(gp::UiSize::Small)
-                        ->W((float)DpiScale(kFindWinPagesDx))
-                        ->IntoEl());
+    pagesRow->Child(EditStyle(cx,
+                              gpc::Input::New(cx, GStrL("find-win-pages"), pages)
+                                  ->WithSize(gp::UiSize::Small)
+                                  ->W((float)DpiScale(kFindWinPagesDx))
+                                  ->IntoEl(),
+                              pages, EditLook::Frame));
     card->Child(pagesRow);
 
     card->Child(BuildResults(win, cx));

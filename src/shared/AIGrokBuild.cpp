@@ -8,6 +8,7 @@
 #include "base/CmdLineArgs.h"
 #include "base/DirScan.h"
 #include "base/File.h"
+#include "base/UITask.h"
 #if OS_WIN
 #include "base/Win.h"
 #endif
@@ -33,8 +34,13 @@ static TempStr FindGrokExecutableTemp() {
     }
     gGrokExecutableSearched = true;
 
+    if (TempStr path = AIChatCliPathOverrideTemp(StrL("GROK_CLI_PATH"))) {
+        gGrokExecutablePath = str::Dup(path);
+        return gGrokExecutablePath;
+    }
+
     StrVec candidates;
-    TempStr userProfile = AIChatHomeDirTemp();
+    TempStr userProfile = GetHomeDirTemp();
     if (len(userProfile) > 0) {
 #if OS_WIN
         candidates.Append(fmt("%s\\.grok\\bin\\grok.exe", userProfile));
@@ -81,12 +87,46 @@ static bool ParseGrokModelsOutput(Str output, StrVec& models) {
 // `grok models` reports the catalog available to the current Grok login.
 // Cache it for this app session; old CLIs and all other failures use the built-in model.
 static bool QueryGrokModels(Str exePath, StrVec& models) {
-    TempStr cmdLine = fmt("%s models", QuoteCmdLineArgTemp(exePath));
+    TempStr cmdLine = fmt("%s --no-auto-update models", AIChatExeCmdTemp(exePath));
     str::Builder output;
     if (!AIChatRunCapture(cmdLine, 3000, output)) {
         return false;
     }
     return ParseGrokModelsOutput(ToStr(output), models);
+}
+
+struct GrokModelsQuery {
+    AIChatProvider* provider = nullptr;
+    Str exePath; // owned
+    StrVec models;
+};
+
+// UI thread
+static void GrokModelsQueried(GrokModelsQuery* q) {
+    if (len(q->models) > 0) {
+        gGrokModels = q->models;
+        q->provider->defaultModel = gGrokModels[0];
+        AIChatModelsChanged(q->provider);
+    }
+    str::Free(q->exePath);
+    delete q;
+}
+
+static void GrokModelsThread(GrokModelsQuery* q) {
+    QueryGrokModels(q->exePath, q->models);
+    uitask::Post(MkFunc0(GrokModelsQueried, q), "GrokModelsQueried");
+}
+
+// the query takes seconds: run it once, off the UI thread
+static void StartGrokModelsQuery(AIChatProvider* provider) {
+    TempStr exePath = FindGrokExecutableTemp();
+    if (len(exePath) == 0) {
+        return;
+    }
+    auto* q = new GrokModelsQuery();
+    q->provider = provider;
+    q->exePath = str::Dup(exePath);
+    RunAsync(MkFunc0(GrokModelsThread, q), StrL("GrokModels"));
 }
 
 // --- Session history ---
@@ -128,7 +168,7 @@ static bool IsGrokSessionDirName(Str name) {
 }
 
 static TempStr GrokSessionsProjectDirTemp(Str dir) {
-    TempStr userProfile = AIChatHomeDirTemp();
+    TempStr userProfile = GetHomeDirTemp();
     if (len(userProfile) == 0) {
         return {};
     }
@@ -137,14 +177,9 @@ static TempStr GrokSessionsProjectDirTemp(Str dir) {
     return path::JoinTemp(sessionsDir, encodedDir);
 }
 
-static Str GetGrokSessionDescription(Str projectDir, Str sessionId) {
-    TempStr historyPath = path::JoinTemp(projectDir, StrL("prompt_history.jsonl"));
-    Str data = file::ReadFile(historyPath);
-    if (len(data) == 0) {
-        return str::Dup(StrL("(no description)"));
-    }
-    Str result = AIChatFindHistoryPrompt(data, sessionId, StrL("prompt"));
-    str::Free(data);
+// history: the project's prompt_history.jsonl, read once per scan
+static Str GetGrokSessionDescription(Str history, Str sessionId) {
+    Str result = len(history) > 0 ? AIChatFindHistoryPrompt(history, sessionId, StrL("prompt")) : Str{};
     return result ? result : str::Dup(StrL("(no description)"));
 }
 
@@ -155,6 +190,7 @@ static void CollectGrokSessions(Str dir, Vec<AIChatSessionInfo>& sessions) {
         return;
     }
 
+    Str history = file::ReadFile(path::JoinTemp(projectDir, StrL("prompt_history.jsonl")));
     DirIter di(projectDir);
     di.includeFiles = false;
     di.includeDirs = true;
@@ -163,7 +199,7 @@ static void CollectGrokSessions(Str dir, Vec<AIChatSessionInfo>& sessions) {
             continue;
         }
 
-        Str desc = GetGrokSessionDescription(projectDir, de->name);
+        Str desc = GetGrokSessionDescription(history, de->name);
         AIChatSessionInfo si;
         si.sessionId = str::Dup(de->name);
         si.display = desc;
@@ -171,6 +207,7 @@ static void CollectGrokSessions(Str dir, Vec<AIChatSessionInfo>& sessions) {
         si.timestamp = AIChatFileTimeToMs(de->modificationTime);
         VecAppend(sessions, si);
     }
+    str::Free(history);
 
     AIChatSortSessionsByTimestampDesc(sessions);
 }
@@ -284,10 +321,11 @@ struct GrokBuildProvider : AIChatProvider {
         webViewDataDirPrefix = StrL("GrokWebView");
         docUri = StrL("/AI-Chat-with-document#grok-build");
         defaultModel = StrL("grok-4.5");
-        optionItems = "Low\0Medium\0High\0XHigh\0Max\0";
-        optionCount = 5;
+        static const Str options[] = {TrN("Low"), TrN("Medium"), TrN("High"), TrN("XHigh"), TrN("Max")};
+        optionItems = options;
+        optionCount = dimofi(options);
         optionDefault = 1;
-        checkboxLabel = StrL("Always Approve");
+        checkboxLabel = TrN("Always Approve");
     }
 
     TempStr TitleTemp() override { return str::DupTemp(Tr("Grok chat")); }
@@ -302,10 +340,7 @@ struct GrokBuildProvider : AIChatProvider {
         models.Reset();
         if (!gTriedGrokModels) {
             gTriedGrokModels = true;
-            TempStr exePath = FindGrokExecutableTemp();
-            if (exePath && QueryGrokModels(exePath, gGrokModels)) {
-                defaultModel = gGrokModels[0];
-            }
+            StartGrokModelsQuery(this);
         }
         if (len(gGrokModels) > 0) {
             for (int i = 0; i < len(gGrokModels); i++) {
@@ -313,6 +348,8 @@ struct GrokBuildProvider : AIChatProvider {
             }
         } else {
             AIChatAppendModelUnique(models, StrL("grok-4.5"));
+            // the catalog may not be in yet: keep the chosen model selectable
+            AIChatAppendModelUnique(models, gSettings->grokBuild.model);
         }
         AIChatAppendModels(models, gSettings->grokBuild.models);
     }
@@ -336,15 +373,18 @@ struct GrokBuildProvider : AIChatProvider {
         Str permsFlag = args.flag ? StrL("--always-approve") : Str{};
         TempStr rules = fmt("The user is currently reading the file: %s", args.filePath);
         if (args.isNewSession) {
-            return fmt("%s -p %s --cwd %s --output-format streaming-json --model %s --effort %s %s --rules %s",
-                       QuoteCmdLineArgTemp(args.exePath), QuoteCmdLineArgTemp(args.escapedInput),
-                       QuoteCmdLineArgTemp(args.dir), QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag,
-                       QuoteCmdLineArgTemp(rules));
+            return fmt(
+                "%s --no-auto-update -p %s --cwd %s --output-format streaming-json --model %s --effort %s %s --rules "
+                "%s",
+                AIChatExeCmdTemp(args.exePath), QuoteCmdLineArgTemp(args.escapedInput), QuoteCmdLineArgTemp(args.dir),
+                QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag, QuoteCmdLineArgTemp(rules));
         }
-        return fmt("%s -p %s --cwd %s --output-format streaming-json --model %s --effort %s %s -r %s --rules %s",
-                   QuoteCmdLineArgTemp(args.exePath), QuoteCmdLineArgTemp(args.escapedInput),
-                   QuoteCmdLineArgTemp(args.dir), QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag,
-                   QuoteCmdLineArgTemp(args.sessionId), QuoteCmdLineArgTemp(rules));
+        return fmt(
+            "%s --no-auto-update -p %s --cwd %s --output-format streaming-json --model %s --effort %s %s -r %s --rules "
+            "%s",
+            AIChatExeCmdTemp(args.exePath), QuoteCmdLineArgTemp(args.escapedInput), QuoteCmdLineArgTemp(args.dir),
+            QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag, QuoteCmdLineArgTemp(args.sessionId),
+            QuoteCmdLineArgTemp(rules));
     }
 
     void ParseStreamLine(Str line, AIChatStreamCtx* ctx) override {
@@ -365,7 +405,10 @@ struct GrokBuildProvider : AIChatProvider {
             if (len(err) == 0) {
                 err = AIChatJsonStrTemp(line, StrL("message"));
             }
-            if (err) {
+            // "No saved copy of session <id> was found remotely. ..."
+            if (err && str::Contains(err, StrL("No saved copy of session"))) {
+                AIChatPostSessionLost(ctx, err);
+            } else if (err) {
                 AIChatPostUpdate(ctx, AIChatUpdateType::Error, err);
             }
         } else if (eventType && str::Eq(eventType, StrL("end"))) {

@@ -21,6 +21,7 @@ struct MainWindow;
 // the gpui view entity of the toolbar; defined in Toolbar.cpp because this
 // header is included by files that don't have gpui.h
 struct ToolbarUI;
+struct ConfigureViewPanel;
 
 // delay before the overlay toolbar hides after the mouse moves away
 constexpr int kDelayToolbarHide = 500;
@@ -37,9 +38,11 @@ struct Toolbar {
     // the page / chapter boxes; gpui text fields, orig's win32 Edits
     gpui::InputState* pageEdit = nullptr;
     gpui::InputState* chapterEdit = nullptr;
-    // what UpdateToolbarPageText computed: the " / N" after the page box, the
-    // " / N" after the chapter box and whether the chapter box shows at all
+    // The label after the page box has a separate number field for labeled pages.
+    Str pageTotalPrefix;
+    Str pageTotalNumber;
     Str pageTotal;
+    int pageTotalDigits = 0;
     Str chapterTotal;
     bool hasChapters = false;
     // the page box should take the focus on the next frame (Ctrl+G), or select
@@ -55,6 +58,7 @@ struct Toolbar {
     // resting on and how long is left before it opens. The anchor is the
     // button it opened on: Zoom In and Zoom Out share one strip, and it stays
     // put when the mouse crosses between them.
+    ConfigureViewPanel* viewPopup = nullptr;
     int hoverCmdId = 0;
     int hoverAnchorCmdId = 0;
     // increments each time a drop-down opens, so a test can tell a new one
@@ -85,7 +89,6 @@ void ReCreateToolbar(MainWindow*);
 void DestroyToolbar(MainWindow*);
 void ToolbarUpdateStateForWindow(MainWindow*, bool setButtonsVisibility);
 void UpdateToolbarButtonsToolTipsForWindow(MainWindow*);
-void UpdateToolbarFindText(MainWindow*);
 void UpdateToolbarPageText(MainWindow*, int pageCount, bool updateOnly = false);
 void UpdateFindbox(MainWindow*);
 void SetToolbarButtonEnableState(MainWindow*, int cmdId, bool isEnabled);

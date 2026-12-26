@@ -28,12 +28,14 @@
 #include "Notifications.h"
 #include "Canvas.h"
 #include "AIChatTypes.h"
+#include "AIChatCommon.h"
 #include "WindowTab.h"
 #include "resource.h"
 #include "Commands.h"
 #include "AppTools.h"
 #include "CommandAvailability.h"
 #include "Menu.h"
+#include "MenuDefs.h"
 #include "SearchAndDDE.h"
 #include "AnnotEditToolbar.h"
 #include "AnnotFilterToolbar.h"
@@ -80,6 +82,54 @@ static VirtCtrl* PdfAnnotationToolbarItemAt(MainWindow* win, int idx) {
     }
     return tb->annotationItems[idx];
 }
+
+struct ToolbarPageTotal : VirtText {
+    using VirtText::VirtText;
+
+    int prefixLen = 0;
+    int prefixDx = 0;
+    int fixedTextDx = 0;
+    int digitDx = 0;
+
+    void SetPageText(const ToolbarPageText& text, Str label) {
+        SetText(label);
+        fixedTextDx = 0;
+        if (text.digits == 0) {
+            return;
+        }
+        auto measure = [this](Str s) { return PlatformFontMeasureText(font, s).dx; };
+        if (digitDx == 0) {
+            digitDx = MaxPageDigitWidth(measure);
+        }
+        prefixLen = len(text.prefix);
+        prefixDx = measure(text.prefix);
+        fixedTextDx = prefixDx + text.digits * digitDx + measure(text.suffix);
+    }
+
+    Size GetIdealSize() override {
+        Size size = VirtText::GetIdealSize();
+        if (fixedTextDx > 0) {
+            size.dx = fixedTextDx + padding.left + padding.right;
+        }
+        return size;
+    }
+
+    void Paint(VirtPaintCtx& ctx) override {
+        if (fixedTextDx == 0) {
+            VirtText::Paint(ctx);
+            return;
+        }
+        Rect r = ctx.content;
+        Color color = GetColor(kColText);
+        if (prefixLen > 0) {
+            ctx.gfx->DrawText(Str(s.s, prefixLen), {r.x, r.y, prefixDx, r.dy}, gfxTextLeft, font, color);
+        }
+        r.x += prefixDx;
+        r.dx -= prefixDx;
+        // Keep the suffix at the right edge so the current page is right-aligned.
+        ctx.gfx->DrawText(Str(s.s + prefixLen, len(s) - prefixLen), r, gfxTextRight, font, color);
+    }
+};
 
 // Includes disabled items (those are not hit-testable), so a click on a gray
 // button is not treated as empty toolbar and does not start a window drag.
@@ -217,7 +267,7 @@ void UpdateToolbarButtonsToolTipsForWindow(MainWindow* win) {
     }
     for (int i = 0; i < gLayoutButtonsCount; i++) {
         const ToolbarButtonInfo& bi = gLayoutButtons[i];
-        if (len(bi.toolTip) == 0 || bi.isText) {
+        if (len(bi.toolTip) == 0 || (bi.isText && bi.cmdId != CmdZoomCustom)) {
             continue;
         }
         VirtCtrl* w = ToolbarItemAt(win, i);
@@ -312,8 +362,16 @@ void ToolbarUpdateStateForWindow(MainWindow* win, bool setButtonsVisibility) {
         bool isEnabled = IsCmdEnabled(win, cmdId, ctx);
         SetToolbarButtonEnabledByIdx(win, i, isEnabled);
 
+        if (cmdId == CmdToggleAutoOcr) {
+            auto* tab = win->CurrentTab();
+            SetToolbarButtonCheckedByIdx(win, i, tab && tab->autoOcr);
+        }
+        if (cmdId == CmdToggleAIChat) {
+            bool open = AIChatGetTabPanelOpen(win->CurrentTab()) != AIChatBackend::None;
+            SetToolbarButtonCheckedByIdx(win, i, open);
+        }
         if (cmdId == CmdToggleReadAloud || cmdId == CmdPauseReadAloud) {
-            bool speaking = TtsIsSpeaking();
+            bool speaking = ReadAloudIsPlaying();
             SetToolbarButtonImageByIdx(win, i, speaking ? gIconPauseSpeaking : gIconSpeak);
             // tooltip reflects what clicking the button will do
             Str tip = Tr("Read Aloud");
@@ -325,6 +383,8 @@ void ToolbarUpdateStateForWindow(MainWindow* win, bool setButtonsVisibility) {
             SetToolbarButtonToolTipByIdx(win, i, cmdId, tip);
         }
     }
+
+    UpdateToolbarZoomText(win);
 
     bool showPdfAnnotationsToolbar = win->pdfAnnotationsToolbarEnabled && ctx->isPdf && ctx->supportsAnnots;
     SetPdfAnnotationsToolbarVisible(win, showPdfAnnotationsToolbar);
@@ -398,7 +458,7 @@ void ToolbarUpdateStateForWindow(MainWindow* win, bool setButtonsVisibility) {
     // reposition the floating find bar over the search icon (and hide it if the
     // current document doesn't support find) when toolbar buttons change
     if (setButtonsVisibility) {
-        UpdateToolbarFindText(win);
+        FindBarReposition(win);
     }
 
     // update dirty (unsaved annotations) flag and tooltip on each tab
@@ -498,7 +558,12 @@ static int ToolbarNaturalWidth(MainWindow* win) {
     if (dx <= 0) {
         dx = tb->rowDy * 8;
     }
-    return dx + 2 * DpiScale(kToolbarRowPadX);
+    dx += 2 * DpiScale(kToolbarRowPadX);
+    // the Edit PDF row, when shown, can be wider than the buttons row (#6587)
+    if (tb->annotationRow && tb->annotationRow->GetVisibility() != Visibility::Collapse) {
+        dx = std::max(dx, tb->annotationRow->MinIntrinsicWidth(tb->rowDy));
+    }
+    return dx;
 }
 
 // when the overlay toolbar sits at the bottom, lift it above the horizontal
@@ -522,7 +587,9 @@ static Rect OverlayToolbarRect(MainWindow* win) {
     if (natW <= 0 || natW > canvas.dx) {
         natW = canvas.dx;
     }
-    int h = ToolbarHost(win)->ScreenRect().dy;
+    // the height its rows need: the window's current height can be stale (a
+    // relayout sized it for another mode), and reusing it kept it that tall (#6587)
+    int h = ToolbarDyForWidth(win, natW);
     int x = canvas.x + ((canvas.dx - natW) / 2);
     int y = canvas.y;
     // below a revealed hidden caption (#6537)
@@ -589,12 +656,22 @@ static void ScheduleOverlayHide(MainWindow* win) {
     ToolbarHost(win)->SetTimer(kHideOverlayToolbarTimerId, kDelayToolbarHide);
 }
 
+// the frame-client rect the overlay toolbar covers while shown; empty when hidden
+Rect OverlayToolbarShownRect(MainWindow* win) {
+    if (!win->isToolbarOverlay || !win->toolbarOverlayShown || !ToolbarHost(win)) {
+        return {};
+    }
+    return OverlayToolbarRect(win);
+}
+
 static void SetOverlayShown(MainWindow* win, bool shown) {
     if (shown == win->toolbarOverlayShown) {
         return;
     }
     win->toolbarOverlayShown = shown;
     PositionOverlayToolbar(win);
+    // notifications move out from under the toolbar and back (#6683)
+    RelayoutNotifications(win->hwndCanvas);
 }
 
 // re-evaluate overlay toolbar visibility based on the cursor's screen position
@@ -733,6 +810,9 @@ void UpdateToolbarPageText(MainWindow* win, int pageCount, bool updateOnly) {
     if (tb->pageLabel) {
         tb->pageLabel->SetText(hasChapters ? Tr("Chapter:") : Tr("Page:"));
     }
+    if (tb->pageLabel2) {
+        tb->pageLabel2->SetText(Tr("Page:"));
+    }
     Visibility chapterVis = hasChapters ? Visibility::Visible : Visibility::Collapse;
     bool chapterVisChanged = false;
     if (win->chapterEdit && win->chapterEdit->GetVisibility() != chapterVis) {
@@ -751,33 +831,52 @@ void UpdateToolbarPageText(MainWindow* win, int pageCount, bool updateOnly) {
         host->Relayout();
     }
 
-    TempStr txt;
-    if (-1 == pageCount || !pageCount) {
-        txt = StrL(" ");
-    } else if (hasChapters) {
-        int chapter = win->ctrl->CurrentLocation().chapter;
-        txt = fmt(" / %d", win->ctrl->ChapterPageCount(chapter));
-        if (tb->chapterTotal) {
-            tb->chapterTotal->SetText(fmt(" / %d", win->ctrl->ChapterCount()));
-        }
-    } else if (!win->ctrl || !win->ctrl->HasPageLabels()) {
-        txt = fmt(" / %d", pageCount);
-    } else {
-        int logical = pageCount;
-        DisplayModel* dm = win->ctrl->AsFixed();
-        if (dm) {
-            logical = dm->LogicalPageCount();
-        }
-        if (logical > 0 && logical != pageCount) {
-            txt = fmt(" / %d (%d / %d)", logical, win->ctrl->CurrentPageNo(), pageCount);
-        } else {
-            txt = fmt("%d / %d", win->ctrl->CurrentPageNo(), pageCount);
-        }
+    if (pageCount > 0 && hasChapters && tb->chapterTotal) {
+        tb->chapterTotal->SetText(fmt(" / %d", win->ctrl->ChapterCount()));
     }
+    ToolbarPageText pageText = GetToolbarPageText(win->ctrl, pageCount);
+    Str txt = pageText.digits ? fmt("%s%s%s", pageText.prefix, pageText.number, pageText.suffix) : pageText.suffix;
     if (updateOnly && tb->pageTotal->s && txt && str::Eq(tb->pageTotal->s, txt)) {
         return;
     }
-    tb->pageTotal->SetText(txt);
+    tb->pageTotal->SetPageText(pageText, txt);
+    host->Relayout();
+    host->Invalidate(true);
+}
+
+// The zoom between Zoom Out and Zoom In. As wide as the widest zoom, with the
+// text centered, so the buttons after it don't move as the zoom changes
+struct ToolbarZoomButton : VirtButton {
+    int pad = 0;
+    int minTextDx = 0;
+
+    ToolbarZoomButton(PlatformFont* font, int cyPad, int iconPad) : VirtButton(StrL("8888%"), font) {
+        pad = iconPad;
+        textPadding = {cyPad, iconPad, cyPad, iconPad};
+        minTextDx = VirtText::GetIdealSize().dx;
+    }
+
+    Size GetIdealSize() override {
+        int extra = std::max(0, minTextDx - VirtText::GetIdealSize().dx);
+        textPadding.left = pad + (extra / 2);
+        textPadding.right = pad + extra - (extra / 2);
+        return VirtButton::GetIdealSize();
+    }
+};
+
+// shows the current zoom; on zoom, page and window size changes, since a fit
+// mode's zoom follows the page and the window
+void UpdateToolbarZoomText(MainWindow* win) {
+    VirtHost* host = ToolbarHost(win);
+    ToolbarVirt* tb = host ? win->toolbarVirt : nullptr;
+    if (!tb || !tb->zoomText) {
+        return;
+    }
+    TempStr s = ToolbarZoomTextTemp(win);
+    if (str::Eq(tb->zoomText->s, s)) {
+        return;
+    }
+    tb->zoomText->SetText(s);
     host->Relayout();
     host->Invalidate(true);
 }
@@ -953,6 +1052,10 @@ TempStr ToolbarButtonsResultTemp(int* exitCodeOut) {
         }
     }
     out.Append(fmt("buttons=%d tooltipTools=%d\n", n, nTools));
+    // the zoom text as painted
+    VirtButton* zoomText = win->toolbarVirt ? win->toolbarVirt->zoomText : nullptr;
+    out.Append(fmt("zoomText=%s\n", zoomText ? zoomText->s : StrL("")));
+    out.Append(fmt("zoomTip=%s\n", zoomText ? zoomText->tooltip : StrL("")));
     int toolIdx = 0;
     for (int i = 0; i < n; i++) {
         VirtCtrl* w = tb->items[i];
@@ -979,6 +1082,10 @@ TempStr ToolbarButtonsResultTemp(int* exitCodeOut) {
     int nAnnotations = len(tb->annotationItems);
     bool annotationsVisible = tb->annotationRow && tb->annotationRow->GetVisibility() == Visibility::Visible;
     out.Append(fmt("annotationButtons=%d visible=%d\n", nAnnotations, annotationsVisible ? 1 : 0));
+    // the toolbar window and the height its content needs at that width
+    Rect hostRc = ToolbarHost(win)->ScreenRect();
+    out.Append(fmt("host dx=%d dy=%d overlay=%d contentDy=%d\n", hostRc.dx, hostRc.dy, win->isToolbarOverlay ? 1 : 0,
+                   ToolbarDyForWidth(win, hostRc.dx)));
     for (int i = 0; i < nAnnotations; i++) {
         VirtCtrl* w = tb->annotationItems[i];
         Rect r = w ? w->BoundsInWindow() : Rect{};
@@ -1011,6 +1118,25 @@ void ToolbarNoteDropdownClosed() {
 }
 
 static bool ShowToolbarButtonDropdown(MainWindow*, int cmdId);
+
+static void ShowOcrToolbarMenu(MainWindow* win, Rect bounds) {
+    if (bounds.IsEmpty()) {
+        return;
+    }
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+    auto* ctx = NewBuildMenuCtx(win->CurrentTab(), {});
+    BuildMenuFromDef(menuDefOcr, menu, ctx);
+    DeleteBuildMenuCtx(ctx);
+    int selected = TrackPopupMenu(menu, TPM_RETURNCMD, bounds.x, bounds.Bottom(), 0, win->hwndFrame, nullptr);
+    ToolbarNoteDropdownClosed();
+    DestroyMenu(menu);
+    if (selected && IsMainWindowValidAndNotClosing(win)) {
+        ToolbarPostCommand(win, selected);
+    }
+}
 static bool IsAnnotColorCmd(int cmdId);
 
 static void OnToolbarButtonClicked(MainWindow* win, VirtMouseEvent* ev) {
@@ -1022,7 +1148,7 @@ static void OnToolbarButtonClicked(MainWindow* win, VirtMouseEvent* ev) {
     if (cmdId == PageInfoId || cmdId == 0) {
         return;
     }
-    if (ToolbarDropdownJustClosed() && (cmdId == CmdToggleReadAloud || cmdId == CmdPauseReadAloud)) {
+    if (ToolbarDropdownJustClosed() && (ToolbarHasSplitMenu(cmdId) || cmdId == CmdPauseReadAloud)) {
         ev->didHandle = true;
         return;
     }
@@ -1038,6 +1164,9 @@ static void OnToolbarButtonClicked(MainWindow* win, VirtMouseEvent* ev) {
             return;
         }
     }
+    if (ev->button != 0) {
+        return;
+    }
     if (!w->IsEnabled()) {
         return;
     }
@@ -1045,7 +1174,7 @@ static void OnToolbarButtonClicked(MainWindow* win, VirtMouseEvent* ev) {
         if (ib->hasDropdown) {
             int dropDx = ib->DropdownDx();
             if (dropDx > 0 && ev->pt.x >= w->bounds.dx - dropDx) {
-                ShowTtsVoiceMenu(win, GetToolbarButtonScreenRect(win, cmdId));
+                ShowToolbarButtonDropdown(win, cmdId);
                 ev->didHandle = true;
                 return;
             }
@@ -1053,7 +1182,9 @@ static void OnToolbarButtonClicked(MainWindow* win, VirtMouseEvent* ev) {
     }
     // save: the hover menu's rows end the session; they no longer apply.
     // an annotation button: picking the tool is done, its colors are in the way
-    if (cmdId == CmdSaveAnnotations || IsAnnotColorCmd(cmdId)) {
+    // Finish any preview before the clicked command changes the view.
+    if (cmdId == CmdSaveAnnotations || IsAnnotColorCmd(cmdId) || IsConfigureViewButton(cmdId) ||
+        (tbv && tbv->viewPopup)) {
         HideToolbarHoverDropdown(win);
         // not again for as long as the mouse stays on the button
         if (ToolbarVirt* tb = win->toolbarVirt) {
@@ -1288,7 +1419,7 @@ ILayout* NewToolbarHoverStrip(MainWindow* win, const Vec<ToolbarHoverMenuItem>& 
 static TempStr HoverDropdownStateTemp(MainWindow* win) {
     ToolbarVirt* tb = win ? win->toolbarVirt : nullptr;
     VirtHost* host = tb ? tb->hoverHost : nullptr;
-    if (!host) {
+    if (!tb || !tb->hoverCmdId) {
         return StrL("dropdown cmd=0 items=0\n");
     }
     str::Builder out;
@@ -1449,10 +1580,21 @@ void HideToolbarHoverDropdown(MainWindow* win) {
         tb->host->KillTimer(kOpenHoverDropdownTimerId);
         tb->host->KillTimer(kCloseHoverDropdownTimerId);
     }
+    if (tb->viewPopup) {
+        WindowBase* popup = tb->viewPopup;
+        tb->viewPopup = nullptr;
+        DismissConfigureViewDropdown(popup);
+    }
     if (tb->hoverHost) {
         VirtHost* h = tb->hoverHost;
         tb->hoverHost = nullptr;
         delete h;
+    }
+}
+
+void HideConfigureViewDropdown(MainWindow* win) {
+    if (win && win->toolbarVirt && win->toolbarVirt->viewPopup) {
+        HideToolbarHoverDropdown(win);
     }
 }
 
@@ -1464,6 +1606,9 @@ static bool HostHasPoint(VirtHost* host, Point pt) {
 
 static bool ToolbarHoverDropdownContainsScreenPoint(MainWindow* win, Point pt) {
     ToolbarVirt* tb = win ? win->toolbarVirt : nullptr;
+    if (tb && tb->viewPopup) {
+        return HwndWindowRect(tb->viewPopup->hwnd).Contains(pt);
+    }
     return HostHasPoint(tb ? tb->hoverHost : nullptr, pt);
 }
 
@@ -1500,6 +1645,16 @@ static void NoteHoverButtonMove(ToolbarVirt* tb) {
     tb->hoverMoveTick = GetTickCount64();
 }
 
+// Native controls in Configure View do not report mouse leave to the
+// toolbar. Keep checking while the pointer is on either button or the panel.
+static void KeepHoverDropdownOpen(ToolbarVirt* tb) {
+    if (tb->viewPopup && !tb->hoverSticky) {
+        tb->host->SetTimer(kCloseHoverDropdownTimerId, kCloseHoverDropdownDelayMs);
+    } else {
+        tb->host->KillTimer(kCloseHoverDropdownTimerId);
+    }
+}
+
 static void OpenHoverDropdown(MainWindow* win, int cmdId) {
     if (gInOpenHover) {
         return;
@@ -1519,50 +1674,63 @@ static void OpenHoverDropdown(MainWindow* win, int cmdId) {
     ev.cmdId = cmdId;
     VecReset(tb->hoverItems);
     reg->build.Call(&ev);
-    if (!ev.layout) {
+    VirtHost* host = nullptr;
+    Size sz;
+    if (ev.viewPopup) {
+        sz = HwndWindowRect(ev.viewPopup->hwnd).Size();
+    } else if (ev.layout) {
+        VirtHost::CreateArgs args;
+        args.parent = win->hwndFrame;
+        args.className = WStrL(L"SumatraToolbarHoverMenu");
+        args.isPopup = true;
+        args.visible = false;
+        args.noActivate = true;
+        args.userData = win;
+        args.bgColor = TbBgColor();
+        args.isRtl = IsUIRtl();
+        args.initialSize = {100, 100};
+        host = VirtHost::Create(args);
+        if (!host) {
+            delete ev.layout;
+            return;
+        }
+        host->onPaintBackground = MkFunc1(PaintHoverDropdownBg, win);
+        host->onMouseMove = MkFunc0(OnHoverDropdownMouseMove, win);
+        host->onMouseLeave = MkFunc0(OnHoverDropdownMouseLeave, win);
+        sz = host->SetLayoutSizedToContent(ev.layout);
+    } else {
         return;
     }
 
-    VirtHost::CreateArgs args;
-    args.parent = win->hwndFrame;
-    args.className = WStrL(L"SumatraToolbarHoverMenu");
-    args.isPopup = true;
-    args.visible = false;
-    args.noActivate = true;
-    args.userData = win;
-    args.bgColor = TbBgColor();
-    args.isRtl = IsUIRtl();
-    args.initialSize = {100, 100};
-    VirtHost* host = VirtHost::Create(args);
-    if (!host) {
-        delete ev.layout;
-        return;
-    }
-    host->onPaintBackground = MkFunc1(PaintHoverDropdownBg, win);
-    host->onMouseMove = MkFunc0(OnHoverDropdownMouseMove, win);
-    host->onMouseLeave = MkFunc0(OnHoverDropdownMouseLeave, win);
-    Size sz = host->SetLayoutSizedToContent(ev.layout);
-
-    // under the button, left edges aligned, kept on the monitor. A build that
-    // asked for it instead hangs off the middle of the button, so it opens
-    // around where the mouse already is
+    // Prefer the document side of the button. Flip before clamping so the
+    // popup doesn't cover its own trigger near the edge of a monitor.
+    Rect work = GetWorkAreaRect(anchor, nullptr);
+    int above = anchor.y - work.y;
+    int below = work.Bottom() - anchor.Bottom();
+    bool up = ToolbarAtBottom() ? (above >= sz.dy || above >= below) : (below < sz.dy && above > below);
     int x = anchor.x;
     if (ev.centerOnButton) {
         x = anchor.x + ((anchor.dx - sz.dx) / 2);
     }
-    Rect r{x, anchor.Bottom(), sz.dx, sz.dy};
-    r = ShiftRectToWorkArea(r, win->hwndFrame, true);
+    Rect r{x, up ? anchor.y - sz.dy : anchor.Bottom(), sz.dx, sz.dy};
+    r.x = limitValue(r.x, work.x, std::max(work.x, work.Right() - r.dx));
+    r.y = limitValue(r.y, work.y, std::max(work.y, work.Bottom() - r.dy));
 
     // Live before the show. SetWindowPos can deliver a mouse move; gInOpenHover
     // makes that move a no-op so it cannot open a second window.
     tb->hoverHost = host;
+    tb->viewPopup = ev.viewPopup;
     tb->hoverCmdId = cmdId;
     tb->hoverPendingCmdId = 0;
     NoteHoverButtonMove(tb);
-    host->SetPos(r, true);
+    if (ev.viewPopup) {
+        SetWindowPos(ev.viewPopup->hwnd, HWND_TOP, r.x, r.y, r.dx, r.dy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+        host->SetPos(r, true);
+    }
 
     tb->host->KillTimer(kOpenHoverDropdownTimerId);
-    tb->host->KillTimer(kCloseHoverDropdownTimerId);
+    KeepHoverDropdownOpen(tb);
 
     TakeHoverButtonTooltip(win, cmdId);
     if (tb->host->vroot) {
@@ -1579,7 +1747,12 @@ static bool ShowToolbarButtonDropdown(MainWindow* win, int cmdId) {
 
     if (auto* ib = AsVirtIconButton(ToolbarItemForCmd(win, cmdId))) {
         if (ib->hasDropdown) {
-            ShowTtsVoiceMenu(win, GetToolbarButtonScreenRect(win, cmdId));
+            Rect bounds = GetToolbarButtonScreenRect(win, cmdId);
+            if (cmdId == CmdToggleAutoOcr) {
+                ShowOcrToolbarMenu(win, bounds);
+            } else {
+                ShowTtsVoiceMenu(win, bounds);
+            }
             return true;
         }
     }
@@ -1645,7 +1818,7 @@ static void ToolbarHoverDropdownOnMouseMove(MainWindow* win, const Point* client
     if (tb->hoverCmdId != 0) {
         // one is open: keep it while the mouse is on its button or in it
         if (overMenu || cmdId == tb->hoverCmdId) {
-            tb->host->KillTimer(kCloseHoverDropdownTimerId);
+            KeepHoverDropdownOpen(tb);
             if (cmdId == tb->hoverCmdId) {
                 NoteHoverButtonMove(tb);
             }
@@ -1659,7 +1832,7 @@ static void ToolbarHoverDropdownOnMouseMove(MainWindow* win, const Point* client
                 // both buttons share this drop-down, so it stays put: the two
                 // sit side by side and sliding it between them would be a
                 // twitch, not a new drop-down
-                tb->host->KillTimer(kCloseHoverDropdownTimerId);
+                KeepHoverDropdownOpen(tb);
                 GiveHoverButtonTooltipBack(win);
                 tb->hoverCmdId = cmdId;
                 TakeHoverButtonTooltip(win, cmdId);
@@ -1727,7 +1900,7 @@ static void OnHoverDropdownTimer(MainWindow* win, int timerId) {
         tb->hoverPendingCmdId = 0;
         // one is already up: the show can re-enter here, and a second window
         // leaves tests looking at whichever EnumWindows returns first
-        if (cmdId != 0 && !tb->hoverHost) {
+        if (cmdId != 0 && !tb->hoverCmdId) {
             OpenHoverDropdown(win, cmdId);
         }
         return;
@@ -1737,6 +1910,7 @@ static void OnHoverDropdownTimer(MainWindow* win, int timerId) {
         return;
     }
     if (CursorKeepsHoverMenu(win, UiCursorScreenPos())) {
+        KeepHoverDropdownOpen(tb);
         return;
     }
     // Posted moves are not the real cursor. A fresh one on the button keeps
@@ -1746,6 +1920,11 @@ static void OnHoverDropdownTimer(MainWindow* win, int timerId) {
         return;
     }
     HideToolbarHoverDropdown(win);
+}
+
+static void BuildConfigureViewHover(MainWindow* win, ToolbarHoverBuildEvent* ev) {
+    ev->viewPopup = CreateConfigureViewDropdown(win);
+    ev->centerOnButton = true;
 }
 
 // The zoom buttons' drop-down: the zoom levels as a compact pyramid centred on
@@ -1812,15 +1991,15 @@ static void BuildSaveHoverMenu(MainWindow* win, ToolbarHoverBuildEvent* ev) {
     bool dirty = ctx->hasUnsavedAnnotations;
 
     TempStr base = tab ? path::GetBaseNameTemp(tab->filePath) : TempStr{};
-    Str saveText = Tr("Save changes to existing PDF");
+    Str saveText = Tr("Save Changes to Existing PDF");
     if (len(base) > 0) {
-        saveText = fmt(Tr("Save changes to %s").s, base);
+        saveText = fmt(Tr("Save Changes to %s").s, base);
     }
 
     Vec<ToolbarHoverMenuItem> items;
     VecAppend(items, {Str(gIconSave), saveText, CmdSaveAnnotations, dirty});
-    VecAppend(items, {Str(gIconSaveToNewFile), Tr("Save changes to a new PDF"), CmdSaveAnnotationsNewFile, dirty});
-    VecAppend(items, {Str(gIconTrash), Tr("Discard changes"), CmdDiscardChanges, dirty});
+    VecAppend(items, {Str(gIconSaveToNewFile), Tr("Save Changes to a New PDF"), CmdSaveAnnotationsNewFile, dirty});
+    VecAppend(items, {Str(gIconTrash), Tr("Discard Changes"), CmdDiscardChanges, dirty});
     ev->layout = NewToolbarHoverMenu(win, items);
 }
 
@@ -2565,6 +2744,7 @@ static void BuildToolbarLayout(MainWindow* win) {
     tb->pageLabel = nullptr;
     tb->pageLabel2 = nullptr;
     tb->pageTotal = nullptr;
+    tb->zoomText = nullptr;
     tb->chapterTotal = nullptr;
     win->pageEdit = nullptr;
     win->chapterEdit = nullptr;
@@ -2626,7 +2806,7 @@ static void BuildToolbarLayout(MainWindow* win) {
             win->pageEdit = pageEdit;
             box->AddChild(pageEdit);
 
-            auto* total = new VirtText(StrL(" "), tb->platformFont);
+            auto* total = new ToolbarPageTotal(StrL(" "), tb->platformFont);
             total->isRtl = box->rtl;
             total->SetColor(kColText, fg);
             total->padding = {0, DpiScale(4), 0, pageGap};
@@ -2638,6 +2818,12 @@ static void BuildToolbarLayout(MainWindow* win) {
         }
         if (bi.cmdId == 0 || !HasToolbarButtonContent(bi)) {
             w = MakeToolbarSeparator(tb->rowDy);
+        } else if (bi.isText && bi.cmdId == CmdZoomCustom && !noTranslate) {
+            auto* b = new ToolbarZoomButton(tb->platformFont, cyPad, iconPad);
+            b->isRtl = box->rtl;
+            b->SetText(ToolbarZoomTextTemp(win));
+            tb->zoomText = b;
+            w = b;
         } else if (bi.isText) {
             auto* b = new VirtButton(noTranslate ? bi.toolTip : trans::GetTranslation(bi.toolTip), tb->platformFont);
             b->isRtl = box->rtl;
@@ -2646,7 +2832,7 @@ static void BuildToolbarLayout(MainWindow* win) {
         } else {
             auto* ib = new VirtIconButton();
             ib->padding = {cyPad, iconPad, cyPad, iconPad};
-            ib->hasDropdown = (bi.cmdId == CmdToggleReadAloud);
+            ib->hasDropdown = ToolbarHasSplitMenu(bi.cmdId);
             Str svg = bi.svgIcon ? bi.svgIcon : Str(bi.icon);
             ib->pixmap = GetCachedPixmapForSvg(svg, tb->iconSize, tb->iconSize, fg, TbBgColor());
             ib->pixmapDisabled = GetCachedPixmapForSvg(svg, tb->iconSize, tb->iconSize, dis, TbBgColor());
@@ -2655,7 +2841,7 @@ static void BuildToolbarLayout(MainWindow* win) {
         ApplyToolbarItemColors(w);
         w->id = bi.cmdId;
         if (bi.toolTip) {
-            bool translate = !noTranslate && !bi.isText;
+            bool translate = !noTranslate && (!bi.isText || bi.cmdId == CmdZoomCustom);
             w->SetTooltip(ToolbarTipTemp(bi.cmdId, bi.toolTip, translate));
         }
         if (bi.cmdId != 0 && bi.cmdId != PageInfoId) {
@@ -2696,6 +2882,9 @@ static void BuildToolbarLayout(MainWindow* win) {
     SetToolbarHoverDropdown(win, CmdSaveAnnotations, MkFunc1(BuildSaveHoverMenu, win));
     // one strip for the two of them, so it doesn't jump when the mouse crosses
     // from one to the other
+    for (int cmd : {CmdZoomFitWidthAndContinuous, CmdZoomFitPageAndSinglePage}) {
+        SetToolbarHoverDropdown(win, cmd, MkFunc1(BuildConfigureViewHover, win), CmdZoomFitWidthAndContinuous);
+    }
     SetToolbarHoverDropdown(win, CmdZoomIn, MkFunc1(BuildZoomHoverMenu, win), CmdZoomIn);
     SetToolbarHoverDropdown(win, CmdZoomOut, MkFunc1(BuildZoomHoverMenu, win), CmdZoomIn);
     // no shared group: each of them shows the color it is set to
@@ -2791,12 +2980,12 @@ void CreateToolbar(MainWindow* win) {
                 win->chapterEdit->SetText(fmt("%d", cur.chapter));
             }
         } else {
-            TempStr label = ctrl->GetPageLabeTemp(ctrl->CurrentPageNo());
+            TempStr label = ctrl->GetPageLabelTemp(ctrl->CurrentPageNo());
             win->pageEdit->SetText(label);
         }
         EditSetNumbersOnly(win->pageEdit, !ctrl->HasPageLabels());
     }
-    UpdateToolbarFindText(win);
+    FindBarReposition(win);
     ToolbarUpdateStateForWindow(win, true);
 }
 
@@ -2812,6 +3001,8 @@ void DestroyToolbar(MainWindow* win) {
     win->chapterEdit = nullptr;
     win->toolbarVirt = nullptr;
     win->hwndToolbar = nullptr;
+    // the pending hide timer dies with the host
+    win->toolbarOverlayHidePending = false;
     delete tb->host;
     delete tb;
 }
@@ -2819,6 +3010,17 @@ void DestroyToolbar(MainWindow* win) {
 void ReCreateToolbar(MainWindow* win) {
     DestroyToolbar(win);
     CreateToolbar(win);
+}
+
+// ToolbarCustomLayout changed (the Customize Toolbar dialog)
+void RebuildToolbarsForLayout() {
+    for (MainWindow* win : gWindows) {
+        ReCreateToolbar(win);
+        ToolbarUpdateStateForWindow(win, true);
+        UpdateFindbox(win);
+        ScheduleUiUpdate(win, kUiForceRelayout | kUiToolbarDirty);
+        win->RedrawAll(true);
+    }
 }
 
 // What the toolbar still needs Win32 for, now that VirtHost owns its window:
@@ -2831,13 +3033,13 @@ void ReCreateToolbar(MainWindow* win) {
 // canvas rectangle in frame-client coordinates
 Rect ToolbarCanvasRectInFrame(MainWindow* win) {
     Rect rc = HwndWindowRect(win->hwndCanvas);
-    Point tl = HwndScreenToClient(win->hwndFrame, rc.TL());
-    return {tl, rc.Size()};
+    // Map both edges so a mirrored frame gets the correct left edge (#6749).
+    return HwndMapRectToWindow(rc, HWND_DESKTOP, win->hwndFrame);
 }
 
 // a screen point in frame-client coordinates
 Point ToolbarScreenToFrame(MainWindow* win, Point pt) {
-    return HwndScreenToClient(win->hwndFrame, pt);
+    return HwndMapWindowPoint(HWND_DESKTOP, win->hwndFrame, pt);
 }
 
 // repaint what the overlay toolbar was covering after it hides
@@ -2961,9 +3163,6 @@ static Edit* ToolbarCreateLocationEdit(MainWindow* win, PlatformFont* font, int 
     auto* e = new Edit();
     e->SetColors(TbTextColor(), ThemeWindowControlBackgroundColor());
     e->Create(args);
-    // the toolbar tree arranges itself right-to-left (HBox.rtl), so its bounds
-    // are offsets from the physical left; don't let the RTL host mirror them
-    e->mapRtlX = true;
     // #5949: fixed width, or the box would resize to every page label while
     // scrolling a document with named pages, shifting the icons next to it.
     // ideal == max pins GetIdealSize() to this width

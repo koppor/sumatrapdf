@@ -31,6 +31,7 @@
 #include "Menu.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "ContentEditCommon.h"
 #include "ReadingBar.h"
 #include "ReadingAutoScroll.h"
 #include "AIChatTypes.h"
@@ -47,11 +48,14 @@
 #include "gui/TabsUI.h"
 #include "gui/DocCanvas.h"
 #include "AnnotPlacement.h"
+#include "AnnotEditToolbar.h"
+#include "AnnotFilterToolbar.h"
 #include "MeasurementToolbar.h"
 #include "LinkFollow.h"
 #include "SelectTextKeyboard.h"
 
 #include "SessionState.h"
+#include "SessionStateCommon.h"
 #include "AIChatCommon.h"
 #include "AIChatPanel.h"
 #include "HomePage.h"
@@ -131,6 +135,10 @@ void SaveCurrentWindowTab(MainWindow* win) {
     // the tab (HideFindBar also drops the cached results so the next tab can't
     // show or navigate into the old document's matches)
     HideFindBar(win);
+    CloseConfigureView(win);
+    if (DisplayModel* dm = win->AsFixed()) {
+        AtomicBoolSet(&dm->backgroundTab, true);
+    }
     HideSelectionToolbar(win);
     ReadingAutoScrollHideBar(win);
     ReadingBarCancelDrag(win);
@@ -140,10 +148,14 @@ void SaveCurrentWindowTab(MainWindow* win) {
         return;
     }
     if (win->tocLoaded && tab->ctrl) {
-        TocTree* tocTree = tab->ctrl->GetToc();
+        TocTree* tocTree = tab->currToc;
         UpdateTocExpansionState(tab->tocState, win, tocTree);
     }
     VerifyWindowTab(win, tab);
+
+    if (tab->ctrl && tab->ctrl->HasChapters()) {
+        UpdateTabFileDisplayStateForTab(tab);
+    }
 
     // update the selection history
     VecRemove(*win->tabSelectionHistory, tab);
@@ -158,12 +170,20 @@ void LoadModelIntoTab(WindowTab* tab) {
     MainWindow* win = tab->win;
     StripGroupOnSelected(win, tab);
     CloseMeasurement(win);
+    ExitContentEdit(win);
+    CloseConfigureView(win);
     // as orig: the modes hold page positions of the outgoing document; end them
     // while win->ctrl is still that document
     if (win->currentTabTemp && win->currentTabTemp != tab) {
         StopKeyboardLinkFollowing(win);
         StopSelectTextWithKeyboard(win);
         CancelAnnotationPlacement(win);
+        // as orig's CloseDocumentInCurrentTab: keep typed contents, and don't
+        // let a signature placed in the outgoing document land in this one
+        if (IsEditingAnnotContents(win)) {
+            EndAnnotContentsEdit(true);
+        }
+        CloseSignDocumentDialog(win);
         if (win->mouseAction != MouseAction::None || win->annotationBeingDragged || win->annotationBeingResized) {
             CanvasCancelDrag(win);
         }
@@ -177,6 +197,7 @@ void LoadModelIntoTab(WindowTab* tab) {
     win->ctrl = tab->ctrl;
     // as orig: the incoming document takes the window's presentation / F11 layout
     if (DisplayModel* dm = tab->AsFixed()) {
+        AtomicBoolSet(&dm->backgroundTab, false);
         if (dm->InPresentation() != win->InPresentation()) {
             dm->SetInPresentation(win->InPresentation());
         } else if (win->IsFullScreen()) {
@@ -213,6 +234,7 @@ void LoadModelIntoTab(WindowTab* tab) {
         tab->autoReload.Arm(kAutoReloadDelayInMs);
     }
     StartPendingSearch(win);
+    MaybeAutoOpenAnnotList(tab);
 }
 
 // Refresh the tab's title
@@ -247,6 +269,7 @@ WindowTab* AddTabToWindow(MainWindow* win, WindowTab* tab, bool deferUpdate) {
     if (!deferUpdate) {
         win->currentTabTemp = tab;
         win->ctrl = tab->ctrl;
+        win->showSelection = tab->selectionOnPage != nullptr;
     }
     return tab;
 }
@@ -337,6 +360,9 @@ void RemoveTab(WindowTab* tab) {
         // a nested close already took this tab out of the strip
         return;
     }
+    if (IsCurrentTab(win, tab)) {
+        CloseConfigureView(win);
+    }
     UpdateTabFileDisplayStateForTab(tab);
     RemoveNotificationsForTab(tab);
     VecRemove(*win->tabSelectionHistory, tab);
@@ -391,8 +417,16 @@ void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin) {
     if (nDocTabs == 1 && !newWin) {
         return;
     }
-    if (EngineHasUnsavedAnnotations(tab->GetEngine())) {
-        return;
+    // Migration re-opens the document in the new window. Unsaved annotations
+    // live only in the open engine, so hand that engine over instead of reading
+    // the file again (#6711, #4740). The old tab is deleted below before the
+    // new one is made: its controller cancels the engine's background work and
+    // callbacks, which must not hit the new tab's.
+    EngineBase* engine = tab->GetEngine();
+    if (EngineHasUnsavedAnnotations(engine)) {
+        engine->AddRef();
+    } else {
+        engine = nullptr;
     }
     // not temp: creating the window reuses the temp arena
     Str path = str::Dup(tab->filePath);
@@ -418,7 +452,7 @@ void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin) {
             POINT releasePt{};
             GetCursorPos(&releasePt);
             int x = releasePt.x - MulDiv(100, dpi, 96);
-            int y = releasePt.y - (MulDiv(kTabBarDy, dpi, 96) / 2);
+            int y = releasePt.y - (MulDiv(TabBarDy(), dpi, 96) / 2);
             rect = ShiftRectToWorkArea(Rect(x, y, normal.dx, normal.dy), oldHwnd, true);
         }
 #endif
@@ -439,7 +473,11 @@ void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin) {
     logf("MaybeMigrateTab: '%s' -> window 0x%p\n", path, newWin);
     // orig re-opens the document in the new window rather than sliding the
     // WindowTab across; the same comment applies here
-    LoadDocument(newWin, path);
+    if (engine) {
+        LoadDocumentWithEngine(newWin, path, engine, LoadPrefs::Save, LoadReuse::NewTab);
+    } else {
+        LoadDocument(newWin, path);
+    }
     WindowTab* newTab = newWin->CurrentTab();
     if (newTab && len(displayName) > 0) {
         newTab->SetDisplayName(displayName);

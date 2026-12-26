@@ -1,14 +1,9 @@
 /* Copyright 2026 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
-// Detects a blocked UI thread and logs what every one of our threads was doing.
-//
-// A watchdog thread pings the UI thread with a message and times the round
-// trip. If the UI thread doesn't pump messages within kHangThresholdMs, all
-// other threads are frozen, a raw callstack is captured from each, they're
-// resumed, and only then are the addresses symbolized and logged (symbolizing
-// while threads are frozen could block on a heap or loader lock one of them
-// holds).
+// A watchdog pings the UI thread and captures its stack if the ping times out.
+// Debug builds with symbols also capture worker stacks. Resolve addresses and
+// write the report after resuming the threads, when their locks are available.
 
 #include "base/Base.h"
 
@@ -23,9 +18,10 @@
 #include "base/Win.h"
 
 #include "SumatraConfig.h"
+#include "SumatraLog.h"
 
-// how long the UI thread can ignore our ping before we call it blocked
-constexpr int kHangThresholdMs = 3000;
+// Match the five-second hung-window timeout documented for Windows.
+constexpr int kHangThresholdMs = 5000;
 // pause between pings; the ping itself blocks for up to kHangThresholdMs
 constexpr int kPingIntervalMs = 1000;
 // callstacks are noisy and a hang tends to repeat, so cap them per session
@@ -39,12 +35,18 @@ struct ThreadStack {
     u64 addrs[kMaxFrames];
 };
 
+enum class HangReport {
+    UiStack,
+    ProcessStacks
+};
+
 static HWND gHwndPing = nullptr;
 static HANDLE gStopEvent = nullptr;
 static ThreadHandle gWatchdogThread = nullptr;
 static ThreadId gUiThreadId = 0;
 static ThreadId gWatchdogThreadId = 0;
 static int gHangReportsLeft = kMaxHangReports;
+static Str gHangLogPath;
 // buffers are allocated up front: nothing may allocate while threads are frozen
 static ThreadStack* gStacks = nullptr;
 static ThreadHandle* gThreadHandles = nullptr;
@@ -90,10 +92,24 @@ static bool IsOurThread(ThreadId tid, Str callstack) {
     return false;
 }
 
-// Suspends every thread of this process except the watchdog, captures raw
-// callstack addresses, then resumes them. Returns how many threads were
-// captured. Allocates nothing between the first suspend and the last resume.
-static int CollectFrozenStacks() {
+// StackWalk64 can block on a dbghelp, loader or function-table lock a frozen
+// thread holds, so it runs on a walker thread the watchdog stops waiting for
+constexpr int kWalkTimeoutMs = 2000;
+static HANDLE gWalkGo = nullptr;
+static ThreadHandle gWalker = nullptr;
+static int gWalkCount = 0;
+
+static DWORD WINAPI WalkFrozenStacks(LPVOID) {
+    WaitForSingleObject(gWalkGo, INFINITE);
+    for (int i = 0; i < gWalkCount; i++) {
+        gStacks[i].nAddrs = dbghelp::GetSuspendedThreadCallstackAddrs(gThreadHandles[i], gStacks[i].addrs, kMaxFrames);
+    }
+    return 0;
+}
+
+// Capture the UI thread, plus workers for a debug report. Allocates nothing
+// between the first suspend and the last resume.
+static int CollectFrozenStacks(ThreadId walkerId, HangReport report) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) {
         return 0;
@@ -106,7 +122,9 @@ static int CollectFrozenStacks() {
     te32.dwSize = sizeof(te32);
     BOOL ok = Thread32First(snap, &te32);
     while (ok && n < kMaxThreads) {
-        bool skip = te32.th32OwnerProcessID != pid || te32.th32ThreadID == gWatchdogThreadId;
+        bool skip =
+            te32.th32OwnerProcessID != pid || te32.th32ThreadID == gWatchdogThreadId || te32.th32ThreadID == walkerId;
+        skip |= report == HangReport::UiStack && te32.th32ThreadID != gUiThreadId;
         if (!skip) {
             ThreadHandle h = OpenThread(access, false, te32.th32ThreadID);
             if (h) {
@@ -119,48 +137,70 @@ static int CollectFrozenStacks() {
         ok = Thread32Next(snap, &te32);
     }
     CloseHandle(snap);
+    gWalkCount = n;
 
     for (int i = 0; i < n; i++) {
         SuspendThread(gThreadHandles[i]);
     }
-    for (int i = 0; i < n; i++) {
-        gStacks[i].nAddrs = dbghelp::GetSuspendedThreadCallstackAddrs(gThreadHandles[i], gStacks[i].addrs, kMaxFrames);
-    }
+    SetEvent(gWalkGo);
+    DWORD res = WaitForSingleObject(gWalker, kWalkTimeoutMs);
     for (int i = 0; i < n; i++) {
         ResumeThread(gThreadHandles[i]);
     }
+    if (res != WAIT_OBJECT_0) {
+        // the lock holder runs again, so the walker finishes; its stacks are of running threads
+        WaitForSingleObject(gWalker, INFINITE);
+        log(StrL("CollectFrozenStacks: stack walk blocked on a frozen thread, no report\n"));
+        n = 0;
+    }
 
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < gWalkCount; i++) {
         SafeCloseThreadHandle(&gThreadHandles[i]);
     }
     return n;
 }
 
-static void ReportHang(double blockedMs) {
-    if (gHangReportsLeft <= 0) {
-        return;
+// Runs CollectFrozenStacks() with a walker thread that waits for the threads
+// to be frozen. Returns how many threads were captured.
+static int CollectStacks(HangReport report) {
+    gWalkGo = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!gWalkGo) {
+        return 0;
     }
-    if (!EnsureSymbols()) {
-        // a callstack of bare addresses helps no one
-        return;
+    gWalkCount = 0;
+    ThreadId walkerId = 0;
+    gWalker = CreateThread(nullptr, 0, WalkFrozenStacks, nullptr, 0, &walkerId);
+    int n = 0;
+    if (gWalker) {
+        n = CollectFrozenStacks(walkerId, report);
+        // releases the walker if CollectFrozenStacks() returned before freezing
+        SetEvent(gWalkGo);
+        WaitForSingleObject(gWalker, INFINITE);
+        SafeCloseThreadHandle(&gWalker);
     }
-    // warm up dbghelp (module list, our .pdb) before anything is frozen, so
-    // the frozen window doesn't have to wait on a first-time symbol load
-    dbghelp::GetCurrentThreadCallstackTemp();
+    SafeCloseHandle(&gWalkGo);
+    return n;
+}
 
-    int nThreads = CollectFrozenStacks();
-    if (nThreads == 0) {
+static void AppendUiStack(str::Builder& s, int nThreads) {
+    for (int i = 0; i < nThreads; i++) {
+        ThreadStack& ts = gStacks[i];
+        if (ts.tid != gUiThreadId || ts.nAddrs == 0) {
+            continue;
+        }
+        s.Append(fmt("Thread %x (UI thread, module+RVA)\n", (uint)ts.tid));
+        for (int j = 0; j < ts.nAddrs; j++) {
+            dbghelp::AppendRawFrame(s, ts.addrs[j]);
+        }
         return;
     }
+    s.Append(StrL("UI thread stack unavailable\n"));
+}
 
-    gHangReportsLeft--;
-    str::Builder s;
-    s.Reserve(8 * 1024);
-    int nSkipped = 0;
+static void AppendSymbolizedStacks(str::Builder& s, int nThreads) {
     for (int i = 0; i < nThreads; i++) {
         ThreadStack& ts = gStacks[i];
         if (ts.nAddrs == 0) {
-            nSkipped++;
             continue;
         }
         str::Builder cs;
@@ -170,15 +210,40 @@ static void ReportHang(double blockedMs) {
         }
         Str csStr = ToStr(cs);
         if (!IsOurThread(ts.tid, csStr)) {
-            nSkipped++;
             continue;
         }
         Str what = (ts.tid == gUiThreadId) ? StrL(" (UI thread)") : StrL("");
         s.Append(fmt("\nThread %x%s\n", (int)ts.tid, what));
         s.Append(csStr);
     }
-    logf("UI thread blocked for at least %d ms (report %d of %d, %d threads not ours skipped)\n%s\n", (int)blockedMs,
-         kMaxHangReports - gHangReportsLeft, kMaxHangReports, nSkipped, ToStr(s));
+}
+
+static void ReportHang(double blockedMs) {
+    if (gHangReportsLeft <= 0) {
+        return;
+    }
+    bool symbolize = gIsDebugBuild && EnsureSymbols();
+    bool canWalk = symbolize || dbghelp::Initialize({}, false);
+    if (symbolize) {
+        // Warm up module and symbol lookup before suspending any workers.
+        dbghelp::GetCurrentThreadCallstackTemp();
+    }
+    HangReport report = symbolize ? HangReport::ProcessStacks : HangReport::UiStack;
+    int nThreads = canWalk ? CollectStacks(report) : 0;
+
+    gHangReportsLeft--;
+    str::Builder s;
+    s.Append(fmt("UI thread blocked for at least %d ms (report %d of %d)\n", (int)blockedMs,
+                 kMaxHangReports - gHangReportsLeft, kMaxHangReports));
+    s.Append(fmt("Build: %s (%s)\n", currentVersion, gitCommitId));
+    AppendUiStack(s, nThreads);
+    if (symbolize) {
+        AppendSymbolizedStacks(s, nThreads);
+    }
+    log(ToStr(s));
+    if (gHangLogPath) {
+        WriteCurrentLogToFile(gHangLogPath);
+    }
 }
 
 static void HangDetectorThreadFunc() {
@@ -193,7 +258,9 @@ static void HangDetectorThreadFunc() {
         // until the UI thread gets around to pumping messages
         auto t = TimeGet();
         DWORD_PTR unused = 0;
+        SetLastError(ERROR_SUCCESS);
         LRESULT ok = SendMessageTimeoutW(gHwndPing, WM_NULL, 0, 0, SMTO_NORMAL, kHangThresholdMs, &unused);
+        DWORD err = GetLastError();
         double ms = TimeSinceInMs(t);
         if (ok != 0) {
             if (inHang) {
@@ -202,7 +269,10 @@ static void HangDetectorThreadFunc() {
             }
             continue;
         }
-        if (GetLastError() != ERROR_TIMEOUT) {
+        if (WaitForSingleObject(gStopEvent, 0) != WAIT_TIMEOUT) {
+            return; // StopUiHangDetector signaled while SendMessageTimeoutW was blocked
+        }
+        if (err != ERROR_TIMEOUT) {
             continue; // window is gone, we're shutting down
         }
         if (inHang) {
@@ -213,9 +283,8 @@ static void HangDetectorThreadFunc() {
     }
 }
 
-// Call from the UI thread. Enabled by default in debug builds (see WinMain);
-// release builds can turn it on programmatically by calling this.
-void StartUiHangDetector() {
+// Call from the UI thread. If the app is already logging to a file, log() writes there.
+void StartUiHangDetector(Str logPath) {
     if (IsUiHangDetectorRunning()) {
         return;
     }
@@ -235,6 +304,10 @@ void StartUiHangDetector() {
         return;
     }
     gUiThreadId = GetCurrentThreadId();
+    gHangReportsLeft = kMaxHangReports;
+    if (len(gLogFilePath) == 0 && logPath) {
+        gHangLogPath = str::Dup(logPath);
+    }
     auto fn = MkFunc0Void(HangDetectorThreadFunc);
     gWatchdogThread = StartThread(fn, StrL("HangDetector"));
     if (!gWatchdogThread) {
@@ -244,13 +317,33 @@ void StartUiHangDetector() {
     logf("StartUiHangDetector: threshold %d ms, up to %d reports\n", kHangThresholdMs, kMaxHangReports);
 }
 
+// Wait for h while still taking messages other threads send to this one. The
+// watchdog's ping is a SendMessageTimeoutW to a window of the UI thread: if one
+// is in flight when the UI thread stops the detector, a plain wait leaves both
+// waiting on each other until the ping times out, 5 s added to every exit after
+// a busy moment (#6651).
+static DWORD WaitTakingSentMessages(HANDLE h, DWORD timeoutMs) {
+    u64 end = GetTickCount64() + timeoutMs;
+    for (;;) {
+        u64 now = GetTickCount64();
+        DWORD left = now >= end ? 0 : (DWORD)(end - now);
+        DWORD res = MsgWaitForMultipleObjects(1, &h, FALSE, left, QS_SENDMESSAGE);
+        if (res != WAIT_OBJECT_0 + 1) {
+            return res;
+        }
+        // a peek delivers the sent message; posted ones stay queued
+        MSG msg;
+        PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+}
+
 void StopUiHangDetector() {
     if (gStopEvent) {
         SetEvent(gStopEvent);
     }
     if (gWatchdogThread) {
         // the ping blocks for up to kHangThresholdMs, so give it that long
-        DWORD res = WaitForSingleObject(gWatchdogThread, kHangThresholdMs + 1000);
+        DWORD res = WaitTakingSentMessages(gWatchdogThread, kHangThresholdMs + 1000);
         if (res == WAIT_TIMEOUT) {
             // still in ReportHang (symbolizing can take seconds): it reads
             // gStacks and the event, so leak them rather than free under it
@@ -268,6 +361,7 @@ void StopUiHangDetector() {
     gStacks = nullptr;
     Free(nullptr, (void*)gThreadHandles);
     gThreadHandles = nullptr;
+    str::FreePtr(&gHangLogPath);
 }
 
 #elif !OS_WASM
@@ -280,6 +374,8 @@ constexpr int kMaxHangReports = 10;
 
 static ThreadHandle gWatchdogThread = nullptr;
 static AtomicBool gShouldStop = 0;
+static Mutex gStopMutex;
+static ConditionVariable gStopCond;
 static AtomicBool gPingPending = 0;
 static AtomicInt gHeartbeat = 0;
 static int gHangReportsLeft = kMaxHangReports;
@@ -302,6 +398,25 @@ static void ReportHang() {
          kMaxHangReports - gHangReportsLeft, kMaxHangReports);
 }
 
+static bool WaitForWatchdogStop() {
+    timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += kPingIntervalMs / 1000;
+    deadline.tv_nsec += (kPingIntervalMs % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    AutoUnlockMutex lock(&gStopMutex);
+    int err = 0;
+    while (!AtomicBoolGet(&gShouldStop) && err == 0) {
+        gStopMutex.NoteUnlocked();
+        err = pthread_cond_timedwait(&gStopCond.cond, &gStopMutex.lock, &deadline);
+        gStopMutex.NoteLocked();
+    }
+    return AtomicBoolGet(&gShouldStop);
+}
+
 static void HangDetectorThreadFunc() {
     int lastHeartbeat = AtomicIntGet(&gHeartbeat);
     int blockedMs = 0;
@@ -311,8 +426,7 @@ static void HangDetectorThreadFunc() {
             AtomicBoolSet(&gPingPending, true);
             uitask::Post(MkFunc0Void(HangDetectorPingUi), "HangDetectorPing");
         }
-        SleepInMs(kPingIntervalMs);
-        if (AtomicBoolGet(&gShouldStop)) {
+        if (WaitForWatchdogStop()) {
             return;
         }
         int heartbeat = AtomicIntGet(&gHeartbeat);
@@ -333,7 +447,7 @@ static void HangDetectorThreadFunc() {
     }
 }
 
-void StartUiHangDetector() {
+void StartUiHangDetector(Str) {
     if (IsUiHangDetectorRunning()) {
         return;
     }
@@ -349,7 +463,11 @@ void StartUiHangDetector() {
 }
 
 void StopUiHangDetector() {
-    AtomicBoolSet(&gShouldStop, true);
+    {
+        AutoUnlockMutex lock(&gStopMutex);
+        AtomicBoolSet(&gShouldStop, true);
+    }
+    gStopCond.Wake();
     if (gWatchdogThread) {
         JoinThread(&gWatchdogThread, -1);
     }
@@ -362,7 +480,7 @@ bool IsUiHangDetectorRunning() {
     return false;
 }
 
-void StartUiHangDetector() {}
+void StartUiHangDetector(Str) {}
 
 void StopUiHangDetector() {}
 

@@ -58,10 +58,10 @@ static TempStr DefaultAppDataDirTemp() {
 #if OS_WASM
     return str::DupTemp(StrL("/settings"));
 #else
-    const char* home = getenv("HOME");
+    TempStr home = GetHomeDirTemp();
 #if OS_DARWIN
-    if (home && *home) {
-        TempStr dir = path::JoinTemp(Str((char*)home), StrL("Library/Application Support"));
+    if (len(home) > 0) {
+        TempStr dir = path::JoinTemp(home, StrL("Library/Application Support"));
         return path::JoinTemp(dir, StrL(kAppName));
     }
 #else
@@ -69,8 +69,8 @@ static TempStr DefaultAppDataDirTemp() {
     if (xdg && *xdg) {
         return path::JoinTemp(Str((char*)xdg), StrL(kAppName));
     }
-    if (home && *home) {
-        TempStr dir = path::JoinTemp(Str((char*)home), StrL(".config"));
+    if (len(home) > 0) {
+        TempStr dir = path::JoinTemp(home, StrL(".config"));
         return path::JoinTemp(dir, StrL(kAppName));
     }
 #endif
@@ -97,10 +97,6 @@ TempStr GetAppDataDirTemp() {
 TempStr GetTempDirPathTemp() {
     const char* tmp = getenv("TMPDIR");
     return str::DupTemp(Str((char*)(tmp && *tmp ? tmp : "/tmp")));
-}
-
-int CurrentProcessId() {
-    return (int)getpid();
 }
 
 // resources embedded in the exe are a win32 concept; there is no dll build
@@ -143,7 +139,7 @@ TempStr GetWebViewDataDirTemp() {
         str::BufSet(Str(id, dimof(id)), buildId);
     }
     dir = path::JoinTemp(dir, Str(id));
-    return path::JoinTemp(dir, fmt("webview-%d", CurrentProcessId()));
+    return path::JoinTemp(dir, fmt("webview-%llu", GetCurrProcessId()));
 }
 
 bool AdjustVariableDriveLetter(Str&) {
@@ -195,12 +191,13 @@ static TempStr FindInPathTemp(Str binary, Str pathList) {
     while (len(pathList) > 0) {
         int sep = str::IndexOfChar(pathList, ':');
         Str dir = sep < 0 ? pathList : Str(pathList.s, sep);
-        if (len(dir) == 0) {
-            dir = StrL(".");
-        }
-        TempStr path = path::JoinTemp(dir, binary);
-        if (access(CStrTemp(path), X_OK) == 0 && !dir::Exists(path)) {
-            return str::DupTemp(path);
+        // an empty or relative entry is the current directory, which can be a
+        // downloaded document's folder: never run an editor found there
+        if (path::IsAbsolute(dir)) {
+            TempStr path = path::JoinTemp(dir, binary);
+            if (access(CStrTemp(path), X_OK) == 0 && !dir::Exists(path)) {
+                return str::DupTemp(path);
+            }
         }
         if (sep < 0) {
             break;

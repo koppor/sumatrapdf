@@ -30,6 +30,12 @@
 //                                    [Cancel] [OK]
 constexpr int kLangDlgDx = 320;
 constexpr int kLangListLines = 16;
+enum class LanguagePurpose {
+    Interface,
+    Ocr,
+    OcrEngine,
+};
+
 struct ChangeLanguageWnd : WindowBase {
     ~ChangeLanguageWnd() override = default;
 
@@ -40,6 +46,9 @@ struct ChangeLanguageWnd : WindowBase {
     VirtButton* btnCancel = nullptr;
     VirtButton* btnOk = nullptr;
     Vec<int> langIdxByListIdx;
+    LanguagePurpose purpose = LanguagePurpose::Interface;
+    StrVec ocrCodes;
+    StrVec ocrLabels;
 
     bool Create(MainWindow* win);
     void OnKeyDown(KeyEvent* ev);
@@ -47,7 +56,8 @@ struct ChangeLanguageWnd : WindowBase {
     void FilterList();
     void OnCancel(VirtMouseEvent* ev = nullptr);
     void OnOk(VirtMouseEvent* ev = nullptr);
-    void OnListDoubleClick();
+    void OnSetup(VirtMouseEvent* ev);
+    void OnListDoubleClick(Point);
 };
 
 static ChangeLanguageWnd* gChangeLanguageWnd = nullptr;
@@ -66,14 +76,20 @@ void ChangeLanguageWnd::FilterList() {
     model->strings.Reset();
     VecReset(langIdxByListIdx);
     int itemToSelect = 0;
-    Str currLangCode = trans::GetCurrentLangCode();
-    for (int i = 0; i < trans::GetLangsCount(); i++) {
-        Str name = trans::GetLangNameByIdx(i);
-        if (filter && !str::ContainsI(name, filter)) {
+    bool ocr = purpose != LanguagePurpose::Interface;
+    Str current = trans::GetCurrentLangCode();
+    if (ocr) {
+        current = purpose == LanguagePurpose::OcrEngine ? SelectedOcrEngine() : DefaultOcrLanguage();
+    }
+    int count = ocr ? len(ocrCodes) : trans::GetLangsCount();
+    for (int i = 0; i < count; i++) {
+        Str name = ocr ? ocrLabels[i] : trans::GetLangNameByIdx(i);
+        if (len(filter) && !str::ContainsI(name, filter)) {
             continue;
         }
         model->strings.Append(name);
-        if (str::Eq(trans::GetLangCodeByIdx(i), currLangCode)) {
+        Str code = ocr ? ocrCodes[i] : trans::GetLangCodeByIdx(i);
+        if (str::EqI(code, current)) {
             itemToSelect = len(langIdxByListIdx);
         }
         VecAppend(langIdxByListIdx, i);
@@ -88,7 +104,13 @@ void ChangeLanguageWnd::OnCancel(VirtMouseEvent*) {
     ScheduleDelete();
 }
 
-void ChangeLanguageWnd::OnListDoubleClick() {
+void ChangeLanguageWnd::OnSetup(VirtMouseEvent*) {
+    auto* owner = win;
+    ScheduleDelete();
+    ShowOcrLanguageSetup(owner, {});
+}
+
+void ChangeLanguageWnd::OnListDoubleClick(Point) {
     OnOk();
 }
 
@@ -96,7 +118,13 @@ void ChangeLanguageWnd::OnOk(VirtMouseEvent*) {
     int idx = listBox ? listBox->GetCurrentSelection() : -1;
     if (idx >= 0 && idx < len(langIdxByListIdx)) {
         int langIdx = langIdxByListIdx[idx];
-        SetCurrentLanguageAndRefreshUI(trans::GetLangCodeByIdx(langIdx));
+        if (purpose == LanguagePurpose::OcrEngine) {
+            SetOcrEngine(ocrCodes[langIdx]);
+        } else if (purpose == LanguagePurpose::Ocr) {
+            SetDefaultOcrLanguage(ocrCodes[langIdx]);
+        } else {
+            SetCurrentLanguageAndRefreshUI(trans::GetLangCodeByIdx(langIdx));
+        }
     }
     ScheduleDelete();
 }
@@ -139,7 +167,13 @@ bool ChangeLanguageWnd::Create(MainWindow* mainWin) {
     PlatformFont* fontText = DlgUiFont(kToolDlgTextFontPx);
     SetFont(fontText);
     bool isRtl = IsUIRtl();
-    if (!CreateToolDialog(this, win ? win->hwndFrame : nullptr, Tr("Change Language"), fontText, colTxt, colBg)) {
+    Str title = Tr("Change Language");
+    if (purpose == LanguagePurpose::OcrEngine) {
+        title = Tr("Choose OCR Engine");
+    } else if (purpose == LanguagePurpose::Ocr) {
+        title = Tr("Choose OCR Language");
+    }
+    if (!CreateToolDialog(this, win ? win->hwndFrame : nullptr, title, fontText, colTxt, colBg)) {
         return false;
     }
 
@@ -169,7 +203,7 @@ bool ChangeLanguageWnd::Create(MainWindow* mainWin) {
     listBox = NewDlgList(GetDpi(), fontText);
     listBox->idealSizeLines = kLangListLines;
     model = new ListBoxModelStrings();
-    listBox->onDoubleClick = MkMethod0<ChangeLanguageWnd, &ChangeLanguageWnd::OnListDoubleClick>(this);
+    listBox->onDoubleClick = MkMethod1<ChangeLanguageWnd, Point, &ChangeLanguageWnd::OnListDoubleClick>(this);
     vbox->AddChild(NewDlgListBox(listBox));
     FilterList();
 
@@ -177,7 +211,12 @@ bool ChangeLanguageWnd::Create(MainWindow* mainWin) {
     btnCancel->onClick = MkMethod1<ChangeLanguageWnd, VirtMouseEvent*, &ChangeLanguageWnd::OnCancel>(this);
     btnOk = NewDlgButton(hwnd, Tr("OK"), fontText, DlgButtonStyle::Filled, true);
     btnOk->onClick = MkMethod1<ChangeLanguageWnd, VirtMouseEvent*, &ChangeLanguageWnd::OnOk>(this);
-    vbox->AddChild(NewDlgFooter(btnCancel, btnOk));
+    VirtButton* setup = nullptr;
+    if (purpose == LanguagePurpose::Ocr) {
+        setup = NewDlgButton(hwnd, Tr("Language setup..."), fontText, DlgButtonStyle::Outline, false);
+        setup->onClick = MkMethod1<ChangeLanguageWnd, VirtMouseEvent*, &ChangeLanguageWnd::OnSetup>(this);
+    }
+    vbox->AddChild(NewDlgFooter(btnCancel, btnOk, setup));
     layout = vbox;
 
     SizeToLayout(this, layout, DpiScale(kLangDlgDx), 0, win ? win->hwndFrame : nullptr);
@@ -188,12 +227,23 @@ bool ChangeLanguageWnd::Create(MainWindow* mainWin) {
     return true;
 }
 
-void ShowChangeLanguageDialog(MainWindow* win) {
+static void ShowLanguageDialog(MainWindow* win, LanguagePurpose purpose) {
     if (gChangeLanguageWnd) {
         HwndSetFocus(gChangeLanguageWnd->hwnd);
         return;
     }
     auto* wnd = new ChangeLanguageWnd();
+    wnd->purpose = purpose;
+    if (purpose == LanguagePurpose::OcrEngine) {
+        ListOcrEngines(wnd->ocrCodes, wnd->ocrLabels);
+    } else if (purpose == LanguagePurpose::Ocr) {
+        ListOcrLanguages(wnd->ocrCodes, wnd->ocrLabels);
+        if (wnd->ocrCodes.IsEmpty()) {
+            delete wnd;
+            ShowOcrLanguageSetup(win, {});
+            return;
+        }
+    }
     wnd->closeOnEsc = true;
     wnd->onBeforeDelete = MkFunc0Void(ClearChangeLanguageWnd);
     wnd->onClose = MkFunc1Void<WindowBase::CloseEvent*>(OnClose);
@@ -207,4 +257,20 @@ void ShowChangeLanguageDialog(MainWindow* win) {
     }
     gChangeLanguageWnd = wnd;
     RunModalWindow(wnd->hwnd, win ? win->hwndFrame : nullptr);
+}
+
+void ShowChangeLanguageDialog(MainWindow* win) {
+    ShowLanguageDialog(win, LanguagePurpose::Interface);
+}
+
+void ShowOcrLanguageDialog(MainWindow* win) {
+    ShowLanguageDialog(win, LanguagePurpose::Ocr);
+}
+
+void ShowOcrEngineDialog(MainWindow* win) {
+    ShowLanguageDialog(win, LanguagePurpose::OcrEngine);
+}
+
+void ShowOcrLanguageSetup(MainWindow*, Str language) {
+    ShowTextInWindow(Tr("OCR Language Setup"), OcrLanguageSetupTemp(language));
 }
