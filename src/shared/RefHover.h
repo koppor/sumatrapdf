@@ -272,6 +272,8 @@ void RefHoverBibProbeOnTimer(RefHoverState* s, EngineBase* engine);
 void RefHoverKnownAdd(u64 hash, RefHoverPushStatus status);
 RefHoverPushStatus RefHoverKnownGet(u64 hash);
 bool RefHoverBibScanPage(HWND hwndCanvas, WindowTab* tab, EngineBase* engine, int pageNo);
+int RefHoverBibScanPauseLeftMs();
+void RefHoverForgetScannedPage(WindowTab* tab, int pageNo);
 // implemented by the app (SumatraPDF.cpp)
 void RefHoverAddMarker(HWND hwndCanvas, WindowTab* tab, int srcPage, RectF srcRect, const char* entryText,
                        RefHoverPushStatus status);

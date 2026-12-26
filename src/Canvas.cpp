@@ -3282,13 +3282,20 @@ static void ScanVisibleBibPages(MainWindow* win, WindowTab* tab, DisplayModel* d
         return;
     }
     RefHoverLoadMarkers(tab);
+    bool paused = false;
     for (int p = 1; dm->ValidPageNo(p); p++) {
         if (!dm->PageVisible(p) || VecContains(tab->bibScanPages, p)) {
             continue;
         }
         if (RefHoverBibScanPage(win->hwndCanvas, tab, dm->GetEngine(), p)) {
             VecAppend(tab->bibScanPages, p);
+        } else {
+            paused = true;
         }
+    }
+    if (paused) {
+        // JabRef was unreachable: come back when the pause is over
+        ScheduleRepaint(win, RefHoverBibScanPauseLeftMs() + 1);
     }
 }
 

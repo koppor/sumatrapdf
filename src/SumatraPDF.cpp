@@ -9239,6 +9239,17 @@ void RefHoverLoadMarkers(WindowTab* tab) {
     str::Free(data);
 }
 
+// Let the bibliography auto-scan visit the page again. The repaint makes the
+// canvas see it. The tab may have been closed since its scan was queued.
+void RefHoverForgetScannedPage(WindowTab* tab, int pageNo) {
+    MainWindow* win = FindMainWindowByTab(tab);
+    if (!win) {
+        return;
+    }
+    VecRemove(tab->bibScanPages, pageNo);
+    ScheduleRepaint(win, 0);
+}
+
 // Append an in-PDF marker entry to the tab so Canvas WM_PAINT can paint the
 // dot. Markers arrive from async pushes and existence checks, so the tab
 // pointer is re-validated via the window list — if the user closed the tab or

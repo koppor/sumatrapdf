@@ -17,6 +17,7 @@ import {
   type SuiteOptions,
 } from "./util.ts";
 import { tests as almostAllTests, testit as runAlmostAll } from "./run-almost-all.ts";
+import { testit as jabrefRescan } from "./jabref-rescan.ts";
 import { testit as issue5842 } from "./issue-5842.ts";
 import { testit as issue6003 } from "./issue-6003.ts";
 import { testit as issue4967 } from "./issue-4967.ts";
@@ -66,6 +67,8 @@ export const notInPreReleaseTests: NamedTest[] = [
 ];
 
 export const slowTests: NamedTest[] = [
+  // waits out the pause after a failed lookup
+  ["jabref-rescan", jabrefRescan],
   ["sig-validation", sigValidation],
   // WebView TOC
   ["issue-5842", issue5842],

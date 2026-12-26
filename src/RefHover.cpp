@@ -199,6 +199,19 @@ void RefHoverHandlePopupClick(RefHoverState* s, IPageDestination* dest) {
 // A hover-time existence check lights the popup-corner badge (RefHoverPopup.cpp
 // paints it) so the user sees at a glance which references they already have.
 
+constexpr int kJabRefPort = 23119;
+
+// Debug builds: a test's fake JabRef listens on $SUMATRA_JABREF_PORT.
+static int JabRefPort() {
+#if defined(DEBUG)
+    const char* s = getenv("SUMATRA_JABREF_PORT");
+    if (s) {
+        return atoi(s);
+    }
+#endif
+    return kJabRefPort;
+}
+
 // Collect the UTF-8 text of every glyph whose center falls inside `region` on
 // `destPage`, in text-array (reading) order (see ExtractRegionTextTemp for the
 // line-join rules). Returns a heap string (caller frees with str::Free) or
@@ -480,8 +493,8 @@ static bool JabRefLookup(const char* entryText, DWORD* statusOut, bool* existsOu
     body.Append(Str(entryText));
     str::Builder resp;
     DWORD status = 0;
-    bool ok = HttpPost(StrL("127.0.0.1"), 23119, StrL("/libraries/current/citations/lookup"), &headers, &body, &resp,
-                       &status);
+    bool ok = HttpPost(StrL("127.0.0.1"), JabRefPort(), StrL("/libraries/current/citations/lookup"), &headers, &body,
+                       &resp, &status);
     char* respStr = ToStrTemp(resp).s;
     *existsOut = ok && ResponseHasMatch(respStr);
     *parserCacheKeyOut = ok ? ExtractJsonString(respStr, "parserCacheKey") : nullptr;
@@ -603,7 +616,7 @@ struct BibScanItem {
 static Vec<BibScanItem*> gBibScanQueue;
 static bool gBibScanBusy = false;
 static u64 gBibScanPausedUntil = 0;
-constexpr u64 kBibScanPauseMs = 60 * 1000;
+constexpr u64 kBibScanPauseMs = 10 * 1000;
 constexpr int kMaxBibHeadsPerPage = 64;
 
 static void BibScanNext();
@@ -616,14 +629,22 @@ struct BibScanUIData {
     char* matchScope; // owned
 };
 
+// How long scanning is still paused because JabRef was unreachable, 0 if not.
+int RefHoverBibScanPauseLeftMs() {
+    u64 now = GetTickCount64();
+    return now < gBibScanPausedUntil ? (int)(gBibScanPausedUntil - now) : 0;
+}
+
 static void BibScanUI(BibScanUIData* t) {
     gBibScanBusy = false;
     BibScanItem* it = t->it;
     if (t->httpStatus == 0) {
-        // JabRef unreachable: pause scanning and drop the queue. The pages
-        // stay marked as scanned; per-entry hovering still works.
+        // JabRef unreachable: pause scanning and drop the queue; the pages
+        // are scanned again after the pause
         gBibScanPausedUntil = GetTickCount64() + kBibScanPauseMs;
+        RefHoverForgetScannedPage(it->tab, it->pageNo);
         for (int i = 0; i < len(gBibScanQueue); i++) {
+            RefHoverForgetScannedPage(gBibScanQueue[i]->tab, gBibScanQueue[i]->pageNo);
             str::Free(Str(gBibScanQueue[i]->entryText));
             delete gBibScanQueue[i];
         }
@@ -781,7 +802,7 @@ RefHoverPushResult RefHoverPushToJabRef(const char* entryText, const char* parse
         url.Append(StrL("/libraries/current/citations/"));
         url.Append(Str(parserCacheKey));
         bool cacheOk =
-            HttpPost(StrL("127.0.0.1"), 23119, ToStr(url), &cacheHeaders, &emptyBody, &cacheResp, &cacheStatus);
+            HttpPost(StrL("127.0.0.1"), JabRefPort(), ToStr(url), &cacheHeaders, &emptyBody, &cacheResp, &cacheStatus);
         if (cacheOk || cacheStatus != 410) {
             if (outHttpStatus) {
                 *outHttpStatus = (int)cacheStatus;
@@ -808,7 +829,8 @@ RefHoverPushResult RefHoverPushToJabRef(const char* entryText, const char* parse
     data.Append(Str(entryText));
     DWORD status = 0;
     str::Builder resp;
-    bool ok = HttpPost(StrL("127.0.0.1"), 23119, StrL("/libraries/current/entries"), &headers, &data, &resp, &status);
+    bool ok =
+        HttpPost(StrL("127.0.0.1"), JabRefPort(), StrL("/libraries/current/entries"), &headers, &data, &resp, &status);
     if (outHttpStatus) {
         *outHttpStatus = (int)status;
     }
