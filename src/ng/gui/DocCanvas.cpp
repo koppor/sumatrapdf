@@ -2396,6 +2396,7 @@ static void OpenOrSelectEditAnnotation(WindowTab* tab, Annotation* annot, Point 
         SetAnnotEditToolbarClickPos(annot, dm->CvtFromScreen(clickPt, PageNo(annot)));
     }
     SetSelectedAnnotation(tab, annot);
+    HideAnnotationTextPopup(tab->win);
 }
 
 // the annotation being resized follows the pointer

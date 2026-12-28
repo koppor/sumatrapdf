@@ -9136,8 +9136,8 @@ static bool TryExtendTextSelectionFromKey(MainWindow* win, WPARAM key) {
 }
 
 static void CancelDragOnEsc(MainWindow* win) {
-    // a hovered comment's card doesn't take the focus, so its Esc is here
-    if (IsAnnotationTextPopupFromHover(win)) {
+    // a card not opened by a click doesn't take the focus, so its Esc is here
+    if (IsAnnotationTextPopupShown(win)) {
         Annotation* annot = AnnotationTextPopupAnnot(win);
         HideAnnotationTextPopup(win);
         CommentHoverDismissed(win, annot);
