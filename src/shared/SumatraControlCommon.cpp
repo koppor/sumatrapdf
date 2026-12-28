@@ -2,6 +2,7 @@
    License: GPLv3 */
 
 #include "base/Base.h"
+#include "base/File.h"
 #include "base/UITask.h"
 #include "base/Pixmap.h"
 #include "gui/UIModels.h"
@@ -21,6 +22,8 @@
 #include "SumatraTest.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
 #include "AnnotPlacement.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
@@ -34,6 +37,9 @@
 #include "ImageSaveCropResize.h"
 #include "base/GuessFileType.h"
 #include "FindWindow.h"
+#include "FindInFilesCommon.h"
+#include "ProgressUpdateUI.h"
+#include "TextSearch.h"
 #include "FindBar.h"
 #include "Toolbar.h"
 #include "LinkFollow.h"
@@ -61,6 +67,7 @@
 #include "PdfToolsCommon.h"
 #include "SumatraPDFCommon.h"
 #include "SumatraControl.h"
+#include "Cli.h"
 #include "SumatraControlCommon.h"
 #include "MarginGaps.h"
 
@@ -77,6 +84,116 @@ void LayoutProbeNote(MainWindow* win) {
 // Parts of the -dbg-control channel that orig and ng have in common. ng has no
 // listener thread on wasm, so nothing calls them there.
 #if !OS_WASM
+
+// Window MCP has no general control or file API. While the stdio thread
+// waits, use the UI's document and selection only on the UI thread.
+struct WindowMcpTask {
+    WindowMcpRequest* request;
+    DoneEvent done;
+};
+
+static void HandleWindowMcp(WindowMcpTask* task) {
+    defer {
+        task->done.Set();
+    };
+    auto& req = *task->request;
+    MainWindow* win = len(gWindows) ? gWindows[0] : nullptr;
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    EngineBase* engine = tab ? tab->GetEngine() : nullptr;
+    if (!engine || !tab->ctrl || !str::Eq(path::NormalizeTemp(tab->filePath), req.document)) {
+        req.error = StrL("the shared document must be loaded and selected in the original window");
+        return;
+    }
+    if (!HasPermission(Perm::DiskAccess | Perm::CopySelection) || !engine->allowsCopyingText) {
+        req.error = StrL("copying from this document is disabled");
+        return;
+    }
+    if (str::Eq(req.tool, StrL("go_to_page"))) {
+        if (!tab->ctrl->ValidPageNo(req.page)) {
+            req.error = StrL("page outside the document");
+            return;
+        }
+        tab->ctrl->GoToPage(req.page, true);
+    } else if (str::Eq(req.tool, StrL("selection"))) {
+        bool textOnly = false;
+        req.selection.Append(GetSelectedTextTemp(tab, StrL("\n"), textOnly));
+    } else if (str::Eq(req.tool, StrL("highlight_selection"))) {
+        AnnotCreateArgs args{AnnotationType::Highlight};
+        if (!EngineMupdfIsPdf(engine) || !win->showSelection || !tab->selectionOnPage ||
+            !MakeAnnotationsFromSelection(tab, &args)) {
+            req.error = StrL("select text or an area in an editable PDF first");
+            return;
+        }
+        RefreshAnnotationLists(tab);
+        MainWindowRerender(win);
+    } else if (req.command) {
+        RunWindowRead(req, engine);
+    }
+    req.page = tab->ctrl->CurrentPageNo();
+}
+
+void DispatchWindowMcp(WindowMcpRequest& req) {
+    WindowMcpTask task{&req};
+    uitask::Post(MkFunc0(HandleWindowMcp, &task), "WindowMcp");
+    task.done.Wait();
+}
+
+void TestSplitView(ControlRequest* req) {
+    auto* win = len(gWindows) ? gWindows[0] : nullptr;
+    if (str::Eq(StringArg(req, 0), StrL("compare"))) {
+        AppendTestResult(req, 0, ComparisonStatusTemp(win));
+        return;
+    }
+    auto* other = SplitOther(win);
+    if (!other) {
+        AppendTestResult(req, 0, StrL("closed"));
+        return;
+    }
+    auto* dm = win->AsFixed();
+    auto size = dm->totalViewPortSize;
+    auto size2 = other->totalViewPortSize;
+    AppendTestResult(
+        req, 0,
+        fmt("%d %d %d %d %d %d %d %d %d %d %d", dm->CurrentPageNo(), other->CurrentPageNo(), (int)dm->splitStacked,
+            (int)dm->splitSecond, (int)(dm->GetEngine() == other->GetEngine()), size.dx, size.dy, size2.dx, size2.dy,
+            (int)dm->GetZoomVirtual(), (int)other->GetZoomVirtual()));
+}
+
+void TestFindInFiles(ControlRequest* req) {
+    MainWindow* win = nullptr;
+    auto* search = FileSearchForTest(&win);
+    if (!search) {
+        AppendTestResult(req, 1, StrL("closed"));
+        return;
+    }
+    Str op = StringArg(req, 0);
+    if (str::Eq(op, StrL("start"))) {
+        Str opts = StringArg(req, 3);
+        search->Start(StringArg(req, 1), StringArg(req, 2), str::Contains(opts, StrL("tabs")),
+                      str::Contains(opts, StrL("recursive")), str::Contains(opts, StrL("regex")),
+                      str::Contains(opts, StrL("case")));
+    } else if (str::Eq(op, StrL("stop"))) {
+        search->Stop();
+    } else if (str::Eq(op, StrL("open"))) {
+        i32 index = -1;
+        IntArg(req, 1, index);
+        search->Open(win, index);
+        DisplayModel* dm = win->AsFixed();
+        if (dm) {
+            AppendTestResult(req, 0,
+                             fmt("%s %d %s", win->ctrl->GetFilePath(), dm->textSearch->startPage,
+                                 dm->textSearch->ExtractTextTemp(StrL(" "))));
+            return;
+        }
+    }
+    str::Builder out;
+    out.Append(fmt("running=%d %s\n", search->job ? 1 : 0, search->status));
+    for (auto& row : search->rows) {
+        out.Append(row.page ? row.label : row.path);
+        out.AppendChar('\n');
+    }
+    AppendTestResult(req, 0, ToStrTemp(out));
+}
 
 void TestPdfAdjustment(ControlRequest* req) {
     WindowTab* tab = len(gWindows) ? gWindows[0]->CurrentTab() : nullptr;
@@ -744,6 +861,63 @@ TempStr ContentEditTestResultTemp(Str op, Str pageArg, Str idxArg, Str a, Str b,
     DisplayModel* dm = win && win->IsDocLoaded() ? win->AsFixed() : nullptr;
     if (!dm) {
         return fmt("NOTREADY no-doc\n");
+    }
+    if (str::Eq(op, StrL("export-review"))) {
+        Str err = ExportAnnotationsTemp(win->CurrentTab(), pageArg);
+        *exitCodeOut = len(err) ? 2 : 0;
+        return fmt("%s", len(err) ? err : StrL("OK"));
+    }
+    if (str::Eq(op, StrL("review"))) {
+        Vec<Annotation*> annots;
+        auto* engine = dm->GetEngine();
+        int page = ParseInt(pageArg);
+        if (page < 1 || page > dm->PageCount()) return fmt("ERR bad page");
+        EngineMupdfLoadAnnotsForPage(engine, page);
+        EngineMupdfGetPageAnnotations(engine, page, annots);
+        int index = ParseInt(idxArg);
+        if (!VecIsValidIndex(annots, index)) return fmt("ERR bad annotation");
+        auto* annot = annots[index];
+        SetSelectedAnnotation(win->CurrentTab(), annot);
+        if (len(a)) SetReviewStatus(annot, (ReviewStatus)ParseInt(a));
+        *exitCodeOut = 0;
+        return fmt("OK %s", ReviewLabel(GetReviewStatus(annot)));
+    }
+    if (str::Eq(op, StrL("pdf-size"))) {
+        PdfSizeBreakdown sizes;
+        if (!EngineMupdfSizeBreakdown(dm->GetEngine(), sizes)) return fmt("ERR unavailable");
+        *exitCodeOut = 0;
+        return fmt("%lld %lld %lld %lld %lld %lld", sizes.total, sizes.images, sizes.fonts, sizes.content,
+                   sizes.attachments, sizes.other);
+    }
+    // Drive the same fields, validation and action as both PDF tool dialogs.
+    if (str::Eq(op, StrL("pdf-tool"))) {
+        int cmd = GetCommandIdByName(pageArg);
+        auto* tab = win->CurrentTab();
+        if (!IsPdfDoc(tab) || !len(PdfLayoutTitle(cmd))) return fmt("ERR not a PDF tool");
+        PdfLayoutForm form;
+        form.Init(cmd, tab, dm->CurrentPageNo());
+        StrVec fields;
+        Split(&fields, idxArg, StrL("\t"), false);
+        if (len(fields) != form.n) return fmt("ERR expected %d fields, got %d", form.n, len(fields));
+        for (int i = 0; i < form.n; i++) {
+            auto* field = form.rows[i];
+            if (len(field->choices)) {
+                field->sel = ParseInt(fields[i]);
+                if (field->sel < 0 || field->sel >= len(field->choices)) return fmt("ERR bad choice");
+            } else
+                field->text = fields[i];
+        }
+        Str err = form.Validate(dm->PageCount(), tab->filePath, a);
+        if (len(err)) return fmt("ERR %s", err);
+        if (form.InPlace())
+            form.RunInPlace(tab, str::Eq(b, StrL("next")));
+        else {
+            auto* job = form.NewJob(dm->GetEngine(), tab->filePath, a);
+            if (!job || RunPdfToolJobNow(job) != 0) return fmt("ERR save failed");
+        }
+        *exitCodeOut = 0;
+        if (form.presetCommand) return fmt("OK %s", FindCustomCommand(form.presetCommand)->definition);
+        return fmt("OK %s", form.Hint());
     }
     if (str::Eq(op, StrL("mode"))) {
         bool want = str::Eq(pageArg, StrL("on"));

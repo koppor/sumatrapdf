@@ -126,6 +126,9 @@ EXPORTS
 
 
 	fz_register_document_handlers
+	fz_regcomp
+	fz_regexec
+	fz_regfree
 
 	fz_count_chapters
 
@@ -174,6 +177,8 @@ EXPORTS
 
 	pdf_save_document
 	pdf_set_page_box
+	pdf_set_page_labels
+	fz_set_metadata
 
 	pdf_redact_page
 
@@ -211,11 +216,16 @@ EXPORTS
 
 
 	fz_new_pdf_writer
+	fz_new_docx_writer
 
 	fz_close_document_writer
 
 	fz_drop_document_writer
 
+	pdf_cache_object
+	pdf_count_objects
+	pdf_dict_get_int64
+	pdf_object_exists
 	pdf_obj_num_is_stream
 
 	pdf_dict_get_inheritable
@@ -672,6 +682,7 @@ EXPORTS
 	fz_rotate
 
 
+	fz_tolower
 	fz_translate
 
 	fz_pre_translate
@@ -1029,6 +1040,7 @@ EXPORTS
 	pdf_create_annot
 
 	pdf_delete_annot
+	pdf_delete_page_labels
 
 	pdf_run_annot
 
@@ -1332,6 +1344,7 @@ EXPORTS
 
 
 	pdf_load_stream
+	pdf_open_contents_stream
 
 	pdf_load_stream_or_string_as_utf8
 
@@ -1669,6 +1682,7 @@ EXPORTS
 ; signature field
 
 	pkcs7_windows_read_pfx
+	pkcs7_windows_signer_sha256
 	pkcs7_windows_read_store
 	pdf_drop_signer
 	pdf_sign_signature

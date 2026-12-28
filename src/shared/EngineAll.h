@@ -193,6 +193,32 @@ struct PdfMergePage {
 };
 bool EngineMupdfMergePdfs(const Vec<PdfMergeSource>& srcs, const Vec<PdfMergePage>& pages, Str destPath);
 
+struct PdfSheetLayout {
+    SizeF size;
+    int columns = 1;
+    int rows = 1;
+    float margin = 0;
+    float gutter = 0;
+    bool autoRotate = false;
+};
+// Cells are in reading order, left to right then top to bottom. Zero leaves a cell blank.
+bool EngineMupdfImpose(const PdfMergeSource&, const Vec<int>& cells, const PdfSheetLayout&, Str destPath);
+
+struct PdfPageResize {
+    SizeF size; // empty to grow the visible page by the four margins
+    float left = 0, top = 0, right = 0, bottom = 0;
+    bool center = false;
+};
+bool EngineMupdfResizePages(EngineBase*, const Vec<int>& pages, const PdfPageResize&, Str destPath);
+
+struct PdfReplacement {
+    int basePage = 0; // 1-based, zero appends a page
+    int revisedPage = 0;
+    Str label;
+};
+bool EngineMupdfReplacePages(const PdfMergeSource& base, const PdfMergeSource& revised, const Vec<PdfReplacement>&,
+                             Str destPath);
+
 bool EngineMupdfIsPdf(EngineBase* engine);
 
 // text drawn on a page of a PDF over its content: a watermark (Diagonal: across
@@ -247,8 +273,17 @@ struct StyledPage {
     Vec<StyledImage> images;
     ~StyledPage();
 };
+enum class StyledImages {
+    None,
+    Bounds,
+    Png
+};
 // false if the page has no structured text (not a mupdf document, an error)
-bool EngineMupdfGetStyledPage(EngineBase* engine, int pageNo, StyledPage& out);
+bool EngineMupdfGetStyledPage(EngineBase* engine, int pageNo, StyledPage& out, StyledImages images = StyledImages::Png);
+struct PdfSizeBreakdown {
+    i64 total = 0, images = 0, fonts = 0, content = 0, attachments = 0, other = 0;
+};
+bool EngineMupdfSizeBreakdown(EngineBase*, PdfSizeBreakdown&);
 bool EngineMupdfIsEncrypted(EngineBase* engine);
 bool EngineMupdfHasRestrictions(EngineBase* engine);
 bool EngineMupdfHeadingTocPending(EngineBase* engine);
@@ -261,6 +296,21 @@ void EngineMupdfStartHeadingToc(EngineBase* engine, const Func0& onDone, Heading
 void EngineMupdfCancelHeadingToc(EngineBase* engine);
 TempStr EngineMupdfToolPasswordTemp(EngineBase* engine, Str srcPath);
 bool EngineMupdfSaveUpdated(EngineBase* engine, Str path, const ShowErrorCb& showErrorFunc);
+bool EngineMupdfSetInfo(EngineBase*, Str key, Str value);
+// Page numbers are one-based. The prefix is borrowed (temporary on read).
+struct PdfLabelRange {
+    int first = 1;
+    int last = 0; // zero keeps the next existing section boundary
+    int start = 1;
+    char style = 'D'; // PDF /S, zero for prefix only, '-' to reset
+    Str prefix;
+    bool restart = false;
+};
+PdfLabelRange EngineMupdfLabelRangeTemp(EngineBase*, int page);
+bool EngineMupdfSetPageLabels(EngineBase*, const PdfLabelRange&);
+TempStr PdfPageLabelTemp(const PdfLabelRange&, int page);
+void EngineMupdfIncludeCustomPageLabels(EngineBase*);
+bool EngineMupdfAddLink(EngineBase*, int pageNo, RectF box, Str uri);
 bool EngineMupdfSaveCopy(EngineBase* engine, Str path);
 bool EngineMupdfSaveCropped(EngineBase* engine, Str path, const Vec<RectF>& cropBoxes);
 Pixmap* RenderPdfAdjustment(EngineBase*, int pageNo, PdfPageAdjustment, int maxSize);
@@ -296,6 +346,9 @@ enum class PdfBookmarkEdit {
     MoveInto
 };
 bool EngineCanEditBookmark(EngineBase*, int bookmarkId, PdfBookmarkEdit);
+// Indexed by the one-based outline IDs. Selecting a parent includes its subtree.
+int EnginePdfBookmarkCount(EngineBase*, const Vec<u8>* selection = nullptr);
+bool EngineDeletePdfBookmarks(EngineBase*, const Vec<u8>& selection);
 // pos: where on pageNo the bookmark goes to (page coordinates); a negative x
 // or y leaves that one unset (keep the reader's horizontal position / the
 // page top)
@@ -315,6 +368,7 @@ constexpr int kPdfSignDefaultAppearance =
     kPdfSignShowLabels | kPdfSignShowDN | kPdfSignShowDate | kPdfSignShowTextName | kPdfSignShowGraphicName;
 
 struct PdfSignArgs {
+    Str requiredSha256;       // MCP: fingerprint of the only certificate authorized to sign
     Str certPath;             // .pfx / .p12 holding the certificate + private key
     Str certPassword;         // password protecting it, may be empty
     Str certThumbprint;       // SHA-1 of a CurrentUser\MY cert; if set, used instead of certPath
@@ -345,8 +399,12 @@ int EngineMupdfCountSignedSignatures(EngineBase*);
 bool EngineMupdfHasOfdSignatures(EngineBase*);
 bool EngineMupdfIsOfd(EngineBase*);
 bool EngineMupdfSaveAsPdf(EngineBase*, Str destPath);
+bool EngineMupdfSaveAsDocx(EngineBase*, const Vec<int>& pages, Str destPath);
 bool EngineMupdfExtractPagesToPdf(EngineBase*, const Vec<int>& pages, Str destPath);
 bool IsUnsignedSignatureWidget(Annotation*, TempStr* fieldNameOut);
+#if OS_WIN
+TempStr SigningCertificateSha256Temp(Str path, Str password);
+#endif
 bool EngineMupdfSignDocument(EngineBase*, const PdfSignArgs&, Str* errOut);
 // a signature field's check, for `cli verify`
 struct PdfSigCheck {

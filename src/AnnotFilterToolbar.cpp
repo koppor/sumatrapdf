@@ -425,7 +425,8 @@ static void OnListDoubleClick(AnnotFilterToolbar* f, Point pt) {
             bool hasMeta = len(Author(annot)) > 0 || len(FormatPdfDateLocalTimeTemp(ModificationDate(annot))) > 0;
             int metaTop = rc.y + DpiScale(kExpandedRowPadY) + lineDy;
             if (hasMeta && pt.y >= metaTop && pt.y < metaTop + lineDy) {
-                field = pt.x < rc.x + rc.dx / 2 ? AnnotRowField::Author : AnnotRowField::Date;
+                bool left = pt.x < rc.x + rc.dx / 2;
+                field = left != IsUIRtl() ? AnnotRowField::Author : AnnotRowField::Date;
             }
         }
     }
@@ -797,6 +798,7 @@ static void OnListContextMenu(AnnotFilterToolbar* f, VirtMouseEvent* ev) {
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, w->hwnd, nullptr);
     DestroyMenu(menu);
 
+    if (RunReviewMenu(tab, annot, (AnnotListMenu)cmd)) return;
     switch ((AnnotListMenu)cmd) {
         case AnnotListMenu::CopyComment:
             CopyTextToClipboard(Contents(annot));
@@ -963,11 +965,12 @@ static void StartInlineEdit(AnnotFilterToolbar* f) {
         str::NormalizeNewlinesToLFInPlace(initial);
         initial = str::LFToCRLFTemp(initial);
     } else {
-        // over the author (left half) or the date (right half) of the meta line
+        // over the author or the date on the meta line
         int top = rc.y + DpiScale(kExpandedRowPadY) + lineDy - DpiScale(2);
         int dy = lineDy + DpiScale(6);
         int half = rc.dx / 2;
-        int x = field == AnnotRowField::Author ? rc.x : rc.x + half;
+        bool left = (field == AnnotRowField::Author) != IsUIRtl();
+        int x = left ? rc.x : rc.Right() - half;
         editRc = {x, top, half, dy};
         initial = field == AnnotRowField::Author ? str::DupTemp(Author(annot))
                                                  : FormatPdfDateLocalTimeTemp(ModificationDate(annot));
@@ -1286,7 +1289,6 @@ bool AnnotFilterWindow::Create(MainWindow* mainWin) {
         args.font = GetAppFont();
         args.isRtl = IsUIRtl();
         args.withFrame = true;
-        args.noTheme = true;
         args.selectAllOnFocus = true;
         args.centerTextVert = true;
         args.marginLeft = UiEdgeDx();
@@ -1300,7 +1302,7 @@ bool AnnotFilterWindow::Create(MainWindow* mainWin) {
     }
 
     {
-        listBox = new VirtListBox();
+        listBox = new VirtListBox(IsUIRtl());
         WireListBox(f, listBox, GetDpi());
         listBox->multiSelect = true;
         listBox->SetFlag(vwfFocusable, true);

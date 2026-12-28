@@ -36,6 +36,7 @@
 #include "ExternalViewers.h"
 #include "Flags.h"
 #include "DisplayModel.h"
+#include "ComparePdf.h"
 #include "Selection.h"
 #include "Theme.h"
 #include "Notifications.h"
@@ -154,6 +155,7 @@ struct PdfToolDialog : WindowBase {
     Edit* NewEdit(Str text, PlatformFont* font, bool isPassword = false);
     HBox* AddLine(Str label);
     Edit* AddLineEdit(Str text, bool isPassword = false);
+    DropDown* AddOptions(Str label, StrVec& items);
     VirtText* AddLineMeta();
     void SetMeta(Str s, bool ok);
     void AddFilesBlock(Str destPath, WStr filter, WStr defExt, bool withFormat = false);
@@ -521,7 +523,7 @@ void PdfToolDialog::FinishDialog(Edit* focusOn) {
     HwndCenterDialog(hwnd, GetWindow(hwnd, GW_OWNER));
     UpdateTheme();
     SetIsVisible(true);
-    EditSetFocus(focusOn);
+    if (focusOn) EditSetFocus(focusOn);
 }
 
 // stays disabled while the tool runs
@@ -786,31 +788,47 @@ void ShowPdfExtractTextDialog(MainWindow* win) {
     }
 }
 
-// --- Export as Markdown dialog ---
+// --- Export as Markdown / to Word / to Excel ---
 
-struct PdfExportMarkdownDialog : PdfPagesDialog {
-    bool Create(MainWindow* win, WindowTab* tab);
+struct DocumentExportDialog : PdfPagesDialog {
+    int cmdId = 0;
+
+    bool Create(MainWindow* win, WindowTab* tab, int cmd);
+    void Refresh();
     void DoIt(VirtMouseEvent* ev = nullptr) override;
+    void JobEnded() override { Refresh(); }
 };
 
-// the pages picked as Markdown next to the document, as `cli markdown` writes
-// them (pictures in <name>_images)
-void PdfExportMarkdownDialog::DoIt(VirtMouseEvent*) {
+void DocumentExportDialog::Refresh() {
+    UpdatePages();
+    Str dest = destEdit->GetTextTemp();
+    if (!DocumentExportPathOk(cmdId, dest)) {
+        SetActionEnabled(false);
+    }
+    hintText->SetText(DocumentExportHint(cmdId, dest));
+    DoLayout();
+}
+
+void DocumentExportDialog::DoIt(VirtMouseEvent*) {
     TempStr destPath = destEdit->GetTextTemp();
     Vec<int> pages;
-    if (len(destPath) == 0 || !PageRangeOk(pagesEdit->GetTextTemp(), pageCount, true, pages)) {
+    if (!DocumentExportPathOk(cmdId, destPath) || !PageRangeOk(pagesEdit->GetTextTemp(), pageCount, true, pages)) {
         return;
     }
     WindowTab* tab = SrcTab();
+    if (cmdId != CmdExportMarkdown) {
+        if (auto* work = NewOfficeExportJob(tab, cmdId, pages, destPath)) {
+            RunJob(work);
+        }
+        return;
+    }
     EngineBase* engine = tab ? tab->GetEngine() : nullptr;
     if (!engine) {
         return;
     }
-    logf("PdfExportMarkdownDoIt: %d pages of '%s' to '%s'\n", len(pages), srcPath, destPath);
     TempStr md = DocumentToMarkdownTemp(engine, pages, destPath, MarkdownOpts{}, nullptr);
     if (!file::WriteFile(destPath, md)) {
-        logf("PdfExportMarkdownDoIt: failed to write '%s'\n", destPath);
-        MessageBoxWarning(hwnd, Tr("Failed to save a file"), Tr("Export as Markdown"));
+        MessageBoxWarning(hwnd, Tr("Failed to save a file"), DocumentExportTitle(cmdId));
         return;
     }
     TempStr path = str::DupTemp(destPath);
@@ -818,33 +836,40 @@ void PdfExportMarkdownDialog::DoIt(VirtMouseEvent*) {
     ShowToolOutput(path);
 }
 
-bool PdfExportMarkdownDialog::Create(MainWindow* w, WindowTab* tab) {
-    if (!CreateToolDialog(w, tab, Tr("Export as Markdown"))) {
+bool DocumentExportDialog::Create(MainWindow* w, WindowTab* tab, int cmd) {
+    cmdId = cmd;
+    if (!CreateToolDialog(w, tab, DocumentExportTitle(cmdId))) {
         return false;
     }
     pageCount = w->ctrl ? w->ctrl->PageCount() : 1;
     AddPagesLine(fmt("1-%d", pageCount));
-    TempStr mdPath = str::JoinTemp(path::GetPathNoExtTemp(srcPath), StrL(".md"));
-    AddFilesBlock(MakeUniqueFilePathTemp(mdPath), L"Markdown Files\0*.md\0All Files\0*.*\0", L"md");
-    AddFooter(Tr("Export"), PageRangeHint());
+    Str ext = DocumentExportExt(cmdId);
+    Str dest = MakeUniqueFilePathTemp(str::JoinTemp(path::GetPathNoExtTemp(srcPath), ext));
+    if (cmdId == CmdExportWord) {
+        AddFilesBlock(dest, L"Word Documents\0*.docx\0All Files\0*.*\0", L"docx");
+    } else if (cmdId == CmdExportJson) {
+        AddFilesBlock(dest, L"JSON Files\0*.json\0All Files\0*.*\0", L"json");
+    } else if (cmdId == CmdExportExcel) {
+        AddFilesBlock(dest, L"Excel Workbooks\0*.xlsx\0All Files\0*.*\0", L"xlsx");
+    } else {
+        AddFilesBlock(dest, L"Markdown Files\0*.md\0All Files\0*.*\0", L"md");
+    }
+    AddFooter(Tr("Export"), DocumentExportHint(cmdId, dest));
     FinishDialog(pagesEdit);
-    pagesEdit->onTextChanged = MkMethod0<PdfPagesDialog, &PdfPagesDialog::UpdatePages>(this);
-    UpdatePages();
+    auto refresh = MkMethod0<DocumentExportDialog, &DocumentExportDialog::Refresh>(this);
+    pagesEdit->onTextChanged = refresh;
+    destEdit->onTextChanged = refresh;
+    Refresh();
     return true;
 }
 
-void ShowExportMarkdownDialog(MainWindow* win) {
-    if (!win || !win->IsDocLoaded()) {
+void ShowDocumentExportDialog(MainWindow* win, int cmdId) {
+    WindowTab* tab = win && win->IsDocLoaded() ? win->CurrentTab() : nullptr;
+    if (!tab || !len(tab->filePath) || (cmdId != CmdExportMarkdown && !CanExportOffice(tab))) {
         return;
     }
-    WindowTab* tab = win->CurrentTab();
-    if (!tab || len(tab->filePath) == 0) {
-        return;
-    }
-    logf("ShowExportMarkdownDialog: opening for '%s'\n", tab->filePath);
-
-    auto* dlg = new PdfExportMarkdownDialog();
-    if (!dlg->Create(win, tab)) {
+    auto* dlg = new DocumentExportDialog();
+    if (!dlg->Create(win, tab, cmdId)) {
         delete dlg;
     }
 }
@@ -894,6 +919,11 @@ bool PdfCompressDialog::Create(MainWindow* w, WindowTab* tab) {
     if (!CreateToolDialog(w, tab, Tr("Compress PDF"))) {
         return false;
     }
+    PdfSizeBreakdown sizes;
+    if (!EngineMupdfSizeBreakdown(tab->GetEngine(), sizes)) sizes = {};
+    StrVec lines;
+    PdfSizeLines(sizes, lines);
+    for (Str line : lines) AddLine({})->AddChild(NewLabel(line, fontText, colTxt));
     AddLine(Tr("Pictures"));
     auto* dd = new DropDown();
     DropDown::CreateArgs args;
@@ -1242,6 +1272,122 @@ void ShowPdfEncryptDialog(MainWindow* win) {
     }
 }
 
+struct PdfLayoutDialog : PdfToolDialog {
+    PdfLayoutForm form;
+    Edit* edits[dimofi(form.rows)]{};
+    DropDown* drops[dimofi(form.rows)]{};
+    int pageCount = 0;
+
+    void FindNextMatch(VirtMouseEvent*) {
+        Refresh();
+        form.RunInPlace(SrcTab(), true);
+        Refresh();
+    }
+
+    void BrowseRevision(VirtMouseEvent*) {
+        HWND owner = hwnd;
+        Str path = PickPdfFilePathTemp(owner);
+        if (IsWindow(owner) && len(path)) {
+            edits[0]->SetText(path);
+        }
+    }
+
+    void Refresh() {
+        for (int i = 0; i < form.n; i++) {
+            if (edits[i]) {
+                form.rows[i]->text = edits[i]->GetTextTemp();
+            } else {
+                form.rows[i]->sel = std::max(0, CbGetCurrentSelection(drops[i]));
+            }
+        }
+        Str error = form.Validate(pageCount, srcPath, destEdit ? destEdit->GetTextTemp() : TempStr{});
+        actionBtn->SetText(form.ActionText());
+        if (footerBtn) SetDlgButtonEnabled(footerBtn, DlgButtonStyle::Ghost, !len(error));
+        hintText->SetText(len(error) ? error : form.Hint());
+        SetActionEnabled(!len(error));
+        DoLayout();
+    }
+
+    void JobEnded() override { Refresh(); }
+
+    void DoIt(VirtMouseEvent*) override {
+        Refresh();
+        auto* tab = SrcTab();
+        if (form.InPlace()) {
+            if (!len(form.Validate(pageCount, srcPath, {}))) form.RunInPlace(tab);
+            if (form.done) {
+                int command = form.presetCommand;
+                HWND frame = win->hwndFrame;
+                OnCancel();
+                if (command) HwndPostCommand(frame, command);
+                return;
+            }
+            Refresh();
+            return;
+        }
+        auto* work = form.NewJob(tab ? tab->GetEngine() : nullptr, srcPath, destEdit->GetTextTemp());
+        if (work) {
+            RunJob(work);
+        }
+    }
+
+    bool Create(MainWindow* w, WindowTab* tab, int cmdId) {
+        if (!CreateToolDialog(w, tab, PdfLayoutTitle(cmdId))) {
+            return false;
+        }
+        pageCount = tab->GetEngine()->PageCount();
+        form.Init(cmdId, tab, w->ctrl->CurrentPageNo());
+        for (int i = 0; i < form.n; i++) {
+            auto* field = form.rows[i];
+            if (len(field->choices)) {
+                drops[i] = AddOptions(field->label, field->choices);
+                CbSetCurrentSelection(drops[i], field->sel);
+                continue;
+            }
+            auto* row = AddLine(field->label);
+            edits[i] = AddLineEdit(field->text);
+            if (len(field->note)) {
+                row->AddChild(NewLabel(field->note, fontMeta, colMuted));
+            }
+            if (field == &form.revised) {
+                auto* btn = NewDlgButton(hwnd, Tr("Browse..."), fontMeta, DlgButtonStyle::Ghost, false);
+                btn->onClick = MkMethod1<PdfLayoutDialog, VirtMouseEvent*, &PdfLayoutDialog::BrowseRevision>(this);
+                row->AddChild(btn);
+            }
+        }
+        if (!form.InPlace())
+            AddFilesBlock(MakeUniqueFilePathTemp(srcPath), L"PDF Files\0*.pdf\0All Files\0*.*\0", L"pdf");
+        AddFooter(form.ActionText(), form.Hint(), form.IsSearch() ? Tr("Find Next") : Str{});
+        if (footerBtn) {
+            footerBtn->SetIsVisible(true);
+            footerBtn->onClick = MkMethod1<PdfLayoutDialog, VirtMouseEvent*, &PdfLayoutDialog::FindNextMatch>(this);
+        }
+        FinishDialog(edits[0]);
+        auto refresh = MkMethod0<PdfLayoutDialog, &PdfLayoutDialog::Refresh>(this);
+        if (destEdit) destEdit->onTextChanged = refresh;
+        for (int i = 0; i < form.n; i++) {
+            if (edits[i]) {
+                edits[i]->onTextChanged = refresh;
+            } else {
+                drops[i]->onSelectionChanged = refresh;
+            }
+        }
+        Refresh();
+        return true;
+    }
+};
+
+void ShowPdfLayoutDialog(MainWindow* win, int cmdId) {
+    auto* tab = win ? win->CurrentTab() : nullptr;
+    if (!tab || !len(tab->filePath) || !IsPdfDoc(tab) || !HasPermission(Perm::DiskAccess)) {
+        return;
+    }
+    auto* dlg = new PdfLayoutDialog();
+    if (!dlg->Create(win, tab, cmdId)) {
+        delete dlg;
+    }
+}
+
 // --- Add Watermark / Add Page Numbers dialogs ---
 
 // text on the pages of a copy of the PDF: a watermark across them, or page
@@ -1375,7 +1521,6 @@ struct PdfAdjustDialog : PdfPagesDialog {
     EngineBase* PreviewEngine();
     bool ReadInput(Vec<int>& pages, PdfPageAdjustment& adjustment);
     bool CanSave(PdfPageAdjustment adjustment, Str dest);
-    DropDown* AddOptions(Str label, StrVec& items);
     void Refresh();
     void Detect(VirtMouseEvent*);
     void DoIt(VirtMouseEvent*) override;
@@ -1453,7 +1598,7 @@ void PdfAdjustDialog::DoIt(VirtMouseEvent*) {
     }
 }
 
-DropDown* PdfAdjustDialog::AddOptions(Str label, StrVec& items) {
+DropDown* PdfToolDialog::AddOptions(Str label, StrVec& items) {
     auto* row = AddLine(label);
     auto* dd = new DropDown();
     DropDown::CreateArgs args;
@@ -2647,6 +2792,30 @@ void MakePdfFromImages(MainWindow* win) {
     StartLoadDocument(&args);
 }
 
+void PromptComparePdf(MainWindow* win) {
+    auto* tab = win->CurrentTab();
+    StrVec files;
+    Str path = TakeTestOpenFileNames(files) && len(files) ? files[0] : PickPdfFilePathTemp(win->hwndFrame);
+    if (IsMainWindowValidAndNotClosing(win) && win->CurrentTab() == tab) {
+        CompareWithPdfPath(win, path);
+    }
+}
+
+void PromptSaveOverlay(MainWindow* win) {
+    WCHAR name[MAX_PATH + 1] = L"overlay.pdf";
+    OPENFILENAME ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = win->hwndFrame;
+    ofn.lpstrFile = name;
+    ofn.nMaxFile = dimof(name);
+    ofn.lpstrFilter = L"PDF\0*.pdf\0";
+    ofn.lpstrDefExt = L"pdf";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (ShowSaveFileDialog(&ofn) && IsMainWindowValidAndNotClosing(win)) {
+        SaveComparisonOverlay(win, ToUtf8Temp(name));
+    }
+}
+
 // Export Annotations (CmdExportAnnotations): the PDF's annotations, unsaved
 // ones too, as Markdown or CSV, to a file the Save As dialog picks
 void ExportAnnotations(MainWindow* win) {
@@ -2662,13 +2831,13 @@ void ExportAnnotations(MainWindow* win) {
     ofn.hwndOwner = win->hwndFrame;
     ofn.lpstrFile = dstFileName;
     ofn.nMaxFile = dimof(dstFileName);
-    ofn.lpstrFilter = L"Markdown\0*.md\0CSV\0*.csv\0";
+    ofn.lpstrFilter = L"Markdown\0*.md\0CSV\0*.csv\0PDF\0*.pdf\0";
     ofn.lpstrDefExt = L"md";
     if (!ShowSaveFileDialog(&ofn)) {
         return;
     }
     TempStr dest = ToUtf8Temp(dstFileName);
-    TempStr err = ExportAnnotationsTemp(engine, tab->filePath, dest);
+    TempStr err = ExportAnnotationsTemp(tab, dest);
     if (len(err) > 0) {
         ShowWarningNotification(win, err, kNotif5SecsTimeOut);
         return;

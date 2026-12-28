@@ -230,7 +230,8 @@ void TabCtrl::Paint(VirtPaintCtx& ctx) {
     HWND hwnd = GetHwnd();
     Rect r = ctx.bounds;
     Color tabBgCol = BgColor();
-    Color textColor = TabTextColorForBackground(GetColor(kColTabText), tabBgCol);
+    Color activeText = IsSelected() ? GetColor(kColTabActiveText) : kColorUnset;
+    Color textColor = TabTextColorForBackground(GetColor(kColTabText), tabBgCol, activeText);
     if (ti->isError) {
         // a tab whose document failed to load shows its title in red, shaded
         // to stay readable on light and dark tab backgrounds
@@ -246,7 +247,11 @@ void TabCtrl::Paint(VirtPaintCtx& ctx) {
     TabGroupInfo* group = tabsCtrl->FindGroup(ti->groupId);
     if (group) {
         int stripe = DpiScale(kGroupStripeDy);
-        gfx->FillRect({r.x, r.Bottom() - stripe, r.dx, stripe}, group->color);
+        if (tabsCtrl->rowDy) {
+            gfx->FillRect({isRtl ? r.Right() - stripe : r.x, r.y, stripe, r.dy}, group->color);
+        } else {
+            gfx->FillRect({r.x, r.Bottom() - stripe, r.dx, stripe}, group->color);
+        }
     }
 
     // draw text — inset from the close glyph (size varies with tab height),
@@ -293,7 +298,7 @@ void TabCtrl::Paint(VirtPaintCtx& ctx) {
     }
 
     u32 fmt = gfxTextEllipsis | gfxTextVCenter | (isRtl ? gfxTextRight : gfxTextLeft);
-    if (ti->fitToLabel) {
+    if (ti->fitToLabel && !tabsCtrl->rowDy) {
         // the margins are the tab's own: see FitToLabelDx(). The label keeps its
         // place whether the ✕ shows or not
         rFile = r;
@@ -306,6 +311,13 @@ void TabCtrl::Paint(VirtPaintCtx& ctx) {
         }
         fmt = gfxTextEllipsis | gfxTextVCenter | gfxTextCenter;
     }
+    // Reserve room before ellipsizing so the dot never covers a glyph.
+    int dotRadius = DpiScale(3);
+    int dotRoom = 3 * dotRadius;
+    bool showDot = ti->isDirty && rFile.dx >= dotRoom;
+    if (showDot) {
+        rFile.SubLR(isRtl ? dotRoom : 0, isRtl ? 0 : dotRoom);
+    }
     gfx->DrawText(ti->text, rFile, fmt, font, textColor);
     if (pageDx > 0) {
         Color pageCol = AccentColor(textColor, 40);
@@ -314,14 +326,10 @@ void TabCtrl::Paint(VirtPaintCtx& ctx) {
     }
 
     // draw red dot after tab text for dirty (unsaved) tabs
-    if (ti->isDirty) {
-        int dotRadius = DpiScale(3);
-        // the text may have been ellipsized, so the dot goes after whichever is
-        // narrower: the text or the room it had
+    if (showDot) {
         int textDx = std::min(gfx->MeasureText(ti->text, font).dx, rFile.dx);
-        int textEnd = isRtl ? rFile.Right() : rFile.x + textDx;
-        int maxX = rFile.Right() - (dotRadius * 2);
-        int dotX = std::min(textEnd + dotRadius, maxX);
+        int inset = (fmt & gfxTextCenter) ? (rFile.dx - textDx) / 2 : 0;
+        int dotX = isRtl ? rFile.Right() - inset - textDx - dotRoom : rFile.x + inset + textDx + dotRadius;
         int dotY = r.y + ((r.dy - (dotRadius * 2)) / 2);
         gfx->FillEllipse({dotX, dotY, dotRadius * 2, dotRadius * 2}, MkRgb(0xEE, 0x22, 0x22));
     }
@@ -385,7 +393,7 @@ Size TabsPlusBtn::GetIdealSize() {
 void TabsPlusBtn::Paint(VirtPaintCtx& ctx) {
     Gfx* gfx = ctx.gfx;
     Rect r = ctx.bounds;
-    Color bgCol = GetColor(kColTabBg);
+    Color bgCol = GetColor(kColTabBarBg);
     if (HasFlag(vwfHovered)) {
         bgCol = AccentColor(GetColor(kColTabInactiveBg), 10);
         gfx->FillRect(r, bgCol);
@@ -652,7 +660,7 @@ static int FitToNameDx(TabsCtrl* tabs, TabInfo* ti, int tabDy) {
         dx += PlatformFontMeasureText(pageFont ? pageFont : font, ti->pageText).dx;
     }
     if (ti->isDirty) {
-        dx += DpiScale(9); // the red dot
+        dx += 3 * DpiScale(3); // the red dot
     }
     dx += CloseRoomDx(tabDy);
     return std::min(dx, tabs->tabDefaultDx);
@@ -663,6 +671,48 @@ int TabsCtrl::TabDx(int idx) {
         return 0;
     }
     return tabCtrls[idx]->idealSize.dx;
+}
+
+Rect TabsCtrl::TabBounds(int idx) {
+    auto* tab = TabCtrlAt(idx);
+    return tab && tab->visibility == Visibility::Visible ? tab->BoundsInWindow() : Rect{};
+}
+
+void TabsCtrl::LayoutColumn(Rect rect) {
+    vroot->SetBounds(rect);
+    VirtCtrl::SetBounds(rect);
+    tabSize = {rect.dx, rowDy};
+    for (auto* h : headerCtrls) h->visibility = Visibility::Collapse;
+    Vec<VirtCtrl*> cells;
+    int selected = -1;
+    int active = IsValidIdx(tabForceShowSelected) ? tabForceShowSelected : selectedIdx;
+    for (int i = 0; i < TabCount(); i++) {
+        int group = tabs[i]->groupId;
+        if (group && (i == 0 || tabs[i - 1]->groupId != group)) {
+            for (auto* h : headerCtrls) {
+                if (h->groupId == group) {
+                    VecAppend(cells, (VirtCtrl*)h);
+                    break;
+                }
+            }
+        }
+        auto* tab = tabCtrls[i];
+        tab->visibility = Visibility::Collapse;
+        tab->idealSize = {0, rowDy};
+        if (!IsTabHidden(i)) {
+            if (i == active) selected = len(cells);
+            VecAppend(cells, (VirtCtrl*)tab);
+            tab->idealSize = tabSize;
+        }
+    }
+    VecAppend(cells, (VirtCtrl*)plusBtn);
+    column.Layout(len(cells), rect.dy / rowDy, selected);
+    for (int i = 0; i < len(cells); i++) {
+        auto* cell = cells[i];
+        bool shown = column.Contains(i);
+        cell->visibility = shown ? Visibility::Visible : Visibility::Collapse;
+        if (shown) cell->SetBounds({0, (i - column.first) * rowDy, rect.dx, rowDy});
+    }
 }
 
 // Calculates the size of a tab and lays the children out.
@@ -686,6 +736,12 @@ void TabsCtrl::LayoutTabs() {
         return;
     }
 
+    if (rowDy) {
+        LayoutColumn(rect);
+        return;
+    }
+    column = {};
+    plusBtn->visibility = Visibility::Visible;
     // a chip shows when its group has a tab in the strip
     int headersDx = 0;
     for (TabGroupHeader* h : headerCtrls) {
@@ -835,7 +891,7 @@ TabsCtrl::MouseState TabsCtrl::TabStateFromMousePosition(const Point& p) {
     int halfDx = r.dx / 2;
     rightHalf.x = r.x + halfDx;
     rightHalf.dx = r.dx - halfDx;
-    res.inRightHalf = rightHalf.Contains(p);
+    res.inRightHalf = rowDy ? p.y >= r.y + r.dy / 2 : rightHalf.Contains(p);
     return res;
 }
 
@@ -889,8 +945,8 @@ HBITMAP TabsCtrl::RenderForDragging(int idx) {
     sfPage.SetTrimming(Gdiplus::StringTrimmingNone);
 
     // the drag image is the tab as it looks while selected
-    Color bgCol = GetColor(kColTabBg);
-    Color textCol = TabTextColorForBackground(GetColor(kColTabText), bgCol);
+    Color bgCol = IsSpecialColor(ti->tabColor) ? GetColor(kColTabBg) : ti->tabColor;
+    Color textCol = TabTextColorForBackground(GetColor(kColTabText), bgCol, GetColor(kColTabActiveText));
 
     SolidBrush br(GdiRgbFromColor(bgCol));
     Gdiplus::Rect gr(0, 0, r.dx, r.dy);
@@ -1149,7 +1205,7 @@ LRESULT TabsCtrl::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_NCHITTEST: {
             // parts that are HTTRANSPARENT are used to move the window
-            if (!inTitleBar || hwnd == GetCapture()) {
+            if (rowDy || !inTitleBar || hwnd == GetCapture()) {
                 return HTCLIENT;
             }
             mousePos = HwndScreenToClient(hwnd, mousePos);
@@ -1161,6 +1217,15 @@ LRESULT TabsCtrl::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return HTTRANSPARENT;
         }
 
+        case WM_MOUSEWHEEL:
+            if (rowDy) {
+                column.Scroll(3.f * GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA);
+                LayoutTabs();
+                UpdateHover(TabStateFromMousePosition(HwndGetCursorPos(hwnd)).tabIdx);
+                ScheduleRepaint();
+                return 0;
+            }
+            break;
         case WM_SIZE:
             LayoutTabs();
             break;
@@ -1361,9 +1426,13 @@ LRESULT TabsCtrl::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (clientRc.IsEmpty()) {
                 return 0;
             }
-            Color bgCol = GetColor(kColTabBg);
+            Color bgCol = GetColor(kColTabBarBg);
             if (vroot) {
                 PaintVirtTree(vroot, hdc, clientRc, bgCol);
+                if (rowDy) {
+                    Rect thumb = column.Thumb(clientRc.dx, clientRc.dy, IsTabsRtl(hwnd));
+                    if (!thumb.IsEmpty()) HdcFillRect(hdc, thumb, GetColor(kColTabText));
+                }
             } else {
                 // no tabs: nothing but the background
                 HdcFillRect(hdc, clientRc, bgCol);
@@ -1559,6 +1628,7 @@ int TabsCtrl::SetSelected(int idx) {
     }
     int prevSelectedIdx = selectedIdx;
     selectedIdx = idx;
+    if (rowDy) LayoutTabs();
     UpdateHover(tabHighlighted);
     HwndRepaintNow(hwnd);
     return prevSelectedIdx;
@@ -1577,6 +1647,7 @@ void TabsCtrl::SetHighlighted(int idx) {
         return;
     }
     tabForceShowSelected = idx;
+    if (rowDy) LayoutTabs();
     if (oldSelectedIdx == newSelectedIdx) {
         return;
     }

@@ -20,6 +20,7 @@
 #include "MarkdownModel.h"
 #include "DisplayModel.h"
 #include "SumatraPDF.h"
+#include "SumatraConfig.h"
 #include "MainWindow.h"
 #include "Selection.h"
 #include "ReadAloud.h"
@@ -39,6 +40,14 @@
 #endif
 #include "WindowTab.h"
 #include "FileThumbnails.h"
+
+TabFindState::~TabFindState() {
+    str::Free(text);
+    str::Free(pages);
+    for (auto& match : matches) {
+        str::Free(match.snippet);
+    }
+}
 
 WindowTab::WindowTab(MainWindow* win) {
     static u64 nextLifetimeId = 0;
@@ -75,7 +84,13 @@ void WindowTab::SetFilePath(Str path) {
 #endif
         DeleteOpenCacheCopyOf(this, filePath);
         temporaryFileNotified = false;
+        delete savedFind;
+        savedFind = nullptr;
+        findHistory.Reset();
         str::FreePtr(&pendingFindText);
+        pendingFileMatch = {};
+        pendingSplitSource = 0;
+        pendingCompareCommand = 0;
     }
     str::ReplaceWithCopy(&filePath, path);
     tooltipFileSize = kTabFileSizeUnknown;
@@ -233,6 +248,7 @@ WindowTab::~WindowTab() {
     frameTitle = {};
     str::Free(loadErrorReason);
     loadErrorReason = {};
+    delete savedFind;
     str::Free(pendingFindText);
     pendingFindText = {};
     str::Free(readAloudText);
@@ -264,6 +280,20 @@ ChmModel* WindowTab::AsChm() const {
 
 MarkdownModel* WindowTab::AsMarkdown() const {
     return ctrl ? ctrl->AsMarkdown() : nullptr;
+}
+
+bool WindowTab::IsReadMode() const {
+    MarkdownModel* md = AsMarkdown();
+    return md && md->readSource;
+}
+
+bool WindowTab::CanToggleReadMode() const {
+    if (IsReadMode()) {
+        return true;
+    }
+    EngineBase* engine = GetEngine();
+    return !OS_WASM && engine && EngineMupdfIsPdf(engine) && HasPermission(Perm::CopySelection) &&
+           (gDisableDocumentRestrictions || engine->allowsCopyingText);
 }
 
 BrowserDocController* WindowTab::AsBrowser() const {

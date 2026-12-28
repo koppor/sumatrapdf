@@ -1497,6 +1497,162 @@ static bool IsUnicodeHyphenRune(int c) {
     return c == '-' || c == 0xAD || c == 0x2010 || c == 0x2011;
 }
 
+// First non-space character of line, 0 if it has none.
+static int FirstRune(const fz_stext_line* line) {
+    for (fz_stext_char* c = line->first_char; c; c = c->next) {
+        if (c->c != ' ' && c->c != '\t') {
+            return c->c;
+        }
+    }
+    return 0;
+}
+
+// Chinese and Japanese put no spaces between words, so a wrap in their text
+// stands for nothing. Korean does use spaces.
+static bool IsUnspacedCjk(int c) {
+    bool isHangul = (c >= 0x3130 && c <= 0x318F) || (c >= 0xFFA0 && c <= 0xFFDC);
+    bool isCjk = (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE4F) ||
+                 (c >= 0xFF00 && c <= 0xFFEF) || (c >= 0x20000 && c <= 0x3FFFF);
+    return isCjk && !isHangul;
+}
+
+// The invisible text of a scan: ours (output-pdfocr.c) and Tesseract's PDFs
+// both use this font.
+static bool IsOcrLine(const fz_stext_line* line) {
+    const fz_stext_char* c = line->first_char;
+    bool isHorizontal = line->wmode == 0 && line->dir.x > 0.99f;
+    return c && c->font && isHorizontal && str::Contains(Str(c->font->name), StrL("GlyphLessFont"));
+}
+
+static bool StartsListItem(const fz_stext_line* line) {
+    int digits = 0;
+    for (fz_stext_char* c = line->first_char; c; c = c->next) {
+        int r = c->c;
+        if (digits == 0 && (r == ' ' || r == '\t')) {
+            continue;
+        }
+        if (r >= '0' && r <= '9') {
+            digits++;
+            continue;
+        }
+        bool isBullet = r == 0x2022 || r == 0x25CF || r == 0x25A0 || r == '-' || r == '*';
+        bool isMark = digits > 0 ? (r == '.' || r == ')') : isBullet;
+        return isMark && c->next && c->next->c == ' ';
+    }
+    return false;
+}
+
+// A line of a scan that wraps into next.
+struct OcrWrap {
+    const fz_stext_line* line = nullptr;
+    const fz_stext_line* next = nullptr;
+};
+
+static void CollectOcrLines(const fz_stext_block* block, Vec<const fz_stext_line*>& lines) {
+    for (; block; block = block->next) {
+        if (block->type == FZ_STEXT_BLOCK_STRUCT && block->u.s.down) {
+            CollectOcrLines(block->u.s.down->first_block, lines);
+        }
+        if (block->type != FZ_STEXT_BLOCK_TEXT) {
+            continue;
+        }
+        for (const fz_stext_line* l = block->u.t.first_line; l; l = l->next) {
+            if (IsOcrLine(l)) {
+                VecAppend(lines, l);
+            }
+        }
+    }
+}
+
+static float MedianOf(Vec<float>& v) {
+    int n = len(v);
+    if (n == 0) {
+        return 0;
+    }
+    std::sort(v.begin(), v.end());
+    return v[n / 2];
+}
+
+static float LineCenterY(const fz_stext_line* line) {
+    return (line->bbox.y0 + line->bbox.y1) / 2;
+}
+
+// OCR sizes a line by its ink: without descenders it is a quarter lower, so
+// MuPDF and IsSoftLineBreak take the space around it for a paragraph gap.
+// Compare the distance between lines with the usual one on the page instead.
+static void FindOcrWraps(const fz_stext_block* first, Vec<OcrWrap>& wraps) {
+    Vec<const fz_stext_line*> lines;
+    CollectOcrLines(first, lines);
+    int n = len(lines);
+    if (n < 2) {
+        return;
+    }
+    Vec<float> sizes;
+    for (const fz_stext_line* l : lines) {
+        VecAppend(sizes, StextLineHeight(l));
+    }
+    float em = MedianOf(sizes);
+    constexpr float kMinStep = 0.6f;
+    constexpr float kMaxStep = 2.4f;
+    Vec<float> steps;
+    for (int i = 1; i < n; i++) {
+        float step = LineCenterY(lines[i]) - LineCenterY(lines[i - 1]);
+        if (step > em * kMinStep && step < em * kMaxStep) {
+            VecAppend(steps, step);
+        }
+    }
+    float pitch = MedianOf(steps);
+    if (pitch <= 0) {
+        return;
+    }
+
+    auto follows = [&](const fz_stext_line* a, const fz_stext_line* b) {
+        float step = LineCenterY(b) - LineCenterY(a);
+        if (step < pitch * 0.7f || step > pitch * 1.3f) {
+            return false;
+        }
+        float ha = StextLineHeight(a);
+        float hb = StextLineHeight(b);
+        if (std::max(ha, hb) > std::min(ha, hb) * 1.6f) {
+            return false;
+        }
+        // b may start left of a, which is a paragraph's indented first line,
+        // but not right of it: that starts a paragraph
+        float dx = b->bbox.x0 - a->bbox.x0;
+        return dx <= em * 0.6f && dx >= -em * 4 && !StartsListItem(b);
+    };
+
+    int i = 0;
+    while (i < n) {
+        // [i, end) are evenly spaced lines of one column
+        int end = i + 1;
+        float left = lines[i]->bbox.x0;
+        float right = lines[i]->bbox.x1;
+        while (end < n && follows(lines[end - 1], lines[end])) {
+            left = std::min(left, lines[end]->bbox.x0);
+            right = std::max(right, lines[end]->bbox.x1);
+            end++;
+        }
+        for (; i + 1 < end; i++) {
+            const fz_stext_line* line = lines[i];
+            const fz_stext_line* next = lines[i + 1];
+            bool isFull = line->bbox.x1 - left >= (right - left) * 0.82f;
+            if (!isFull) {
+                // ragged right, see IsSoftLineBreak. A capital more likely
+                // starts a list entry or a sentence of its own
+                float room = right - line->bbox.x1;
+                bool nextWordFits = room > FirstWordWidth(next) + em * 0.3f;
+                int rune = FirstRune(next);
+                if (nextWordFits || EndsSentence(line) || fz_tolower(rune) != rune) {
+                    continue;
+                }
+            }
+            VecAppend(wraps, OcrWrap{line, next});
+        }
+        i = end;
+    }
+}
+
 // Drop a trailing hyphen used for line wrapping before joining the next line
 // so "some-\\nthing" becomes "something" (#5793, #1189). Handles multi-byte
 // UTF-8 hyphens (U+00AD soft hyphen, U+2010/U+2011), not just ASCII '-'.
@@ -1551,7 +1707,8 @@ static fz_stext_char* MovedSpaceAfter(const fz_stext_line* line) {
 }
 
 static void AppendStextTextBlock(const fz_stext_block* block, str::Builder& content, Vec<GlyphBox>& boxes,
-                                 Vec<SeenGlyph>& seen, Str hardLineSep, Str softLineSep) {
+                                 Vec<SeenGlyph>& seen, Str hardLineSep, Str softLineSep, const Vec<OcrWrap>& ocrWraps,
+                                 int& nextOcrWrap) {
     fz_stext_line* line = block->u.t.first_line;
     while (line) {
         fz_stext_char* spaceAfter = MovedSpaceAfter(line);
@@ -1603,7 +1760,13 @@ static void AppendStextTextBlock(const fz_stext_block* block, str::Builder& cont
         // drop the hyphen and join with no separator so "hyphen-\\nated"
         // becomes searchable as "hyphenated". Plain soft wraps still get a
         // space.
-        fz_stext_line* nextLine = line->next;
+        const fz_stext_line* nextLine = line->next;
+        // the wraps are in page order; the next line can be in the next block
+        bool ocrWrap = nextOcrWrap < len(ocrWraps) && ocrWraps[nextOcrWrap].line == line;
+        if (ocrWrap) {
+            nextLine = ocrWraps[nextOcrWrap].next;
+            nextOcrWrap++;
+        }
         bool dehyphen = nextLine && (line->flags & FZ_STEXT_LINE_FLAGS_JOINED) != 0;
         int reflow = line->flags & (FZ_STEXT_LINE_FLAGS_REFLOW_JOIN | FZ_STEXT_LINE_FLAGS_REFLOW_SPACE |
                                     FZ_STEXT_LINE_FLAGS_REFLOW_HARD);
@@ -1611,19 +1774,21 @@ static void AppendStextTextBlock(const fz_stext_block* block, str::Builder& cont
             if (reflow != FZ_STEXT_LINE_FLAGS_REFLOW_JOIN) {
                 AddLineSepUtf8(content, boxes, reflow == FZ_STEXT_LINE_FLAGS_REFLOW_SPACE ? softLineSep : hardLineSep);
             }
-        } else if (dehyphen || (nextLine && IsSoftLineBreak(line, nextLine, block))) {
-            bool hadHyphen = false;
+        } else if (dehyphen || ocrWrap || (nextLine && IsSoftLineBreak(line, nextLine, block))) {
+            int last = 0;
             {
                 Str cur = ToStr(content);
                 if (cur && cur.len > 0) {
                     int bi = cur.len;
-                    int last = Utf8CodepointPrev(cur, bi);
-                    hadHyphen = IsUnicodeHyphenRune(last);
+                    last = Utf8CodepointPrev(cur, bi);
                 }
             }
+            bool hadHyphen = IsUnicodeHyphenRune(last);
             if (dehyphen || hadHyphen) {
                 MaybeDropTrailingSoftHyphen(content, boxes);
                 // no separator: dehyphenated word continues on next line
+            } else if (IsUnspacedCjk(last) || IsUnspacedCjk(FirstRune(nextLine))) {
+                // no separator: Chinese and Japanese wrap between any two characters
             } else {
                 AddLineSepUtf8(content, boxes, softLineSep);
             }
@@ -1637,14 +1802,15 @@ static void AppendStextTextBlock(const fz_stext_block* block, str::Builder& cont
 }
 
 static void AppendStextBlocks(fz_stext_block* block, str::Builder& content, Vec<GlyphBox>& boxes, Vec<SeenGlyph>& seen,
-                              Str hardLineSep, Str softLineSep) {
+                              Str hardLineSep, Str softLineSep, const Vec<OcrWrap>& ocrWraps, int& nextOcrWrap) {
     while (block) {
         if (block->type == FZ_STEXT_BLOCK_TEXT) {
-            AppendStextTextBlock(block, content, boxes, seen, hardLineSep, softLineSep);
+            AppendStextTextBlock(block, content, boxes, seen, hardLineSep, softLineSep, ocrWraps, nextOcrWrap);
         } else if (block->type == FZ_STEXT_BLOCK_STRUCT && block->u.s.down) {
             // Tagged-PDF structure nodes; MuPDF's do_as_text walks these too.
             // They only appear when FZ_STEXT_COLLECT_STRUCTURE is set (#4859).
-            AppendStextBlocks(block->u.s.down->first_block, content, boxes, seen, hardLineSep, softLineSep);
+            AppendStextBlocks(block->u.s.down->first_block, content, boxes, seen, hardLineSep, softLineSep, ocrWraps,
+                              nextOcrWrap);
         }
         block = block->next;
     }
@@ -1658,7 +1824,10 @@ static Str FzTextPageToUtf8(fz_stext_page* text, Rect** coordsOut, QuadF** quads
     Vec<GlyphBox> boxes;
     Vec<SeenGlyph> seen;
 
-    AppendStextBlocks(text->first_block, content, boxes, seen, hardLineSep, softLineSep);
+    Vec<OcrWrap> ocrWraps;
+    FindOcrWraps(text->first_block, ocrWraps);
+    int nextOcrWrap = 0;
+    AppendStextBlocks(text->first_block, content, boxes, seen, hardLineSep, softLineSep, ocrWraps, nextOcrWrap);
 
     if (ReportIf(Utf8CodepointCount(ToStr(content)) != len(boxes))) {
         if (coordsOut) {
@@ -4057,7 +4226,7 @@ static void BuildPageLabelRec(fz_context* ctx, pdf_obj* node, int pageCount, Vec
     }
 }
 
-static StrVec* BuildPageLabelVec(Arena* arena, fz_context* ctx, pdf_obj* root, int pageCount) {
+static StrVec* BuildPageLabelVec(Arena* arena, fz_context* ctx, pdf_obj* root, int pageCount, bool includeCustom) {
     Vec<PageLabelInfo> data;
     BuildPageLabelRec(ctx, root, pageCount, data, 0);
     VecSort(data, CmpPageLabelInfo);
@@ -4072,7 +4241,7 @@ static StrVec* BuildPageLabelVec(Arena* arena, fz_context* ctx, pdf_obj* root, i
         // this is the default case, no need for special treatment
         return nullptr;
     }
-    if (IsPerPagePrefixOnlyLabels(data, pageCount)) {
+    if (!includeCustom && IsPerPagePrefixOnlyLabels(data, pageCount)) {
         return nullptr;
     }
 
@@ -5934,7 +6103,7 @@ static void LoadPdfPageMediaboxes(EngineMupdf* e, const ScopedRecursiveMutex& sc
     }
 }
 
-static void LoadPdfPageLabels(EngineMupdf* e, const ScopedRecursiveMutex& scope) {
+static void LoadPdfPageLabels(EngineMupdf* e, const ScopedRecursiveMutex& scope, bool includeCustom = false) {
     RequireLock(scope, &e->docLock);
     auto* ctx = e->Ctx();
     if (e->pageLabels) {
@@ -5947,7 +6116,7 @@ static void LoadPdfPageLabels(EngineMupdf* e, const ScopedRecursiveMutex& scope)
     fz_try(ctx) {
         labels = pdf_dict_getp(ctx, pdf_trailer(ctx, e->pdfdoc), "Root/PageLabels");
         if (labels) {
-            e->pageLabels = BuildPageLabelVec(e->arena, ctx, labels, e->PageCount());
+            e->pageLabels = BuildPageLabelVec(e->arena, ctx, labels, e->PageCount(), includeCustom);
         }
     }
     fz_catch(ctx) {
@@ -7373,8 +7542,54 @@ static bool ApplyPdfBookmarkEdit(fz_context* ctx, EngineMupdf* e, fz_outline_ite
     }
 }
 
-bool EngineEditPdfBookmark(EngineBase* engine, int id, PdfBookmarkEdit edit, Str title, int pageNo, PointF pos,
-                           int targetId) {
+// Walk the cached outline in BuildTocTree order. Without an iterator this
+// counts the affected rows for the confirmation, including collapsed children.
+// With an iterator it also deletes each selected subtree once. The cached
+// outline stays intact until refresh, so IDs never shift during the walk.
+static int WalkBookmarkDeletion(fz_context* ctx, fz_outline_iterator* iter, fz_outline* item, const Vec<u8>* selection,
+                                int& id, int depth) {
+    if (depth >= 64) {
+        return 0;
+    }
+    int count = 0;
+    for (; item; item = item->next) {
+        id++;
+        if (!selection || (id < len(*selection) && (*selection)[id])) {
+            count += 1 + WalkBookmarkDeletion(ctx, nullptr, item->down, nullptr, id, depth + 1);
+            // Delete advances to the next sibling, if there is one.
+            if (iter && fz_outline_iterator_delete(ctx, iter) < 0) {
+                fz_throw(ctx, FZ_ERROR_ARGUMENT, "cannot delete bookmark");
+            }
+            continue;
+        }
+        if (item->down) {
+            if (iter && fz_outline_iterator_down(ctx, iter) != 0) {
+                fz_throw(ctx, FZ_ERROR_ARGUMENT, "invalid bookmark child");
+            }
+            count += WalkBookmarkDeletion(ctx, iter, item->down, selection, id, depth + 1);
+            if (iter && fz_outline_iterator_up(ctx, iter) != 0) {
+                fz_throw(ctx, FZ_ERROR_ARGUMENT, "invalid bookmark parent");
+            }
+        }
+        if (iter && item->next && fz_outline_iterator_next(ctx, iter) != 0) {
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "invalid bookmark sibling");
+        }
+    }
+    return count;
+}
+
+int EnginePdfBookmarkCount(EngineBase* engine, const Vec<u8>* selection) {
+    if (!EngineMupdfIsPdf(engine)) {
+        return 0;
+    }
+    auto* e = AsEngineMupdf(engine);
+    ScopedRecursiveMutex scope(&e->docLock);
+    int id = 0;
+    return WalkBookmarkDeletion(e->Ctx(), nullptr, e->outline, selection, id, 0);
+}
+
+static bool EditPdfBookmarks(EngineBase* engine, int id, PdfBookmarkEdit edit, Str title, int pageNo, PointF pos,
+                             int targetId, const Vec<u8>* selection) {
     if (!EngineMupdfIsPdf(engine)) {
         return false;
     }
@@ -7386,7 +7601,8 @@ bool EngineEditPdfBookmark(EngineBase* engine, int id, PdfBookmarkEdit edit, Str
     ScopedRecursiveMutex scope(&e->docLock);
     int ordinal = 0;
     Vec<int> path;
-    if (edit != PdfBookmarkEdit::Add && (id <= 0 || !FindPdfBookmarkPath(e->outline, id, ordinal, path, 0))) {
+    if (!selection && edit != PdfBookmarkEdit::Add &&
+        (id <= 0 || !FindPdfBookmarkPath(e->outline, id, ordinal, path, 0))) {
         return false;
     }
     Vec<int> targetPath;
@@ -7422,7 +7638,11 @@ bool EngineEditPdfBookmark(EngineBase* engine, int id, PdfBookmarkEdit edit, Str
         if (edit == PdfBookmarkEdit::Add || edit == PdfBookmarkEdit::AddChild || edit == PdfBookmarkEdit::Delete) {
             iter = fz_new_outline_iterator(ctx, e->_doc);
         }
-        if (len(targetPath)) {
+        if (selection) {
+            int current = 0;
+            ok = iter && WalkBookmarkDeletion(ctx, iter, e->outline, selection, current, 0) > 0 &&
+                 current + 1 == len(*selection);
+        } else if (len(targetPath)) {
             auto* obj = PdfBookmarkAt(ctx, e->pdfdoc, path);
             auto* target = PdfBookmarkAt(ctx, e->pdfdoc, targetPath);
             ok = obj && MovePdfBookmark(ctx, e->pdfdoc, obj, target, edit);
@@ -7451,6 +7671,15 @@ bool EngineEditPdfBookmark(EngineBase* engine, int id, PdfBookmarkEdit edit, Str
         e->pdfBookmarkRevision++;
     }
     return ok;
+}
+
+bool EngineEditPdfBookmark(EngineBase* engine, int id, PdfBookmarkEdit edit, Str title, int pageNo, PointF pos,
+                           int targetId) {
+    return EditPdfBookmarks(engine, id, edit, title, pageNo, pos, targetId, nullptr);
+}
+
+bool EngineDeletePdfBookmarks(EngineBase* engine, const Vec<u8>& selection) {
+    return EditPdfBookmarks(engine, 0, PdfBookmarkEdit::Delete, {}, 0, {}, 0, &selection);
 }
 
 int EnginePdfBookmarkRevision(EngineBase* engine) {
@@ -9039,9 +9268,9 @@ void EngineMupdf::RunCadDetection() {
     cadHairlineVector = res.hairlineVector;
     cadDetectDone = true;
     if (cadDetectEnable) {
-        logf("CAD enhance detect: score=%d reason=%s raster=%d hairline=%d showLineWeights=%d\n", cadDetectScore,
+        logf("CAD enhance detect: score=%d reason=%s raster=%d hairline=%d lineWeightLevel=%d\n", cadDetectScore,
              Str(CadEnhanceReasonName(res.reason)), (int)cadRasterDominant, (int)cadHairlineVector,
-             (int)GetShowLineWeights());
+             GetLineWeightLevel());
     } else if (cadDetectScore >= 30) {
         logf("CAD enhance not enabled: score=%d hairline=%d (auto threshold 60, or metadata+45)\n", cadDetectScore,
              (int)cadHairlineVector);
@@ -9153,8 +9382,10 @@ Pixmap* EngineMupdf::RenderPage(RenderPageArgs& args) {
     auto zoom = args.zoom;
     auto rotation = args.rotation;
 
-    // like the AA level, min line width is per-thread-context state
-    CadMinLineWidthScope cadMinLineWidth(ctx, zoom, CadEnhanceActive(), cadHairlineVector);
+    int lineWeightLevel = args.target == RenderTarget::View ? GetLineWeightLevel() : 10;
+    // The CAD minimum can exceed one pixel when zoomed out. Keep level 1
+    // pixel-aligned while still applying CAD color enhancement.
+    CadMinLineWidthScope cadMinLineWidth(ctx, zoom, lineWeightLevel != 1 && CadEnhanceActive(), cadHairlineVector);
 
     // The "View" rendering (no Print, no hideAnnotations) is what
     // fz_new_display_list_from_page produces; safe to cache and re-run lock-free.
@@ -9233,8 +9464,8 @@ Pixmap* EngineMupdf::RenderPage(RenderPageArgs& args) {
             if (CadEnhanceActive()) {
                 dev = PdfCadEnhanceWrapDevice(ctx, dev);
             }
-            if (args.target == RenderTarget::View && !GetShowLineWeights()) {
-                dev = PdfHairlineWrapDevice(ctx, dev, &ctm.a);
+            if (lineWeightLevel < 10) {
+                dev = PdfLineWeightWrapDevice(ctx, dev, &ctm.a, lineWeightLevel);
             }
             fz_run_display_list(ctx, keptList, dev, fz_identity, pRect, fzcookie);
             if (RenderAborted(fzcookie)) {
@@ -9294,8 +9525,8 @@ Pixmap* EngineMupdf::RenderPage(RenderPageArgs& args) {
             if (disableAntiAlias) {
                 fz_enable_device_hints(ctx, dev, FZ_DONT_INTERPOLATE_IMAGES);
             }
-            if (args.target == RenderTarget::View && !GetShowLineWeights()) {
-                dev = PdfHairlineWrapDevice(ctx, dev, &ctm.a);
+            if (lineWeightLevel < 10) {
+                dev = PdfLineWeightWrapDevice(ctx, dev, &ctm.a, lineWeightLevel);
             }
             if (hideAnnotations) {
                 pdf_run_page_contents_with_usage(ctx, pdfpage, dev, fz_identity, usageZ, fzcookie);
@@ -11833,6 +12064,97 @@ extern const pdf_write_options gPdfDefaultWriteOptions = [] {
     return opts;
 }();
 
+// Count encoded bytes once per stream, including streams shared by pages.
+// Classify by reference as font and page content streams can have no Type.
+bool EngineMupdfSizeBreakdown(EngineBase* engine, PdfSizeBreakdown& result) {
+    auto* e = AsEngineMupdf(engine);
+    if (!e || !e->pdfdoc || e->fileSizeAtLoad <= 0) return false;
+    auto* ctx = e->Ctx();
+    ScopedRecursiveMutex lock(&e->docLock);
+    auto* doc = e->pdfdoc;
+    enum class Kind : u8 {
+        Other,
+        Image,
+        Font,
+        Content,
+        Attachment
+    };
+    struct StreamInfo {
+        i64 size = 0;
+        Kind kind = Kind::Other;
+    };
+    Vec<StreamInfo> streams;
+    fz_try(ctx) {
+        int n = pdf_count_objects(ctx, doc);
+        if (!VecResize(streams, n)) fz_throw(ctx, FZ_ERROR_SYSTEM, "out of memory");
+        for (auto& info : streams) info = {};
+        auto mark = [&](pdf_obj* ref, Kind kind) {
+            int num = pdf_to_num(ctx, ref);
+            if (num > 0 && num < n) streams[num].kind = kind;
+        };
+        for (int i = 1; i < n; i++) {
+            if (!pdf_object_exists(ctx, doc, i)) continue;
+            auto* entry = pdf_cache_object(ctx, doc, i);
+            if (!entry) continue;
+            auto* obj = entry->obj;
+            if (!pdf_is_dict(ctx, obj)) continue;
+            bool stream = entry->stm_ofs > 0 || entry->stm_buf;
+            auto* type = pdf_dict_get(ctx, obj, PDF_NAME(Type));
+            if (stream) {
+                streams[i].size = pdf_dict_get_int64(ctx, obj, PDF_NAME(Length));
+                auto* subtype = pdf_dict_get(ctx, obj, PDF_NAME(Subtype));
+                if (pdf_name_eq(ctx, type, PDF_NAME(EmbeddedFile)))
+                    streams[i].kind = Kind::Attachment;
+                else if (pdf_name_eq(ctx, subtype, PDF_NAME(Image)))
+                    streams[i].kind = Kind::Image;
+                else if (pdf_name_eq(ctx, subtype, PDF_NAME(Form)))
+                    streams[i].kind = Kind::Content;
+            } else if (pdf_name_eq(ctx, type, PDF_NAME(Page))) {
+                auto* c = pdf_dict_get(ctx, obj, PDF_NAME(Contents));
+                if (pdf_is_array(ctx, c)) {
+                    int count = pdf_array_len(ctx, c);
+                    for (int j = 0; j < count; j++) mark(pdf_array_get(ctx, c, j), Kind::Content);
+                } else
+                    mark(c, Kind::Content);
+            } else {
+                for (auto* key : {PDF_NAME(FontFile), PDF_NAME(FontFile2), PDF_NAME(FontFile3)})
+                    mark(pdf_dict_get(ctx, obj, key), Kind::Font);
+                auto* files = pdf_dict_get(ctx, obj, PDF_NAME(EF));
+                int count = pdf_dict_len(ctx, files);
+                for (int j = 0; j < count; j++) mark(pdf_dict_get_val(ctx, files, j), Kind::Attachment);
+            }
+        }
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+        return false;
+    }
+    result = {};
+    result.total = result.other = e->fileSizeAtLoad;
+    for (const auto& stream : streams) {
+        if (stream.kind == Kind::Other) continue;
+        if (stream.size < 0 || stream.size > result.other) return false;
+        result.other -= stream.size;
+        switch (stream.kind) {
+            case Kind::Image:
+                result.images += stream.size;
+                break;
+            case Kind::Font:
+                result.fonts += stream.size;
+                break;
+            case Kind::Content:
+                result.content += stream.size;
+                break;
+            case Kind::Attachment:
+                result.attachments += stream.size;
+                break;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
 bool EngineMupdfIsEncrypted(EngineBase* engine) {
     EngineMupdf* epdf = AsEngineMupdf(engine);
     return epdf && epdf->pdfdoc && epdf->pdfdoc->crypt;
@@ -12267,6 +12589,148 @@ bool EngineMupdfSaveUpdated(EngineBase* engine, Str path, const ShowErrorCb& sho
     return ok;
 }
 
+bool EngineMupdfSetInfo(EngineBase* engine, Str key, Str value) {
+    auto* e = AsEngineMupdf(engine);
+    if (!e || !e->pdfdoc) {
+        return false;
+    }
+    auto* ctx = e->Ctx();
+    ScopedRecursiveMutex scope(&e->docLock);
+    fz_try(ctx) {
+        fz_set_metadata(ctx, e->_doc, CStrTemp(key), CStrTemp(value));
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+        return false;
+    }
+    return true;
+}
+
+// A set of drawings often uses one custom prefix per page. The toolbar
+// hides those labels, but they identify sheets across revisions.
+void EngineMupdfIncludeCustomPageLabels(EngineBase* engine) {
+    auto* e = AsEngineMupdf(engine);
+    if (e && e->pdfdoc && !e->pageLabels) {
+        ScopedRecursiveMutex scope(&e->docLock);
+        LoadPdfPageLabels(e, scope, true);
+    }
+}
+
+static void ReadLabelSections(fz_context* ctx, EngineMupdf* e, Vec<PageLabelInfo>& sections) {
+    auto* tree = pdf_dict_getp(ctx, pdf_trailer(ctx, e->pdfdoc), "Root/PageLabels");
+    BuildPageLabelRec(ctx, tree, e->PageCount(), sections, 0);
+    VecSort(sections, CmpPageLabelInfo);
+}
+
+static PdfLabelRange LabelSectionTemp(fz_context* ctx, const Vec<PageLabelInfo>& sections, int page, int count) {
+    PdfLabelRange range;
+    range.last = count;
+    pdf_obj* prefix = nullptr;
+    for (const auto& section : sections) {
+        if (section.startAt > page) {
+            range.last = section.startAt - 1;
+            break;
+        }
+        range.first = section.startAt;
+        range.start = section.countFrom;
+        range.style = len(section.type) ? section.type.s[0] : 0;
+        prefix = section.prefix;
+    }
+    range.prefix = PdfToUtf8Temp(ctx, prefix);
+    return range;
+}
+
+PdfLabelRange EngineMupdfLabelRangeTemp(EngineBase* engine, int page) {
+    auto* e = AsEngineMupdf(engine);
+    if (!e || !e->pdfdoc) return {};
+    ScopedRecursiveMutex scope(&e->docLock);
+    auto* ctx = e->Ctx();
+    Vec<PageLabelInfo> sections;
+    PdfLabelRange range;
+    fz_try(ctx) {
+        ReadLabelSections(ctx, e, sections);
+        range = LabelSectionTemp(ctx, sections, page, e->PageCount());
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+        return {};
+    }
+    return range;
+}
+
+TempStr PdfPageLabelTemp(const PdfLabelRange& range, int page) {
+    if (range.style == '-') return fmt("%d", page);
+    return FormatPageLabelTemp(Str(&range.style, 1), range.start + (page - range.first), range.prefix);
+}
+
+bool EngineMupdfSetPageLabels(EngineBase* engine, const PdfLabelRange& range) {
+    auto* e = AsEngineMupdf(engine);
+    if (!e || !e->pdfdoc || range.first < 1 || range.first > e->PageCount() || range.last > e->PageCount() ||
+        range.start < 1) {
+        return false;
+    }
+    ScopedRecursiveMutex scope(&e->docLock);
+    auto* ctx = e->Ctx();
+    auto* doc = e->pdfdoc;
+    Vec<PageLabelInfo> sections;
+    fz_try(ctx) {
+        if (range.style == '-' && range.first == 1 && range.last == e->PageCount()) {
+            pdf_begin_operation(ctx, doc, "Reset page labels");
+            fz_try(ctx) {
+                pdf_dict_del(ctx, pdf_dict_get(ctx, pdf_trailer(ctx, doc), PDF_NAME(Root)), PDF_NAME(PageLabels));
+                pdf_end_operation(ctx, doc);
+            }
+            fz_catch(ctx) {
+                pdf_abandon_operation(ctx, doc);
+                fz_rethrow(ctx);
+            }
+        } else {
+            if (range.last) {
+                ReadLabelSections(ctx, e, sections);
+                // Install the continuation before replacing its original rule.
+                if (range.last < e->PageCount()) {
+                    auto after = LabelSectionTemp(ctx, sections, range.last + 1, e->PageCount());
+                    if (range.restart) {
+                        pdf_set_page_labels(ctx, doc, range.last, PDF_PAGE_LABEL_DECIMAL, nullptr, 1);
+                    } else if (after.first <= range.last) {
+                        int start = after.start + (range.last + 1 - after.first);
+                        pdf_set_page_labels(ctx, doc, range.last, (pdf_page_label_style)after.style,
+                                            CStrTemp(after.prefix), start);
+                    }
+                }
+                for (int i = len(sections) - 1; i >= 0; i--) {
+                    int page = sections[i].startAt;
+                    if (page > range.first && page <= range.last) pdf_delete_page_labels(ctx, doc, page - 1);
+                }
+            }
+            auto style = range.style == '-' ? PDF_PAGE_LABEL_DECIMAL : (pdf_page_label_style)range.style;
+            pdf_set_page_labels(ctx, doc, range.first - 1, style, CStrTemp(range.prefix), range.start);
+        }
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+        return false;
+    }
+    return true;
+}
+
+bool EngineMupdfAddLink(EngineBase* engine, int pageNo, RectF box, Str uri) {
+    struct Link {
+        RectF box;
+        Str uri;
+    } link{box, uri};
+    auto add = [](fz_context* ctx, pdf_page* page, void* data) {
+        auto* l = (Link*)data;
+        fz_link* created = pdf_create_link(ctx, page, ToFzRect(l->box), CStrTemp(l->uri));
+        if (!created) {
+            return false;
+        }
+        fz_drop_link(ctx, created);
+        return true;
+    };
+    return EngineMupdfWithPdfPage(engine, pageNo, "Add link", add, &link);
+}
+
 // Write a standalone (non-incremental) copy of the live PDF, including
 // unsaved annotations, without marking the document clean. Used so tools
 // that re-open the file from disk (bake) see the current session (issue #5977).
@@ -12284,6 +12748,9 @@ bool EngineMupdfSaveCopy(EngineBase* engine, Str path) {
     save_opts = gPdfDefaultWriteOptions;
     save_opts.do_incremental = 0;
     save_opts.do_compress = 1;
+    if (epdf->pdfdoc->redacted) {
+        save_opts.do_garbage = 1;
+    }
     bool ok = false;
     fz_try(ctx) {
         pdf_save_document(ctx, epdf->pdfdoc, CStrTemp(path), &save_opts);
@@ -14585,9 +15052,32 @@ struct AdjustedPdfPage {
     fz_rect source;
 };
 
-static AdjustedPdfPage AdjustPdfPage(fz_context* ctx, pdf_document* doc, int index, PdfPageAdjustment adjustment) {
+static AdjustedPdfPage TransformPageAnnotations(fz_context* ctx, pdf_document* doc, pdf_obj* page, fz_matrix transform,
+                                                fz_rect source) {
+    auto* annots = pdf_dict_get(ctx, page, PDF_NAME(Annots));
+    int n = pdf_array_len(ctx, annots);
+    for (int i = 0; i < n; i++) {
+        TransformPdfAnnotation(ctx, doc, pdf_array_get(ctx, annots, i), transform, source);
+    }
+    return {pdf_to_num(ctx, page), transform, source};
+}
+
+static PdfAdjustmentGeometry ResizeGeometry(fz_rect visible, const PdfPageResize& resize) {
+    float w = visible.x1 - visible.x0;
+    float h = visible.y1 - visible.y0;
+    bool margins = resize.size.IsEmpty();
+    float width = margins ? w + resize.left + resize.right : resize.size.dx;
+    float height = margins ? h + resize.top + resize.bottom : resize.size.dy;
+    float scale = margins || resize.center ? 1.f : std::min(width / w, height / h);
+    float x = margins && !resize.center ? resize.left : (width - w * scale) / 2;
+    float y = margins && !resize.center ? resize.top : (height - h * scale) / 2;
+    return {{scale, 0, 0, scale, x - visible.x0 * scale, y - visible.y0 * scale}, {0, 0, width, height}};
+}
+
+static AdjustedPdfPage AdjustPdfPage(fz_context* ctx, pdf_document* doc, int index, PdfPageAdjustment adjustment,
+                                     const PdfPageResize* resize = nullptr) {
     float quarter = roundf(adjustment.angle / 90.f);
-    if (adjustment.flip == PdfPageFlip::None && adjustment.angle == quarter * 90.f) {
+    if (!resize && adjustment.flip == PdfPageFlip::None && adjustment.angle == quarter * 90.f) {
         RotatePdfPage(ctx, doc, index, (int)quarter * 90);
         return {};
     }
@@ -14595,7 +15085,8 @@ static AdjustedPdfPage AdjustPdfPage(fz_context* ctx, pdf_document* doc, int ind
     fz_rect source{};
     fz_matrix pageTransform{};
     pdf_page_obj_transform(ctx, page, &source, &pageTransform);
-    auto geometry = PageAdjustmentGeometry(fz_transform_rect(source, pageTransform), adjustment);
+    auto visible = fz_transform_rect(source, pageTransform);
+    auto geometry = resize ? ResizeGeometry(visible, *resize) : PageAdjustmentGeometry(visible, adjustment);
     auto* unitObj = pdf_dict_get(ctx, page, PDF_NAME(UserUnit));
     float unit = unitObj ? pdf_to_real(ctx, unitObj) : 1.f;
     if (!(unit > 0) || !isfinite(unit)) {
@@ -14621,12 +15112,7 @@ static AdjustedPdfPage AdjustPdfPage(fz_context* ctx, pdf_document* doc, int ind
     pdf_dict_put_rect(ctx, page, PDF_NAME(MediaBox), bounds);
     pdf_dict_put_rect(ctx, page, PDF_NAME(CropBox), bounds);
     pdf_dict_put_int(ctx, page, PDF_NAME(Rotate), 0);
-    auto* annots = pdf_dict_get(ctx, page, PDF_NAME(Annots));
-    int n = pdf_array_len(ctx, annots);
-    for (int i = 0; i < n; i++) {
-        TransformPdfAnnotation(ctx, doc, pdf_array_get(ctx, annots, i), transform, source);
-    }
-    return {pdf_to_num(ctx, page), transform, source};
+    return TransformPageAnnotations(ctx, doc, page, transform, source);
 }
 
 static pdf_obj* AdjustPdfDestination(fz_context* ctx, pdf_document* doc, pdf_obj* dest,
@@ -14846,7 +15332,8 @@ static void AdjustPdfDestinations(fz_context* ctx, pdf_document* doc, const Vec<
     }
 }
 
-bool SaveAdjustedPdf(EngineBase* engine, const Vec<int>& pages, PdfPageAdjustment adjustment, Str destPath) {
+static bool SaveTransformedPdf(EngineBase* engine, const Vec<int>& pages, PdfPageAdjustment adjustment,
+                               const PdfPageResize* resize, Str destPath) {
     auto* e = AsEngineMupdf(engine);
     if (!e || !EngineMupdfIsPdf(engine) || !len(pages) || !len(destPath) || path::IsSame(destPath, e->FilePath()) ||
         !isfinite(adjustment.angle) || fabsf(adjustment.angle) > 180.f) {
@@ -14874,7 +15361,7 @@ bool SaveAdjustedPdf(EngineBase* engine, const Vec<int>& pages, PdfPageAdjustmen
         copy = CopyPdfForPageEdit(ctx, e->pdfdoc);
         for (int i = 0; i < len(selected); i++) {
             if (selected[i]) {
-                auto page = AdjustPdfPage(ctx, copy, i, adjustment);
+                auto page = AdjustPdfPage(ctx, copy, i, adjustment, resize);
                 if (page.objectNo) {
                     VecAppend(adjusted, page);
                 }
@@ -14893,11 +15380,257 @@ bool SaveAdjustedPdf(EngineBase* engine, const Vec<int>& pages, PdfPageAdjustmen
         pdf_drop_document(ctx, copy);
     }
     fz_catch(ctx) {
-        logf("SaveAdjustedPdf: '%s': %s\n", destPath, Str(fz_caught_message(ctx)));
+        logf("SaveTransformedPdf: '%s': %s\n", destPath, Str(fz_caught_message(ctx)));
     }
     if (!ok) {
         file::Delete(tmpPath);
     }
+    return ok;
+}
+
+bool SaveAdjustedPdf(EngineBase* engine, const Vec<int>& pages, PdfPageAdjustment adjustment, Str destPath) {
+    return SaveTransformedPdf(engine, pages, adjustment, nullptr, destPath);
+}
+
+bool EngineMupdfResizePages(EngineBase* engine, const Vec<int>& pages, const PdfPageResize& resize, Str destPath) {
+    return SaveTransformedPdf(engine, pages, {}, &resize, destPath);
+}
+
+// A form isolates each cell's resources and clips it to its original CropBox.
+// Work in displayed points until the final flip into the sheet's PDF space.
+static void PlaceSheetCell(fz_context* ctx, pdf_document* dest, pdf_graft_map* map, pdf_document* src, pdf_obj* objects,
+                           fz_buffer* commands, int pageNo, int slot, const PdfSheetLayout& sheet) {
+    auto* page = pdf_lookup_page_obj(ctx, src, pageNo - 1);
+    auto* contents = pdf_dict_get(ctx, page, PDF_NAME(Contents));
+    if (!contents) {
+        return;
+    }
+    fz_rect box{};
+    fz_matrix ctm{};
+    pdf_page_obj_transform(ctx, page, &box, &ctm);
+    float pitchX = (sheet.size.dx - 2 * sheet.margin + sheet.gutter) / sheet.columns;
+    float pitchY = (sheet.size.dy - 2 * sheet.margin + sheet.gutter) / sheet.rows;
+    float width = pitchX - sheet.gutter;
+    float height = pitchY - sheet.gutter;
+    fz_rect visible = fz_transform_rect(box, ctm);
+    float w = visible.x1 - visible.x0;
+    float h = visible.y1 - visible.y0;
+    float scale = std::min(width / w, height / h);
+    float turned = std::min(width / h, height / w);
+    if (sheet.autoRotate && turned > scale) {
+        ctm = fz_concat(ctm, fz_rotate(90));
+        visible = fz_transform_rect(box, ctm);
+        std::swap(w, h);
+        scale = turned;
+    }
+    if (!isfinite(scale) || scale <= 0) {
+        fz_throw(ctx, FZ_ERROR_ARGUMENT, "invalid sheet dimensions");
+    }
+    float x = sheet.margin + (slot % sheet.columns) * pitchX + (width - w * scale) / 2;
+    float y = sheet.margin + (slot / sheet.columns) * pitchY + (height - h * scale) / 2;
+    fz_matrix place = {scale, 0, 0, -scale, x - visible.x0 * scale, sheet.size.dy - y + visible.y0 * scale};
+    fz_stream* stm = nullptr;
+    fz_buffer* data = nullptr;
+    pdf_obj* resources = nullptr;
+    pdf_obj* form = nullptr;
+    fz_var(stm);
+    fz_var(data);
+    fz_var(resources);
+    fz_var(form);
+    fz_try(ctx) {
+        stm = pdf_open_contents_stream(ctx, src, contents);
+        data = fz_read_all(ctx, stm, 1024);
+        auto* res = pdf_dict_get_inheritable(ctx, page, PDF_NAME(Resources));
+        resources = pdf_graft_mapped_object(ctx, map, res);
+        form = pdf_new_xobject(ctx, dest, box, fz_concat(ctm, place), resources, data);
+        if (auto* group = pdf_dict_get(ctx, page, PDF_NAME(Group))) {
+            pdf_dict_put_drop(ctx, form, PDF_NAME(Group), pdf_graft_mapped_object(ctx, map, group));
+        }
+        char name[16];
+        snprintf(name, sizeof(name), "P%d", slot);
+        pdf_dict_puts(ctx, objects, name, form);
+        fz_append_printf(ctx, commands, "q /%s Do Q\n", name);
+    }
+    fz_always(ctx) {
+        pdf_drop_obj(ctx, form);
+        pdf_drop_obj(ctx, resources);
+        fz_drop_buffer(ctx, data);
+        fz_drop_stream(ctx, stm);
+    }
+    fz_catch(ctx) {
+        fz_rethrow(ctx);
+    }
+}
+
+static void AddSheet(fz_context* ctx, pdf_document* dest, pdf_graft_map* map, pdf_document* src, const int* cells,
+                     const PdfSheetLayout& sheet) {
+    pdf_obj* res = nullptr;
+    pdf_obj* page = nullptr;
+    fz_buffer* commands = nullptr;
+    fz_var(res);
+    fz_var(page);
+    fz_var(commands);
+    fz_try(ctx) {
+        int n = sheet.columns * sheet.rows;
+        res = pdf_new_dict(ctx, dest, 1);
+        auto* objects = pdf_dict_put_dict(ctx, res, PDF_NAME(XObject), n);
+        commands = fz_new_buffer(ctx, 128);
+        for (int i = 0; i < n; i++) {
+            if (cells[i]) {
+                PlaceSheetCell(ctx, dest, map, src, objects, commands, cells[i], i, sheet);
+            }
+        }
+        page = pdf_add_page(ctx, dest, {0, 0, sheet.size.dx, sheet.size.dy}, 0, res, commands);
+        pdf_insert_page(ctx, dest, -1, page);
+    }
+    fz_always(ctx) {
+        pdf_drop_obj(ctx, res);
+        pdf_drop_obj(ctx, page);
+        fz_drop_buffer(ctx, commands);
+    }
+    fz_catch(ctx) {
+        fz_rethrow(ctx);
+    }
+}
+
+bool EngineMupdfImpose(const PdfMergeSource& source, const Vec<int>& cells, const PdfSheetLayout& sheet, Str destPath) {
+    int perSheet = sheet.columns * sheet.rows;
+    if (perSheet < 1 || !len(cells) || len(cells) % perSheet != 0 || path::IsSame(destPath, source.path)) {
+        return false;
+    }
+    fz_context* ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    if (!ctx) {
+        return false;
+    }
+    pdf_document* src = nullptr;
+    pdf_document* dest = nullptr;
+    pdf_graft_map* map = nullptr;
+    bool ok = false;
+    fz_var(src);
+    fz_var(dest);
+    fz_var(map);
+    fz_var(ok);
+    fz_try(ctx) {
+        src = OpenPdfForMerge(ctx, source);
+        pdf_bake_document(ctx, src, 1, 1);
+        dest = pdf_create_document(ctx);
+        map = pdf_new_graft_map(ctx, dest);
+        for (int i = 0; i < len(cells); i += perSheet) {
+            AddSheet(ctx, dest, map, src, &cells[i], sheet);
+        }
+        pdf_write_options opts = gPdfDefaultWriteOptions;
+        opts.do_compress = 1;
+        pdf_save_document(ctx, dest, CStrTemp(destPath), &opts);
+        ok = true;
+    }
+    fz_always(ctx) {
+        pdf_drop_graft_map(ctx, map);
+        pdf_drop_document(ctx, dest);
+        pdf_drop_document(ctx, src);
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+    }
+    fz_drop_context(ctx);
+    return ok;
+}
+
+// Keep the base page object, so references from links, outlines and form fields
+// still point at it. Map its annotations through the two displayed page sizes.
+static AdjustedPdfPage ReplacePageContents(fz_context* ctx, pdf_document* base, pdf_obj* page, pdf_obj* revised,
+                                           pdf_graft_map* map) {
+    fz_rect oldBox{}, newBox{};
+    fz_matrix oldCtm{}, newCtm{};
+    pdf_page_obj_transform(ctx, page, &oldBox, &oldCtm);
+    pdf_page_obj_transform(ctx, revised, &newBox, &newCtm);
+    fz_rect before = fz_transform_rect(oldBox, oldCtm);
+    fz_rect after = fz_transform_rect(newBox, newCtm);
+    float sx = (after.x1 - after.x0) / (before.x1 - before.x0);
+    float sy = (after.y1 - after.y0) / (before.y1 - before.y0);
+    if (!isfinite(sx) || !isfinite(sy) || sx <= 0 || sy <= 0) {
+        fz_throw(ctx, FZ_ERROR_ARGUMENT, "invalid replacement page size");
+    }
+    fz_matrix transform = fz_concat(fz_concat(oldCtm, fz_scale(sx, sy)), fz_invert_matrix(newCtm));
+    // Explicit defaults prevent the old page tree's inherited boxes, rotation
+    // and resources from being applied to the new content.
+    for (auto* key : {PDF_NAME(Contents), PDF_NAME(Group), PDF_NAME(UserUnit)}) {
+        if (auto* obj = pdf_dict_get(ctx, revised, key)) {
+            pdf_dict_put_drop(ctx, page, key, pdf_graft_mapped_object(ctx, map, obj));
+        } else {
+            pdf_dict_del(ctx, page, key);
+        }
+    }
+    auto* resources = pdf_dict_get_inheritable(ctx, revised, PDF_NAME(Resources));
+    pdf_dict_put_drop(ctx, page, PDF_NAME(Resources),
+                      resources ? pdf_graft_mapped_object(ctx, map, resources) : pdf_new_dict(ctx, base, 1));
+    auto* rotate = pdf_dict_get_inheritable(ctx, revised, PDF_NAME(Rotate));
+    pdf_dict_put_int(ctx, page, PDF_NAME(Rotate), pdf_to_int(ctx, rotate));
+    for (auto* key : {PDF_NAME(MediaBox), PDF_NAME(CropBox), PDF_NAME(BleedBox), PDF_NAME(TrimBox), PDF_NAME(ArtBox)}) {
+        auto* box = pdf_dict_get_inheritable(ctx, revised, key);
+        pdf_dict_put_rect(ctx, page, key, box ? pdf_to_rect(ctx, box) : newBox);
+    }
+    return TransformPageAnnotations(ctx, base, page, transform, oldBox);
+}
+
+bool EngineMupdfReplacePages(const PdfMergeSource& base, const PdfMergeSource& revised, const Vec<PdfReplacement>& plan,
+                             Str destPath) {
+    if (!len(plan) || path::IsSame(base.path, destPath) || path::IsSame(revised.path, destPath)) {
+        return false;
+    }
+    fz_context* ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    if (!ctx) {
+        return false;
+    }
+    pdf_document* doc = nullptr;
+    pdf_document* src = nullptr;
+    pdf_graft_map* map = nullptr;
+    Vec<AdjustedPdfPage> adjusted;
+    bool ok = false;
+    fz_var(doc);
+    fz_var(src);
+    fz_var(map);
+    fz_var(adjusted);
+    fz_var(ok);
+    fz_try(ctx) {
+        doc = OpenPdfForMerge(ctx, base);
+        src = OpenPdfForMerge(ctx, revised);
+        pdf_bake_document(ctx, src, 1, 1);
+        map = pdf_new_graft_map(ctx, doc);
+        for (auto& item : plan) {
+            auto* incoming = pdf_lookup_page_obj(ctx, src, item.revisedPage - 1);
+            if (!item.basePage) {
+                pdf_graft_mapped_page(ctx, map, -1, src, item.revisedPage - 1);
+                int index = pdf_count_pages(ctx, doc) - 1;
+                if (auto* group = pdf_dict_get(ctx, incoming, PDF_NAME(Group))) {
+                    pdf_dict_put_drop(ctx, pdf_lookup_page_obj(ctx, doc, index), PDF_NAME(Group),
+                                      pdf_graft_mapped_object(ctx, map, group));
+                }
+                pdf_set_page_labels(ctx, doc, index, PDF_PAGE_LABEL_NONE, CStrTemp(item.label), 1);
+                continue;
+            }
+            auto* target = pdf_lookup_page_obj(ctx, doc, item.basePage - 1);
+            auto result = ReplacePageContents(ctx, doc, target, incoming, map);
+            VecAppend(adjusted, result);
+        }
+        if (len(adjusted)) {
+            AdjustPdfDestinations(ctx, doc, adjusted);
+        }
+        pdf_write_options opts = gPdfDefaultWriteOptions;
+        opts.do_compress = 1;
+        opts.do_garbage = 3;
+        opts.do_incremental = 0;
+        pdf_save_document(ctx, doc, CStrTemp(destPath), &opts);
+        ok = true;
+    }
+    fz_always(ctx) {
+        pdf_drop_graft_map(ctx, map);
+        pdf_drop_document(ctx, doc);
+        pdf_drop_document(ctx, src);
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+    }
+    fz_drop_context(ctx);
     return ok;
 }
 
@@ -15627,6 +16360,13 @@ PdfOcrResult SaveSearchablePdf(EngineBase* engine, const Vec<int>& pages, const 
 }
 #endif
 
+#if OS_WASM
+PdfOcrResult SaveSearchablePdf(EngineBase*, const Vec<int>&, const OcrEngine&, PdfOcrText, Str, AtomicInt*,
+                               const Func1<int>&) {
+    return PdfOcrResult::Failed;
+}
+#endif
+
 // Write the pages, in order, to destPath, which must not be one of the sources.
 // srcs[0] is the base: its pages keep annotations, links and bookmarks. Pages of
 // the others are grafted, with annotations and form fields flattened (grafting
@@ -15814,7 +16554,7 @@ StyledPage::~StyledPage() {
 // ornament or a rule, not worth a file
 constexpr int kStyledImageMinPx = 24;
 
-bool EngineMupdfGetStyledPage(EngineBase* engine, int pageNo, StyledPage& out) {
+bool EngineMupdfGetStyledPage(EngineBase* engine, int pageNo, StyledPage& out, StyledImages images) {
     EngineMupdf* e = AsEngineMupdf(engine);
     if (!e) {
         return false;
@@ -15829,7 +16569,7 @@ bool EngineMupdfGetStyledPage(EngineBase* engine, int pageNo, StyledPage& out) {
     fz_stext_page* stext = nullptr;
     fz_var(stext);
     // contents only: annotations and form fields aren't the document's text
-    fz_stext_options opts = NewTextPageOptions(FZ_STEXT_PRESERVE_IMAGES);
+    fz_stext_options opts = NewTextPageOptions(images != StyledImages::None ? FZ_STEXT_PRESERVE_IMAGES : 0);
     fz_try(ctx) {
         stext = NewStextPage(ctx, pageInfo->page, &opts, nullptr, StextRun::Contents);
     }
@@ -15847,6 +16587,10 @@ bool EngineMupdfGetStyledPage(EngineBase* engine, int pageNo, StyledPage& out) {
         if (b->type == FZ_STEXT_BLOCK_IMAGE) {
             fz_image* img = b->u.i.image;
             if (!img || img->w < kStyledImageMinPx || img->h < kStyledImageMinPx) {
+                continue;
+            }
+            if (images == StyledImages::Bounds) {
+                VecAppend(out.images, StyledImage{blockNo, ToRectF(b->bbox), {}});
                 continue;
             }
             fz_buffer* buf = nullptr;
@@ -15953,8 +16697,8 @@ bool EngineMupdfIsOfd(EngineBase* engine) {
     return str::Eq(Str(format), StrL("OFD"));
 }
 
-// Writes every page to a new PDF as vector content, keeping text and paths (OFD to PDF)
-bool EngineMupdfSaveAsPdf(EngineBase* engine, Str destPath) {
+static bool SaveWithWriter(EngineBase* engine, Str destPath, const Vec<int>* pages,
+                           decltype(&fz_new_pdf_writer) newWriter) {
     EngineMupdf* e = AsEngineMupdf(engine);
     if (!e || !e->_doc) {
         return false;
@@ -15969,10 +16713,10 @@ bool EngineMupdfSaveAsPdf(EngineBase* engine, Str destPath) {
     fz_var(page);
     fz_var(ok);
     fz_try(ctx) {
-        writer = fz_new_pdf_writer(ctx, CStrTemp(destPath), nullptr);
-        int n = fz_count_pages(ctx, e->_doc);
+        writer = newWriter(ctx, CStrTemp(destPath), nullptr);
+        int n = pages ? len(*pages) : fz_count_pages(ctx, e->_doc);
         for (int i = 0; i < n; i++) {
-            page = fz_load_page(ctx, e->_doc, i);
+            page = fz_load_page(ctx, e->_doc, pages ? (*pages)[i] - 1 : i);
             fz_device* dev = fz_begin_page(ctx, writer, fz_bound_page(ctx, page));
             fz_run_page(ctx, page, dev, fz_identity, nullptr);
             fz_end_page(ctx, writer);
@@ -15988,9 +16732,18 @@ bool EngineMupdfSaveAsPdf(EngineBase* engine, Str destPath) {
     }
     fz_catch(ctx) {
         fz_report_error(ctx);
-        logf("EngineMupdfSaveAsPdf: failed for '%s'\n", destPath);
+        logf("SaveWithWriter: failed for '%s'\n", destPath);
     }
     return ok;
+}
+
+// Writes every page to a new PDF as vector content, keeping text and paths (OFD to PDF)
+bool EngineMupdfSaveAsPdf(EngineBase* engine, Str destPath) {
+    return SaveWithWriter(engine, destPath, nullptr, fz_new_pdf_writer);
+}
+
+bool EngineMupdfSaveAsDocx(EngineBase* engine, const Vec<int>& pages, Str destPath) {
+    return SaveWithWriter(engine, destPath, &pages, fz_new_docx_writer);
 }
 
 bool EngineMupdfHasOfdSignatures(EngineBase* engine) {

@@ -547,6 +547,7 @@ void ApplySettingsToOpenWindows() {
     if (gSettings) {
         setMinMax(gSettings->saveMemory, 0, 100);
         AtomicIntSet(&gSaveMemory, gSettings->saveMemory);
+        ApplyLineWeightSettings();
     }
 #if !defined(SUMATRA_NG)
     for (MainWindow* win : gWindows) {
@@ -587,6 +588,7 @@ TabState* CloneTabState(const TabState* src) {
     str::ReplaceWithCopy(&dst->zoom, src->zoom);
     dst->rotation = src->rotation;
     dst->scrollPos = src->scrollPos;
+    str::ReplaceWithCopy(&dst->splitView, src->splitView);
     dst->showToc = src->showToc;
     str::ReplaceWithCopy(&dst->sidebarView, src->sidebarView);
     dst->tocState = new Vec<int>(*src->tocState);
@@ -904,7 +906,6 @@ bool LoadSettings() {
         gSettings->showAnnotationAuthorInTooltip ? AnnotAuthorVisibility::Show : AnnotAuthorVisibility::Hide;
     EngineMupdfSetAnnotAuthorInTooltip(authorVisibility);
     SetEngineeringDrawingEnhanceMode(gSettings->engineeringDrawingEnhance);
-    SetShowLineWeights(gSettings->showLineWeights);
     ExplorerQuickLookApplyFromSettings();
 
     if (trans::ValidateLangCode(gprefs->uiLanguage)) {
@@ -1994,6 +1995,7 @@ TabState* NewTabState(FileState* fs) {
     str::ReplaceWithCopy(&state->zoom, fs->zoom);
     state->rotation = fs->rotation;
     state->scrollPos = fs->scrollPos;
+    str::ReplaceWithCopy(&state->splitView, fs->splitView);
     state->showToc = fs->showToc;
     str::ReplaceWithCopy(&state->sidebarView, fs->sidebarView);
     *state->tocState = *fs->tocState;

@@ -245,7 +245,8 @@ static bool ThumbReachedClick(OverlayScrollbar* sb) {
     }
 }
 
-bool OverlayScrollbarTick(OverlayScrollbar* sb, int elapsedMs, bool ownerActive) {
+// Auto-hide and auto-repeat continue while an inactive window scrolls (#6795).
+static bool OverlayScrollbarTick(OverlayScrollbar* sb, int elapsedMs) {
     if (!sb) {
         return false;
     }
@@ -258,10 +259,6 @@ bool OverlayScrollbarTick(OverlayScrollbar* sb, int elapsedMs, bool ownerActive)
         // switch from initial delay to repeat rate
         sb->repeatIsInitial = false;
         sb->repeat.Arm(RepeatDelayMs(false));
-    }
-    // orig's poll: only scrollbars whose owner is in the active window show
-    if (!ownerActive && IsActive(sb) && IsVisible(sb) && !sb->isDragging) {
-        HideScrollbarWindow(sb, HideReason::Away);
     }
     // orig's kTimerAutoHide
     if (sb->autoHide.Tick(elapsedMs) && !sb->isDragging) {
@@ -750,7 +747,7 @@ void OverlayScrollbarsOnMouse(MainWindow* win, int x, int y, bool onCanvas) {
     OverlayScrollbar* v = win->overlayScrollV;
     OverlayScrollbar* h = win->overlayScrollH;
     // orig's GetScrollbarScreenRect: the proximity band is always thick wide
-    bool overV = onCanvas && x >= canvasDx - v->thickWidth;
+    bool overV = onCanvas && (IsUIRtl() ? x < v->thickWidth : x >= canvasDx - v->thickWidth);
     bool overH = onCanvas && y >= canvasDy - h->thickWidth;
     OverlayScrollbarOnMouse(v, onCanvas, overV, true);
     OverlayScrollbarOnMouse(h, onCanvas, overH, true);
@@ -769,10 +766,8 @@ void OverlayScrollbarsTick(MainWindow* win, int elapsedMs) {
     if (!win->overlayScrollV) {
         return;
     }
-    // orig's IsOrIsParentOf(GetForegroundWindow(), hwndOwner)
-    bool ownerActive = win->gpuiWin && win->gpuiWin->active;
-    bool changed = OverlayScrollbarTick(win->overlayScrollV, elapsedMs, ownerActive);
-    changed |= OverlayScrollbarTick(win->overlayScrollH, elapsedMs, ownerActive);
+    bool changed = OverlayScrollbarTick(win->overlayScrollV, elapsedMs);
+    changed |= OverlayScrollbarTick(win->overlayScrollH, elapsedMs);
     if (changed) {
         AppShellInvalidate(win);
     }

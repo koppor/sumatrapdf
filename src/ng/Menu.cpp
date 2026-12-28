@@ -28,6 +28,8 @@
 #include "SumatraConfig.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
 #include "ContentEditCommon.h"
 #include "ImageReplace.h"
 #include "ReadingBar.h"
@@ -860,6 +862,27 @@ static void SetMenuChecks(MenuModel* menu, MainWindow* win) {
             it.checked = ReadingAutoScrollIsOn(win);
             continue;
         }
+        if (it.cmdId >= CmdComparePdfs && it.cmdId <= CmdCloseComparison) {
+            it.disabled = !CanCompareCommand(win, it.cmdId);
+            it.checked = it.cmdId == CmdRevisionOverlay && ShowingRevisionOverlay(win);
+            continue;
+        }
+        if (it.cmdId >= CmdToggleSplitView && it.cmdId <= CmdCloseSplitView) {
+            it.disabled = !CanSplitCommand(win, it.cmdId);
+        }
+        if (it.cmdId == CmdToggleSplitView || it.cmdId == CmdToggleStackedSplit) {
+            it.checked = SplitChecked(win, it.cmdId);
+            continue;
+        }
+        if (it.cmdId == CmdToggleVerticalTabs) {
+            it.checked = gSettings->verticalTabs;
+            continue;
+        }
+        if (it.cmdId == CmdToggleReadMode) {
+            auto* tab = win->CurrentTab();
+            it.checked = tab && tab->IsReadMode();
+            continue;
+        }
         if (it.cmdId == CmdToggleReadingBar) {
             it.checked = ReadingBarIsOn(win);
             continue;
@@ -1202,6 +1225,7 @@ MenuModel* BuildWindowContextMenu(MainWindow* win, Point cursorPos) {
     ctx->isPageContextMenu = false;
     // before the fullscreen menu bar goes in front: MenuSetChecked sets the first match
     SetShowMenuChecks(popup, win);
+    MenuSetChecked(popup, CmdToggleEditContent, IsContentEditOn(win));
 
     // in fullscreen, add "Menu" as first item containing the full menu bar
     bool isFullScreen = win->IsFullScreenOrPresentation();

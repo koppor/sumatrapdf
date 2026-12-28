@@ -75,6 +75,8 @@
 #include "PdfScriptEvents.h"
 #include "SumatraLog.h"
 #include "MainWindow.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
 #include "ImageReplace.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
@@ -99,8 +101,10 @@
 #include "TextSearch.h"
 #include "AppTools.h"
 #include "SearchAndDDE.h"
+#include "FindInFilesCommon.h"
 #include "ReuseInstance.h"
 #include "FindBar.h"
+#include "FindWindow.h"
 #include "Toolbar.h"
 #include "ReadingBar.h"
 #include "ReadingAutoScroll.h"
@@ -400,6 +404,8 @@ void ReloadSettingsUpdateWindows() {
     CommandPaletteOnSettingsReloaded();
     AddFavoriteOnSettingsReloaded();
     for (MainWindow* win : gWindows) {
+        FindBarSyncHistory(win);
+        FindWindowSyncHistory(win);
         // does nothing if the mode didn't change
         ShowOrHideToolbar(win);
         AppShellSyncCanvasSize(win);
@@ -2397,6 +2403,10 @@ static MainWindow* LoadDocumentFinish(MainWindow* win, Str fullPath, DocControll
 
     if (dm) {
         dm->Relayout(zoomVirtual, rotation);
+        if (fs && len(fs->splitView)) {
+            dm->RestoreSplit(fs->splitView);
+            RefreshSplit(win);
+        }
         // canvas not sized yet: the first real layout applies this (orig does the same)
         if (dm->pendingRelayout) {
             dm->pendingScroll = ss;
@@ -2502,6 +2512,7 @@ static MainWindow* LoadDocumentFinish(MainWindow* win, Str fullPath, DocControll
         ScheduleSaveSettings();
     }
     StartPendingSearch(win);
+    FinishPendingSplit(tab);
     AppShellInvalidate(win);
     if (!reloading) {
         StartAutoOpenAnnotList(tab);
@@ -4461,7 +4472,9 @@ void CloseTab(WindowTab* tab, bool quitIfLast) {
     }
     CloseAnnotationUiForTab(tab);
 
-    AbortFinding(win, true);
+    if (IsCurrentTab(win, tab)) {
+        AbortFinding(win, true);
+    }
     if (!TabStillInWindow(win, tab)) {
         return;
     }
@@ -4469,6 +4482,7 @@ void CloseTab(WindowTab* tab, bool quitIfLast) {
     // toolbar, which would otherwise stay on screen after the tab is gone
     if (IsCurrentTab(win, tab)) {
         HideFindBar(win);
+        ResetTabFind(win);
         HideSelectionToolbar(win);
     }
     // Stop eventual TTS reading. The full reset (rather than just
@@ -6309,6 +6323,9 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
             TabsOnCtrlTab(win, cmdId == CmdPrevTab);
             break;
 
+        case CmdAllTools:
+            RunCommandPalette(win, {}, 0, true);
+            break;
         case CmdCommandPalette: {
             Str mode = GetCommandStringArg(cmd, kCmdArgMode, {});
             RunCommandPalette(win, mode, 0);
@@ -6801,6 +6818,35 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
             ReadingAutoScrollSlower(win);
             break;
 
+        case CmdCompareWithFile:
+        case CmdComparePdfs:
+        case CmdNextPdfChange:
+        case CmdPrevPdfChange:
+        case CmdRevisionOverlay:
+        case CmdIncreaseOverlayOpacity:
+        case CmdDecreaseOverlayOpacity:
+        case CmdAlignOverlay:
+        case CmdResetOverlay:
+        case CmdSaveOverlay:
+        case CmdCloseComparison:
+            CompareCommand(win, cmdId);
+            break;
+
+        case CmdToggleSplitView:
+        case CmdToggleStackedSplit:
+        case CmdSplitWithNextTab:
+        case CmdSwitchSplitPane:
+        case CmdCloseSplitView:
+            SplitCommand(win, cmdId);
+            break;
+
+        case CmdToggleVerticalTabs:
+            ToggleVerticalTabs();
+            break;
+        case CmdToggleReadMode:
+            ToggleReadMode(win);
+            break;
+
         case CmdToggleReadingBar:
             ReadingBarToggle(win);
             break;
@@ -7274,7 +7320,9 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
             break;
 
         case CmdToggleLineWeights:
-            ToggleLineWeights();
+        case CmdIncreaseLineWeight:
+        case CmdDecreaseLineWeight:
+            ChangeLineWeight(win, cmdId);
             break;
 
         case CmdToggleEngineeringDrawingEnhance:
@@ -7415,6 +7463,10 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
 
         case CmdToggleKeyboardLinkFollowing:
             ToggleKeyboardLinkFollowing(win);
+            break;
+
+        case CmdFindInFiles:
+            ShowFindInFiles(win);
             break;
 
         case CmdFindHistory:
@@ -7785,7 +7837,7 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
         case CmdClearHistory: {
             Vec<FileState*>* states = FileHistoryStates();
             int nFiles = states ? len(*states) : 0;
-            FileHistoryClear(false);
+            FileHistoryClear(true);
             EmptyThumbnailCacheDirectory();
             ScheduleSaveSettings();
             MaybeRedrawHomePage();
@@ -8094,6 +8146,21 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
             ShowPdfCompressDialog(win);
             break;
 
+        case CmdPdfNup:
+        case CmdPdfBooklet:
+        case CmdPdfResizePages:
+        case CmdPdfAddMargins:
+        case CmdFindReplace:
+        case CmdFindRedact:
+        case CmdPdfInterleave:
+        case CmdSaveAnnotationPreset:
+        case CmdUseAnnotationPreset:
+        case CmdReviewAnnotations:
+        case CmdPdfEditPageLabels:
+        case CmdPdfReplacePages:
+            ShowPdfLayoutDialog(win, cmdId);
+            break;
+
         case CmdAdjustPdfPages:
             ShowPdfAdjustDialog(win);
             break;
@@ -8155,7 +8222,10 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
             break;
 
         case CmdExportMarkdown:
-            ShowExportMarkdownDialog(win);
+        case CmdExportWord:
+        case CmdExportJson:
+        case CmdExportExcel:
+            ShowDocumentExportDialog(win, cmdId);
             break;
 
         case CmdExportAnnotations:
@@ -8463,7 +8533,7 @@ static bool ForwardToExistingInstance(Flags& flags, HANDLE* hMutex) {
 
     HWND existingHwnd = nullptr;
     bool pluginOrStress = flags.hwndPluginParent || len(flags.stressTestPath) > 0;
-    if (flags.printDialog || pluginOrStress || flags.configureRestrictedUse || gForTesting) {
+    if (flags.mcp || flags.printDialog || pluginOrStress || flags.configureRestrictedUse || gForTesting) {
         // the print dialog, a plugin, a stress test and the test runs always use this process
     } else if (flags.reuseDdeInstance || flags.dde) {
         Vec<HWND> hwnds;
@@ -8649,6 +8719,11 @@ static int MaybeRunCliTool(int argc, char** argv) {
     Str name(argv[1]);
     // `SumatraPDF cli <command>`: src/shared/Cli.cpp
     if (str::Eq(name, StrL("cli"))) {
+#if OS_WIN
+        // The CLI runs before the GUI initializes WIC and GDI+ image decoding.
+        ScopedOle ole;
+        ScopedGdiPlus gdiPlus(true);
+#endif
         fz_redirect_io_to_existing_console();
         InstallEmbeddedFontLoader();
         return CliMain(argc - 2, argv + 2);
@@ -8828,6 +8903,15 @@ int GpuiMain(int argc, char** argv) {
 
     gFlags = new Flags();
     ParseCommandLine(*gFlags, argc, argv);
+    if (gFlags->mcp && len(gFlags->fileNames) != 1) {
+        fprintf(stderr, "--mcp requires exactly one document\n");
+        uitask::Destroy();
+        return 2;
+    }
+    if (gFlags->mcp) {
+        // A client-launched window must leave the user's saved session alone.
+        gDontSaveSettings = true;
+    }
     SetSendMeAFileOverrides(gFlags->sendMeAFileUrl, gFlags->sendMeAFileApiKey);
 #if OS_WASM
     // a page has no command line; `?file=` names a document in MEMFS
@@ -9110,7 +9194,7 @@ int GpuiMain(int argc, char** argv) {
     gIsStartup = true;
 #endif
     bool restoredSession = false;
-    bool canRestore = !gFlags->configureRestrictedUse && !gOtherInstanceRunning;
+    bool canRestore = !gFlags->mcp && !gFlags->configureRestrictedUse && !gOtherInstanceRunning;
     if (canRestore && (len(gFlags->fileNames) == 0 || SettingsUseTabs())) {
         MainWindow* startWin = nullptr;
         restoredSession = RestoreSession(win, &startWin);
@@ -9132,6 +9216,11 @@ int GpuiMain(int argc, char** argv) {
 #endif
     }
     StartSumatraControl(gFlags->controlPipeName);
+#if !OS_WASM
+    if (gFlags->mcp) {
+        StartWindowMcp(gFlags->fileNames[0]);
+    }
+#endif
 
 #if OS_WIN
     bool detectInPreview = gIsPreReleaseBuild && gSettings->debugDetectBlockedUI;

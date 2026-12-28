@@ -281,6 +281,8 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
 
     HWND hwndFrame = nullptr;
     HWND hwndCanvas = nullptr;
+    HWND hwndSplit = nullptr;
+    bool draggingSplit = false;
     // ShowScrollBar sends WM_SIZE; ignore it until UpdateScrollbars finishes (issue #5969)
     bool suppressCanvasSizeUpdate = false;
     // popups in screen coords (find bar, overlay scrollbars, selection toolbar, ...)
@@ -332,6 +334,9 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     // plus ancestors). Used when gShowAllMatchingTOC to multi-highlight; the
     // tree still has a single selection (the best match). Cleared with the TOC.
     Vec<TocItem*> tocMatchingItems;
+    // Explicit PDF bookmark selection, separate from current-page highlights.
+    Vec<u8> tocBookmarkSelection;
+    int tocBookmarkAnchor = 0;
     // width of the toc/favorites sidebar; the source of truth for layout
     // (the toc box window can be hidden and its rect stale, e.g. when only
     // favorites are showing). 0 = not laid out yet
@@ -559,6 +564,8 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     HwndSlot* canvasSlot = nullptr;
     HwndSlot* aiChatSlot = nullptr;
     HwndSlot* tabsSlot = nullptr;
+    HwndSlot* tabColumnSlot = nullptr;
+    VirtSplitter* tabColumnSplitter = nullptr;
     HwndSlot* menuSlot = nullptr;
     HwndSlot* toolbarTopSlot = nullptr;
     HwndSlot* toolbarBottomSlot = nullptr;
@@ -621,6 +628,7 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     long nonFullScreenWindowStyle = 0;
     Rect nonFullScreenFrameRect;
 
+    Rect splitFullRc;
     Rect canvasRc; // size of the canvas (excluding any scroll bars)
 
     // deferred, coalesced UI update (see ScheduleUiUpdate): multiple
@@ -634,6 +642,7 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
             WindowMode windowMode = WindowMode::Normal;
             bool tabsInTitlebar = false;
             bool tabsVisible = false;
+            int tabColumnDx = 0;
             bool isToolbarVisible = false;
             bool isToolbarOverlay = false;
             bool sidebarTopVisible = false;
@@ -641,6 +650,7 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
             bool sidebarBottomVisible = false;
             // full-window Favorites tab vs. sidebar panel: different geometry
             bool favoritesAsTab = false;
+            bool splitVisible = false;
             bool sigBarVisible = false;
             // 0: no page info bar, else 1 + PageInfoBarMode
             int pageInfoBar = 0;

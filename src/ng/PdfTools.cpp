@@ -33,6 +33,7 @@
 #include "ImageReader.h"
 #include "PngOptimizer.h"
 #include "DisplayModel.h"
+#include "ComparePdf.h"
 #include "MainWindow.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
@@ -133,6 +134,9 @@ enum class PdfToolKind {
     Bake,
     ExtractText,
     ExportMarkdown,
+    ExportWord,
+    ExportExcel,
+    ExportJson,
     Compress,
     Decompress,
     DeletePages,
@@ -148,6 +152,7 @@ enum class PdfToolKind {
     ConvertCajToPdf,
     Watermark,
     PageNumbers,
+    Layout,
     AdjustPages,
     SearchablePdf,
     RecognizePages,
@@ -257,7 +262,13 @@ enum class MergeInsertAt {
     AfterPage,
 };
 
+struct LayoutControls : PdfLayoutForm {
+    gpui::InputState* edits[dimofi(rows)]{};
+    DialogSelect drops[dimofi(rows)];
+};
+
 struct PdfToolDlg {
+    LayoutControls* layout = nullptr;
     MainWindow* win = nullptr;
     bool visible = false;
     PdfToolKind kind = PdfToolKind::Bake;
@@ -295,6 +306,7 @@ struct PdfToolDlg {
     MergeThumb adjustPreview;
     // Compress PDF: what happens to the pictures (PdfCompressQuality)
     DialogSelect ddQuality;
+    PdfSizeBreakdown sizes;
     // Merge PDF as orig's window, where the platform can have one
     // (gui/ToolWindow.h); null: a dialog in the frame
     ToolWindow* tw = nullptr;
@@ -419,9 +431,11 @@ static bool IsWinTool(PdfToolDlg* tool) {
 }
 
 struct PdfToolView {
+    static void OnFindNext(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
     static void OnAction(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnCancel(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnBrowse(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*);
+    static void OnBrowseRevision(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
     static void OnUseNewNames(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnPagesMode(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t mode);
     static void OnMergeAdd(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*);
@@ -458,6 +472,21 @@ static bool HasFormatDropDown() {
     return gTool.kind == PdfToolKind::ConvertToImages || gTool.kind == PdfToolKind::SaveSelectionAsImage;
 }
 
+static int DocumentExportCommand(PdfToolKind kind) {
+    switch (kind) {
+        case PdfToolKind::ExportWord:
+            return CmdExportWord;
+        case PdfToolKind::ExportExcel:
+            return CmdExportExcel;
+        case PdfToolKind::ExportJson:
+            return CmdExportJson;
+        case PdfToolKind::ExportMarkdown:
+            return CmdExportMarkdown;
+        default:
+            return 0;
+    }
+}
+
 static Str ToolTitleFor(PdfToolKind kind) {
     switch (kind) {
         case PdfToolKind::Bake:
@@ -465,7 +494,10 @@ static Str ToolTitleFor(PdfToolKind kind) {
         case PdfToolKind::ExtractText:
             return Tr("Extract Text From Document");
         case PdfToolKind::ExportMarkdown:
-            return Tr("Export as Markdown");
+        case PdfToolKind::ExportWord:
+        case PdfToolKind::ExportExcel:
+        case PdfToolKind::ExportJson:
+            return DocumentExportTitle(DocumentExportCommand(kind));
         case PdfToolKind::Compress:
             return Tr("Compress PDF");
         case PdfToolKind::Decompress:
@@ -496,6 +528,8 @@ static Str ToolTitleFor(PdfToolKind kind) {
             return Tr("Add Watermark");
         case PdfToolKind::PageNumbers:
             return Tr("Add Page Numbers");
+        case PdfToolKind::Layout:
+            return PdfLayoutTitle(gTool.layout->cmdId);
         case PdfToolKind::AdjustPages:
             return Tr("Adjust PDF Pages");
         case PdfToolKind::SearchablePdf:
@@ -527,6 +561,12 @@ static Str (*ToolTitleFn(PdfToolKind kind))() {
             return ToolTitleOf<PdfToolKind::ExtractText>;
         case PdfToolKind::ExportMarkdown:
             return ToolTitleOf<PdfToolKind::ExportMarkdown>;
+        case PdfToolKind::ExportWord:
+            return ToolTitleOf<PdfToolKind::ExportWord>;
+        case PdfToolKind::ExportExcel:
+            return ToolTitleOf<PdfToolKind::ExportExcel>;
+        case PdfToolKind::ExportJson:
+            return ToolTitleOf<PdfToolKind::ExportJson>;
         case PdfToolKind::Compress:
             return ToolTitleOf<PdfToolKind::Compress>;
         case PdfToolKind::Decompress:
@@ -553,6 +593,34 @@ static Str (*ToolTitleFn(PdfToolKind kind))() {
             return ToolTitleOf<PdfToolKind::Watermark>;
         case PdfToolKind::PageNumbers:
             return ToolTitleOf<PdfToolKind::PageNumbers>;
+        case PdfToolKind::Layout:
+            switch (gTool.layout->cmdId) {
+                case CmdPdfNup:
+                    return [] { return PdfLayoutTitle(CmdPdfNup); };
+                case CmdPdfBooklet:
+                    return [] { return PdfLayoutTitle(CmdPdfBooklet); };
+                case CmdPdfResizePages:
+                    return [] { return PdfLayoutTitle(CmdPdfResizePages); };
+                case CmdPdfAddMargins:
+                    return [] { return PdfLayoutTitle(CmdPdfAddMargins); };
+                case CmdFindReplace:
+                    return [] { return PdfLayoutTitle(CmdFindReplace); };
+                case CmdFindRedact:
+                    return [] { return PdfLayoutTitle(CmdFindRedact); };
+                case CmdPdfInterleave:
+                    return [] { return PdfLayoutTitle(CmdPdfInterleave); };
+                case CmdSaveAnnotationPreset:
+                    return [] { return PdfLayoutTitle(CmdSaveAnnotationPreset); };
+                case CmdUseAnnotationPreset:
+                    return [] { return PdfLayoutTitle(CmdUseAnnotationPreset); };
+                case CmdReviewAnnotations:
+                    return [] { return PdfLayoutTitle(CmdReviewAnnotations); };
+                case CmdPdfEditPageLabels:
+                    return [] { return PdfLayoutTitle(CmdPdfEditPageLabels); };
+                case CmdPdfReplacePages:
+                    return [] { return PdfLayoutTitle(CmdPdfReplacePages); };
+            }
+            break;
         case PdfToolKind::AdjustPages:
             return ToolTitleOf<PdfToolKind::AdjustPages>;
         case PdfToolKind::SearchablePdf:
@@ -576,6 +644,9 @@ static Str ToolActionText() {
         case PdfToolKind::ExtractText:
             return Tr("Extract Text");
         case PdfToolKind::ExportMarkdown:
+        case PdfToolKind::ExportWord:
+        case PdfToolKind::ExportExcel:
+        case PdfToolKind::ExportJson:
             return Tr("Export");
         case PdfToolKind::DeletePages:
             return Tr("Delete Pages");
@@ -585,6 +656,8 @@ static Str ToolActionText() {
             return ExistingImageCount() > 0 ? Tr("Overwrite") : Tr("Convert");
         case PdfToolKind::SaveSelectionAsImage:
             return Tr("Save");
+        case PdfToolKind::Layout:
+            return gTool.layout->ActionText();
         case PdfToolKind::AdjustPages:
         case PdfToolKind::SearchablePdf:
             return Tr("Save PDF");
@@ -706,6 +779,14 @@ static void FreeToolState(gp::Window* toolWin) {
     };
     for (auto* edit : edits) {
         dropEdit(edit);
+    }
+    if (auto* form = gTool.layout) {
+        for (int i = 0; i < form->n; i++) {
+            dropEdit(form->edits[i]);
+            form->drops[i].Free();
+        }
+        delete form;
+        gTool.layout = nullptr;
     }
     for (auto* edit : gTool.ocrReportEdits) {
         dropEdit(edit);
@@ -969,15 +1050,20 @@ static void PdfExtractTextDoIt() {
     MessageBoxWarning(win, Tr("Failed to extract text."), Tr("Extract Text"));
 }
 
-// the pages picked as Markdown next to the document, as `cli markdown` writes
-static void ExportMarkdownDoIt() {
+static void DocumentExportDoIt() {
     TempStr destPath = DestPathTemp();
     Vec<int> pages;
     if (len(destPath) == 0 || !PageRangeOk(InputTextTemp(gTool.pagesEdit), gTool.pageCount, true, pages)) {
         return;
     }
+    WindowTab* tab = ToolSrcTab();
+    if (gTool.kind != PdfToolKind::ExportMarkdown) {
+        if (auto* job = NewOfficeExportJob(tab, DocumentExportCommand(gTool.kind), pages, destPath)) {
+            RunToolJob(job);
+        }
+        return;
+    }
     MainWindow* win = gTool.win;
-    WindowTab* tab = FindTabByFilePath(gTool.srcPath);
     EngineBase* engine = tab ? tab->GetEngine() : nullptr;
     if (!engine) {
         return;
@@ -2578,6 +2664,18 @@ static void PdfOcrDoIt() {
 }
 
 // orig's UpdateButton(): what makes the action button clickable
+static Str LayoutError() {
+    auto* form = gTool.layout;
+    for (int i = 0; i < form->n; i++) {
+        if (form->edits[i]) {
+            form->rows[i]->text = InputTextTemp(form->edits[i]);
+        } else {
+            form->rows[i]->sel = std::max(0, form->drops[i].sel);
+        }
+    }
+    return form->Validate(gTool.pageCount, gTool.srcPath, DestPathTemp());
+}
+
 static bool ActionEnabled() {
     if (IsInPlaceOcr(gTool.kind)) {
         Vec<int> pages;
@@ -2590,11 +2688,18 @@ static bool ActionEnabled() {
     if (gTool.job || len(DestPathTemp()) == 0) {
         return false;
     }
+    if (gTool.layout) {
+        return ToolSrcDm() && !len(LayoutError());
+    }
     if (gTool.kind == PdfToolKind::ExtractText && gTool.extractOcr &&
         (!CanRecognizePages(ToolSrcTab()) || path::IsSame(gTool.srcPath, DestPathTemp()))) {
         return false;
     }
-    if (IsPageRangeTool() || gTool.kind == PdfToolKind::ExtractText || gTool.kind == PdfToolKind::ExportMarkdown) {
+    int exportCmd = DocumentExportCommand(gTool.kind);
+    if (exportCmd && !DocumentExportPathOk(exportCmd, DestPathTemp())) {
+        return false;
+    }
+    if (IsPageRangeTool() || gTool.kind == PdfToolKind::ExtractText || exportCmd) {
         Vec<int> parsed;
         bool isExtract = gTool.kind != PdfToolKind::DeletePages;
         return PageRangeOk(InputTextTemp(gTool.pagesEdit), gTool.pageCount, isExtract, parsed);
@@ -2671,7 +2776,10 @@ static void PdfToolDoIt() {
             PdfExtractTextDoIt();
             break;
         case PdfToolKind::ExportMarkdown:
-            ExportMarkdownDoIt();
+        case PdfToolKind::ExportWord:
+        case PdfToolKind::ExportExcel:
+        case PdfToolKind::ExportJson:
+            DocumentExportDoIt();
             break;
         case PdfToolKind::Compress:
             PdfCleanDoIt(false);
@@ -2712,6 +2820,25 @@ static void PdfToolDoIt() {
         case PdfToolKind::PageNumbers:
             PdfStampDoIt();
             break;
+        case PdfToolKind::Layout: {
+            auto* dm = ToolSrcDm();
+            if (gTool.layout->InPlace()) {
+                if (!len(LayoutError())) gTool.layout->RunInPlace(ToolSrcTab());
+                if (gTool.layout->done) {
+                    int command = gTool.layout->presetCommand;
+                    auto* win = gTool.win;
+                    ClosePdfToolDialog();
+                    if (command) ExecuteCmd(win, command);
+                    return;
+                }
+            } else if (dm) {
+                auto* job = gTool.layout->NewJob(dm->GetEngine(), gTool.srcPath, DestPathTemp());
+                if (job) {
+                    RunToolJob(job);
+                }
+            }
+            break;
+        }
         case PdfToolKind::AdjustPages:
             PdfAdjustDoIt();
             break;
@@ -2754,6 +2881,12 @@ bool PdfToolDialogOnEnter() {
 
 // --- events -----------------------------------------------------------------
 
+void PdfToolView::OnFindNext(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    ToolScope scope(ToolForCx(cx));
+    if (gTool.layout && !len(LayoutError())) gTool.layout->RunInPlace(ToolSrcTab(), true);
+    gp::Notify(cx);
+}
+
 void PdfToolView::OnAction(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
     ToolScope scope(ToolForCx(cx));
     gp::Notify(cx);
@@ -2775,8 +2908,8 @@ void PdfToolView::OnInput(PdfToolView*, gp::Ctx* cx, const gp::InputEvent* ev) {
         gp::Notify(cx);
         return;
     }
-    if (gTool.kind == PdfToolKind::AdjustPages || gTool.kind == PdfToolKind::SearchablePdf ||
-        IsInPlaceOcr(gTool.kind)) {
+    if (gTool.layout || DocumentExportCommand(gTool.kind) || gTool.kind == PdfToolKind::AdjustPages ||
+        gTool.kind == PdfToolKind::SearchablePdf || IsInPlaceOcr(gTool.kind)) {
         gp::Notify(cx);
     }
     if (ev->kind != gp::InputEventKind::PressEnter) {
@@ -3353,6 +3486,33 @@ void PdfToolView::OnUseNewNames(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*
     ToolWindowInvalidate(gTool.dlgTw);
 }
 
+static bool IsReplacementDialog(PdfToolDlg* tool) {
+    return (tool == &gMainTool || IsWinTool(tool)) && tool->visible && tool->layout &&
+           tool->layout->cmdId == CmdPdfReplacePages && IsMainWindowValidAndNotClosing(tool->win);
+}
+
+static void OnRevisionPicked(PdfToolDlg* tool, Str path) {
+    if (IsReplacementDialog(tool) && len(path)) {
+        gp::InputSetValue(tool->layout->edits[0], ToGpui(path));
+        AppShellInvalidate(tool->win);
+        ToolWindowInvalidate(tool->dlgTw);
+    }
+}
+
+static void PickRevision(PdfToolDlg* tool) {
+    if (!IsReplacementDialog(tool)) {
+        return;
+    }
+    Str filter = StrL("PDF documents\1*.pdf\1");
+    if (!AppShellPickFileAsync(tool->win, Tr("Open"), filter, MkFunc1(OnRevisionPicked, tool))) {
+        OnRevisionPicked(tool, AppShellPromptForPathTemp(tool->win, Tr("Open"), filter));
+    }
+}
+
+void PdfToolView::OnBrowseRevision(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    uitask::Post(MkFunc0(PickRevision, ToolForCx(cx)), "PickRevision");
+}
+
 void PdfToolView::OnBrowse(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
     ToolScope scope(ToolForCx(cx));
     gp::Notify(cx);
@@ -3378,6 +3538,12 @@ void PdfToolView::OnBrowse(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
         args->filter = str::Dup(StrL("Text Files\1*.txt\1All Files\1*.*\1"));
     } else if (gTool.kind == PdfToolKind::ExportMarkdown) {
         args->filter = str::Dup(StrL("Markdown Files\1*.md\1All Files\1*.*\1"));
+    } else if (gTool.kind == PdfToolKind::ExportWord) {
+        args->filter = str::Dup(StrL("Word Documents\1*.docx\1All Files\1*.*\1"));
+    } else if (gTool.kind == PdfToolKind::ExportExcel) {
+        args->filter = str::Dup(StrL("Excel Workbooks\1*.xlsx\1All Files\1*.*\1"));
+    } else if (gTool.kind == PdfToolKind::ExportJson) {
+        args->filter = str::Dup(StrL("JSON Files\1*.json\1All Files\1*.*\1"));
     } else {
         args->filter = str::Dup(StrL("PDF Files\1*.pdf\1All Files\1*.*\1"));
     }
@@ -3465,6 +3631,12 @@ static const char* ToolWindowName(PdfToolKind kind) {
             return "pdfextracttext";
         case PdfToolKind::ExportMarkdown:
             return "pdfexportmarkdown";
+        case PdfToolKind::ExportWord:
+            return "pdfexportword";
+        case PdfToolKind::ExportExcel:
+            return "pdfexportexcel";
+        case PdfToolKind::ExportJson:
+            return "pdfexportjson";
         case PdfToolKind::Compress:
             return "pdfcompress";
         case PdfToolKind::Decompress:
@@ -3493,6 +3665,8 @@ static const char* ToolWindowName(PdfToolKind kind) {
             return "pdfwatermark";
         case PdfToolKind::PageNumbers:
             return "pdfpagenumbers";
+        case PdfToolKind::Layout:
+            return "pdflayout";
         case PdfToolKind::AdjustPages:
             return "pdfadjustpages";
         case PdfToolKind::SearchablePdf:
@@ -3509,7 +3683,7 @@ static const char* ToolWindowName(PdfToolKind kind) {
 
 // orig's CreateToolDialog + AddPathRow + AddDestRow: every tool dialog starts
 // with the source path and a destination seeded with a unique file name
-static bool StartToolDialog(MainWindow* win, PdfToolKind kind, Str destPath, Str defExt) {
+static bool StartToolDialog(MainWindow* win, PdfToolKind kind, Str destPath, Str defExt, int layoutCmd = 0) {
     WindowTab* tab = win ? win->CurrentTab() : nullptr;
     if (!tab) {
         return false;
@@ -3534,6 +3708,20 @@ static bool StartToolDialog(MainWindow* win, PdfToolKind kind, Str destPath, Str
     gTool.srcPath = str::Dup(tab->filePath);
     gTool.browseExt = str::Dup(defExt);
     gTool.pageCount = win->ctrl ? win->ctrl->PageCount() : 0;
+    if (kind == PdfToolKind::Layout) {
+        auto* form = new LayoutControls();
+        gTool.layout = form;
+        form->Init(layoutCmd, tab, win->ctrl->CurrentPageNo());
+        for (int i = 0; i < form->n; i++) {
+            auto* field = form->rows[i];
+            if (len(field->choices)) {
+                form->drops[i].Init(win->gpuiWin ? win->gpuiWin->app : nullptr);
+                form->drops[i].SetItems(field->choices, field->sel);
+            } else {
+                form->edits[i] = NewInput(win, field->text);
+            }
+        }
+    }
     gTool.pagesMode = PagesMode::All;
     gTool.destEdit = NewInput(win, destPath);
     gTool.pagesEdit = nullptr;
@@ -3611,15 +3799,22 @@ void ShowPdfExtractTextDialog(MainWindow* win) {
     AppShellInvalidate(win);
 }
 
-void ShowExportMarkdownDialog(MainWindow* win) {
+void ShowDocumentExportDialog(MainWindow* win, int cmdId) {
     ToolScope scope;
-    if (!CanShowToolDialog(win, false)) {
+    if (!CanShowToolDialog(win, false) || (cmdId != CmdExportMarkdown && !CanExportOffice(win->CurrentTab()))) {
         return;
     }
-    Str srcPath = win->CurrentTab()->filePath;
-    logf("ShowExportMarkdownDialog: opening for '%s'\n", srcPath);
-    TempStr mdPath = str::JoinTemp(path::GetPathNoExtTemp(srcPath), StrL(".md"));
-    if (!StartToolDialog(win, PdfToolKind::ExportMarkdown, MakeUniqueFilePathTemp(mdPath), StrL(".md"))) {
+    auto kind = PdfToolKind::ExportMarkdown;
+    if (cmdId == CmdExportWord) {
+        kind = PdfToolKind::ExportWord;
+    } else if (cmdId == CmdExportExcel) {
+        kind = PdfToolKind::ExportExcel;
+    } else if (cmdId == CmdExportJson) {
+        kind = PdfToolKind::ExportJson;
+    }
+    Str ext = DocumentExportExt(cmdId);
+    Str path = str::JoinTemp(path::GetPathNoExtTemp(win->CurrentTab()->filePath), ext);
+    if (!StartToolDialog(win, kind, MakeUniqueFilePathTemp(path), ext)) {
         return;
     }
     int pageCount = win->ctrl ? win->ctrl->PageCount() : 1;
@@ -3638,6 +3833,7 @@ void ShowPdfCompressDialog(MainWindow* win) {
                          StrL(".pdf"))) {
         return;
     }
+    if (!EngineMupdfSizeBreakdown(win->CurrentTab()->GetEngine(), gTool.sizes)) gTool.sizes = {};
     gTool.ddQuality.Init(win->gpuiWin ? win->gpuiWin->app : nullptr);
     StrVec items;
     PdfCompressQualityLabels(items);
@@ -3780,6 +3976,17 @@ static void ShowPdfStampDialog(MainWindow* win, PdfToolKind kind) {
         gTool.ddPosition.SetItems(items, 0);
     }
     AppShellInvalidate(win);
+}
+
+void ShowPdfLayoutDialog(MainWindow* win, int cmdId) {
+    ToolScope scope;
+    if (!CanShowToolDialog(win, true) || !CanAccessDisk() || OS_WASM) {
+        return;
+    }
+    auto dest = MakeUniqueFilePathTemp(win->CurrentTab()->filePath);
+    if (StartToolDialog(win, PdfToolKind::Layout, dest, StrL(".pdf"), cmdId)) {
+        AppShellInvalidate(win);
+    }
 }
 
 void ShowPdfWatermarkDialog(MainWindow* win) {
@@ -4952,6 +5159,10 @@ static gp::El* ToolDlgFooter(gp::Ctx* cx, Str hint) {
         row->Child(ToolText(cx, hint, kToolDlgMetaFontPx, ThemeWindowTextDisabledColor()));
     }
     row->Child(gp::Div(cx->a)->Flex1());
+    if (gTool.layout && gTool.layout->IsSearch()) {
+        row->Child(DlgGhostButton(cx, GStrL("pdftool-find-next"), Tr("Find Next"),
+                                  gp::ListenTo(gToolView, &PdfToolView::OnFindNext)));
+    }
     row->Child(gpc::Button::New(cx, GStrL("pdftool-cancel"))
                    ->Label(ToGpui(Tr("Cancel")))
                    ->Outline()
@@ -5055,13 +5266,26 @@ static gp::El* PdfToolColumn(MainWindow* win, gp::Ctx* cx) {
             hint = PageRangeHint();
             break;
         case PdfToolKind::ExportMarkdown:
+        case PdfToolKind::ExportWord:
+        case PdfToolKind::ExportExcel:
+        case PdfToolKind::ExportJson:
+            col->Child(ToolPagesLine(cx, true));
+            nLines++;
+            hint = DocumentExportHint(DocumentExportCommand(gTool.kind), DestPathTemp());
+            break;
         case PdfToolKind::DeletePages:
         case PdfToolKind::ExtractPages:
             col->Child(ToolPagesLine(cx, gTool.kind != PdfToolKind::DeletePages));
             nLines++;
             hint = PageRangeHint();
             break;
-        case PdfToolKind::Compress:
+        case PdfToolKind::Compress: {
+            StrVec lines;
+            PdfSizeLines(gTool.sizes, lines);
+            for (Str line : lines) {
+                col->Child(ToolLine(cx, {})->Child(ToolText(cx, line, kToolDlgTextFontPx, ThemeWindowTextColor())));
+                nLines++;
+            }
             col->Child(
                 ToolLine(cx, Tr("Pictures"))
                     ->Child(gp::Div(cx->a)
@@ -5070,6 +5294,7 @@ static gp::El* PdfToolColumn(MainWindow* win, gp::Ctx* cx) {
                                 ->Child(gTool.ddQuality.Build(cx, StrL("pdftool-quality"), kCompressQualityDx))));
             nLines++;
             break;
+        }
         case PdfToolKind::Encrypt:
             col->Child(
                 ToolLine(cx, Tr("Password"))->Child(ToolLineInput(cx, GStrL("pdftool-pwd"), gTool.passwordEdit, true)));
@@ -5141,6 +5366,36 @@ static gp::El* PdfToolColumn(MainWindow* win, gp::Ctx* cx) {
                 }
             }
             break;
+        case PdfToolKind::Layout: {
+            auto* form = gTool.layout;
+            for (int i = 0; i < form->n; i++) {
+                auto* field = form->rows[i];
+                auto* line = ToolLine(cx, field->label);
+                Str id = fmt("pdftool-layout-%d", i);
+                if (form->edits[i]) {
+                    line->Child(ToolLineInput(cx, GpuiDup(cx->a, id), form->edits[i]));
+                } else {
+                    line->Child(gp::Div(cx->a)
+                                    ->W(kCompressQualityDx)
+                                    ->Shrink0()
+                                    ->Child(form->drops[i].Build(cx, id, kCompressQualityDx)));
+                }
+                if (len(field->note)) {
+                    line->Child(ToolMeta(cx, field->note, true));
+                }
+                if (field == &form->revised) {
+                    line->Child(DlgGhostButton(cx, GStrL("pdftool-revised"), Tr("Browse..."),
+                                               gp::ListenTo(gToolView, &PdfToolView::OnBrowseRevision)));
+                }
+                col->Child(line);
+                nLines++;
+            }
+            hint = LayoutError();
+            if (!len(hint)) {
+                hint = form->Hint();
+            }
+            break;
+        }
         case PdfToolKind::AdjustPages: {
             col->Child(ToolPagesLine(cx, true));
             AddAdjustControls(col, cx);
@@ -5184,7 +5439,7 @@ static gp::El* PdfToolColumn(MainWindow* win, gp::Ctx* cx) {
     if (nLines > 0) {
         col->Child(DlgHairline(cx));
     }
-    if (!IsInPlaceOcr(gTool.kind)) {
+    if (!IsInPlaceOcr(gTool.kind) && !(gTool.layout && gTool.layout->InPlace())) {
         col->Child(ToolFilesBlock(cx));
     }
     col->Child(ToolDlgFooter(cx, hint));
@@ -5198,14 +5453,19 @@ static void PdfToolFocusFirst(gp::Ctx* cx) {
     }
     gTool.wantFocus = false;
     gp::InputState* focusOn = gTool.focusPages && gTool.pagesEdit ? gTool.pagesEdit : gTool.destEdit;
+    if (gTool.layout) {
+        focusOn = gTool.layout->edits[0];
+    }
     if (gTool.kind == PdfToolKind::Encrypt) {
         focusOn = gTool.passwordEdit;
     }
     if (gTool.textEdit && !IsInPlaceOcr(gTool.kind)) {
         focusOn = gTool.textEdit;
     }
-    gp::InputFocus(focusOn, cx->app, cx->win);
-    gp::InputSelectAll(focusOn, cx->app, cx->win);
+    if (focusOn) {
+        gp::InputFocus(focusOn, cx->app, cx->win);
+        gp::InputSelectAll(focusOn, cx->app, cx->win);
+    }
     logf("PdfTool: %s\n", PdfToolStateTemp());
 }
 
@@ -5236,6 +5496,15 @@ static gp::El* PdfToolBuildCurrent(MainWindow* win, gp::Ctx* cx) {
     }
     if (gTool.kind == PdfToolKind::PageNumbers) {
         gTool.ddPosition.PollChanged(cx->app);
+    }
+    if (auto* form = gTool.layout) {
+        for (int i = 0; i < form->n; i++) {
+            if (form->edits[i]) {
+                form->edits[i]->onChange = gp::ListenTo(gToolView, &PdfToolView::OnInput);
+            } else {
+                form->drops[i].PollChanged(cx->app);
+            }
+        }
     }
     if (gTool.kind == PdfToolKind::AdjustPages) {
         gTool.ddFlip.PollChanged(cx->app);
@@ -5302,6 +5571,43 @@ gp::El* PdfToolDialogBuild(MainWindow* win, gp::Ctx* cx) {
 // the images picked, while the Save As question is up
 static StrVec gImagesToPdfPaths;
 
+static void OnComparePdfPicked(SavePathArgs* args) {
+    CompareWithPdfPath(args->win, args->path);
+}
+
+void PromptComparePdf(MainWindow* win) {
+    StrVec files;
+    if (TakeTestOpenFileNames(files) && len(files)) {
+        CompareWithPdfPath(win, files[0]);
+        return;
+    }
+    auto* args = new SavePathArgs();
+    args->win = win;
+    args->openExisting = true;
+    args->title = str::Dup(Tr("Compare with PDF..."));
+    args->initialPath = str::Dup(win->CurrentTab()->filePath);
+    args->filter = str::Dup(StrL("PDF documents\1*.pdf\1"));
+    args->onDone = MkFunc1Void<SavePathArgs*>(OnComparePdfPicked);
+    ShowSavePathDialog(args);
+}
+
+static void OnSaveOverlayPicked(SavePathArgs* args) {
+    if (IsMainWindowValidAndNotClosing(args->win)) {
+        SaveComparisonOverlay(args->win, args->path);
+    }
+}
+
+void PromptSaveOverlay(MainWindow* win) {
+    auto* args = new SavePathArgs();
+    args->win = win;
+    args->title = str::Dup(Tr("Save Overlay as PDF..."));
+    args->initialPath = str::Dup(StrL("overlay.pdf"));
+    args->defExt = str::Dup(StrL(".pdf"));
+    args->filter = str::Dup(StrL("PDF documents\1*.pdf\1"));
+    args->onDone = MkFunc1Void<SavePathArgs*>(OnSaveOverlayPicked);
+    ShowSavePathDialog(args);
+}
+
 static void OnImagesToPdfDest(SavePathArgs* args) {
     MainWindow* win = args->win;
     TempStr dest = str::DupTemp(args->path);
@@ -5361,7 +5667,7 @@ static void OnAnnotationsExportDest(SavePathArgs* args) {
     if (!engine) {
         return;
     }
-    TempStr err = ExportAnnotationsTemp(engine, tab->filePath, dest);
+    TempStr err = ExportAnnotationsTemp(tab, dest);
     if (len(err) > 0) {
         ShowWarningNotification(win, err, kNotif5SecsTimeOut);
         return;
@@ -5381,7 +5687,7 @@ void ExportAnnotations(MainWindow* win) {
     args->title = str::Dup(Tr("Save As"));
     args->initialPath = str::Dup(AnnotationsExportDestTemp(tab->filePath));
     args->defExt = str::Dup(StrL(".md"));
-    args->filter = str::Dup(StrL("Markdown\1*.md\1CSV\1*.csv\1"));
+    args->filter = str::Dup(StrL("Markdown\1*.md\1CSV\1*.csv\1PDF\1*.pdf\1"));
     args->onDone = MkFunc1Void<SavePathArgs*>(OnAnnotationsExportDest);
     ShowSavePathDialog(args);
 }

@@ -127,6 +127,9 @@ MenuDef menuDefFile[] = {
         TrN("Convert to PDF..."),
         CmdConvertToPDF,
     },
+    {TrN("Export to Word..."), CmdExportWord},
+    {TrN("Export to Excel..."), CmdExportExcel},
+    {TrN("Export as Structured JSON..."), CmdExportJson},
 //[ ACCESSKEY_ALTERNATIVE // only one of these two will be shown
 #ifdef ENABLE_SAVE_SHORTCUT
     {
@@ -464,14 +467,36 @@ MenuDef menuDefTrim[] = {
 //] ACCESSKEY_GROUP Trim Menu
 
 //[ ACCESSKEY_GROUP View Menu
+static MenuDef menuDefCompare[] = {
+    {TrN("Compare with PDF..."), CmdCompareWithFile},
+    {TrN("Compare PDFs"), CmdComparePdfs},
+    {TrN("Next Change"), CmdNextPdfChange},
+    {TrN("Previous Change"), CmdPrevPdfChange},
+    {StrL(kMenuSeparator), 0},
+    {TrN("Revision Overlay"), CmdRevisionOverlay},
+    {TrN("Increase Overlay Opacity"), CmdIncreaseOverlayOpacity},
+    {TrN("Decrease Overlay Opacity"), CmdDecreaseOverlayOpacity},
+    {TrN("Align Revisions"), CmdAlignOverlay},
+    {TrN("Reset Alignment"), CmdResetOverlay},
+    {TrN("Save Overlay as PDF..."), CmdSaveOverlay},
+    {StrL(kMenuSeparator), 0},
+    {TrN("Close Comparison"), CmdCloseComparison},
+    {{}, 0},
+};
+
 MenuDef menuDefView[] = {
     {
         TrN("Command Palette"),
         CmdCommandPalette,
     },
+    {TrN("All Tools..."), CmdAllTools},
     {
         StrL(kMenuSeparator),
         0,
+    },
+    {
+        TrN("Vertical Tabs"),
+        CmdToggleVerticalTabs,
     },
     {
         TrN("Page &Display"),
@@ -509,6 +534,13 @@ MenuDef menuDefView[] = {
         TrN("&Automatically Scroll"),
         CmdToggleAutomaticallyScroll,
     },
+    {TrN("Read Mode"), CmdToggleReadMode},
+    {TrN("Split View Side by Side"), CmdToggleSplitView},
+    {TrN("Split View Top and Bottom"), CmdToggleStackedSplit},
+    {TrN("Split with Next Tab"), CmdSplitWithNextTab},
+    {TrN("Switch Split Pane"), CmdSwitchSplitPane},
+    {TrN("Close Split View"), CmdCloseSplitView},
+    {TrN("Compare"), menuDefCompare},
     {
         TrN("Read&ing Bar"),
         CmdToggleReadingBar,
@@ -594,6 +626,12 @@ MenuDef menuDefGoTo[] = {
         TrN("Fin&d..."),
         CmdFindFirst,
     },
+    {
+        TrN("Find in Files..."),
+        CmdFindInFiles,
+    },
+    {TrN("Find and Replace..."), CmdFindReplace},
+    {TrN("Find and Redact..."), CmdFindRedact},
     {
         TrN("Auto OCR"),
         CmdToggleAutoOcr,
@@ -1207,7 +1245,7 @@ MenuDef menuDefEditAddAnnot[] = {
 };
 //] ACCESSKEY_GROUP Edit Menu (Add Annotation)
 
-//[ ACCESSKEY_GROUP Edit Menu (Annotation)
+//[ ACCESSKEY_GROUP Edit Menu (Annotations)
 // the selected annotation, and all of them
 MenuDef menuDefEditAnnot[] = {
     {TrN("&Edit Annotation Text"), CmdEditAnnotationText},
@@ -1219,16 +1257,22 @@ MenuDef menuDefEditAnnot[] = {
     {TrN("&Find Annotation"), CmdFindAnnotation},
     {TrN("&Show Annotations"), CmdToggleShowAnnotations},
     {StrL(kMenuSeparator), 0},
+    {TrN("Save Annotation Preset..."), CmdSaveAnnotationPreset},
+    {TrN("Use Annotation Preset..."), CmdUseAnnotationPreset},
+    {TrN("Review Annotations..."), CmdReviewAnnotations},
+    {TrN("Find and Redact..."), CmdFindRedact},
     {TrN("Apply &Redactions"), CmdApplyRedactions},
     {TrN("E&xport Annotations..."), CmdExportAnnotations},
     {{}, 0},
 };
-//] ACCESSKEY_GROUP Edit Menu (Annotation)
+//] ACCESSKEY_GROUP Edit Menu (Annotations)
 
 //[ ACCESSKEY_GROUP Edit Menu (Pages)
 MenuDef menuDefEditPages[] = {
     {TrN("Insert &Blank Page"), CmdInsertBlankPage},
     {TrN("&Insert Pages from PDF..."), CmdInsertPdfPages},
+    {TrN("Replace Pages &from PDF..."), CmdPdfReplacePages},
+    {TrN("Interleave Pages..."), CmdPdfInterleave},
     {TrN("&Extract Pages..."), CmdPdfExtractPages},
     {TrN("&Delete Pages from PDF..."), CmdPdfDeletePages},
     {StrL(kMenuSeparator), 0},
@@ -1236,9 +1280,15 @@ MenuDef menuDefEditPages[] = {
     {TrN("Rotate Page &Right in PDF"), CmdRotatePdfPageRight},
     {TrN("&Adjust PDF Pages..."), CmdAdjustPdfPages},
     {StrL(kMenuSeparator), 0},
+    {TrN("Multiple Pages per &Sheet..."), CmdPdfNup},
+    {TrN("Create Boo&klet..."), CmdPdfBooklet},
+    {TrN("Resi&ze Pages..."), CmdPdfResizePages},
+    {TrN("Add &Margins..."), CmdPdfAddMargins},
+    {StrL(kMenuSeparator), 0},
     {TrN("&Crop This Page to Selection"), CmdCropCurrentPage},
     {TrN("Crop &Pages to Selection..."), CmdBatchCropPages},
     {StrL(kMenuSeparator), 0},
+    {TrN("Edit Page Labels..."), CmdPdfEditPageLabels},
     {TrN("Add Page &Numbers..."), CmdPdfAddPageNumbers},
     {TrN("Add &Watermark..."), CmdPdfWatermark},
     {{}, 0},
@@ -1287,9 +1337,10 @@ MenuDef menuDefEdit[] = {
     {StrL(kMenuSeparator), 0},
     {TrN("&Edit PDF"), CmdToggleEditPDF},
     {TrN("Edit Page &Content"), CmdToggleEditContent},
+    {TrN("Find and Replace..."), CmdFindReplace},
     {StrL(kMenuSeparator), 0},
     {TrN("&Add Annotation"), menuDefEditAddAnnot},
-    {TrN("A&nnotation"), menuDefEditAnnot},
+    {TrN("A&nnotations"), menuDefEditAnnot},
     {StrL(kMenuSeparator), 0},
     {TrN("&Pages"), menuDefEditPages},
     {TrN("&Bookmarks"), menuDefEditBookmarks},
@@ -1568,10 +1619,14 @@ MenuDef menuDefDocumentOperations[] = {
         TrN("Extract Text from Document..."),
         CmdDocumentExtractText,
     },
+    {TrN("Read Mode"), CmdToggleReadMode},
     {
         TrN("Export as Markdown..."),
         CmdExportMarkdown,
     },
+    {TrN("Export to Word..."), CmdExportWord},
+    {TrN("Export to Excel..."), CmdExportExcel},
+    {TrN("Export as Structured JSON..."), CmdExportJson},
     {
         TrN("Export Annotations..."),
         CmdExportAnnotations,
@@ -1612,6 +1667,12 @@ MenuDef menuDefDocumentOperations[] = {
         TrN("Adjust PDF Pages..."),
         CmdAdjustPdfPages,
     },
+    {TrN("Multiple Pages per Sheet..."), CmdPdfNup},
+    {TrN("Create Booklet..."), CmdPdfBooklet},
+    {TrN("Resize Pages..."), CmdPdfResizePages},
+    {TrN("Add Margins..."), CmdPdfAddMargins},
+    {TrN("Replace Pages from PDF..."), CmdPdfReplacePages},
+    {TrN("Edit Page Labels..."), CmdPdfEditPageLabels},
     {
         TrN("Insert Blank Page"),
         CmdInsertBlankPage,
@@ -1796,6 +1857,8 @@ MenuDef menuDefContextTab[] = {
         TrN("Remove Tab from Group"),
         CmdStripGroupRemoveTab,
     },
+    {StrL(kMenuSeparator), 0},
+    {TrN("Vertical Tabs"), CmdToggleVerticalTabs},
     {
         StrL(kMenuSeparator),
         0,
@@ -1919,6 +1982,8 @@ MenuDef menuDefContextToc[] = {
     {TrN("Indent Bookmark"), CmdIndentPdfBookmark},
     {TrN("Outdent Bookmark"), CmdOutdentPdfBookmark},
     {TrN("Delete Bookmark"), CmdDeletePdfBookmark},
+    {TrN("Delete Selected Bookmarks..."), CmdDeleteSelectedPdfBookmarks},
+    {TrN("Delete All Bookmarks..."), CmdDeleteAllPdfBookmarks},
     {
         {},
         0,

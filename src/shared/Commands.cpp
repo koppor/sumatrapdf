@@ -475,6 +475,45 @@ const CommandInfo gCommands[] = {
     {CmdGoToPrevAnnotation, "CmdGoToPrevAnnotation\0", StrL("Previous Annotation")},
     {CmdPdfRemovePermissions, "CmdPdfRemovePermissions\0", StrL("Remove PDF Permissions...")},
     {CmdConfigureEnforcedSettings, "CmdConfigureEnforcedSettings\0", StrL("Configure Enforced Settings...")},
+    {CmdDeleteSelectedPdfBookmarks, "CmdDeleteSelectedPdfBookmarks\0", StrL("Delete Selected Bookmarks...")},
+    {CmdDeleteAllPdfBookmarks, "CmdDeleteAllPdfBookmarks\0", StrL("Delete All Bookmarks...")},
+    {CmdPdfNup, "CmdPdfNup\0", StrL("Multiple PDF Pages per Sheet...")},
+    {CmdPdfBooklet, "CmdPdfBooklet\0", StrL("Create PDF Booklet...")},
+    {CmdPdfResizePages, "CmdPdfResizePages\0", StrL("Resize PDF Pages...")},
+    {CmdPdfAddMargins, "CmdPdfAddMargins\0", StrL("Add PDF Margins...")},
+    {CmdPdfReplacePages, "CmdPdfReplacePages\0", StrL("Replace Pages from PDF...")},
+    {CmdExportWord, "CmdExportWord\0", StrL("Export to Word...")},
+    {CmdExportExcel, "CmdExportExcel\0", StrL("Export to Excel...")},
+    {CmdToggleReadMode, "CmdToggleReadMode\0", StrL("Read Mode")},
+    {CmdFindInFiles, "CmdFindInFiles\0", StrL("Find in Files...")},
+    {CmdToggleSplitView, "CmdToggleSplitView\0", StrL("Split View Side by Side")},
+    {CmdToggleStackedSplit, "CmdToggleStackedSplit\0", StrL("Split View Top and Bottom")},
+    {CmdSplitWithNextTab, "CmdSplitWithNextTab\0", StrL("Split with Next Tab")},
+    {CmdSwitchSplitPane, "CmdSwitchSplitPane\0", StrL("Switch Split Pane")},
+    {CmdCloseSplitView, "CmdCloseSplitView\0", StrL("Close Split View")},
+    {CmdComparePdfs, "CmdComparePdfs\0", StrL("Compare PDFs")},
+    {CmdCompareWithFile, "CmdCompareWithFile\0", StrL("Compare with PDF...")},
+    {CmdNextPdfChange, "CmdNextPdfChange\0", StrL("Next Change")},
+    {CmdPrevPdfChange, "CmdPrevPdfChange\0", StrL("Previous Change")},
+    {CmdRevisionOverlay, "CmdRevisionOverlay\0", StrL("Revision Overlay")},
+    {CmdIncreaseOverlayOpacity, "CmdIncreaseOverlayOpacity\0", StrL("Increase Overlay Opacity")},
+    {CmdDecreaseOverlayOpacity, "CmdDecreaseOverlayOpacity\0", StrL("Decrease Overlay Opacity")},
+    {CmdAlignOverlay, "CmdAlignOverlay\0", StrL("Align Revisions")},
+    {CmdResetOverlay, "CmdResetOverlay\0", StrL("Reset Alignment")},
+    {CmdSaveOverlay, "CmdSaveOverlay\0", StrL("Save Overlay as PDF...")},
+    {CmdCloseComparison, "CmdCloseComparison\0", StrL("Close Comparison")},
+    {CmdExportJson, "CmdExportJson\0", StrL("Export as Structured JSON...")},
+    {CmdPdfEditPageLabels, "CmdPdfEditPageLabels\0", StrL("Edit Page Labels...")},
+    {CmdToggleVerticalTabs, "CmdToggleVerticalTabs\0", StrL("Toggle Vertical Tabs")},
+    {CmdFindReplace, "CmdFindReplace\0", StrL("Find and Replace...")},
+    {CmdFindRedact, "CmdFindRedact\0", StrL("Find and Redact...")},
+    {CmdPdfInterleave, "CmdPdfInterleave\0", StrL("Interleave Pages...")},
+    {CmdSaveAnnotationPreset, "CmdSaveAnnotationPreset\0", StrL("Save Annotation Preset...")},
+    {CmdUseAnnotationPreset, "CmdUseAnnotationPreset\0", StrL("Use Annotation Preset...")},
+    {CmdReviewAnnotations, "CmdReviewAnnotations\0", StrL("Review Annotations...")},
+    {CmdAllTools, "CmdAllTools\0", StrL("All Tools...")},
+    {CmdIncreaseLineWeight, "CmdIncreaseLineWeight\0", StrL("Increase Line Weight")},
+    {CmdDecreaseLineWeight, "CmdDecreaseLineWeight\0", StrL("Decrease Line Weight")},
     {CmdRefHoverPushToJabRef, "CmdRefHoverPushToJabRef\0", StrL("Push Reference to JabRef")},
 };
 const int gCommandsCount = dimofi(gCommands);
@@ -483,6 +522,11 @@ const CommandInfo gCommandAltDescs[] = {
     {CmdNavigateFilesInFolder, "CmdNavigateFilesInFolder\0", StrL("Browse Files In Folder...")},
     {CmdAdvancedSettings, "CmdAdvancedSettings\0", StrL("Advanced Options...")},
     {CmdRecognizeTextOnPage, "CmdRecognizeTextOnPage\0", StrL("OCR This Page")},
+    {CmdPdfNup, "CmdPdfNup\0", StrL("N-up...")},
+    {CmdExportWord, "CmdExportWord\0", StrL("Export DOCX...")},
+    {CmdExportExcel, "CmdExportExcel\0", StrL("Export Tables to XLSX...")},
+    {CmdToggleReadMode, "CmdToggleReadMode\0", StrL("Reflow PDF Text")},
+    {CmdFindInFiles, "CmdFindInFiles\0", StrL("Search Folder or Open Tabs...")},
 };
 const int gCommandAltDescsCount = dimofi(gCommandAltDescs);
 // clang-format on
@@ -609,6 +653,10 @@ static const ArgSpec argSpecs[] = {
     {CmdToggleTrimHeadersFooters, kCmdArgState, CommandArg::Type::Bool}, // default
     {CmdToggleEditContent, kCmdArgState, CommandArg::Type::Bool}, // default
     {CmdToggleAutomaticColumns, kCmdArgState, CommandArg::Type::Bool}, // default
+    {CmdToggleReadMode, kCmdArgState, CommandArg::Type::Bool}, // default
+    {CmdToggleSplitView, kCmdArgState, CommandArg::Type::Bool}, // default
+    {CmdToggleStackedSplit, kCmdArgState, CommandArg::Type::Bool}, // default
+    {CmdToggleVerticalTabs, kCmdArgState, CommandArg::Type::Bool}, // default
     {CmdFavoriteToggle, kCmdArgState, CommandArg::Type::Bool}, // default
     {CmdFindToggleMatchCase, kCmdArgState, CommandArg::Type::Bool}, // default
     {CmdFindToggleMatchWholeWord, kCmdArgState, CommandArg::Type::Bool}, // default

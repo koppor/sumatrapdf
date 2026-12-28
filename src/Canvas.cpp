@@ -20,7 +20,7 @@
 #include <directmanipulation.h>
 #pragma pop_macro("NTDDI_VERSION")
 #include <dwmapi.h>
-#include <shlobj.h> // IDragSourceHelper for image drag thumbnails
+#include <shlobj.h>
 
 #include "gui/UIModels.h"
 #include "gui/Gfx.h"
@@ -52,6 +52,8 @@
 #include "AnnotFilterToolbar.h"
 #include "Notifications.h"
 #include "MainWindow.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
 #include "SidebarPanel.h"
 #include "AnnotPlacement.h"
 #include "Menu.h"
@@ -354,12 +356,7 @@ static void StartTextDragDrop(MainWindow* win) {
         return;
     }
     TempWStr wtext = ToWStrTemp(text);
-    TextDataObject* dataObj = new TextDataObject(wtext);
-    TextDropSource* dropSrc = new TextDropSource();
-    DWORD dwEffect = 0;
-    DoDragDrop(dataObj, dropSrc, DROPEFFECT_COPY, &dwEffect);
-    dropSrc->Release();
-    FinishDragDrop(dataObj);
+    DoCanvasDragDrop(new TextDataObject(wtext));
 }
 
 // Longest edge of the proportional drag-out thumbnail (logical px; DPI-scaled).
@@ -391,50 +388,21 @@ static void StartImageDragDrop(MainWindow* win) {
         return;
     }
 
-    ImageDataObject* dataObj = new ImageDataObject(hPng);
-
     int maxEdge = DpiScale(kDragImageThumbnailSize);
-    POINT hot{0, 0};
-    HIMAGELIST himl = nullptr;
-    HBITMAP thumb = CreateProportionalDragThumbnail(srcBmp, maxEdge);
-    if (thumb) {
-        BITMAP tbm{};
-        GetObject(thumb, sizeof(tbm), &tbm);
-        hot.x = tbm.bmWidth / 2;
-        hot.y = tbm.bmHeight / 2;
-        if (win->imageDragPageNo > 0 && tbm.bmWidth > 0 && tbm.bmHeight > 0) {
-            Rect screenRc = dm->CvtToScreen(win->imageDragPageNo, el->GetRect());
-            if (screenRc.dx > 0 && screenRc.dy > 0) {
-                int relX = win->dragStart.x - screenRc.x;
-                int relY = win->dragStart.y - screenRc.y;
-                relX = limitValue(relX, 0, screenRc.dx);
-                relY = limitValue(relY, 0, screenRc.dy);
-                hot.x = (int)((i64)relX * tbm.bmWidth / screenRc.dx);
-                hot.y = (int)((i64)relY * tbm.bmHeight / screenRc.dy);
-            }
-        }
-        himl = CreateDragImageList(thumb); // takes ownership of thumb
-    }
+    SIZE size{};
+    HBITMAP thumb = CreateProportionalDragThumbnail(srcBmp, maxEdge, size);
     delete rb;
-
-    ImageDropSource* dropSrc = himl ? new ImageDropSource(himl) : nullptr;
-    TextDropSource* plainSrc = dropSrc ? nullptr : new TextDropSource();
-    IDropSource* src = dropSrc ? (IDropSource*)dropSrc : (IDropSource*)plainSrc;
-
-    if (dropSrc) {
-        dropSrc->BeginImageListDrag(hot.x, hot.y);
+    POINT hot{size.cx / 2, size.cy / 2};
+    if (thumb && win->imageDragPageNo > 0) {
+        Rect screenRc = dm->CvtToScreen(win->imageDragPageNo, el->GetRect());
+        if (screenRc.dx > 0 && screenRc.dy > 0) {
+            int relX = limitValue(win->dragStart.x - screenRc.x, 0, screenRc.dx);
+            int relY = limitValue(win->dragStart.y - screenRc.y, 0, screenRc.dy);
+            hot.x = (int)((i64)relX * size.cx / screenRc.dx);
+            hot.y = (int)((i64)relY * size.cy / screenRc.dy);
+        }
     }
-
-    DWORD dwEffect = 0;
-    DoDragDrop(dataObj, src, DROPEFFECT_COPY, &dwEffect);
-
-    if (dropSrc) {
-        dropSrc->EndImageListDrag();
-        dropSrc->Release();
-    } else {
-        plainSrc->Release();
-    }
-    FinishDragDrop(dataObj);
+    DoCanvasDragDrop(new ImageDataObject(hPng), thumb, size, hot);
 }
 
 // these can be global, as the mouse wheel can't affect more than one window at once
@@ -1447,12 +1415,8 @@ static void OnMouseMove(MainWindow* win, int x, int y, WPARAM key) {
                 HideAnnotationHoverOverlay(win);
             }
 
-            if (AnnotationTakesHover(win)) {
-                el = nullptr;
-                srcPageNo = -1;
-            }
             RefHoverOnCanvasMouseMove(win->refHover, win->hwndCanvas, win->ctrl, win->linkHandler, dm, x, y, el,
-                                      srcPageNo, hoverDelayMs);
+                                      srcPageNo, hoverDelayMs, AnnotationTakesHover(win));
             if (win->refHover) {
                 // the existence check snapshots the tab so an async match can
                 // place its marker dot on the right document
@@ -1464,8 +1428,7 @@ static void OnMouseMove(MainWindow* win, int x, int y, WPARAM key) {
         case MouseAction::Scrolling: {
             win->annotationUnderCursor = nullptr;
             HideAnnotationHoverOverlay(win);
-            win->yScrollSpeed = (float)(y - win->dragStart.y) / kSelectSmoothScrollSlowDownFactor;
-            win->xScrollSpeed = (float)(x - win->dragStart.x) / kSelectSmoothScrollSlowDownFactor;
+            UpdateMiddleClickScrollSpeed(win, Point{x, y});
             break;
         }
         case MouseAction::SelectingText:
@@ -2225,7 +2188,9 @@ static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key) {
             return;
         }
 
-        win->ctrl->HandleLink(dest, win->linkHandler);
+        if (!FollowSplitLink(win, dest)) {
+            win->ctrl->HandleLink(dest, win->linkHandler);
+        }
         // win->linkHandler->GotoLink(dest);
         return;
     }
@@ -3345,11 +3310,11 @@ static void PaintMarginGaps(MainWindow* win, Gfx* gfx) {
     }
 }
 
-static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
+static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea, DisplayModel* preview = nullptr) {
     if (ReportIf(!win->AsFixed())) {
         return false;
     }
-    DisplayModel* dm = win->AsFixed();
+    DisplayModel* dm = preview ? preview : win->AsFixed();
     // logf("DrawDocument RenderCache:\n");
 
     auto* engine = dm->GetEngine();
@@ -3370,7 +3335,7 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
     }
 
     // per-document background color from FileState overrides everything
-    WindowTab* curTab = win->CurrentTab();
+    WindowTab* curTab = preview && !preview->splitPreview ? SplitPeer(win) : win->CurrentTab();
     if (curTab && curTab->bgColorCheckered) {
         colDocBg = kColorUnset;
     } else if (curTab && curTab->bgColor != kColorUnset) {
@@ -3594,6 +3559,35 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
         DeleteDC(bmpDC);
     }
 
+    if (dm->comparison) {
+        ComparePaint paint;
+        GetComparisonPaint(win, dm, paint);
+        Gdiplus::Graphics gs(hdc);
+        if (paint.overlay) {
+            // Borrow the cached pixels for this paint. The comparison owns them.
+            Pixmap* px = paint.overlay;
+            Gdiplus::Bitmap image(px->width, px->height, px->stride, PixelFormat32bppRGB, px->data);
+            Rect r = paint.bounds;
+            gs.DrawImage(&image, r.x, r.y, r.dx, r.dy);
+            shouldPaint = true;
+        }
+        for (auto& mark : paint.marks) {
+            Rect r = mark.rect;
+            Color col = mark.color;
+            Gdiplus::Color color(mark.current ? 72 : 40, GetRValue(col), GetGValue(col), GetBValue(col));
+            Gdiplus::SolidBrush fill(color);
+            gs.FillRectangle(&fill, r.x, r.y, r.dx, r.dy);
+            if (mark.current) {
+                color.SetFromCOLORREF(col);
+                Gdiplus::Pen outline(color, 2.f);
+                gs.DrawRectangle(&outline, r.x, r.y, r.dx, r.dy);
+            }
+        }
+    }
+
+    if (preview) {
+        return shouldPaint;
+    }
     WindowTab* tab = win->CurrentTab();
     PaintAnnotationPlacement(win, hdc, dm);
     PaintContentEditOverlay(win, hdc);
@@ -3732,7 +3726,136 @@ void InvalidateCanvasKeyboardFocus(MainWindow* win) {
     HwndInvalidate(win->hwndCanvas);
 }
 
+static SplitRects CanvasPanes(MainWindow* win) {
+    return LayoutSplit(win, win->splitFullRc, DpiScale(kSplitGap));
+}
+
+static LRESULT CALLBACK WndProcSplit(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* win = (MainWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (!win || !IsMainWindowValid(win) || !SplitOther(win)) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    auto panes = CanvasPanes(win);
+    auto* dm = win->AsFixed();
+    bool stacked = dm->splitStacked;
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            Rect r = HwndClientRect(hwnd);
+            if (!r.IsEmpty()) {
+                DoubleBuffer buffer(hwnd, r);
+                HDC hdc = buffer.GetDC();
+                Rect bar = panes.divider;
+                bar.x = dm->splitSecond ? panes.other.dx : 0;
+                bar.y = dm->splitSecond ? panes.other.dy : 0;
+                if (stacked) {
+                    bar.x = 0;
+                } else {
+                    bar.y = 0;
+                }
+                HdcFillRect(hdc, bar, GetSysColorBrush(COLOR_3DFACE));
+                int edge = DpiScale(2);
+                if (stacked) {
+                    bar.y += dm->splitSecond ? bar.dy - edge : 0;
+                    bar.dy = edge;
+                } else {
+                    bar.x += dm->splitSecond ? bar.dx - edge : 0;
+                    bar.dx = edge;
+                }
+                HdcFillRect(hdc, bar, GetSysColorBrush(COLOR_HIGHLIGHT));
+                int x = !stacked && !dm->splitSecond ? panes.divider.dx : 0;
+                int y = stacked && !dm->splitSecond ? panes.divider.dy : 0;
+                int saved = SaveDC(hdc);
+                SetViewportOrgEx(hdc, x, y, nullptr);
+                IntersectClipRect(hdc, 0, 0, panes.other.dx, panes.other.dy);
+                DrawDocument(win, hdc, Rect(0, 0, panes.other.dx, panes.other.dy), SplitOther(win));
+                RestoreDC(hdc, saved);
+                buffer.Flush(dc);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (panes.divider.Contains(HwndGetCursorPos(win->hwndFrame))) {
+                SetCursor(LoadCursorW(nullptr, stacked ? IDC_SIZENS : IDC_SIZEWE));
+                return TRUE;
+            }
+            break;
+        case WM_LBUTTONDOWN:
+            if (panes.divider.Contains(
+                    HwndMapWindowPoint(hwnd, win->hwndFrame, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}))) {
+                win->draggingSplit = true;
+                SetCapture(hwnd);
+            } else {
+                Point pt = HwndMapWindowPoint(hwnd, win->hwndFrame, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+                pt.x -= panes.other.x;
+                pt.y -= panes.other.y;
+                if (!AlignComparisonClick(win, SplitOther(win), pt)) {
+                    PostMessageW(win->hwndFrame, WM_COMMAND, CmdSwitchSplitPane, 0);
+                }
+            }
+            return 0;
+        case WM_MOUSEMOVE:
+            if (win->draggingSplit) {
+                ResizeSplit(win, HwndMapWindowPoint(hwnd, win->hwndFrame, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}));
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (win->draggingSplit) {
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            win->draggingSplit = false;
+            return 0;
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL: {
+            int amount = DpiScale(ScrollLineAmount(gSettings->scrollLineAmount)) * 3;
+            int delta = MulDiv(GET_WHEEL_DELTA_WPARAM(wp), amount, WHEEL_DELTA);
+            ScrollSplit(win, msg == WM_MOUSEWHEEL ? -delta : delta, (wp & MK_CONTROL) != 0,
+                        msg == WM_MOUSEHWHEEL || (wp & MK_SHIFT));
+            HwndInvalidate(hwnd);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+Rect LayoutSplitCanvas(MainWindow* win, Rect full) {
+    auto* other = SplitOther(win);
+    if (!other) {
+        if (win->hwndSplit) {
+            ShowWindow(win->hwndSplit, SW_HIDE);
+        }
+        return full;
+    }
+    if (!win->hwndSplit) {
+        WNDCLASSW wc{};
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpfnWndProc = WndProcSplit;
+        wc.lpszClassName = L"SUMATRA_PDF_SPLIT";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassW(&wc);
+        win->hwndSplit = CreateWindowExW(0, wc.lpszClassName, nullptr, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0,
+                                         win->hwndFrame, nullptr, wc.hInstance, nullptr);
+        SetWindowLongPtrW(win->hwndSplit, GWLP_USERDATA, (LONG_PTR)win);
+    }
+    win->splitFullRc = full;
+    auto panes = CanvasPanes(win);
+    PrepareSplitPane(win, other, panes.other);
+    Rect r = panes.other.Union(panes.divider);
+    SetWindowPos(win->hwndSplit, HWND_BOTTOM, r.x, r.y, r.dx, r.dy, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+    HwndInvalidate(win->hwndSplit);
+    return panes.active;
+}
+
 static void OnPaintDocument(MainWindow* win) {
+    if (win->hwndSplit && SplitOther(win)) {
+        HwndInvalidate(win->hwndSplit);
+    }
     auto t = TimeGet();
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(win->hwndCanvas, &ps);
@@ -4117,6 +4240,9 @@ static WPARAM MaybeInvertWheel(WPARAM wp) {
 }
 
 static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM lp) {
+    if (win->hwndSplit && SplitOther(win) && HwndIsCursorOverWindow(win->hwndSplit)) {
+        return SendMessageW(win->hwndSplit, msg, wp, lp);
+    }
     // Scroll the ToC sidebar, if it's visible and the cursor is in it
     if (IsSidebarViewShown(win, SidebarView::Bookmarks) && HwndIsCursorOverWindow(win->tocTreeView->hwnd) &&
         !gWheelMsgRedirect) {
@@ -4309,7 +4435,7 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
         // scroll faster if the cursor is over the scroll bar
         if (HwndIsCursorOverWindow(win->hwndCanvas)) {
             Point pt = HwndGetCursorPos(win->hwndCanvas);
-            if (pt.x > win->canvasRc.dx) {
+            if (pt.x < 0 || pt.x >= win->canvasRc.dx) {
                 wp = (delta > 0) ? kSbHalfPageUp : kSbHalfPageDown;
                 SendMessageW(win->hwndCanvas, WM_VSCROLL, wp, 0);
                 return 0;
@@ -4418,6 +4544,9 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
 }
 
 static LRESULT CanvasOnMouseHWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM lp) {
+    if (win->hwndSplit && SplitOther(win) && HwndIsCursorOverWindow(win->hwndSplit)) {
+        return SendMessageW(win->hwndSplit, msg, wp, lp);
+    }
     // Scroll the ToC sidebar, if it's visible and the cursor is in it
     if (IsSidebarViewShown(win, SidebarView::Bookmarks) && HwndIsCursorOverWindow(win->tocTreeView->hwnd) &&
         !gWheelMsgRedirect) {
@@ -5167,7 +5296,9 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
             return 0;
 
         case WM_LBUTTONDOWN:
-            OnMouseLeftButtonDown(win, x, y, wp);
+            if (!AlignComparisonClick(win, win->AsFixed(), Point(x, y))) {
+                OnMouseLeftButtonDown(win, x, y, wp);
+            }
             return 0;
 
         case WM_LBUTTONUP:

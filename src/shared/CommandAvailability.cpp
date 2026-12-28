@@ -29,6 +29,8 @@
 #include "Installer.h"
 #endif
 #include "CommandAvailability.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
 #if OS_DARWIN && defined(SUMATRA_NG)
 #include "FileAssociations.h"
 #endif
@@ -36,6 +38,8 @@
 // clang-format off
 
 static const i32 gNoDocWhitelist[] = {
+    CmdAllTools,
+    CmdFindInFiles,
     CmdOpenFile,
     CmdOpenFileNoHistory,
     CmdOpenFileWithOSFilePicker,
@@ -93,11 +97,14 @@ static const i32 gNoDocWhitelist[] = {
     CmdToggleGrayscale,
     CmdToggleNightLight,
     CmdToggleLineWeights,
+    CmdIncreaseLineWeight,
+    CmdDecreaseLineWeight,
     CmdFavoriteToggle,
     CmdFavoriteShowInTab,
     CmdEditFavorites,
     CmdGoToHomePage,
     CmdNewTab,
+    CmdToggleVerticalTabs,
     CmdShowLog,
     CmdDebugShowCrashMiniDumps,
     CmdDebugSaveSettings,
@@ -125,6 +132,7 @@ static const i32 gNoDocWhitelist[] = {
 // No meaning in a browser tab: hidden from menus and the palette rather than
 // showing "not supported" (docs/wasm-browser-plan.md).
 static const i32 gHiddenOnWasm[] = {
+    CmdFindInFiles,
     CmdRunPDFScript,
     CmdLocateFile,
     CmdImagesToPdf,
@@ -282,6 +290,7 @@ static const i32 removeIfNoPrefsPerms[] = {
 };
 
 static const i32 removeIfNoCopyPerms[] = {
+    CmdFindInFiles,
     CmdTranslateSelection,
     CmdTranslateSelectionTooltip,
     CmdShowSelectedText,
@@ -317,6 +326,7 @@ static const i32 removeIfNoCopyPerms[] = {
 };
 
 static const i32 removeIfNoDiskAccessPerm[] = {
+    CmdFindInFiles,
     CmdRunPDFScript,
     CmdLocateFile,
     CmdImagesToPdf,
@@ -517,8 +527,14 @@ bool CommandChangesEnforcedSetting(int cmdId) {
         return false;
     }
     switch (cmdId) {
+        case CmdToggleVerticalTabs:
+            return IsSettingEnforced(&gSettings->verticalTabs);
         case CmdToggleMenuBar:
             return IsSettingEnforced(&gSettings->showMenubar);
+        case CmdIncreaseLineWeight:
+        case CmdDecreaseLineWeight:
+            return IsSettingEnforced(&gSettings->lineWeightLevel) ||
+                   (!gSettings->showLineWeights && IsSettingEnforced(&gSettings->showLineWeights));
         case CmdToggleLineWeights:
             return IsSettingEnforced(&gSettings->showLineWeights);
         case CmdSetMouseMode:
@@ -766,7 +782,7 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         }
         return ctx.hasOpenDocuments ? CommandVisibility::Show : CommandVisibility::Disable;
     }
-    if (cmdId == CmdGoToHomePage || cmdId == CmdNewTab) {
+    if (cmdId == CmdGoToHomePage || cmdId == CmdNewTab || cmdId == CmdToggleVerticalTabs) {
         return SettingsUseTabs() ? CommandVisibility::Show : CommandVisibility::Hide;
     }
     if (cmdId == CmdNextTab || cmdId == CmdPrevTab || cmdId == CmdNextTabSmart || cmdId == CmdPrevTabSmart ||
@@ -798,6 +814,18 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     // on the whitelist too, so checked before it
     if ((cmdId == CmdCheckUpdate) && gIsStoreBuild) {
         return CommandVisibility::Hide;
+    }
+
+    if (cmdId >= CmdComparePdfs && cmdId <= CmdCloseComparison) {
+        return CanCompareCommand(ctx.win, cmdId) ? CommandVisibility::Show
+                                                 : MapForSurface(CommandVisibility::Disable, surface);
+    }
+    if (cmdId >= CmdToggleSplitView && cmdId <= CmdCloseSplitView) {
+        return CanSplitCommand(ctx.win, cmdId) ? CommandVisibility::Show
+                                               : MapForSurface(CommandVisibility::Disable, surface);
+    }
+    if (cmdId == CmdToggleReadMode) {
+        return ctx.canToggleReadMode ? CommandVisibility::Show : CommandVisibility::Hide;
     }
 
     // works on a failed load too: that is when looking at the bytes helps
@@ -979,6 +1007,10 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         return CommandVisibility::Hide;
     }
 
+    if ((cmdId == CmdExportWord || cmdId == CmdExportExcel || cmdId == CmdExportJson) && !ctx.canExportOffice) {
+        return CommandVisibility::Hide;
+    }
+
     // the Markdown export of `cli markdown`; wasm has no files to write it to
     if (cmdId == CmdExportMarkdown) {
 #if OS_WASM
@@ -1121,6 +1153,16 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (cmdId == CmdInsertPdfPages && !HasPermission(Perm::DiskAccess)) {
         return CommandVisibility::Hide;
     }
+    if (cmdId == CmdSaveAnnotationPreset && (!ctx.selectedAnnotation || !HasPermission(Perm::SavePreferences))) {
+        return MapForSurface(CommandVisibility::Disable, surface);
+    }
+    if (cmdId == CmdPdfNup || cmdId == CmdPdfBooklet || cmdId == CmdPdfResizePages || cmdId == CmdPdfAddMargins ||
+        cmdId == CmdPdfReplacePages || cmdId == CmdPdfEditPageLabels || cmdId == CmdPdfInterleave ||
+        cmdId == CmdFindReplace || cmdId == CmdFindRedact || cmdId == CmdReviewAnnotations ||
+        cmdId == CmdSaveAnnotationPreset || cmdId == CmdUseAnnotationPreset) {
+        return ctx.isPdf && HasPermission(Perm::DiskAccess) && !OS_WASM ? CommandVisibility::Show
+                                                                        : CommandVisibility::Hide;
+    }
     if (cmdId == CmdAdjustPdfPages) {
         return ctx.isPdf && HasPermission(Perm::DiskAccess) ? CommandVisibility::Show : CommandVisibility::Hide;
     }
@@ -1134,7 +1176,7 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
                                               : MapForSurface(CommandVisibility::Disable, surface);
     }
     if ((cmdId >= CmdAddPdfBookmark && cmdId <= CmdMovePdfBookmarkDown) || cmdId == CmdIndentPdfBookmark ||
-        cmdId == CmdOutdentPdfBookmark) {
+        cmdId == CmdOutdentPdfBookmark || cmdId == CmdDeleteSelectedPdfBookmarks || cmdId == CmdDeleteAllPdfBookmarks) {
         return cmdId == CmdAddPdfBookmark && ctx.isPdf && HasPermission(Perm::DiskAccess) ? CommandVisibility::Show
                                                                                           : CommandVisibility::Hide;
     }

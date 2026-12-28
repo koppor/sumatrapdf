@@ -63,7 +63,7 @@ struct TabsCtrl : VirtCtrl {
     struct MouseState {
         int tabIdx = -1;
         bool overClose = false;
-        // if true, mouse is over right half of the tab rectangle
+        // over the trailing half of the tab (bottom half in a column)
         // used to make drag&drop determine a better position for drop
         bool inRightHalf = false;
         TabInfo* tabInfo = nullptr;
@@ -121,6 +121,10 @@ struct TabsCtrl : VirtCtrl {
     int ctrlID = 0;
     bool withToolTips = false;
     bool inTitleBar = false;
+    int rowDy = 0; // positive for a vertical strip
+    TabColumn column;
+    void LayoutColumn(Rect);
+    Rect TabBounds(int idx);
     bool draggingTab = false;
     // dx of tab if there's more space available
     int tabDefaultDx = 300;
@@ -165,9 +169,6 @@ struct TabsCtrl : VirtCtrl {
     GroupClickHandler onGroupClick;
     // must not change the tabs directly: that deletes the button being clicked
     Func0 onPlusClick;
-
-    // colors: kColTab* (the unselected and hovered shades are derived from
-    // kColTabBg; a tab with a TabInfo::tabColor of its own overrides it)
 
     Size tabSize{-1, -1};
 

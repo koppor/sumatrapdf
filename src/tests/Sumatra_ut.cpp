@@ -35,6 +35,7 @@
 #include "Settings.h"
 #include "DocController.h"
 #include "DocProperties.h"
+#include "PdfDate.h"
 #include "EngineBase.h"
 #include "EngineAll.h"
 #include "AppSettings.h"
@@ -48,6 +49,7 @@
 #include "CommandAvailability.h"
 #include "CommandPalette.h"
 #include "CommandPaletteCommon.h"
+#include "FilterHighlightDraw.h"
 #include "SvgIcons.h"
 #include "StripGroups.h"
 #include "AppUnitTests.h"
@@ -175,6 +177,7 @@ bool DocumentLayout_UnitTestColumns();
 bool ExternalViewers_UnitTestPDFXChangePaths();
 bool ExternalViewers_UnitTestExtInList();
 bool Canvas_UnitTestScrollLineAmount();
+bool Canvas_UnitTestMiddleClickScrollSpeed();
 void SmoothScrollMotion(double& pos, double& velocity, double target, double dtMs);
 bool EngineMupdf_UnitTestEbookLineSpacingCss();
 bool EngineMupdf_UnitTestFormatUnixTime();
@@ -957,6 +960,19 @@ static void UnregisterShellOptionsTest(HKEY root) {
     utassert(str::EqI(ReadRegStrTemp(root, kPdfPreview, {}), StrL(kPdfPreviewClsid)));
 }
 
+static void ParsePdfDateLocalTimeTest() {
+    time_t t = 1;
+    // what the date editor in the Annotations window gives when cleared
+    utassert(!ParsePdfDateLocalTime({}, &t));
+    utassert(!ParsePdfDateLocalTime(StrL(""), &t));
+    utassert(!ParsePdfDateLocalTime(StrL("yesterday"), &t));
+    utassert(!ParsePdfDateLocalTime(StrL("2026-13-01 10:00"), &t));
+    utassert(t == 1);
+    Str date = StrL("2026-12-26 23:58");
+    utassert(ParsePdfDateLocalTime(date, &t));
+    utassert(str::Eq(FormatPdfDateLocalTimeTemp(t), date));
+}
+
 static void InstallRegistryRollbackTest() {
     TempStr testPath = fmt("Software\\SumatraPDF-unit-test-%u-%llu", (uint)GetCurrentProcessId(), GetTickCount64());
     HKEY root;
@@ -1031,16 +1047,32 @@ static void InstallRegistryRollbackTest() {
     // Wine doesn't implement registry transactions (ERROR_CALL_NOT_IMPLEMENTED)
     // and a hive whose transaction resource manager is down fails them with
     // ERROR_RM_NOT_ACTIVE, or ERROR_SHARING_VIOLATION when another program has
-    // its log files open: install without one
-    for (LSTATUS err :
-         {(LSTATUS)ERROR_CALL_NOT_IMPLEMENTED, (LSTATUS)ERROR_RM_NOT_ACTIVE, (LSTATUS)ERROR_SHARING_VIOLATION}) {
+    // its log files open: install without one.
+    // HKEY_CURRENT_USER\Software\Classes is a hive of its own, so it can fail
+    // (seen with ERROR_BAD_IMPERSONATION_LEVEL) after the uninstall info was
+    // written: that must not be lost
+    const struct {
+        LSTATUS err;
+        Str key;
+    } txErrors[] = {
+        {ERROR_CALL_NOT_IMPLEMENTED, {}},
+        {ERROR_RM_NOT_ACTIVE, {}},
+        {ERROR_SHARING_VIOLATION, {}},
+        {ERROR_RM_NOT_ACTIVE, StrL("Software\\Classes")},
+        {ERROR_BAD_IMPERSONATION_LEVEL, StrL("Software\\Classes")},
+    };
+    for (const auto& txError : txErrors) {
+        utassert(WriteRegStr(root, pdfProgId, {}, friendlyName));
         utassert(WriteRegStr(root, uninstallKey, valueName, previousDir));
         utassert(WriteRegStr(root, mimeKey, StrL("Extension"), previousExt));
         utassert(DeleteRegValue(root, uninstallKey, StrL(kRegDesktopShortcut)));
-        gTestRegTransactionError = err;
+        gTestRegTransactionError = txError.err;
+        gTestRegTransactionErrorKey = txError.key;
         auto noTxResult = InstallRegistryInfo(root, installDir, DesktopShortcut::Create);
         gTestRegTransactionError = ERROR_SUCCESS;
+        gTestRegTransactionErrorKey = {};
         utassert(noTxResult == InstallRegResult::Complete);
+        utassert(!str::Eq(ReadRegStrTemp(root, pdfProgId, {}), friendlyName));
         utassert(str::Eq(ReadRegStrTemp(root, uninstallKey, valueName), installDir));
         utassert(ReadRegDWORD(root, uninstallKey, StrL(kRegDesktopShortcut), shortcut) && shortcut == 1);
         utassert(str::Eq(ReadRegStrTemp(root, mimeKey, StrL("Extension")), StrL(".pdf")));
@@ -1198,6 +1230,7 @@ static void SumatraPDF_UnitTests() {
     HttpTransferTest();
     OpenDdeCmdTest();
     InstallRegistryRollbackTest();
+    ParsePdfDateLocalTimeTest();
     BlockComClassTest();
     utassert(PlatformTextCache_UnitTest());
     UpdateCheckDecisionTest();
@@ -1414,6 +1447,30 @@ static void PdfBookmark_UnitTest() {
     } else {
         utassert(false);
     }
+
+    // The second bookmark has a child. Selecting both removes two entries
+    // once, and undo restores the entire subtree.
+    utassert(EnginePdfBookmarkCount(engine) == 3);
+    Vec<u8> selected;
+    VecResize(selected, 4);
+    selected[1] = 0;
+    selected[2] = selected[3] = 1;
+    utassert(EnginePdfBookmarkCount(engine, &selected) == 2);
+    utassert(EngineDeletePdfBookmarks(engine, selected));
+    EngineRefreshPdfBookmarks(engine, {});
+    utassert(EnginePdfBookmarkCount(engine) == 1);
+    utassert(EngineUndoRedo(engine, UndoDir::Undo, removed));
+    EngineRefreshPdfBookmarks(engine, {});
+    utassert(EnginePdfBookmarkCount(engine) == 3);
+    // Delete a sibling and the only child of the remaining parent.
+    selected[1] = 1;
+    selected[2] = 0;
+    utassert(EngineDeletePdfBookmarks(engine, selected));
+    EngineRefreshPdfBookmarks(engine, {});
+    first = engine->GetToc()->root->child;
+    utassert(first && str::Eq(first->title, StrL("First heading")) && !first->child && !first->next);
+    utassert(EngineUndoRedo(engine, UndoDir::Undo, removed));
+    EngineRefreshPdfBookmarks(engine, {});
 
     TempStr path = GetTempFilePathTemp(StrL("bookmark"));
     defer {
@@ -1639,6 +1696,54 @@ static void SetupForAi() {
     SetUnhandledExceptionFilter(ForAiCrashHandler);
 }
 
+// #6785: logical prefix widths put the highlight over a different word in
+// bidirectional text. Paint white on white so only the match is visible.
+static void FilterHighlightPositionTest() {
+    HDC dc = CreateCompatibleDC(nullptr);
+    Rect row{0, 0, 480, 40};
+    HBITMAP bmp = CreateMemoryBitmap(row.Size());
+    HGDIOBJ prev = SelectObject(dc, bmp);
+    PlatformFont* font = GetPlatformFont(StrL("Segoe UI"), 12, PlatformFontStyle::Regular);
+    auto matchX = [&](bool d2d, Str text, Str query, bool rtl) {
+        StrVec words;
+        words.Append(query);
+        Vec<u8> mask;
+        Gfx* gfx = d2d ? (Gfx*)new GfxDirect2D(dc) : (Gfx*)new GfxGdiplus(dc);
+        gfx->FillRect(row, kColWhite);
+        u32 flags = gfxTextVCenter | gfxTextEllipsis;
+        if (rtl) {
+            flags |= gfxTextRtl | gfxTextRight;
+        }
+        DrawMaybeHighlightedText(gfx, row, text, words, mask, kColWhite, false, flags, font, kColWhite);
+        delete gfx; // flush before reading the bitmap
+        for (int x = 0; x < row.dx; x++) {
+            if (GetPixel(dc, x, row.dy / 2) != kColWhite) {
+                return x;
+            }
+        }
+        utassert(false);
+        return -1;
+    };
+    for (bool d2d : {false, true}) {
+        if (d2d && !Direct2DAvailable()) {
+            continue;
+        }
+        Str text = StrL("تصحيح الأخطاء: إظهار ملفات Minidumps للأعطال");
+        int mini = matchX(d2d, text, StrL("mini"), true);
+        int dumps = matchX(d2d, text, StrL("dumps"), true);
+        utassert(matchX(d2d, text, StrL("للأعطال"), true) < mini);
+        utassert(mini < dumps);
+        utassert(dumps < matchX(d2d, text, StrL("تصحيح"), true));
+        Str arabic = StrL("إظهار ملفات");
+        utassert(matchX(d2d, arabic, StrL("ملفات"), true) < matchX(d2d, arabic, StrL("إظهار"), true));
+        Str english = StrL("Show Crash Minidumps");
+        utassert(matchX(d2d, english, StrL("show"), false) < matchX(d2d, english, StrL("minidumps"), false));
+    }
+    SelectObject(dc, prev);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
+
 static void SmoothScrollMotionTest() {
     // the same motion at 60 and 240 Hz
     double pos60 = 0, vel60 = 0, pos240 = 0, vel240 = 0;
@@ -1727,6 +1832,7 @@ int RunAppUnitTests(bool forAi) {
     Layout_UnitTests();
     LayoutWin_UnitTests();
     VirtCtrl_UnitTests();
+    FilterHighlightPositionTest();
     utassert(TableOfContents_UnitTestSnapshotNamedDest());
     utassert(TableOfContents_UnitTestFavoriteTooltip());
     utassert(Translations_UnitTestUnescape());
@@ -1756,6 +1862,7 @@ int RunAppUnitTests(bool forAi) {
     utassert(ExternalViewers_UnitTestPDFXChangePaths());
     utassert(ExternalViewers_UnitTestExtInList());
     utassert(Canvas_UnitTestScrollLineAmount());
+    utassert(Canvas_UnitTestMiddleClickScrollSpeed());
     SmoothScrollMotionTest();
     utassert(EngineMupdf_UnitTestEbookLineSpacingCss());
     utassert(EngineMupdf_UnitTestFormatUnixTime());

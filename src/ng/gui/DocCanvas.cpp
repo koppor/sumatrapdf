@@ -33,6 +33,8 @@
 #include "Notifications.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "gui/AppShell.h"
@@ -811,8 +813,8 @@ static void DebugShowFitContentArea(DisplayModel* dm, gp::PaintCtx* ctx) {
     }
 }
 
-static bool DrawDocument(MainWindow* win, gp::PaintCtx* ctx, Rect rcArea) {
-    DisplayModel* dm = win->AsFixed();
+static bool DrawDocument(MainWindow* win, gp::PaintCtx* ctx, Rect rcArea, DisplayModel* preview = nullptr) {
+    DisplayModel* dm = preview ? preview : win->AsFixed();
     if (!dm) {
         return false;
     }
@@ -832,7 +834,7 @@ static bool DrawDocument(MainWindow* win, gp::PaintCtx* ctx, Rect rcArea) {
     }
 
     // per-document background color from FileState overrides everything
-    WindowTab* curTab = win->CurrentTab();
+    WindowTab* curTab = preview && !preview->splitPreview ? SplitPeer(win) : win->CurrentTab();
     if (curTab && curTab->bgColorCheckered) {
         colDocBg = kColorUnset;
     } else if (curTab && curTab->bgColor != kColorUnset) {
@@ -977,6 +979,21 @@ static bool DrawDocument(MainWindow* win, gp::PaintCtx* ctx, Rect rcArea) {
         }
     }
 
+    if (dm->comparison) {
+        ComparePaint paint;
+        GetComparisonPaint(win, dm, paint);
+        if (paint.overlay) {
+            auto* img = RenderImageFromPixmap(ctx->pa, paint.overlay);
+            if (img) {
+                gp::Bounds r = ToCanvas(paint.bounds);
+                gp::RenderImageDraw(ctx, img, r, r, 0, 0, false);
+                gp::RenderImageRelease(img);
+            }
+        }
+        for (auto& mark : paint.marks) {
+            CanvasFillRects(ctx, &mark.rect, 1, mark.color, mark.current ? 72 : 40, mark.current ? 2 : 0);
+        }
+    }
     // Empty viewport (narrow page on a canvas sized by a wider one): the last
     // frame is stale after a reload or jump. Flush the background. Issue #6136.
     if (!anyPageVisible) {
@@ -994,6 +1011,7 @@ void CanvasUpdateScrollbars(MainWindow* win, DisplayModel* dm, Size canvas) {
     if (!win || win->AsFixed() != dm) {
         return;
     }
+    SyncComparison(dm);
     // every viewport change; the hint recompute waits until scrolling stops
     KeyboardLinkFollowingViewportChanged(win, -1);
     bool hideScrollbar = ScrollbarsAreHidden();
@@ -1754,10 +1772,6 @@ static void CanvasWheelPanX(MainWindow* win, int delta) {
 }
 
 // --- mouse ------------------------------------------------------------------
-
-// how much slower the document moves than the cursor during middle-button
-// auto-scroll (orig's kSelectSmoothScrollSlowDownFactor)
-constexpr float kAutoScrollSlowDown = 10.f;
 
 static bool SetLaserPointerCursor(MainWindow* win);
 
@@ -3502,7 +3516,9 @@ static void OnMouseLeftButtonUp(MainWindow* win, gp::Ctx* cx, int x, int y) {
             return;
         }
 
-        win->ctrl->HandleLink(dest, win->linkHandler);
+        if (!FollowSplitLink(win, dest)) {
+            win->ctrl->HandleLink(dest, win->linkHandler);
+        }
         AppShellInvalidate(win);
         return;
     }
@@ -3731,19 +3747,14 @@ static void OnMouseMove(MainWindow* win, int x, int y) {
             } else {
                 HideAnnotationHoverOverlay(win);
             }
-            if (AnnotationTakesHover(win)) {
-                hoverEl = nullptr;
-                pageNo = -1;
-            }
             // orig calls this from the same WM_MOUSEMOVE branch (Canvas.cpp)
             RefHoverOnCanvasMouseMove(win->refHover, win, win->ctrl, win->linkHandler, dm, x, y, hoverEl, pageNo,
-                                      gSettings->citationHoverDelay);
+                                      gSettings->citationHoverDelay, AnnotationTakesHover(win));
             break;
         }
         case MouseAction::Scrolling:
             HideAnnotationHoverOverlay(win);
-            win->yScrollSpeed = (float)(y - win->dragStart.y) / kAutoScrollSlowDown;
-            win->xScrollSpeed = (float)(x - win->dragStart.x) / kAutoScrollSlowDown;
+            UpdateMiddleClickScrollSpeed(win, Point{x, y});
             break;
         case MouseAction::SelectingText:
         case MouseAction::Selecting: {
@@ -4610,6 +4621,10 @@ void DocCanvasView::OnDown(DocCanvasView* self, gp::Ctx* cx, const gp::MouseDown
     if (!ToDoc(win, ev->x, ev->y, &pt)) {
         return;
     }
+    if (ev->button == gp::MouseButton::Left && AlignComparisonClick(win, win->AsFixed(), pt)) {
+        gp::WindowStopPropagation(cx);
+        return;
+    }
     SetCanvasModifiers(ev->modifiers);
     if (TouchSwallowsMouseDown(win)) {
         logf("touch: swallowing a mouse press made from the touch\n");
@@ -4968,6 +4983,95 @@ static gpc::PopupMenu* CanvasPopupFromModel(gp::Ctx* cx, MenuModel* model, Str i
     return menu;
 }
 
+static void PaintSplitPane(gp::PaintCtx* ctx, gp::El* e, void* user) {
+    auto* win = (MainWindow*)user;
+    auto* other = IsMainWindowValid(win) ? SplitOther(win) : nullptr;
+    if (!other) {
+        return;
+    }
+    gp::Bounds b = e->Bounds();
+    gFrame.ctx = ctx;
+    gFrame.x0 = b.x;
+    gFrame.y0 = b.y;
+    gFrame.k = CanvasScale(win);
+    gp::CanvasPushClip(ctx, b.x, b.y, b.w, b.h);
+    Size vp = other->totalViewPortSize;
+    DrawDocument(win, ctx, Rect(0, 0, vp.dx, vp.dy), other);
+    gp::CanvasPopClip(ctx);
+    gFrame.ctx = nullptr;
+}
+
+static void OnSplitDown(DocCanvasView* self, gp::Ctx*, const gp::MouseDownEvent* ev) {
+    auto* win = self->win;
+    Rect r = LayoutSplit(win, win->splitFullRc, kSplitGap).other;
+    float scale = CanvasScale(win);
+    Point pt((int)((ev->x - r.x) / scale), (int)((ev->y - r.y) / scale));
+    if (!AlignComparisonClick(win, SplitOther(win), pt)) {
+        SplitCommand(win, CmdSwitchSplitPane);
+    }
+}
+
+static void OnSplitWheel(DocCanvasView* self, gp::Ctx* cx, const gp::ScrollWheelEvent* ev) {
+    float notch = std::max(1.0f, gp::WheelNotchPixels(cx->app));
+    float raw = ev->deltaY != 0 ? ev->deltaY : ev->deltaX;
+    int amount = ev->precise ? (int)-raw : (int)(-raw * 3 * ScrollLineAmount(gSettings->scrollLineAmount) / notch);
+    ScrollSplit(self->win, amount, ev->modifiers.control || ev->modifiers.platform,
+                ev->modifiers.shift || ev->deltaY == 0);
+    AppShellInvalidate(self->win);
+}
+
+static void OnSplitDrag(DocCanvasView* self, gp::Ctx*, const gp::DragMoveEvent* ev) {
+    ResizeSplit(self->win, Point((int)ev->event.x, (int)ev->event.y));
+}
+
+gp::El* DocCanvasSplit(MainWindow* win, gp::Ctx* cx, gp::El* active) {
+    auto* other = SplitOther(win);
+    if (!other) {
+        return active;
+    }
+    auto* dm = win->AsFixed();
+    bool stacked = dm->splitStacked;
+    auto panes = LayoutSplit(win, win->splitFullRc, kSplitGap);
+    Size size = panes.other.Size();
+    PrepareSplitPane(win, other, panes.other);
+    auto view = Ui(win)->view;
+    gp::El* preview = gp::Div(cx->a)
+                          ->W((float)size.dx)
+                          ->H((float)size.dy)
+                          ->Shrink0()
+                          ->ClipX()
+                          ->ClipY()
+                          ->PathClick(GStrL("split-preview"))
+                          ->OnMouseDown(gp::ListenTo(view, &OnSplitDown))
+                          ->OnScrollWheel(gp::ListenTo(view, &OnSplitWheel));
+    preview->customPaint = &PaintSplitPane;
+    preview->customUser = win;
+    const auto& th = gp::ThemeNow(cx->app);
+    auto* bar = gp::Div(cx->a)
+                    ->W((float)panes.divider.dx)
+                    ->H((float)panes.divider.dy)
+                    ->Shrink0()
+                    ->Bg(th.border)
+                    ->Cursor(stacked ? gp::CursorKind::RowResize : gp::CursorKind::ColResize)
+                    ->PathClick(GStrL("split-divider"))
+                    ->OnDrag(GStrL("sumatra-split-divider"))
+                    ->OnDragMove(gp::ListenTo(view, &OnSplitDrag));
+    auto* line = gp::Div(cx->a)->Absolute()->Bg(th.tokens.info);
+    if (stacked) {
+        line->Left(0)->Right(0)->H(2);
+        dm->splitSecond ? line->Bottom(0) : line->Top(0);
+    } else {
+        line->Top(0)->Bottom(0)->W(2);
+        dm->splitSecond ? line->Right(0) : line->Left(0);
+    }
+    bar->Child(line);
+    auto* box = gp::Div(cx->a)->Flex1()->W(gp::kFill)->MinH(0);
+    stacked ? box->FlexCol() : box->FlexRow();
+    auto* pane =
+        gp::Div(cx->a)->FlexCol()->W((float)panes.active.dx)->H((float)panes.active.dy)->Shrink0()->Child(active);
+    return box->Child(dm->splitSecond ? preview : pane)->Child(bar)->Child(dm->splitSecond ? pane : preview);
+}
+
 gp::El* DocCanvasBuild(MainWindow* win, gp::Ctx* cx) {
     DisplayModel* dm = win->AsFixed();
     const gp::Theme& th = gp::ThemeNow(cx->app);
@@ -5085,7 +5189,8 @@ gp::El* DocCanvasBuild(MainWindow* win, gp::Ctx* cx) {
         int siblingInset = bothThick ? OverlayScrollbarWidth(sbH) : 0;
         gp::Listener onWheel = gp::ListenTo(Ui(win)->view, &DocCanvasView::OnWheelOverScrollbar);
         gp::El* bar = OverlayScrollbarBuild(cx, sbV, StrL("doc-scroll-v"), canvasDy - siblingInset, k, &onWheel);
-        root->Child(bar->Absolute()->Right(0)->Top(0));
+        IsUIRtl() ? bar->Left(0) : bar->Right(0);
+        root->Child(bar->Absolute()->Top(0));
     }
     if (showH) {
         const CanvasScrollInfo& si = win->scrollH;
@@ -5093,7 +5198,7 @@ gp::El* DocCanvasBuild(MainWindow* win, gp::Ctx* cx) {
         int siblingInset = bothThick ? OverlayScrollbarWidth(sbV) : 0;
         gp::Listener onWheel = gp::ListenTo(Ui(win)->view, &DocCanvasView::OnWheelOverHScrollbar);
         gp::El* bar = OverlayScrollbarBuild(cx, sbH, StrL("doc-scroll-h"), canvasDx - siblingInset, k, &onWheel);
-        root->Child(bar->Absolute()->Left(0)->Bottom(0));
+        root->Child(bar->Absolute()->Left(IsUIRtl() ? (float)siblingInset : 0)->Bottom(0));
     }
     return root;
 }

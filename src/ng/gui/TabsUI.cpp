@@ -69,6 +69,7 @@ struct TabsUI {
     Vec<gpui::Bounds> tabBounds;
     // the strip's height: TabBarDy(), more in the caption
     int barDy = kTabBarDy;
+    TabColumn column;
     // the popup of the tab context menu and the strip it is placed in
     gp::Entity<gp::PopupMenuState> menuPopup;
     gpui::Bounds barBounds{};
@@ -245,6 +246,11 @@ static int ChipDx(MainWindow* win, StripGroup* g) {
     return limitValue(dx, kMinDx, kMaxDx);
 }
 
+Rect TabsUIBounds(MainWindow* win) {
+    auto b = Ui(win)->barBounds;
+    return {(int)b.x, (int)b.y, (int)b.w, (int)b.h};
+}
+
 // for -dbg-control: each tab's laid-out width, one "dx=<n> text=<title>" line per tab
 TempStr TabsUIWidthsTemp(MainWindow* win) {
     TabsUI* ui = Ui(win);
@@ -360,6 +366,16 @@ void TabsView::OnBarDown(TabsView*, gp::Ctx* cx, const gp::MouseDownEvent* ev) {
 }
 
 void TabsView::OnBarWheel(TabsView* self, gp::Ctx* cx, const gp::ScrollWheelEvent* ev) {
+    if (UseVerticalTabs()) {
+        auto* ui = Ui(self->win);
+        float delta = ev->deltaY != 0 ? ev->deltaY : ev->deltaX;
+        ui->column.Scroll(ev->precise ? delta / ui->barDy : 3 * delta / std::max(1.f, gp::WheelNotchPixels(cx->app)));
+        ui->highlighted = -1;
+        HoverTooltipHide(cx);
+        const_cast<gp::ScrollWheelEvent*>(ev)->propagate = false;
+        gp::Notify(cx);
+        return;
+    }
     DocCanvasWheelFromFrame(self->win, cx, ev);
 }
 
@@ -418,7 +434,7 @@ void TabsView::OnTabDrop(TabsView* self, gp::Ctx* cx, const gp::DropEvent* ev, i
     int from = ev->drag.ix;
     int dstIdx = (int)idx;
     bool inRightHalf = (ev->x - ev->el.x) > (ev->el.w / 2);
-    if (inRightHalf != IsUIRtl()) {
+    if (UseVerticalTabs() ? ev->y - ev->el.y > ev->el.h / 2 : inRightHalf != IsUIRtl()) {
         dstIdx++;
     }
     WindowTab* dst = win->GetTab(dstIdx);
@@ -453,8 +469,8 @@ static gp::El* BuildTabDragImage(MainWindow* win, gp::Ctx* cx, int tabDx) {
     if (!tab) {
         return nullptr;
     }
-    Color bgCol = ThemeActiveTabBackgroundColor();
-    Color textCol = TabTextColorForBackground(ThemeWindowTextColor(), bgCol);
+    Color bgCol = TabBgColor(tab, true, false);
+    Color textCol = TabTextColorForBackground(ThemeWindowTextColor(), bgCol, ThemeActiveTabTextColor());
     gp::Point off = gp::WindowDragOffset(cx);
     gp::El* el = gp::Div(cx->a)
                      ->FlexRowDir(cx->app)
@@ -574,6 +590,10 @@ void TabsView::OnPlusClick(TabsView* self, gp::Ctx* cx, const gp::ClickEvent*) {
     gp::Notify(cx);
 }
 
+static gp::Rgba TabBarIconColor() {
+    return ToGpui(TabTextColorForBackground(ThemeWindowTextColor(), ThemeTabBarBackgroundColor()));
+}
+
 #if OS_WASM
 static void RunExitCmd(MainWindow* win) {
     if (IsMainWindowValidAndNotClosing(win)) {
@@ -594,6 +614,7 @@ static gp::El* TabsUIHomeButton(MainWindow* win, gp::Ctx* cx) {
     gpc::Icon* icon = gpc::Icon::Empty(cx)->Data(ToGpui(Str(gIconHome)));
     gp::El* btn = gpc::Button::New(cx, GStrL("sumatra-web-home"))
                       ->Icon(gpc::ButtonIcon::New(cx, icon)->WithSize(gp::UiSize::Small))
+                      ->IconColor(TabBarIconColor())
                       ->Ghost()
                       ->Compact()
                       ->WithSize(gp::UiSize::Small)
@@ -689,7 +710,7 @@ static gp::El* BuildChip(MainWindow* win, gp::Ctx* cx, StripGroup* g) {
     TabsUI* ui = Ui(win);
     return gp::Div(cx->a)
         ->H(gp::kFill)
-        ->W((float)ChipDx(win, g))
+        ->W(UseVerticalTabs() ? gp::kFill : (float)ChipDx(win, g))
         ->Shrink0()
         ->PadX(2)
         ->PadY(4)
@@ -711,7 +732,8 @@ static gp::El* BuildTab(MainWindow* win, gp::Ctx* cx, int idx, int tabDx) {
     bool isSelected = preview ? (tab == preview) : IsCurrentTab(win, tab);
     bool isUnderMouse = ui->highlighted == idx;
     Color bgCol = TabBgColor(tab, isSelected, isUnderMouse);
-    Color textCol = TabTextColorForBackground(ThemeWindowTextColor(), bgCol);
+    Color activeText = isSelected ? ThemeActiveTabTextColor() : kColorUnset;
+    Color textCol = TabTextColorForBackground(ThemeWindowTextColor(), bgCol, activeText);
     if (tab->loadState == WindowTab::LoadState::Error) {
         // a tab whose document failed to load shows its title in red, shaded
         // to stay readable on light and dark tab backgrounds
@@ -747,7 +769,14 @@ static gp::El* BuildTab(MainWindow* win, gp::Ctx* cx, int idx, int tabDx) {
                      ->OnMouseUp(gp::ListenTo(Ui(win)->view, &TabsView::OnTabUp, (intptr_t)idx))
                      ->OnHover(gp::ListenTo(Ui(win)->view, &TabsView::OnTabHover, (intptr_t)idx));
     if (StripGroup* g = StripGroupOf(win, tab)) {
-        el->BorderB(3, ToGpui(g->color));
+        if (UseVerticalTabs()) {
+            if (IsUIRtl())
+                el->BorderR(3, ToGpui(g->color));
+            else
+                el->BorderL(3, ToGpui(g->color));
+        } else {
+            el->BorderB(3, ToGpui(g->color));
+        }
     }
     if (!IsPinnedTab(tab)) {
         el->OnDrag(GStrL("sumatra-tab"), idx);
@@ -758,7 +787,7 @@ static gp::El* BuildTab(MainWindow* win, gp::Ctx* cx, int idx, int tabDx) {
     el->OnDrop(GStrL("sumatra-tab"), gp::ListenTo(Ui(win)->view, &TabsView::OnTabDrop, (intptr_t)idx));
 
     gp::El* title = gp::TextEl(cx->a, GpuiDup(cx->a, tab->GetTabTitle()))->Font(TabFontPx())->Fg(ToGpui(textCol));
-    if (!isHome && gSettings->tabsEqualWidth) {
+    if (UseVerticalTabs() || (!isHome && gSettings->tabsEqualWidth)) {
         el->W((float)tabDx);
         title->Flex1()->MinW(0)->TextStart(cx->app)->Truncate();
     } else if (!isHome) {
@@ -789,7 +818,7 @@ static gp::El* BuildTab(MainWindow* win, gp::Ctx* cx, int idx, int tabDx) {
 // orig's CB_MENU caption button. The strip puts it before its tabs; a window
 // without tabs has no strip, so the caption asks for it alone. Null while the
 // menu bar is showing. A click opens the bar's menus as one drop-down.
-gp::El* TabsUIMenuButton(MainWindow* win, gp::Ctx* cx) {
+gp::El* TabsUIMenuButton(MainWindow* win, gp::Ctx* cx, bool onTabBar) {
     if (win->isMenuBarVisible || AppShellNativeMenu() || !win->menu) {
         return nullptr;
     }
@@ -805,6 +834,7 @@ gp::El* TabsUIMenuButton(MainWindow* win, gp::Ctx* cx) {
 
     gp::El* btn = gpc::Button::New(cx, GStrL("sumatra-tab-menu"))
                       ->Icon(gp::IconName::Menu)
+                      ->IconColor(onTabBar ? TabBarIconColor() : ToGpui(ThemeWindowTextColor()))
                       ->Ghost()
                       ->Compact()
                       ->WithSize(gp::UiSize::Small)
@@ -819,7 +849,9 @@ gp::El* TabsUIMenuButton(MainWindow* win, gp::Ctx* cx) {
     return el;
 }
 
-gp::El* TabsUIBuild(MainWindow* win, gp::Ctx* cx, int barDy) {
+gp::El* TabsUIBuild(MainWindow* win, gp::Ctx* cx, int barDy, int columnDx) {
+    bool vertical = columnDx > 0;
+    if (vertical != UseVerticalTabs()) return nullptr;
     TabsUI* tabsUi = Ui(win);
     tabsUi->barDy = barDy;
     if (!tabsUi->view.IsValid()) {
@@ -840,59 +872,95 @@ gp::El* TabsUIBuild(MainWindow* win, gp::Ctx* cx, int barDy) {
 
     // a little air at the end of the strip
     int barDx = std::max(100, (win->tabsAvailDx > 0 ? win->tabsAvailDx : win->frameRc.dx) - 40);
-    int tabDx = TabWidth(win, barDx);
-
-    gp::El* bar = gp::Div(cx->a)
-                      ->FlexRowDir(cx->app)
-                      ->W(gp::kFill)
-                      ->H((float)ui->barDy)
-                      ->Shrink0()
-                      ->ItemsStretch()
-                      // orig fills the bar's background with the selected tab's
-                      // color, so the inactive tabs are the ones that stand out
-                      ->Bg(ToGpui(ThemeActiveTabBackgroundColor()))
-                      ->OnHover(gp::ListenTo(Ui(win)->view, &TabsView::OnBarLeave))
-                      ->OnMouseDown(gp::ListenTo(Ui(win)->view, &TabsView::OnBarDown))
-                      ->OnScrollWheel(gp::ListenTo(Ui(win)->view, &TabsView::OnBarWheel))
-                      ->BoundsOut(&ui->barBounds)
-                      ->OnMouseUpOut(gp::ListenTo(Ui(win)->view, &TabsView::OnBarUpOut));
+    int tabDx = vertical ? columnDx : TabWidth(win, barDx);
+    int height = vertical ? win->splitFullRc.dy : barDy;
+    auto& column = ui->column;
+    gp::El* bar = gp::Div(cx->a);
+    if (vertical)
+        bar->FlexCol();
+    else
+        bar->FlexRowDir(cx->app);
+    bar->W(gp::kFill)
+        ->H((float)height)
+        ->Shrink0()
+        ->ItemsStretch()
+        ->Bg(ToGpui(ThemeTabBarBackgroundColor()))
+        ->OnHover(gp::ListenTo(Ui(win)->view, &TabsView::OnBarLeave))
+        ->OnMouseDown(gp::ListenTo(Ui(win)->view, &TabsView::OnBarDown))
+        ->OnScrollWheel(gp::ListenTo(Ui(win)->view, &TabsView::OnBarWheel))
+        ->BoundsOut(&ui->barBounds)
+        ->OnMouseUpOut(gp::ListenTo(Ui(win)->view, &TabsView::OnBarUpOut));
     // orig's caption has a menu button left of the tabs while the menu bar is
     // hidden (CB_MENU); a click opens the bar's menus as one drop-down
 #if OS_WASM
     bar->Child(TabsUIHomeButton(win, cx));
 #endif
-    if (gp::El* menuBtn = TabsUIMenuButton(win, cx)) {
-        bar->Child(menuBtn);
+    if (!vertical) {
+        if (gp::El* menuBtn = TabsUIMenuButton(win, cx, true)) bar->Child(menuBtn);
     }
+    struct Cell {
+        int tab;
+        StripGroup* header;
+    };
+    Vec<Cell> cells;
+    int selected = -1;
+    auto* active = TabSwitcherHighlighted(win);
+    if (!active) active = win->CurrentTab();
     for (int i = 0; i < nTabs; i++) {
         WindowTab* tab = win->GetTab(i);
         StripGroup* g = StripGroupOf(win, tab);
         bool startsGroup = g && (i == 0 || win->GetTab(i - 1)->stripGroupId != g->id);
-        if (startsGroup) {
-            bar->Child(BuildChip(win, cx, g));
-        }
+        ui->tabBounds[i] = {};
+        if (startsGroup) VecAppend(cells, Cell{i, g});
         if (!StripGroupIsHidden(win, tab)) {
-            bar->Child(BuildTab(win, cx, i, tabDx));
+            if (tab == active) selected = len(cells);
+            VecAppend(cells, Cell{i, nullptr});
         }
     }
-    bar->Child(gpc::Button::New(cx, GStrL("sumatra-tabs-plus"))
-                   ->Icon(gp::IconName::Plus)
-                   ->Ghost()
-                   ->Compact()
-                   ->WithSize(gp::UiSize::XSmall)
-                   ->OnClick(gp::ListenTo(Ui(win)->view, &TabsView::OnPlusClick))
-                   ->IntoEl()
-                   ->W((float)ui->barDy)
-                   ->H(gp::kFill)
-                   ->Shrink0());
+    if (vertical) {
+        ui->widthFrozen = false;
+        column.Layout(len(cells) + 1, height / barDy, selected);
+    } else {
+        column = {};
+    }
+    for (int row = 0; row < len(cells); row++) {
+        if (vertical && !column.Contains(row)) continue;
+        auto& cell = cells[row];
+        auto* item = cell.header ? BuildChip(win, cx, cell.header) : BuildTab(win, cx, cell.tab, tabDx);
+        if (vertical) item->H((float)barDy);
+        bar->Child(item);
+    }
+    if (!vertical || column.Contains(len(cells))) {
+        bar->Child(gpc::Button::New(cx, GStrL("sumatra-tabs-plus"))
+                       ->Icon(gp::IconName::Plus)
+                       ->IconColor(TabBarIconColor())
+                       ->Ghost()
+                       ->Compact()
+                       ->WithSize(gp::UiSize::XSmall)
+                       ->OnClick(gp::ListenTo(Ui(win)->view, &TabsView::OnPlusClick))
+                       ->IntoEl()
+                       ->W(vertical ? gp::kFill : (float)ui->barDy)
+                       ->H(vertical ? (float)barDy : gp::kFill)
+                       ->Shrink0());
+    }
     // orig answers WM_NCHITTEST with HTCAPTION for the strip's empty area: a
     // drag there moves the window, a double-click maximizes it and a right
     // click shows the system menu. A tab dropped there leaves the window
-    bar->Child(gp::Div(cx->a)
-                   ->Flex1()
-                   ->H(gp::kFill)
-                   ->Click(gp::ClickWinCaption)
-                   ->OnDrop(GStrL("sumatra-tab"), gp::ListenTo(Ui(win)->view, &TabsView::OnFillerDrop)));
+    auto* filler =
+        gp::Div(cx->a)->Flex1()->OnDrop(GStrL("sumatra-tab"), gp::ListenTo(Ui(win)->view, &TabsView::OnFillerDrop));
+    if (!vertical) filler->H(gp::kFill)->Click(gp::ClickWinCaption);
+    bar->Child(filler);
+    if (vertical) {
+        Rect r = column.Thumb(tabDx, height, IsUIRtl());
+        if (!r.IsEmpty())
+            bar->Child(gp::Div(cx->a)
+                           ->Absolute()
+                           ->Left((float)r.x)
+                           ->Top((float)r.y)
+                           ->W((float)r.dx)
+                           ->H((float)r.dy)
+                           ->Bg(TabBarIconColor()));
+    }
     gp::El* dragImage = BuildTabDragImage(win, cx, tabDx);
     if (dragImage) {
         bar->Child(dragImage);
@@ -915,7 +983,7 @@ gp::El* TabsUIBuild(MainWindow* win, gp::Ctx* cx, int barDy) {
     ui->menuPopup = popup->state;
     gp::El* barBox = gp::Div(cx->a)->W(gp::kFill)->Shrink0()->Child(bar);
     gp::El* body = BuildContextMenu(gpc::ContextMenu::New(cx, GStrL("tab-ctx"))->Child(barBox)->Menu(popup));
-    body->W(gp::kFill)->Shrink0()->Bg(ToGpui(ThemeActiveTabBackgroundColor()));
+    body->W(gp::kFill)->Shrink0()->Bg(ToGpui(ThemeTabBarBackgroundColor()));
     body->OnAction(ActTabMenu(), gp::ListenTo(Ui(win)->view, &TabsView::OnMenuAction));
     return body;
 }

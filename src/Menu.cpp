@@ -34,6 +34,8 @@
 #include "SumatraPDF.h"
 #include "Canvas.h"
 #include "MainWindow.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
 #include "ContentEditCommon.h"
 #include "ImageReplace.h"
 #include "AIChatTypes.h"
@@ -820,6 +822,9 @@ static void MenuUpdatePrintItem(MainWindow* win, HMENU menu, bool disableOnly = 
 #else
     bool filePrintAllowed = !filePrintEnabled || !win->AsFixed() || win->AsFixed()->GetEngine()->AllowsPrinting();
 #endif
+    if (auto* browser = win->AsBrowser()) {
+        filePrintAllowed = browser->allowsPrinting;
+    }
 
     for (MenuDef* defp = menuDefFile; len(defp->title) > 0; defp++) {
         MenuDef& def = *defp;
@@ -896,6 +901,17 @@ static void MenuUpdateDisplayMode(MainWindow* win) {
     }
     MenuSetChecked(win->menu, CmdToggleContinuousView, IsContinuous(displayMode));
     MenuSetChecked(win->menu, CmdToggleAutomaticallyScroll, ReadingAutoScrollIsOn(win));
+    for (int cmd = CmdComparePdfs; cmd <= CmdCloseComparison; cmd++) {
+        MenuSetEnabled(win->menu, cmd, CanCompareCommand(win, cmd));
+    }
+    MenuSetChecked(win->menu, CmdRevisionOverlay, ShowingRevisionOverlay(win));
+    for (int cmd = CmdToggleSplitView; cmd <= CmdCloseSplitView; cmd++) {
+        MenuSetEnabled(win->menu, cmd, CanSplitCommand(win, cmd));
+    }
+    MenuSetChecked(win->menu, CmdToggleSplitView, SplitChecked(win, CmdToggleSplitView));
+    MenuSetChecked(win->menu, CmdToggleStackedSplit, SplitChecked(win, CmdToggleStackedSplit));
+    MenuSetChecked(win->menu, CmdToggleVerticalTabs, UseVerticalTabs());
+    MenuSetChecked(win->menu, CmdToggleReadMode, win->CurrentTab() && win->CurrentTab()->IsReadMode());
     MenuSetChecked(win->menu, CmdToggleReadingBar, ReadingBarIsOn(win));
     MenuSetChecked(win->menu, CmdToggleReadingBarInvert, gSettings && gSettings->readingBar.invert);
     MenuSetChecked(win->menu, CmdToggleNightLight, gSettings && gSettings->fixedPageUI.nightLight);
@@ -1505,6 +1521,7 @@ void OnWindowContextMenu(MainWindow* win, int x, int y) {
     MenuSetEnabled(popup, CmdEditFavorites, HasFavorites());
     MenuSetChecked(popup, CmdFavoriteShowInTab, FindFavoritesTab(win) != nullptr);
     SetShowMenuChecks(popup, win);
+    MenuSetChecked(popup, CmdToggleEditContent, IsContentEditOn(win));
 
     Str filePath = win->ctrl->GetFilePath();
     bool favsSupported = HasPermission(Perm::SavePreferences) && CanAccessDisk();

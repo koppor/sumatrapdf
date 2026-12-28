@@ -18,6 +18,27 @@
 #include "EmbeddedResources.h"
 #include "Installer.h"
 #include "SumatraPDF.h"
+#include "Cli.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
+
+// The tools link CommandAvailability and DisplayModel without a viewer
+// window. Split and comparison commands are unavailable, and no comparison
+// can be active when the display model closes.
+bool CanSplitCommand(MainWindow*, int, bool) {
+    return false;
+}
+
+bool CanCompareCommand(MainWindow*, int) {
+    return false;
+}
+
+void EndComparison(DisplayModel*) {}
+
+// The engine test tools link MarkdownModel without the CLI or a reader UI.
+TempStr ReadModeMarkdownTemp(EngineBase*, int) {
+    return {};
+}
 
 // EngineMupdf asks the app how the user configured ebook rendering
 struct EBookUI;
@@ -103,6 +124,8 @@ void UpdateDocumentColors() {}
 void UpdateFixedPageScrollbarsVisibility() {}
 
 void ApplySettingsToWindowsUi() {}
+
+void ApplyLineWeightSettings() {}
 
 void ReloadSettingsUpdateWindows() {}
 

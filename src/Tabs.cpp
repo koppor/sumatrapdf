@@ -26,6 +26,7 @@
 #include "RenderCache.h"
 #include "DocumentProperties.h"
 #include "MainWindow.h"
+#include "SplitView.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "Commands.h"
@@ -253,6 +254,9 @@ static void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin, Point releasePt)
         str::Free(displayName);
     };
 
+    if (IsCurrentTab(oldWin, tab)) {
+        SaveTabFind(oldWin);
+    }
     RemoveTab(tab);
     if (engine) {
         // with no render in flight ~WindowTab deletes the controller right away
@@ -483,6 +487,7 @@ static void TabsContextMenu(TabsCtrl* tabsCtrl, VirtMouseEvent* ev) {
     StripGroupSetFlags(*ctx);
 
     HMENU popup = BuildMenuFromDef(menuDefContextTab, CreatePopupMenu(), ctx);
+    MenuSetChecked(popup, CmdToggleVerticalTabs, UseVerticalTabs());
     if (ctx->tabCanGroup) {
         Vec<StripGroupMenuItem> items;
         StripGroupAddToItems(win, tabUnderMouse, items);
@@ -492,6 +497,11 @@ static void TabsContextMenu(TabsCtrl* tabsCtrl, VirtMouseEvent* ev) {
 
     if (!tabUnderMouse->ctrl) {
         MenuSetEnabled(popup, CmdSetTabColor, false);
+    }
+    // Read Mode and Favorites tabs show no file
+    if (len(tabUnderMouse->filePath) == 0) {
+        MenuSetEnabled(popup, CmdDuplicateInNewWindow, false);
+        MenuSetEnabled(popup, CmdDuplicateInNewTab, false);
     }
     // the save/discard items only make sense when the document has unsaved
     // changes (e.g. filled form fields, added annotations); otherwise remove
@@ -711,14 +721,13 @@ void SaveCurrentWindowTab(MainWindow* win) {
     if (!win->tabsCtrl) {
         return;
     }
-    // the find UI (compact bar or floating window) belongs to the previous tab's
-    // search; close it when leaving the tab (HideFindBar also drops the cached
-    // results so the next tab can't show or navigate into the old document's
-    // matches)
-    HideFindBar(win);
+    SaveTabFind(win);
     CloseConfigureView(win);
     if (DisplayModel* dm = win->AsFixed()) {
         AtomicBoolSet(&dm->backgroundTab, true);
+        if (auto* other = SplitOther(win)) {
+            AtomicBoolSet(&other->backgroundTab, true);
+        }
     }
     HideSelectionToolbar(win);
     ReadingAutoScrollHideBar(win);

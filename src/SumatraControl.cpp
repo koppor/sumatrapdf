@@ -941,6 +941,11 @@ static void ExecuteControlRequest(ControlRequest* req) {
             str::Builder out;
             for (int i = 0; i < tabs->TabCount(); i++) {
                 out.Append(fmt("dx=%d text=%s\n", tabs->TabDx(i), tabs->GetTab(i)->text));
+                if (tabs->rowDy) {
+                    Rect r = tabs->TabBounds(i);
+                    Rect strip = ChildPosWithinParent(tabs->hwnd);
+                    out.Append(fmt("  at x=%d y=%d dy=%d\n", strip.x + r.x, strip.y + r.y, r.dy));
+                }
             }
             AppendTestResult(req, 0, ToStrTemp(out));
             break;
@@ -1898,6 +1903,12 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestSplitView:
+            TestSplitView(req);
+            break;
+        case ControlCmd::TestFindInFiles:
+            TestFindInFiles(req);
+            break;
         case ControlCmd::TestPdfAdjustment:
             TestPdfAdjustment(req);
             break;

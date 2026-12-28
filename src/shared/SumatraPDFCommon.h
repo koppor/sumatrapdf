@@ -20,6 +20,7 @@ void RestrictPolicies(Perm revokePermission);
 extern bool gForceRtl;
 bool ShouldSaveThumbnail(FileState* ds);
 TempStr BuildZoomString(float zoomLevel);
+void ToggleReadMode(MainWindow* win);
 void UpdatePageInfoHelper(MainWindow* win, NotificationWnd* wnd, int pageNo);
 
 // PageInfoLocation
@@ -254,6 +255,6 @@ extern Kind kNotifDocErrors;
 extern Kind kNotifDefaultApp;
 extern Kind kNotifThumbnailProgress;
 int SidebarNativeDx(MainWindow* win);
-void ToggleLineWeights();
+void ChangeLineWeight(MainWindow* win, int cmdId);
 
 int SidebarExtraDx(MainWindow* win);

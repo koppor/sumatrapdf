@@ -504,6 +504,8 @@ AppCommandCtx NewAppCommandCtx(MainWindow* win, Point cursorPos) {
         ctx.isImageCollection = engine && engine->isImageCollection;
         ctx.hasRecognizedImageText = ctx.isImageCollection && engine->CanSelectPageText();
         ctx.canRecognizePages = CanRecognizePages(ctx.tab);
+        ctx.canExportOffice = CanExportOffice(ctx.tab);
+        ctx.canToggleReadMode = ctx.tab->CanToggleReadMode();
         ctx.ocrSearchEnabled = ctx.canRecognizePages && ctx.tab->searchScannedPages;
         ctx.isEpub = IsEpubDoc(ctx.tab);
         ctx.isReflowable = engine && engine->isReflowable;
@@ -512,6 +514,9 @@ AppCommandCtx NewAppCommandCtx(MainWindow* win, Point cursorPos) {
 #ifndef DISABLE_DOCUMENT_RESTRICTIONS
         ctx.allowsPrinting = !win->AsFixed() || (engine && engine->AllowsPrinting());
 #endif
+        if (auto* browser = ctx.tab->AsBrowser()) {
+            ctx.allowsPrinting = browser->allowsPrinting;
+        }
         ctx.isPdf = IsPdfDoc(ctx.tab);
         if (ctx.isPdf && engine) {
             ctx.isPdfEncrypted = EngineMupdfIsEncrypted(engine);

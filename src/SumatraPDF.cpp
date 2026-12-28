@@ -74,6 +74,8 @@
 #include "TextSearch.h"
 #include "Notifications.h"
 #include "MainWindow.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
 #include "AnnotPlacement.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
@@ -126,6 +128,7 @@
 #include "SvgIcons.h"
 #include "FindBar.h"
 #include "FindWindow.h"
+#include "FindInFilesCommon.h"
 #include "Translations.h"
 #include "uia/Provider.h"
 #include "SumatraConfig.h"
@@ -316,6 +319,7 @@ static void CloseDocumentInCurrentTab(MainWindow* win, bool keepUIEnabled, bool 
 static void SetFrameTitleForTab(WindowTab* tab, bool needRefresh);
 
 static void OnSidebarSplitterMove(VirtSplitter::MoveEvent* /*ev*/);
+static void OnTabColumnResize(VirtSplitter::MoveEvent* ev);
 static void OnPanelsSplitterMove(VirtSplitter::MoveEvent* /*ev*/);
 static void OnMiddleSplitterMove(VirtSplitter::MoveEvent* /*ev*/);
 
@@ -949,12 +953,11 @@ static void UpdateWindowRtlLayout(MainWindow* win) {
     HwndSetRtl(win->hwndFrame, isRTL);
     SetFrameChildrenRtl(win, isRTL);
 
-    // https://github.com/sumatrapdfreader/sumatrapdf/issues/5326
-    // Rtl reverses mouse positions on x-axis which messes up
-    // identification of elements on page
-    // I could 1. UnmirrorRtl() or 2. make canvas always non-rtl
-    // for now chose 2
+    // Move the scrollbar without mirroring the document or its mouse coordinates (#5326, #6785).
     HwndSetRtl(win->hwndCanvas, false);
+    HwndSetWindowExStyle(win->hwndCanvas, WS_EX_LEFTSCROLLBAR, isRTL);
+    SetWindowPos(win->hwndCanvas, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
     UpdateSidebarPanelsRtl(win, isRTL);
     // tabs use LTR hwnd coords for painting/hit-testing; RTL tab order follows parent
     if (win->tabsCtrl) {
@@ -1426,6 +1429,7 @@ void ControllerCallbackHandler::UpdateScrollbars(DisplayModel* dm, Size canvas) 
         return;
     }
 
+    SyncComparison(dm);
     // called on every viewport change, so this is where scrolling is noticed;
     // the recompute itself is debounced
     KeyboardLinkFollowingViewportChanged(win);
@@ -2349,6 +2353,10 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
     if (dm) {
         dm->pauseRendering = true;
         dm->Relayout(zoomVirtual, rotation);
+        if (fs && len(fs->splitView)) {
+            dm->RestoreSplit(fs->splitView);
+            RefreshSplit(win);
+        }
     } else if (win && win->ctrl && win->IsDocLoaded()) {
         win->ctrl->SetZoomVirtual(zoomVirtual, nullptr);
     }
@@ -2781,8 +2789,8 @@ void FrameSyncSplitters(MainWindow* win) {
     if (win->captionLayout) {
         CollectVirtCtrls(win->captionLayout, tops);
     }
-    VirtSplitter* all[] = {win->sidebarSplitter, win->sidebarPanelsSplitter, win->sidebarMiddleSplitter,
-                           win->aiChatSplitter};
+    VirtSplitter* all[] = {win->tabColumnSplitter, win->sidebarSplitter, win->sidebarPanelsSplitter,
+                           win->sidebarMiddleSplitter, win->aiChatSplitter};
     for (VirtSplitter* s : all) {
         if (s) {
             VecAppend(tops, s);
@@ -2887,6 +2895,10 @@ static void CreateFrameLayout(MainWindow* win) {
     win->aiChatSlot = new HwndSlot();
     win->tabsSlot = new HwndSlot();
     win->tabsSlot->mapRtlX = true;
+    win->tabColumnSlot = new HwndSlot();
+    win->tabColumnSplitter = NewFrameSplitter(SplitterType::Vert, true);
+    win->tabColumnSplitter->thickness = kSplitterDx;
+    win->tabColumnSplitter->onMove = MkFunc1Void(OnTabColumnResize);
     win->menuSlot = new HwndSlot();
     win->menuSlot->mapRtlX = true;
     win->toolbarTopSlot = new HwndSlot();
@@ -2929,7 +2941,13 @@ static void CreateFrameLayout(MainWindow* win) {
     chrome->AddChild(win->menuSlot);
     chrome->AddChild(win->toolbarTopSlot);
     chrome->AddChild(win->sigBarSlot);
-    chrome->AddChild(win->frameLayout, 1);
+    // The column stays at the leading edge even if the sidebar moves.
+    auto* body = new HBox();
+    body->alignCross = CrossAxisAlign::Stretch;
+    body->AddChild(win->tabColumnSlot);
+    body->AddChild(win->tabColumnSplitter);
+    body->AddChild(win->frameLayout, 1);
+    chrome->AddChild(body, 1);
     chrome->AddChild(win->toolbarBottomSlot);
     chrome->AddChild(win->pageInfoBarSlot);
     win->chromeLayout = chrome;
@@ -3390,6 +3408,8 @@ void ReloadSettingsUpdateWindows() {
     CommandPaletteOnSettingsReloaded();
     AddFavoriteOnSettingsReloaded();
     for (MainWindow* win : gWindows) {
+        FindBarSyncHistory(win);
+        FindWindowSyncHistory(win);
         // does nothing if the mode didn't change
         ShowOrHideToolbar(win);
         UpdateFavoritesTree(win);
@@ -3786,6 +3806,7 @@ MainWindow* LoadDocumentFinish(LoadArgs* args) {
         // asynchronously, so RestoreTabOnStartup can't do it after the load)
         SetTabState(currTab, args->tabState);
     }
+    FinishPendingSplit(currTab);
     // forceReuse / targetTab loads skip CloseDocumentInCurrentTab, so the
     // previous document's watcher can still be set (e.g. open next file in
     // folder, multi-file open). Always drop it before re-subscribing.
@@ -4942,9 +4963,8 @@ void LoadModelIntoTab(WindowTab* tab) {
         return;
     }
 
-    // Find matches / count cache are for the previous tab's document. Drop them
-    // before paint (UpdateWindow below). Keeps find box text (#5308); rebuilds
-    // all-match highlights if find UI is still open.
+    // Drop the previous document's results before paint (UpdateWindow below).
+    // StartPendingSearch restores the incoming tab's Find session once loaded.
     InvalidateFindForDocumentChange(win);
 
     bool isBrowserTab = win->AsBrowser() != nullptr;
@@ -5882,17 +5902,19 @@ void CloseTab(WindowTab* tab, bool quitIfLast) {
     logf("CloseTab: tab: 0x%p win: 0x%p, hwndFrame: 0x%x, quitIfLast: %d, dm: 0x%p\n", tab, win, win->hwndFrame,
          (int)quitIfLast, tab->AsFixed());
 
-    AbortFinding(win, true);
+    if (IsCurrentTab(win, tab)) {
+        AbortFinding(win, true);
+    }
     if (!TabStillInWindow(win, tab)) {
         return;
     }
     // Dismiss find UI when closing the active tab so floating results from that
     // document cannot be clicked after a different tab is shown (issue #5807).
-    // Tab switches already call HideFindBar via SaveCurrentWindowTab.
     // Same for the floating selection/highlight toolbar: it holds a tab*
     // and would otherwise stay on screen after the tab is gone.
     if (IsCurrentTab(win, tab)) {
         HideFindBar(win);
+        ResetTabFind(win);
         HideSelectionToolbar(win);
         HideAnnotationHoverOverlay(win);
         // cancel now, while win->ctrl still matches this tab: RemoveTab nulls
@@ -6844,15 +6866,12 @@ static bool TabDisplayR2L(WindowTab* tab) {
 }
 
 void DuplicateTabInNewWindow(WindowTab* tab) {
-    if (!tab || tab->IsAboutTab()) {
+    // Read Mode and Favorites tabs show no file
+    if (!tab || tab->IsAboutTab() || len(tab->filePath) == 0) {
         return;
     }
 
     Str path = tab->filePath;
-    ReportIf(len(path) == 0);
-    if (len(path) == 0) {
-        return;
-    }
     TabState* state = NewTabStateFromTab(tab);
 
     MainWindow* newWin = CreateAndShowMainWindow(nullptr);
@@ -7389,14 +7408,14 @@ using UILayout = MainWindow::UIState::Layout;
 
 static bool IsUiLayoutEq(UILayout* s1, UILayout* s2) {
     return s1->rc == s2->rc && s1->windowMode == s2->windowMode && s1->tabsInTitlebar == s2->tabsInTitlebar &&
-           s1->tabsVisible == s2->tabsVisible && s1->isToolbarVisible == s2->isToolbarVisible &&
-           s1->isToolbarOverlay == s2->isToolbarOverlay && s1->sidebarTopVisible == s2->sidebarTopVisible &&
-           s1->sidebarBottomVisible == s2->sidebarBottomVisible &&
+           s1->tabsVisible == s2->tabsVisible && s1->tabColumnDx == s2->tabColumnDx &&
+           s1->isToolbarVisible == s2->isToolbarVisible && s1->isToolbarOverlay == s2->isToolbarOverlay &&
+           s1->sidebarTopVisible == s2->sidebarTopVisible && s1->sidebarBottomVisible == s2->sidebarBottomVisible &&
            s1->sidebarMiddleVisible == s2->sidebarMiddleVisible && s1->favoritesAsTab == s2->favoritesAsTab &&
            s1->sigBarVisible == s2->sigBarVisible && s1->pageInfoBar == s2->pageInfoBar &&
            s1->showMenuBarRebar == s2->showMenuBarRebar && s1->aiChatVisible == s2->aiChatVisible &&
            s1->aiChatDx == s2->aiChatDx && s1->sidebarOnOppositeSide == s2->sidebarOnOppositeSide &&
-           s1->sidebarAutoHide == s2->sidebarAutoHide;
+           s1->sidebarAutoHide == s2->sidebarAutoHide && s1->splitVisible == s2->splitVisible;
 }
 
 // Favorites-only must not reserve a tab row (issue #5861)
@@ -7458,7 +7477,7 @@ static void SyncCaptionLayout(MainWindow* win) {
     SetVis(win->capTabsRow1, !twoRow);
     SetVis(win->capDrag1, twoRow);
     SetVis(win->capGap, !twoRow);
-    SetVis(win->captionRow2, twoRow && hasFileTabs);
+    SetVis(win->captionRow2, twoRow && hasFileTabs && !UseVerticalTabs());
     SetVis(win->capTabsRow2, twoRow && hasFileTabs);
     SetVis(win->capRow2Lead, twoRow && hasFileTabs && isRtl);
     SetVis(win->capRow2Trail, twoRow && hasFileTabs);
@@ -7486,7 +7505,7 @@ static void SyncCaptionLayout(MainWindow* win) {
         win->capRow2Lead->dx = winBtn;
         win->capRow2Trail->dx = 3 * winBtn;
         if (win->tabsCtrl) {
-            bool showTabs = hasFileTabs && !win->isQuickLook;
+            bool showTabs = hasFileTabs && !win->isQuickLook && !win->IsFullScreenOrPresentation();
             win->tabsVisible = showTabs;
             win->tabsCtrl->SetIsVisible(showTabs);
         }
@@ -7526,6 +7545,7 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     curState.windowMode = win->windowMode;
     curState.tabsInTitlebar = win->tabsInTitlebar;
     curState.tabsVisible = win->tabsVisible;
+    curState.tabColumnDx = UseVerticalTabs() ? DpiScale(VerticalTabsWidth()) : 0;
     curState.isToolbarVisible = win->isToolbarVisible;
     curState.isToolbarOverlay = win->isToolbarOverlay;
     curState.sidebarTopVisible = win->uiState.sidebarTopVisible;
@@ -7535,6 +7555,7 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     // skips RelayoutFrame (otherwise the canvas stays hidden until another tab switch)
     curState.sidebarBottomVisible = win->uiState.sidebarBottomVisible || favAsTabNow;
     curState.favoritesAsTab = favAsTabNow;
+    curState.splitVisible = SplitOther(win) != nullptr;
     curState.sigBarVisible = !favAsTabNow && SigBarWanted(win);
     if (!favAsTabNow && PageInfoBarShown(win)) {
         curState.pageInfoBar = 1 + (int)GetPageInfoBarMode();
@@ -7675,12 +7696,28 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     bool aiChatVisible = !favAsTab && win->uiState.aiChatVisible && win->hwndAiChatBox;
     bool showCaption = !win->IsFullScreenOrPresentation() && win->tabsInTitlebar && gSettings->showCaption;
     bool showingMenuBar = IsShowingMenuBarRebar(win);
-    bool showTabsBar = !win->IsFullScreenOrPresentation() && !win->tabsInTitlebar && win->tabsVisible;
+    bool vertical = curState.tabColumnDx > 0;
+    bool showColumn = vertical && win->tabsVisible && !win->IsFullScreenOrPresentation();
+    bool showTabsBar = !vertical && !win->IsFullScreenOrPresentation() && !win->tabsInTitlebar && win->tabsVisible;
     bool showMenuRebar = showingMenuBar && (!win->tabsInTitlebar || win->IsFullScreen());
     bool showToolbar = win->isToolbarVisible;
     bool toolbarBottom = showToolbar && ToolbarAtBottom();
 
     int tabHeight = GetTabbarHeight(win->hwndFrame);
+    if (win->tabsCtrl) {
+        auto* tabs = win->tabsCtrl;
+        int rowDy = vertical ? tabHeight + DpiScale(4) : 0;
+        if (tabs->rowDy != rowDy) {
+            tabs->rowDy = rowDy;
+            tabs->column = {};
+            tabs->tabWidthFrozen = false;
+            tabs->LayoutTabs();
+        }
+        if (vertical || !gSettings->showCaption) {
+            bool visible = showColumn || showTabsBar || (!vertical && win->captionOverlayShown && win->tabsVisible);
+            if (tabs->IsVisible() != visible) tabs->SetIsVisible(visible);
+        }
+    }
     if (showCaption) {
         SyncCaptionLayout(win);
     }
@@ -7693,6 +7730,18 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
 
     SetVis(win->captionLayout, showCaption);
     SetVis(win->tabsSlot, showTabsBar);
+    SetVis(win->tabColumnSlot, showColumn);
+    SetVis(win->tabColumnSplitter, showColumn);
+    constexpr int kMinDocCanvasDx = 200;
+    int columnDx = 0;
+    if (showColumn) {
+        int room = rc.dx - kSplitterDx - kMinDocCanvasDx;
+        if (laySidebar) room -= win->sidebarDx + kSplitterDx;
+        int maxDx = std::min(rc.dx / 2, std::max(DpiScale(kVerticalTabsMinDx), room));
+        columnDx = std::min(curState.tabColumnDx, maxDx);
+    }
+    win->tabColumnSlot->dx = columnDx;
+    int bodyDx = rc.dx - (showColumn ? columnDx + kSplitterDx : 0);
     SetVis(win->menuSlot, showMenuRebar);
     SetVis(win->toolbarTopSlot, showToolbar && !toolbarBottom);
     SetVis(win->toolbarBottomSlot, showToolbar && toolbarBottom);
@@ -7716,8 +7765,6 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     SetVis(win->pageInfoBarSlot, infoBarRow);
     win->pageInfoBarSlot->dy = infoBarDy;
 
-    // leave at least this much canvas for the document when sidebar is open
-    constexpr int kMinDocCanvasDx = 200;
     int sidebarDxApplied = 0;
     if (sidebarVisible) {
         if (sidebarDx > 0) {
@@ -7734,9 +7781,10 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
         }
         // never too narrow; max leaves kMinDocCanvasDx for the document
         // (was hard-capped at half the frame, which cut long favorite names)
-        int maxSidebarDx = std::max(kSidebarMinDx, rc.dx - kMinDocCanvasDx);
+        int maxSidebarDx = std::max(kSidebarMinDx, bodyDx - kMinDocCanvasDx);
         sidebarDxApplied = limitValue(sidebarDxApplied, kSidebarMinDx, maxSidebarDx);
-        win->sidebarDx = sidebarDxApplied; // remember what's applied
+        // A temporary squeeze by the tab column shouldn't change the saved sidebar width.
+        if (!showColumn || win->sidebarDx <= sidebarDxApplied) win->sidebarDx = sidebarDxApplied;
     }
 
     int chromeDy = captionHeight + (showTabsBar ? tabHeight : 0) + menuBarDy + rebarDy + sigBarDy + infoBarDy;
@@ -7771,7 +7819,7 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
         if (aiChatDx <= 0) {
             aiChatDx = rc.dx * 3 / 8;
         }
-        int availDx = rc.dx - (laySidebar ? sidebarDxApplied + kSplitterDx : 0);
+        int availDx = bodyDx - (laySidebar ? sidebarDxApplied + kSplitterDx : 0);
         aiChatDx = limitValue(aiChatDx, kSidebarMinDx, availDx / 2);
         win->aiChatDx = aiChatDx;
     }
@@ -7798,12 +7846,13 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
 
     // chrome HWNDs only move when updateToolbars (splitter drag skips them)
     bool capTwoRow = showCaption && showingMenuBar;
-    bool capHasFileTabs = showCaption && WinHasFileTabs(win);
+    bool capHasFileTabs = showCaption && !vertical && WinHasFileTabs(win);
+    BindSlot(win->tabColumnSlot, win->tabsCtrl ? win->tabsCtrl->hwnd : nullptr, &dh, showColumn);
     BindSlot(win->tabsSlot, win->tabsCtrl ? win->tabsCtrl->hwnd : nullptr, &dh, updateToolbars && showTabsBar);
     BindSlot(win->menuSlot, win->hwndMenuReBar, &dh, updateToolbars && showMenuRebar);
     BindSlot(win->capMenuSlot, win->hwndMenuReBar, &dh, updateToolbars && capTwoRow);
     BindSlot(win->capTabsRow1, win->tabsCtrl ? win->tabsCtrl->hwnd : nullptr, &dh,
-             updateToolbars && showCaption && !capTwoRow);
+             updateToolbars && showCaption && !capTwoRow && !vertical);
     BindSlot(win->capTabsRow2, win->tabsCtrl ? win->tabsCtrl->hwnd : nullptr, &dh,
              updateToolbars && capTwoRow && capHasFileTabs);
     BindSlot(win->toolbarTopSlot, win->hwndToolbar, &dh, updateToolbars && showToolbar && !toolbarBottom);
@@ -7819,18 +7868,21 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     BindSlot(win->sidebarMiddleSlot, middleHwnd, &dh, layMiddle);
     BindSlot(win->sidebarBottomSlot, bottomHwnd, &dh, layBottom);
     BindSlot(win->favoritesTabSlot, win->favoritesTabPanel->hwnd, &dh, favAsTab);
-    BindSlot(win->canvasSlot, win->hwndCanvas, &dh, !discardCanvasBits);
+    bool splitChanged = curState.splitVisible || (win->hwndSplit && HwndIsVisible(win->hwndSplit));
+    BindSlot(win->canvasSlot, win->hwndCanvas, &dh, !discardCanvasBits && !splitChanged);
     BindSlot(win->aiChatSlot, win->hwndAiChatBox, &dh, aiChatVisible);
 
     win->chromeLayout->Layout(Tight({rc.dx, rc.dy}));
     win->chromeLayout->SetBounds(rc);
-    if (discardCanvasBits) {
-        dh.MoveWindowNoCopyBits(win->hwndCanvas, win->canvasSlot->lastBounds);
+    if (splitChanged || discardCanvasBits) {
+        Rect bounds = LayoutSplitCanvas(win, win->canvasSlot->lastBounds);
+        dh.MoveWindowNoCopyBits(win->hwndCanvas, bounds);
     }
     HwndSlot* chromeSlots[] = {
-        win->tabsSlot,         win->menuSlot,    win->toolbarTopSlot, win->toolbarBottomSlot, win->capMenuSlot,
-        win->capTabsRow1,      win->capTabsRow2, win->sidebarTopSlot, win->sidebarMiddleSlot, win->sidebarBottomSlot,
-        win->favoritesTabSlot, win->canvasSlot,  win->aiChatSlot,     win->sigBarSlot,        win->pageInfoBarSlot};
+        win->tabColumnSlot,     win->tabsSlot,          win->menuSlot,          win->toolbarTopSlot,
+        win->toolbarBottomSlot, win->capMenuSlot,       win->capTabsRow1,       win->capTabsRow2,
+        win->sidebarTopSlot,    win->sidebarMiddleSlot, win->sidebarBottomSlot, win->favoritesTabSlot,
+        win->canvasSlot,        win->aiChatSlot,        win->sigBarSlot,        win->pageInfoBarSlot};
     for (HwndSlot* s : chromeSlots) {
         ClearSlotDefer(s);
     }
@@ -7913,6 +7965,7 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     // A frame-size drag does not move the splitter; invalidating it paints a
     // 1-2px strip against the TOC and looks like the tree is shimmering.
     if (!isFrameResize) {
+        if (showColumn) win->tabColumnSplitter->Invalidate();
         if (laySidebar) {
             win->sidebarSplitter->Invalidate();
         }
@@ -9725,6 +9778,26 @@ static bool FrameOnSysChar(MainWindow* win, WPARAM key) {
     return false;
 }
 
+static void OnTabColumnResize(VirtSplitter::MoveEvent* ev) {
+    if (IsSettingEnforced(&gSettings->verticalTabsWidth)) {
+        ev->resizeAllowed = false;
+        return;
+    }
+    auto* win = FindMainWindowByHwnd(ev->w->GetHwnd());
+    if (!win || ev->queryOnly) return;
+    DpiSetFromHwnd(win->hwndFrame);
+    int x = HwndGetCursorPos(win->hwndFrame).x;
+    int width = limitValue(MulDiv(std::min(x, HwndClientRect(win->hwndFrame).dx / 2), 96, DpiScale(96)),
+                           kVerticalTabsMinDx, kVerticalTabsMaxDx);
+    if (width != gSettings->verticalTabsWidth || ev->finishedDragging) {
+        gSettings->verticalTabsWidth = width;
+        for (auto* w : gWindows) {
+            if (w == win || ev->finishedDragging) ScheduleUiUpdate(w, kUiForceRelayout);
+        }
+    }
+    if (ev->finishedDragging) ScheduleSaveSettings();
+}
+
 static void OnSidebarSplitterMove(VirtSplitter::MoveEvent* ev) {
     MainWindow* win = FindMainWindowByHwnd(ev->w->GetHwnd());
     if (!win) {
@@ -9733,7 +9806,9 @@ static void OnSidebarSplitterMove(VirtSplitter::MoveEvent* ev) {
 
     Point pcur = HwndGetCursorPos(win->hwndFrame);
     Rect rFrame = HwndClientRect(win->hwndFrame);
-    int sidebarDx = pcur.x; // without splitter
+    int columnDx =
+        win->tabsCtrl && win->tabsCtrl->rowDy && win->tabsCtrl->IsVisible() ? win->tabColumnSlot->dx + kSplitterDx : 0;
+    int sidebarDx = pcur.x - columnDx; // without splitter
     if (SidebarOnOppositeSide()) {
         sidebarDx = rFrame.dx - pcur.x;
     }
@@ -9745,7 +9820,7 @@ static void OnSidebarSplitterMove(VirtSplitter::MoveEvent* ev) {
     int minDx = std::min(kSidebarMinDx, curDx);
     // match RelayoutFrame: allow wider than half window (long Favorites names)
     constexpr int kMinDocCanvasDx = 200;
-    int maxDx = std::max(rFrame.dx - kMinDocCanvasDx, curDx);
+    int maxDx = std::max(rFrame.dx - columnDx - kMinDocCanvasDx, curDx);
     if (sidebarDx < minDx || sidebarDx > maxDx) {
         ev->resizeAllowed = false;
         return;
@@ -10625,13 +10700,13 @@ static void ClearHistory(MainWindow* win) {
     // there is no separate storage: FileHistoryStates() *is* gSettings->fileStates.
     // LoadSettings() hands the vector to FileHistorySetStates() and the FileHistory*()
     // functions are just an API over it, so FileHistoryClear() deletes the FileStates
-    // and empties that same vector -- gSettings->fileStates ends up empty too.
+    // from that same vector -- gSettings->fileStates keeps only those with favorites.
     // Don't free/replace the vector here: gSettings owns it and the history holds
     // the pointer. gSettings->sessionData is deliberately left alone -- it describes
     // the currently open windows, not history, and SaveSettings() rebuilds it anyway.
     Vec<FileState*>* states = FileHistoryStates();
     int nFiles = states ? len(*states) : 0;
-    FileHistoryClear(false);
+    FileHistoryClear(true);
 
     ScheduleSaveSettings();
 
@@ -11129,7 +11204,7 @@ static TempStr PickImageFilePathTemp(HWND hwnd) {
     return ToUtf8Temp(pathW);
 }
 
-static TempStr PickPdfFilePathTemp(HWND hwnd) {
+TempStr PickPdfFilePathTemp(HWND hwnd) {
     WCHAR pathW[MAX_PATH + 1]{};
     TempStr filter = fmt("%s\1*.pdf\1%s\1*.*\1", Tr("PDF documents"), Tr("All files"));
     str::TransCharsInPlace(filter, StrL("\1"), StrL("\0"));
@@ -11632,6 +11707,9 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             CopyLocationToClipboard(tab);
             break;
 
+        case CmdAllTools:
+            RunCommandPalette(win, {}, 0, true);
+            break;
         case CmdCommandPalette: {
             Str mode = {};
             if (cmd) {
@@ -12308,6 +12386,35 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             ReadingAutoScrollSlower(win);
             break;
 
+        case CmdCompareWithFile:
+        case CmdComparePdfs:
+        case CmdNextPdfChange:
+        case CmdPrevPdfChange:
+        case CmdRevisionOverlay:
+        case CmdIncreaseOverlayOpacity:
+        case CmdDecreaseOverlayOpacity:
+        case CmdAlignOverlay:
+        case CmdResetOverlay:
+        case CmdSaveOverlay:
+        case CmdCloseComparison:
+            CompareCommand(win, cmdId);
+            break;
+
+        case CmdToggleSplitView:
+        case CmdToggleStackedSplit:
+        case CmdSplitWithNextTab:
+        case CmdSwitchSplitPane:
+        case CmdCloseSplitView:
+            SplitCommand(win, cmdId);
+            break;
+
+        case CmdToggleVerticalTabs:
+            ToggleVerticalTabs();
+            break;
+        case CmdToggleReadMode:
+            ToggleReadMode(win);
+            break;
+
         case CmdToggleReadingBar:
             ReadingBarToggle(win);
             break;
@@ -12548,6 +12655,10 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             }
             break;
 
+        case CmdFindInFiles:
+            ShowFindInFiles(win);
+            break;
+
         case CmdFindHistory:
         case CmdFindFirst:
             if (win->IsCurrentTabAbout()) {
@@ -12764,6 +12875,21 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             ShowPdfCompressDialog(win);
             break;
 
+        case CmdPdfNup:
+        case CmdPdfBooklet:
+        case CmdPdfResizePages:
+        case CmdPdfAddMargins:
+        case CmdFindReplace:
+        case CmdFindRedact:
+        case CmdPdfInterleave:
+        case CmdSaveAnnotationPreset:
+        case CmdUseAnnotationPreset:
+        case CmdReviewAnnotations:
+        case CmdPdfEditPageLabels:
+        case CmdPdfReplacePages:
+            ShowPdfLayoutDialog(win, cmdId);
+            break;
+
         case CmdAdjustPdfPages:
             ShowPdfAdjustDialog(win);
             break;
@@ -12817,7 +12943,10 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             break;
 
         case CmdExportMarkdown:
-            ShowExportMarkdownDialog(win);
+        case CmdExportWord:
+        case CmdExportJson:
+        case CmdExportExcel:
+            ShowDocumentExportDialog(win, cmdId);
             break;
 
         case CmdExportAnnotations:
@@ -13276,7 +13405,9 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             PushReferenceToJabRefFromHover(win);
             return 0;
         case CmdToggleLineWeights:
-            ToggleLineWeights();
+        case CmdIncreaseLineWeight:
+        case CmdDecreaseLineWeight:
+            ChangeLineWeight(win, cmdId);
             break;
 
         case CmdToggleEngineeringDrawingEnhance: {
@@ -13930,8 +14061,9 @@ void RelayoutCaption(MainWindow* win) {
     bool hasFileTabs = WinHasFileTabs(win);
     DeferWinPosHelper dh;
     BindSlot(win->capMenuSlot, win->hwndMenuReBar, &dh, twoRow);
-    BindSlot(win->capTabsRow1, win->tabsCtrl ? win->tabsCtrl->hwnd : nullptr, &dh, !twoRow);
-    BindSlot(win->capTabsRow2, win->tabsCtrl ? win->tabsCtrl->hwnd : nullptr, &dh, twoRow && hasFileTabs);
+    BindSlot(win->capTabsRow1, win->tabsCtrl ? win->tabsCtrl->hwnd : nullptr, &dh, !twoRow && !UseVerticalTabs());
+    BindSlot(win->capTabsRow2, win->tabsCtrl ? win->tabsCtrl->hwnd : nullptr, &dh,
+             twoRow && hasFileTabs && !UseVerticalTabs());
     int dy = win->captionLayout->MinIntrinsicHeight(rc.dx);
     if (dy <= 0) {
         dy = rc.dy;
@@ -14496,7 +14628,8 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             for (int i = CB_BTN_FIRST; i < CB_BTN_COUNT; i++) {
                 DrawCaptionButton(win, memDC, &win->captionBtn[i]);
             }
-            if (!SettingsUseTabs() && gSettings->showCaption && !win->tabsVisible && !IsShowingMenuBarRebar(win)) {
+            if ((UseVerticalTabs() || (!SettingsUseTabs() && !win->tabsVisible)) && gSettings->showCaption &&
+                !IsShowingMenuBarRebar(win)) {
                 // Use the unoccupied tab slot so the title remains draggable.
                 Rect title = win->capTabsRow1->lastBounds;
                 int pad = DpiScale(6);
@@ -15054,7 +15187,7 @@ static void UpdateCaptionOverlay(MainWindow* win, CaptionUpdate update) {
         SetVis(win->captionLayout, false);
         SetWindowPos(win->hwndCaptionOverlay, HWND_TOP, 0, 0, rc.dx, win->captionRect.dy,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if (win->tabsCtrl && win->tabsVisible) {
+        if (win->tabsCtrl && win->tabsVisible && !UseVerticalTabs()) {
             SetWindowPos(win->tabsCtrl->hwnd, HWND_TOP, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
@@ -15070,14 +15203,14 @@ static void UpdateCaptionOverlay(MainWindow* win, CaptionUpdate update) {
     PlaceChromeForCaption(win, false);
     if (!gSettings->showCaption) {
         win->captionRect = {};
-        if (win->tabsCtrl) {
+        if (win->tabsCtrl && !UseVerticalTabs()) {
             ShowWindow(win->tabsCtrl->hwnd, SW_HIDE);
         }
         ShowWindow(win->hwndMenuReBar, SW_HIDE);
         return;
     }
     // the caption is back: the relayout only moves what the overlay hid
-    if (win->tabsCtrl && win->tabsVisible) {
+    if (win->tabsCtrl && win->tabsVisible && !win->IsFullScreenOrPresentation()) {
         ShowWindow(win->tabsCtrl->hwnd, SW_SHOWNA);
     }
     if (IsShowingMenuBarRebar(win)) {
@@ -15667,6 +15800,10 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
         case WM_MOUSEHWHEEL:
             if (!win) {
                 break;
+            }
+            if (msg == WM_MOUSEWHEEL && win->tabsCtrl && win->tabsCtrl->rowDy &&
+                WindowFromPoint({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}) == win->tabsCtrl->hwnd) {
+                return SendMessageW(win->tabsCtrl->hwnd, msg, wp, lp);
             }
             // the canvas never has focus, so the wheel arrives here. Home is not
             // a loaded document, but the list still scrolls (#6462)
@@ -16448,6 +16585,17 @@ static bool MaybeTranslateAccelerator(MSG& msg) {
     // shortcuts still work (Shift+F toggles the mode off). Issue #6019.
     if (msg.message == WM_KEYDOWN && !IsCtrlPressed() && !IsAltPressed() && !IsShiftPressed()) {
         if (KeyboardLinkFollowingCapturesKey(FindMainWindowByHwnd(msg.hwnd), (int)msg.wParam)) {
+            return false;
+        }
+    }
+
+    // Let the bookmarks tree handle these before document accelerators.
+    if (msg.message == WM_KEYDOWN && !IsAltPressed() && !IsShiftPressed() &&
+        ((msg.wParam == 'A' && IsCtrlPressed()) || (msg.wParam == VK_DELETE && !IsCtrlPressed()) ||
+         msg.wParam == VK_ESCAPE)) {
+        MainWindow* win = FindMainWindowByHwnd(msg.hwnd);
+        if (win && win->tocTreeView && win->tocTreeView->hwnd == msg.hwnd &&
+            (msg.wParam != VK_ESCAPE || len(win->tocBookmarkSelection))) {
             return false;
         }
     }
@@ -18193,10 +18341,16 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     }
 
     ParseFlags(GetPermArena(), AppCommandLine(), flags, Str(gToolNames));
+    if (flags.mcp && len(flags.fileNames) != 1) {
+        fprintf(stderr, "--mcp requires exactly one document\n");
+        uitask::Destroy();
+        return 2;
+    }
     gCli = &flags;
     SetSendMeAFileOverrides(flags.sendMeAFileUrl, flags.sendMeAFileApiKey);
     gForTesting = flags.forTesting;
-    if (gDrivenByTool) {
+    // A client-launched window must leave the user's saved session alone.
+    if (gDrivenByTool || flags.mcp) {
         gDontSaveSettings = true;
     }
     if (flags.perfLogFile) {
@@ -18250,7 +18404,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     // the console so it doesn't contaminate the tool's stdout (issue #5677)
     bool isTool = IsRunningTool();
     // driven by sumatrapdf-tool, stdout is the tool's
-    if (!IsDebuggerPresent() && !isTool && !gDrivenByTool) {
+    if (!IsDebuggerPresent() && !isTool && !gDrivenByTool && !flags.mcp) {
         // VSCode shows both debugger output and console out which doubles the logging
         // TODO: only if AttachConsole() succeeds?
         gLogToConsole = true;
@@ -18593,8 +18747,8 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     }
 
     // driven by sumatrapdf-tool: a fresh instance, unless -dde asks for the running one
-    if (flags.printDialog || flags.stressTestPath || flags.configureRestrictedUse || gPluginMode || gForTesting ||
-        (gDrivenByTool && len(flags.dde) == 0)) {
+    if (flags.mcp || flags.printDialog || flags.stressTestPath || flags.configureRestrictedUse || gPluginMode ||
+        gForTesting || (gDrivenByTool && len(flags.dde) == 0)) {
         // TODO: pass print request through to previous instance?
     } else if (flags.reuseDdeInstance || flags.dde) {
         existingHwnd = FindWindowW(kFrameClassName, nullptr);
@@ -18688,8 +18842,8 @@ ContinueOpenWindow:
     gInitialSessionData = gSettings->sessionData;
     gSettings->sessionData = new Vec<SessionData*>();
 
-    restoreSession = SettingsRestoreSession() && (len(*gInitialSessionData) > 0) && !NeedsWindowEmbeddingHacks() &&
-                     !flags.quickLook && !flags.configureRestrictedUse;
+    restoreSession = !flags.mcp && SettingsRestoreSession() && (len(*gInitialSessionData) > 0) &&
+                     !NeedsWindowEmbeddingHacks() && !flags.quickLook && !flags.configureRestrictedUse;
     if (existingInstanceHwnd != nullptr) {
         // the session belongs to the running instance; restoring it would duplicate its documents (#6350)
         restoreSession = false;
@@ -19018,6 +19172,9 @@ ContinueOpenWindow:
     }
 
     StartSumatraControl(flags.controlPipeName);
+    if (flags.mcp) {
+        StartWindowMcp(flags.fileNames[0]);
+    }
 
     // Tests drive us with posted messages, which carry their own MK_CONTROL etc.
     // but don't touch the key state. A new thread inherits the machine's key

@@ -32,7 +32,8 @@ struct OcrBatchReport {
 
 void ShowPdfBakeDialog(MainWindow* win);
 void ShowPdfExtractTextDialog(MainWindow* win);
-void ShowExportMarkdownDialog(MainWindow* win);
+bool CanExportOffice(WindowTab* tab);
+void ShowDocumentExportDialog(MainWindow* win, int cmdId);
 void ShowPdfCompressDialog(MainWindow* win);
 void ShowPdfDecompressDialog(MainWindow* win);
 void ShowPdfDeletePageDialog(MainWindow* win);
@@ -47,6 +48,7 @@ void ShowPdfRemovePermissionsDialog(MainWindow* win);
 void ShowPdfWatermarkDialog(MainWindow* win);
 void ShowPdfPageNumbersDialog(MainWindow* win);
 void ShowPdfAdjustDialog(MainWindow* win);
+void ShowPdfLayoutDialog(MainWindow* win, int cmdId);
 void ShowSearchablePdfDialog(MainWindow* win);
 void CopyScannedRegionText(MainWindow* win, Str language);
 bool HasScannedRegionText(MainWindow* win);

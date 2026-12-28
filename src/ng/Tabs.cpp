@@ -31,6 +31,7 @@
 #include "Menu.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "SplitView.h"
 #include "ContentEditCommon.h"
 #include "ReadingBar.h"
 #include "ReadingAutoScroll.h"
@@ -85,7 +86,8 @@ bool TabIsDirty(WindowTab* tab) {
 // even when it is the only tab left. On wasm Home has no toolbar, so the strip
 // stays for its menu button.
 bool TabsAreVisible(MainWindow* win) {
-    if (win->isQuickLook || (win->tabsInTitlebar && !gSettings->showCaption && !win->captionOverlayShown)) {
+    if (win->isQuickLook ||
+        (!UseVerticalTabs() && win->tabsInTitlebar && !gSettings->showCaption && !win->captionOverlayShown)) {
         return false;
     }
     // orig's showTabsBar: fullscreen and presentation hide the strip
@@ -131,13 +133,13 @@ void SaveCurrentWindowTab(MainWindow* win) {
     if (!win) {
         return;
     }
-    // the find UI belongs to the previous tab's search; close it when leaving
-    // the tab (HideFindBar also drops the cached results so the next tab can't
-    // show or navigate into the old document's matches)
-    HideFindBar(win);
+    SaveTabFind(win);
     CloseConfigureView(win);
     if (DisplayModel* dm = win->AsFixed()) {
         AtomicBoolSet(&dm->backgroundTab, true);
+        if (auto* other = SplitOther(win)) {
+            AtomicBoolSet(&other->backgroundTab, true);
+        }
     }
     HideSelectionToolbar(win);
     ReadingAutoScrollHideBar(win);
@@ -210,8 +212,7 @@ void LoadModelIntoTab(WindowTab* tab) {
     // the bookmarks tree belongs to the tab we are leaving
     ClearTocBox(win);
     win->currPageNo = tab->ctrl ? tab->ctrl->CurrentPageNo() : 0;
-    // find matches / count cache are for the previous tab's document; keeps the
-    // find box text (#5308) and rebuilds the highlights if find is still open
+    // StartPendingSearch restores the incoming tab's Find session once loaded.
     InvalidateFindForDocumentChange(win);
     FindBarReposition(win);
     // orig's LoadModelIntoTab: presentation mode has a sidebar state of its own
@@ -432,6 +433,9 @@ void MaybeMigrateTab(WindowTab* tab, MainWindow* newWin) {
     Str path = str::Dup(tab->filePath);
     Str displayName = str::Dup(tab->displayName);
     TabState* state = NewTabStateFromTab(tab);
+    if (IsCurrentTab(oldWin, tab)) {
+        SaveTabFind(oldWin);
+    }
     RemoveTab(tab);
     // the new tab takes the file: don't let ~WindowTab delete an open-cache copy
     str::FreePtr(&tab->filePath);
@@ -613,6 +617,7 @@ MenuModel* BuildTabContextMenu(MainWindow* win, WindowTab* tabUnderMouse) {
     StripGroupSetFlags(*ctx);
 
     MenuModel* menu = BuildMenuFromDef(menuDefContextTab, ctx);
+    MenuSetChecked(menu, CmdToggleVerticalTabs, UseVerticalTabs());
     if (ctx->tabCanGroup) {
         Vec<StripGroupMenuItem> items;
         StripGroupAddToItems(win, tabUnderMouse, items);

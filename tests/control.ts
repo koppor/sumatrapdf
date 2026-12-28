@@ -233,6 +233,8 @@ export enum ControlCommand {
   // scale page idx sx sy | delete page idx | settext page idx utf8 | mode on|off |
   // select page idx | selrect | state
   TestContentEdit = 203,
+  TestFindInFiles = 204,
+  TestSplitView = 205,
 }
 
 export type ControlArg = number | string | Uint8Array | ControlArg[];

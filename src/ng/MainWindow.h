@@ -281,6 +281,7 @@ struct MainWindow {
     bool isToolbarVisible = false;
     bool isToolbarOverlay = false;
 
+    Rect splitFullRc;
     Rect canvasRc; // size of the canvas (excluding any scroll bars)
     // orig's tabsInTitlebar: the tab strip and the caption buttons are drawn
     // in a caption of the port's own (Windows; set when UseTabs is on)
@@ -535,6 +536,9 @@ struct MainWindow {
     TocTree* tocFilteredTree = nullptr;
     // every entry that should look "current" for the page (issue #4642)
     Vec<TocItem*> tocMatchingItems;
+    // Explicit PDF bookmark selection, separate from current-page highlights.
+    Vec<u8> tocBookmarkSelection;
+    int tocBookmarkAnchor = 0;
     // files whose favorites branch is expanded in the favorites tree
     Vec<FileState*> expandedFavorites;
     // ng: the gpui side of the two panes (trees, filters, scroll offsets)

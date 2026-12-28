@@ -23,6 +23,29 @@ struct ReadAloudHighlightMap;
 
 struct PdfSigResult;
 struct OcrBatchReport;
+struct FindMatch;
+
+// Only while this tab is in the background. The active match itself stays
+// in the document's TextSearch. The window owns the controls and workers.
+struct TabFindState {
+    Str text;
+    Str pages;
+    bool visible = false;
+    bool matchCase = false;
+    bool wholeWord = false;
+    bool startMarked = false;
+    bool pending = false;
+    int browserPage = 0;
+    int browserHit = 0;
+    bool modified = false;
+    bool capped = false;
+    bool snippets = false;
+    u64 revision = 0;
+    void* engine = nullptr; // identity of a completed count, never dereferenced
+    Vec<u64> positions;
+    Vec<FindMatch> matches;
+    ~TabFindState();
+};
 
 #if defined(SUMATRA_NG)
 enum class SidebarContent {
@@ -136,6 +159,9 @@ struct WindowTab {
     TocTree* sidebarToc = nullptr; // owned sidebar copy
     TabState* tabState = nullptr;  // when lazy loading
     Annotation* selectedAnnotation = nullptr;
+    int reviewSort = 0;
+    int reviewFilter = 0;
+    bool reviewDescending = false;
     // selected from the Annotations list: no property row over the page, it
     // would cover the text being read (#6675). A canvas click brings it back.
     bool selectedFromList = false;
@@ -167,7 +193,17 @@ struct WindowTab {
     // why the load failed, shown under the error message (owned; empty if we
     // couldn't tell). See FileLoadErrorReasonTemp()
     Str loadErrorReason;
+    u64 pendingSplitSource = 0;
+    int pendingCompareCommand = 0;
+    TabFindState* savedFind = nullptr;
+    StrVec findHistory;
     Str pendingFindText;
+    // A Find in Files result selected while a restored tab is still loading.
+    struct {
+        int page = 0;
+        int start = 0;
+        int end = 0;
+    } pendingFileMatch;
     bool searchScannedPages = false;
     bool autoOcr = false;
     u64 autoOcrRevision = 0;
@@ -298,6 +334,8 @@ struct WindowTab {
 
     ChmModel* AsChm() const;
     MarkdownModel* AsMarkdown() const;
+    bool IsReadMode() const;
+    bool CanToggleReadMode() const;
     BrowserDocController* AsBrowser() const;
 
     Str GetTabTitle() const;

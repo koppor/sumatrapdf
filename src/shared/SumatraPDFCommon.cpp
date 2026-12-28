@@ -54,6 +54,7 @@
 #include "TextSearch.h"
 #include "Notifications.h"
 #include "MainWindow.h"
+#include "SplitView.h"
 #include "ContentEditCommon.h"
 #include "AnnotPlacement.h"
 #include "AIChatTypes.h"
@@ -1850,6 +1851,9 @@ bool ToggleCmdState(MainWindow* win, CustomCommand* cmd, int cmdId, bool& on) {
         case CmdToggleToolbar:
             on = win->IsFullScreen() ? FullscreenToolbarModeFromPrefs() != kToolbarHide : !ToolbarModeIsHidden();
             return true;
+        case CmdToggleVerticalTabs:
+            on = UseVerticalTabs();
+            return true;
         case CmdToggleCaption:
             on = gSettings->showCaption;
             return true;
@@ -1936,6 +1940,13 @@ bool ToggleCmdState(MainWindow* win, CustomCommand* cmd, int cmdId, bool& on) {
             return true;
         case CmdToggleAutomaticallyScroll:
             on = ReadingAutoScrollIsOn(win);
+            return true;
+        case CmdToggleSplitView:
+        case CmdToggleStackedSplit:
+            on = SplitChecked(win, cmdId);
+            return true;
+        case CmdToggleReadMode:
+            on = tab && tab->IsReadMode();
             return true;
         case CmdToggleReadingBar:
             on = ReadingBarIsOn(win);
@@ -2330,6 +2341,73 @@ void SelectTabInWindow(WindowTab* tab) {
         return;
     }
     TabsSelect(win, win->GetTabIdx(tab));
+}
+
+// The PDF stays open with its selection, zoom and any unsaved edits. A reader
+// identifies its source by tab lifetime as well as engine (a reload replaces it).
+void ToggleReadMode(MainWindow* win) {
+    auto* tab = win ? win->CurrentTab() : nullptr;
+    if (!tab || !tab->CanToggleReadMode()) {
+        return;
+    }
+    int page = tab->ctrl->CurrentPageNo();
+    if (tab->IsReadMode()) {
+        auto* md = tab->AsMarkdown();
+        for (auto* source : win->Tabs()) {
+            if (source->lifetimeId == md->readSourceTabId && source->GetEngine() == md->readSource) {
+                SelectTabInWindow(source);
+                if (IsMainWindowValidAndNotClosing(win) && win->CurrentTab() == source && source->ctrl &&
+                    source->ctrl->ValidPageNo(page) && source->ctrl->CurrentPageNo() != page) {
+                    source->ctrl->GoToPage(page, true);
+                }
+                break;
+            }
+        }
+        if (IsWindowTabValid(tab)) {
+            CloseTab(tab, false);
+        }
+        return;
+    }
+
+    auto* engine = tab->GetEngine();
+    if (!engine || !tab->ctrl->ValidPageNo(page)) {
+        return;
+    }
+    for (auto* other : win->Tabs()) {
+        auto* md = other->AsMarkdown();
+        if (md && md->readSourceTabId == tab->lifetimeId && md->readSource == engine) {
+            SelectTabInWindow(other);
+            if (IsMainWindowValidAndNotClosing(win) && win->ctrl == md) {
+                md->RefreshReadMode(page);
+            }
+            return;
+        }
+    }
+
+    auto* reader = MarkdownModel::CreateReadMode(engine, tab->lifetimeId, page, win->cbHandler);
+#ifndef SUMATRA_NG
+    // Creating WebView2 can pump messages. Check that the source is still current.
+    bool ready = reader->SetParentWindow(win, win->hwndCanvas);
+    if (!IsMainWindowValidAndNotClosing(win) || win->CurrentTab() != tab || tab->GetEngine() != engine) {
+        delete reader;
+        return;
+    }
+    if (!ready) {
+        delete reader;
+        ShowWarningNotification(win, Tr("Read Mode requires WebView2."), kNotif5SecsTimeOut);
+        return;
+    }
+    reader->RemoveParentWindow();
+#endif
+    Str title = fmt("%s - %s", Tr("Read Mode"), tab->GetTabTitle());
+    SaveCurrentWindowTab(win);
+    auto* view = new WindowTab(win);
+    view->SetFilePath({});
+    view->SetDisplayName(title);
+    view->skipHistory = true;
+    view->ctrl = reader;
+    AddTabToWindow(win, view);
+    LoadModelIntoTab(view);
 }
 
 // True while a tab is mid-load (async open). Used so we don't treat a plain
@@ -4840,16 +4918,43 @@ void OnTemporaryFileNotifClosed(NotificationClosedEvent* ev) {
     RemoveNotification(ev->wnd);
 }
 
-// CmdToggleLineWeights: lines at their width, or all one pixel wide
-void ToggleLineWeights() {
-    gSettings->showLineWeights = !gSettings->showLineWeights;
-    SetShowLineWeights(gSettings->showLineWeights);
-    // pages cached in any tab were drawn the other way
+// Called on settings reload as well as by the line weight commands.
+void ApplyLineWeightSettings() {
+    setMinMax(gSettings->lineWeightLevel, 1, 10);
+    int level = gSettings->showLineWeights ? gSettings->lineWeightLevel : 1;
+    if (level == GetLineWeightLevel()) {
+        return;
+    }
+    SetLineWeightLevel(level);
+    // Invalidate pages cached in background tabs too.
     if (gRenderCache) {
         gRenderCache->BumpDarkModeEpoch();
     }
     for (MainWindow* win : gWindows) {
         MainWindowRerender(win);
     }
+}
+
+void ChangeLineWeight(MainWindow* win, int cmdId) {
+    if (cmdId == CmdToggleLineWeights) {
+        gSettings->showLineWeights = !gSettings->showLineWeights;
+    } else {
+        // With weights hidden the visible level is 1. Increase starts at 2.
+        int level = GetLineWeightLevel();
+        int delta = cmdId == CmdIncreaseLineWeight ? 1 : -1;
+        int next = std::clamp(level + delta, 1, 10);
+        NotificationCreateArgs args;
+        args.groupId = kNotifZoomOrView;
+        args.timeoutMs = 2000;
+        args.win = win;
+        args.msg = fmt(Tr("Line weight %d / 10").s, next);
+        ShowNotification(args);
+        if (next == level) {
+            return;
+        }
+        gSettings->showLineWeights = true;
+        gSettings->lineWeightLevel = next;
+    }
+    ApplyLineWeightSettings();
     ScheduleSaveSettings();
 }

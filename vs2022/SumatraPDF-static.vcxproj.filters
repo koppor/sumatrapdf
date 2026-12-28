@@ -357,6 +357,9 @@
     <ClInclude Include="..\src\shared\Commands.h">
       <Filter>src\shared</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\shared\ComparePdf.h">
+      <Filter>src\shared</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\shared\ConfigureViewDialog.h">
       <Filter>src\shared</Filter>
     </ClInclude>
@@ -442,6 +445,9 @@
       <Filter>src\shared</Filter>
     </ClInclude>
     <ClInclude Include="..\src\shared\FindBar.h">
+      <Filter>src\shared</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\shared\FindInFilesCommon.h">
       <Filter>src\shared</Filter>
     </ClInclude>
     <ClInclude Include="..\src\shared\Flags.h">
@@ -687,6 +693,9 @@
     <ClInclude Include="..\src\shared\SmartMargins.h">
       <Filter>src\shared</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\shared\SplitView.h">
+      <Filter>src\shared</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\shared\StressTesting.h">
       <Filter>src\shared</Filter>
     </ClInclude>
@@ -918,6 +927,9 @@
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\src\FindBar.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\FindInFiles.cpp">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\src\FindWindow.cpp">
@@ -1355,6 +1367,9 @@
     <ClCompile Include="..\src\shared\Commands.cpp">
       <Filter>src\shared</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\shared\ComparePdf.cpp">
+      <Filter>src\shared</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\shared\ConfigureViewCommon.cpp">
       <Filter>src\shared</Filter>
     </ClCompile>
@@ -1449,6 +1464,9 @@
       <Filter>src\shared</Filter>
     </ClCompile>
     <ClCompile Include="..\src\shared\FindBarCommon.cpp">
+      <Filter>src\shared</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\shared\FindInFilesCommon.cpp">
       <Filter>src\shared</Filter>
     </ClCompile>
     <ClCompile Include="..\src\shared\Flags.cpp">
@@ -1707,6 +1725,9 @@
       <Filter>src\shared</Filter>
     </ClCompile>
     <ClCompile Include="..\src\shared\SmartMargins.cpp">
+      <Filter>src\shared</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\shared\SplitView.cpp">
       <Filter>src\shared</Filter>
     </ClCompile>
     <ClCompile Include="..\src\shared\StressTesting.cpp">

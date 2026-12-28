@@ -77,6 +77,8 @@ bool IntArg(ControlRequest* req, size_t idx, i32& valOut);
 void AppendError(ControlRequest* req, Str msg);
 void AppendTestResult(ControlRequest* req, int exitCode, Str result);
 void TestPdfAdjustment(ControlRequest*);
+void TestSplitView(ControlRequest*);
+void TestFindInFiles(ControlRequest*);
 
 struct PacketReader {
     const u8* data = nullptr;
@@ -387,6 +389,9 @@ enum class ControlCmd : u16 {
     // "list" page (one line per element), "move" page idx dx dy, "scale" page idx sx sy,
     // "delete" page idx, "settext" page idx utf8
     TestContentEdit = 203,
+    // [op, query, folder, options] or ["open", row] in Find in Files
+    TestFindInFiles = 204,
+    TestSplitView = 205,
 };
 
 enum class ControlFrameAction : u8 {

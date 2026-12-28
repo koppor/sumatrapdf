@@ -6,6 +6,15 @@
 char* PdfToolPasswordTemp(MainWindow* win, Str srcPath);
 TempStr PdfToolInputTemp(EngineBase* engine, Str srcPath, TempStr* tmpPath);
 bool ParseDeletePages(Str s, int pageCount, Vec<int>& pagesToDelete);
+struct PdfLabelRange;
+Str ParseLabelRange(PdfLabelRange&, int pageCount, Str pages, Str start, bool singleToEnd);
+struct PdfReplacement;
+struct PdfSheetLayout;
+bool ParsePdfPageOrder(Str s, int pageCount, Vec<int>& pages);
+bool ParsePdfLayoutSize(Str value, bool landscape, SizeF& size);
+bool SetPdfSheetGrid(PdfSheetLayout&, bool booklet, int perSheet);
+void PdfSheetCells(const PdfSheetLayout&, const Vec<int>& pages, bool booklet, bool column, bool rtl, Vec<int>& cells);
+void PlanPdfReplacements(EngineBase* base, EngineBase* revised, bool byIndex, bool append, Vec<PdfReplacement>& plan);
 bool PageRangeOk(Str s, int pageCount, bool isExtract, Vec<int>& pages);
 TempStr PageRangeCountTemp(Str s, int pageCount, bool isExtract);
 TempStr PageCountTextTemp(int nPages, int pageCount);
@@ -154,7 +163,7 @@ Str ImagesToPdfFilter();
 TempStr ImagesToPdfDestTemp(Str firstImage);
 TempStr MakePdfFromImagesTemp(const StrVec& paths, Str dest);
 TempStr AnnotationsExportDestTemp(Str docPath);
-TempStr ExportAnnotationsTemp(EngineBase* engine, Str docPath, Str dest);
+TempStr ExportAnnotationsTemp(WindowTab*, Str dest);
 
 // Add Watermark / Add Page Numbers (and `cli watermark`, `cli number`)
 struct PdfStamp;
@@ -174,6 +183,8 @@ enum class PdfCompressQuality {
     Balanced,
     Smallest,
 };
+struct PdfSizeBreakdown;
+void PdfSizeLines(const PdfSizeBreakdown&, StrVec& lines);
 void PdfCompressQualityLabels(StrVec& out);
 bool PdfCompressQualityFromName(Str name, PdfCompressQuality& out);
 void AppendPdfCompressArgs(Vec<char*>& argv, PdfCompressQuality quality);
@@ -303,6 +314,11 @@ void SetPdfToolJobArgs(PdfToolJob* job, char** argv, int argc, Str tmpPath);
 void StartPdfToolJob(PdfToolJob* job);
 void FreePdfToolJob(PdfToolJob* job);
 int RunPdfToolJobNow(PdfToolJob* job);
+Str DocumentExportTitle(int cmdId);
+Str DocumentExportExt(int cmdId);
+Str DocumentExportHint(int cmdId, Str dest);
+bool DocumentExportPathOk(int cmdId, Str dest);
+PdfToolJob* NewOfficeExportJob(WindowTab*, int cmdId, const Vec<int>& pages, Str dest);
 PdfToolJob* NewStampJob(EngineBase* engine, bool watermark, Str text, const Vec<int>& pages, int posIdx, Str destPath);
 struct PdfPageAdjustment;
 struct DisplayModel;
@@ -318,6 +334,54 @@ void PdfAdjustFlipLabels(StrVec& items);
 void PdfAdjustCornerLabels(StrVec& items);
 float DetectPdfPageSkew(EngineBase* engine, int pageNo);
 PdfToolJob* NewPdfAdjustJob(EngineBase*, const Vec<int>& pages, PdfPageAdjustment, Str destPath);
+
+// Both apps build the same rows. Text is borrowed from the controls for
+// validation only. A background job owns everything it needs after that.
+struct PdfLayoutField {
+    Str label;
+    Str text;
+    Str note;
+    StrVec choices;
+    int sel = 0;
+};
+
+struct PdfLayoutJob;
+struct PdfLayoutForm {
+    int cmdId = 0;
+    PdfLayoutField pages, paper, orientation, count, order, rotation, margin, gap;
+    PdfLayoutField left, top, right, bottom, fit, revised, match, unmatched;
+    PdfLayoutField labelStyle, prefix, start, following;
+    PdfLayoutField query, replacement, matchMode, scope;
+    Str report, lastQuery, lastRange;
+    int selectedMatch = -1;
+    bool matchPreviewed = false;
+    bool noPresets = false;
+    int lastMode = -1;
+    int presetCommand = 0;
+    bool done = false;
+    ~PdfLayoutForm();
+    bool IsSearch() const;
+    bool InPlace() const;
+    Str ActionText() const;
+    void RunInPlace(WindowTab*, bool findNext = false);
+    Str preview;
+    PdfLayoutField* rows[8]{};
+    int n = 0;
+    bool encrypted = false;
+
+    void Init(int cmd, WindowTab*, int currentPage);
+    Str Hint() const;
+    Str Validate(int pageCount, Str src, Str dest, PdfLayoutJob* save = nullptr);
+    PdfToolJob* NewJob(EngineBase*, Str src, Str dest);
+
+  private:
+    void Add(PdfLayoutField&, Str label, Str text = {}, Str note = {});
+};
+Str PdfLayoutTitle(int cmdId);
+
+enum class OcrBackend;
+struct OcrEngine;
+TempStr ConfigureOcr(OcrBackend backend, Str language, OcrEngine& ocr);
 bool PdfOcrLanguageOk(Str language);
 Str DefaultOcrLanguage();
 void SetDefaultOcrLanguage(Str language);

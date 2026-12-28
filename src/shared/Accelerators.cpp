@@ -93,7 +93,11 @@ static Accel gBuiltInAccelerators[] = {
     {{kShift | kCtrl | kVirt, 'Z'}, CmdRedo},
     {{kCtrl | kVirt, 'D'}, CmdProperties},
     {{kCtrl | kVirt, 'F'}, CmdFindFirst},
+    {{kCtrl | kVirt, 'H'}, CmdFindReplace},
+    {{kCtrl | kVirt, VK_OEM_5}, CmdToggleSplitView},
+    {{kCtrl | kShift | kVirt, VK_OEM_5}, CmdToggleStackedSplit},
 #if !OS_DARWIN
+    {{kShift | kCtrl | kVirt, 'F'}, CmdFindInFiles},
     // a Mac has this for scrolling a page, see gPlatformAccelerators
     {{kAlt | kVirt, VK_DOWN}, CmdFindHistory},
 #endif
@@ -144,6 +148,8 @@ static Accel gBuiltInAccelerators[] = {
     {{kCtrl | kVirt, VK_F4}, CmdClose},
     {{kVirt, VK_F6}, CmdMoveFrameFocus},
     {{kVirt, VK_F7}, CmdSelectTextViaKeyboard},
+    {{kCtrl | kVirt, VK_F7}, CmdNextPdfChange},
+    {{kCtrl | kShift | kVirt, VK_F7}, CmdPrevPdfChange},
     {{kVirt, VK_F8}, CmdToggleToolbar},
     {{kShift | kVirt, VK_F8}, CmdToggleCaption},
     {{kVirt, VK_F9}, CmdToggleMenuBar},
@@ -233,6 +239,8 @@ static Accel gPlatformAccelerators[] = {
 
     {{kCtrl | kCmd | kVirt, 'F'}, CmdToggleFullscreen},
     {{kShift | kCmd | kVirt, 'F'}, CmdTogglePresentationMode},
+    // Keep Control here since Command+Shift+F starts presentation mode.
+    {{kShift | kCtrl | kVirt, 'F'}, CmdFindInFiles},
     {{kCtrl | kCmd | kVirt, 'S'}, CmdToggleBookmarks},
     {{kAlt | kCmd | kVirt, 'T'}, CmdToggleToolbar},
 

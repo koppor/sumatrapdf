@@ -40,6 +40,7 @@ import { testit as issue6468 } from "./issue-6468.ts";
 import { testit as ngEmbedded } from "./ng-embedded.ts";
 import { testit as formJsThrow } from "./form-js-throw.ts";
 import { testit as appUnitTests } from "./app-unit-tests.ts";
+import { testit as cliAutomation } from "./cli-automation.ts";
 import { testit as issue5844 } from "./issue-5844.ts";
 import { testit as issue1809 } from "./issue-1809.ts";
 import { testit as issue4398 } from "./issue-4398.ts";
@@ -70,6 +71,9 @@ import { testit as issue6194 } from "./issue-6194.ts";
 import { testit as inkAnnotationBounds } from "./ink-annotation-bounds.ts";
 import { testit as issue6197 } from "./issue-6197.ts";
 import { testit as findMatchSelect } from "./issue-find-match-select.ts";
+import { testit as comparePdf } from "./compare-pdf.ts";
+import { testit as splitView } from "./issue-2810.ts";
+import { testit as findInFiles } from "./find-in-files.ts";
 import { testit as findResultsSorted } from "./find-results-sorted.ts";
 import { testit as findScrollbarMarkers } from "./find-scrollbar-markers.ts";
 import { testit as findWindowLayout } from "./find-window-layout.ts";
@@ -221,6 +225,9 @@ import { testit as issue6385 } from "./issue-6385.ts";
 import { testit as issue6469 } from "./issue-6469.ts";
 import { testit as issue6470 } from "./issue-6470.ts";
 import { testit as issue6474 } from "./issue-6474.ts";
+import { testit as pdfSize } from "./pdf-size.ts";
+import { testit as pdfEditTools } from "./pdf-edit-tools.ts";
+import { testit as verticalTabs } from "./vertical-tabs.ts";
 import { testit as issue6476 } from "./issue-6476.ts";
 import { testit as issue6462 } from "./issue-6462.ts";
 import { testit as issue6480 } from "./issue-6480.ts";
@@ -244,6 +251,7 @@ import { testit as macNativeFullscreen } from "./mac-native-fullscreen.ts";
 import { testit as closeWindow } from "./close-window.ts";
 import { testit as dialogOwnerClosed } from "./dialog-owner-closed.ts";
 import { testit as pdfStampDialog } from "./pdf-stamp-dialog.ts";
+import { testit as pdfLayoutDialog } from "./pdf-layout-dialog.ts";
 import { testit as issue4184 } from "./issue-4184.ts";
 import { testit as issue4184Automatic } from "./issue-4184-automatic.ts";
 import { testit as issue4184Layout } from "./issue-4184-layout.ts";
@@ -427,7 +435,9 @@ import { testit as issue6735 } from "./issue-6735.ts";
 import { testit as issue6736 } from "./issue-6736.ts";
 import { testit as issue6737 } from "./issue-6737.ts";
 import { testit as issue6738 } from "./issue-6738.ts";
+import { testit as issue6790 } from "./issue-6790.ts";
 import { testit as issue6745 } from "./issue-6745.ts";
+import { testit as issue6747 } from "./issue-6747.ts";
 import { testit as issue6748 } from "./issue-6748.ts";
 import { testit as issue6749 } from "./issue-6749.ts";
 import { testit as issue6752 } from "./issue-6752.ts";
@@ -440,6 +450,7 @@ import { testit as issue1998 } from "./issue-1998.ts";
 import { testit as issue2199 } from "./issue-2199.ts";
 import { testit as issue3560 } from "./issue-3560.ts";
 import { testit as issue3591 } from "./issue-3591.ts";
+import { testit as issue4545 } from "./issue-4545.ts";
 import { testit as issue4576 } from "./issue-4576.ts";
 import { testit as issue5850 } from "./issue-5850.ts";
 
@@ -495,6 +506,7 @@ import { testit as issue6136 } from "./issue-6136.ts";
 import { testit as issueTrimMargins } from "./issue-trim-margins.ts";
 import { testit as trimEmptyMarginsRestore } from "./trim-empty-margins-restore.ts";
 import { testit as transDlRetry } from "./trans-dl-retry.ts";
+import { testit as translationConsistency } from "./translation-consistency.ts";
 import { testit as trimTopBottom } from "./trim-top-bottom.ts";
 import { testit as editContent } from "./edit-content.ts";
 import { testit as trimDialog } from "./trim-dialog.ts";
@@ -534,6 +546,7 @@ import { testit as thumbnailLastRead } from "./thumbnail-last-read.ts";
 import { testit as reuseInstanceSettingsFlags } from "./reuse-instance-settings-flags.ts";
 import { testit as toolbarTooltipDeactivate } from "./toolbar-tooltip-deactivate.ts";
 import { testit as homeSortByClosed } from "./home-sort-by-closed.ts";
+import { testit as clearHistoryFavorites } from "./clear-history-favorites.ts";
 import { testit as synctexPageBreak } from "./synctex-page-break.ts";
 import { testit as discussion3446Fitr } from "./discussion-3446-fitr.ts";
 import { testit as discussion3446Eplan } from "./discussion-3446-eplan.ts";
@@ -581,11 +594,14 @@ import { testit as issue5890 } from "./issue-5890.ts";
 import { testit as wheelWhileClosing } from "./wheel-while-closing.ts";
 import { testit as hwheelHome } from "./hwheel-home.ts";
 import { testit as tabMenuClose } from "./tab-menu-close.ts";
+import { testit as tabDuplicateNoFile } from "./tab-duplicate-no-file.ts";
 import { testit as tabDragToWindow } from "./tab-drag-to-window.ts";
 import { testit as pdfCompressQuality } from "./pdf-compress-quality.ts";
 import { testit as nextFileAtEnd } from "./next-file-at-end.ts";
 import { testit as notifOverPageInfoBar } from "./notif-over-page-info-bar.ts";
 import { testit as exportMarkdown } from "./export-markdown.ts";
+import { testit as exportOffice } from "./export-office.ts";
+import { testit as readMode } from "./read-mode.ts";
 import { testit as chapterNav } from "./chapter-nav.ts";
 import { testit as mouseButtonShortcuts } from "./mouse-button-shortcuts.ts";
 import { testit as issue6572 } from "./issue-6572.ts";
@@ -706,6 +722,7 @@ import { testit as issue6203 } from "./issue-6203.ts";
 import { testit as issue6205 } from "./issue-6205.ts";
 import { testit as advSettingsEnter } from "./adv-settings-enter.ts";
 import { testit as comClassObject } from "./com-class-object.ts";
+import { testit as thumbnailExeLock } from "./thumbnail-exe-lock.ts";
 import { testit as ngManual } from "./ng-manual.ts";
 import { testit as ngMarkdownView } from "./ng-markdown-view.ts";
 import { testit as aichatSessions } from "./aichat-sessions.ts";
@@ -720,6 +737,9 @@ import { testit as advSettingsFreshDefaults } from "./adv-settings-fresh-default
 import { testit as issue6773 } from "./issue-6773.ts";
 import { testit as issue6782 } from "./issue-6782.ts";
 import { testit as issue6785 } from "./issue-6785.ts";
+import { testit as issue6789 } from "./issue-6789.ts";
+import { testit as issue6795 } from "./issue-6795.ts";
+import { testit as issue6797 } from "./issue-6797.ts";
 import { testit as issue6137AdvSettings } from "./issue-6137-adv-settings.ts";
 import { testit as advSettingsHomeReload } from "./adv-settings-home-reload.ts";
 import { testit as advSettingsExternalReload } from "./adv-settings-external-reload.ts";
@@ -890,9 +910,11 @@ export const tests: NamedTest[] = orderForReuse([
   ["close-tab-during-content-edit", closeTabDuringContentEdit],
   ["switch-tab-during-content-edit", switchTabDuringContentEdit],
   ["app-unit-tests", appUnitTests],
+  ["cli-automation", cliAutomation],
   parallelTest("jbig2-resize-overflow"),
   // Start the CLI tests with the most work before shorter worker jobs.
   parallelTest("cli-pdf-tools"),
+  parallelTest("cli-layout"),
   parallelTest("cli-markdown-cases"),
   parallelTest("cli-stamp"),
   parallelTest("cli-read"),
@@ -938,6 +960,9 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-1909", issue1909],
   ["issue-6474", issue6474],
   ["issue-6476", issue6476],
+  ["vertical-tabs", verticalTabs],
+  ["pdf-size", pdfSize],
+  ["pdf-edit-tools", pdfEditTools],
   ["issue-6477", issue6477],
   ["password-dialog-reuse-instance", passwordDialogReuseInstance],
   ["issue-6269", issue6269],
@@ -1135,6 +1160,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6736", issue6736],
   ["issue-6737", issue6737],
   ["issue-6738", issue6738],
+  ["issue-6790", issue6790],
   ["find-history-alt-down", findHistoryAltDown],
   parallelTest("cmyk-image-save"),
   parallelTest("issue-6214"),
@@ -1183,6 +1209,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["reuse-instance-settings-flags", reuseInstanceSettingsFlags],
   ["toolbar-tooltip-deactivate", toolbarTooltipDeactivate],
   ["home-sort-by-closed", homeSortByClosed],
+  ["clear-history-favorites", clearHistoryFavorites],
   ["synctex-page-break", synctexPageBreak],
   ["discussion-3446-fitr", discussion3446Fitr],
   ["discussion-3446-eplan", discussion3446Eplan],
@@ -1219,6 +1246,9 @@ export const tests: NamedTest[] = orderForReuse([
   ["ink-annotation-bounds", inkAnnotationBounds],
   ["issue-6197", issue6197],
   ["issue-find-match-select", findMatchSelect],
+  ["issue-2810", splitView],
+  ["compare-pdf", comparePdf],
+  ["find-in-files", findInFiles],
   ["find-results-sorted", findResultsSorted],
   ["find-scrollbar-markers", findScrollbarMarkers],
   ["find-window-layout", findWindowLayout],
@@ -1355,6 +1385,7 @@ export const tests: NamedTest[] = orderForReuse([
   parallelTest("issue-906"),
   ["issue-3560", issue3560],
   ["issue-3591", issue3591],
+  ["issue-4545", issue4545],
   ["issue-4576", issue4576],
   ["issue-5850", issue5850],
   ["issue-6028", issue6028],
@@ -1389,6 +1420,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["wheel-while-closing", wheelWhileClosing],
   ["hwheel-home", hwheelHome],
   ["tab-menu-close", tabMenuClose],
+  ["tab-duplicate-no-file", tabDuplicateNoFile],
   ["chapter-nav", chapterNav],
   ["mouse-button-shortcuts", mouseButtonShortcuts],
   parallelTest("issue-6483"),
@@ -1482,6 +1514,9 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6773", issue6773],
   ["issue-6782", issue6782],
   ["issue-6785", issue6785],
+  ["issue-6789", issue6789],
+  ["issue-6795", issue6795],
+  ["issue-6797", issue6797],
   ["issue-6137-adv-settings", issue6137AdvSettings],
   ["adv-settings-home-reload", advSettingsHomeReload],
   ["adv-settings-external-reload", advSettingsExternalReload],
@@ -1491,12 +1526,14 @@ export const tests: NamedTest[] = orderForReuse([
   ["toc-show-on-open", tocShowOnOpen],
   ["toc-selection-visible", tocSelectionVisible],
   ["com-class-object", comClassObject],
+  ["thumbnail-exe-lock", thumbnailExeLock],
   ["issue-6132", issue6132],
   ["toolbar-tab-switch-pos", toolbarTabSwitchPos],
   ["facing-fit-tiny-viewport", facingFitTinyViewport],
   ["issue-trim-margins", issueTrimMargins],
   ["trim-empty-margins-restore", trimEmptyMarginsRestore],
   ["trans-dl-retry", transDlRetry],
+  ["translation-consistency", translationConsistency],
   ["trim-top-bottom", trimTopBottom],
   ["edit-content", editContent],
   ["trim-dialog", trimDialog],
@@ -1505,6 +1542,7 @@ export const tests: NamedTest[] = orderForReuse([
   parallelTest("tool-merge"),
   parallelTest("tool-grep"),
   ["issue-6745", issue6745],
+  ["issue-6747", issue6747],
   ["issue-6748", issue6748],
   ["issue-6749", issue6749],
   ["issue-6752", issue6752],
@@ -1553,6 +1591,8 @@ export const tests: NamedTest[] = orderForReuse([
   ["next-file-at-end", nextFileAtEnd],
   ["notif-over-page-info-bar", notifOverPageInfoBar],
   ["export-markdown", exportMarkdown],
+  ["export-office", exportOffice],
+  ["read-mode", readMode],
   parallelTest("free-text-valign"),
   parallelTest("cli-annotate"),
   parallelTest("vertical-text-markup"),
@@ -1565,6 +1605,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["close-window", closeWindow],
   ["dialog-owner-closed", dialogOwnerClosed],
   ["pdf-stamp-dialog", pdfStampDialog],
+  ["pdf-layout-dialog", pdfLayoutDialog],
   ["issue-4184", issue4184],
   ["issue-4184-automatic", issue4184Automatic],
   ["issue-4184-layout", issue4184Layout],

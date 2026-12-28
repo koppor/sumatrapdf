@@ -1897,6 +1897,13 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestMarkdownServed: {
+            int exitCode = 0;
+            Str res = MarkdownServedResultTemp(&exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestMarkdownTocNavigate: {
             i32 destNo = 0;
             i32 minScrollY = 1;
@@ -2271,6 +2278,12 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestSplitView:
+            TestSplitView(req);
+            break;
+        case ControlCmd::TestFindInFiles:
+            TestFindInFiles(req);
+            break;
         case ControlCmd::TestPdfAdjustment:
             TestPdfAdjustment(req);
             break;
@@ -2859,7 +2872,8 @@ static void ExecuteControlRequest(ControlRequest* req) {
             Rect canvas = win->canvasRc;
             bool captionHidden = win->tabsInTitlebar && !gSettings->showCaption && !win->captionOverlayShown;
             int menuDy = (win->isMenuBarVisible && !AppShellNativeMenu() && !captionHidden) ? MenuBarDy() : 0;
-            int tabsDy = TabsAreVisible(win) ? TabBarDy() : 0;
+            bool column = UseVerticalTabs() && TabsAreVisible(win);
+            int tabsDy = !column && TabsAreVisible(win) ? TabBarDy() : 0;
             int toolbarDy = ToolbarDy(win);
             int sidebarDx = (win->uiState.tocVisible || win->uiState.favVisible) ? win->sidebarDx : 0;
             AppendLayoutRect(out, StrL("frame"), true, frame);
@@ -2870,7 +2884,7 @@ static void ExecuteControlRequest(ControlRequest* req) {
             // orig's tabsInTitlebar: both are in the caption
             AppShellCaptionRects(win, &menuRc, &tabsRc, &topDy);
             AppendLayoutRect(out, StrL("menu"), menuDy > 0, menuRc);
-            AppendLayoutRect(out, StrL("tabs"), tabsDy > 0, tabsRc);
+            AppendLayoutRect(out, StrL("tabs"), column || tabsDy > 0, column ? TabsUIBounds(win) : tabsRc);
             int border = AppShellFrameBorder(win);
             AppendLayoutRect(out, StrL("toolbar"), toolbarDy > 0,
                              Rect{border, topDy, frame.dx - 2 * border, toolbarDy});
@@ -2879,11 +2893,11 @@ static void ExecuteControlRequest(ControlRequest* req) {
             bool favAsTab = tab && tab->IsFavoritesTab();
             AppendLayoutRect(out, StrL("favoritesTab"), favAsTab, favAsTab ? canvas : Rect{});
             SidebarContent topContent = tab ? tab->sidebarContent : SidebarContent::Bookmarks;
-            int sideX = border;
+            int sideX = column ? canvas.x - sidebarDx - kSplitterDx : border;
             if (sidebarDx > 0 && AppShellSidebarOnRight()) {
                 sideX = canvas.x + canvas.dx + kSplitterDx;
             }
-            Rect sideRc{sideX, topDy, sidebarDx, canvas.dy};
+            Rect sideRc{sideX, column ? canvas.y : topDy, sidebarDx, canvas.dy};
             // SidebarAutoHide: over the canvas edge, and only while shown
             bool floats = AppShellSidebarFloats(win);
             bool sideShown = !floats || win->sidebarOverlayShown;
