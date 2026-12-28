@@ -11,6 +11,7 @@ struct Annotation;
 
 bool AnnotationHasText(Annotation*);
 bool ShowAnnotationTextPopup(MainWindow*, Annotation*);
+bool ShowAnnotCardNoFocus(MainWindow*, Annotation*);
 void HideAnnotationTextPopup(MainWindow*);
 void HideAnnotationTextPopupFor(MainWindow*, Annotation*);
 bool IsAnnotationTextPopupShown(MainWindow*);

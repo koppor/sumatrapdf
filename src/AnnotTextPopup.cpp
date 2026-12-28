@@ -58,6 +58,12 @@ constexpr int kSwatchGap = 4;
 // how often the hover of a commented highlight is looked at
 constexpr int kCommentHoverTickMs = 100;
 
+enum class CardOpenedBy {
+    Click, // takes the focus, closes when it loses it
+    Hover, // hides when the pointer leaves
+    Jump,  // stays, without taking the focus
+};
+
 // Native read-only edit hosted in the VirtHost; the layout slot positions its
 // HWND, the way the contents editor's does
 struct AnnotTextSlot : VirtCustom {
@@ -454,7 +460,7 @@ static bool PositionPopup(AnnotTextPopup* popup) {
     return true;
 }
 
-static bool ShowPopup(MainWindow* win, Annotation* annot, bool fromHover) {
+static bool ShowPopup(MainWindow* win, Annotation* annot, CardOpenedBy by) {
     if (!win || !win->hwndCanvas || !win->AsFixed() || !AnnotationHasText(annot)) {
         return false;
     }
@@ -492,12 +498,15 @@ static bool ShowPopup(MainWindow* win, Annotation* annot, bool fromHover) {
     }
     // the card has the whole text; the one-line tooltip would cover it
     win->DeleteToolTip();
-    popup->fromHover = fromHover;
+    popup->fromHover = by == CardOpenedBy::Hover;
     popup->host->Show(true);
     popup->host->Invalidate(false);
-    if (fromHover) {
+    if (by == CardOpenedBy::Hover) {
         // a hover card leaves the focus where it is, and goes away on leaving
         CommentHoverArmTimer(win);
+        return true;
+    }
+    if (by == CardOpenedBy::Jump) {
         return true;
     }
     SetActiveWindow(popup->host->native);
@@ -508,11 +517,16 @@ static bool ShowPopup(MainWindow* win, Annotation* annot, bool fromHover) {
 }
 
 bool ShowAnnotationTextPopup(MainWindow* win, Annotation* annot) {
-    return ShowPopup(win, annot, false);
+    return ShowPopup(win, annot, CardOpenedBy::Click);
+}
+
+// for Next / Previous Annotation: the keys keep going to the document
+bool ShowAnnotCardNoFocus(MainWindow* win, Annotation* annot) {
+    return ShowPopup(win, annot, CardOpenedBy::Jump);
 }
 
 bool ShowAnnotationTextPopupFromHover(MainWindow* win, Annotation* annot) {
-    return ShowPopup(win, annot, true);
+    return ShowPopup(win, annot, CardOpenedBy::Hover);
 }
 
 bool IsAnnotationTextPopupFromHover(MainWindow* win) {

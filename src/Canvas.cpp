@@ -1641,6 +1641,7 @@ static void OpenOrSelectEditAnnotation(WindowTab* tab, Annotation* annot, Point 
     }
     SetSelectedAnnotation(tab, annot);
     HideAnnotationHoverOverlay(tab->win);
+    HideAnnotationTextPopup(tab->win);
 }
 
 // MouseMode zoom: the press draws a rectangle, the release zooms (or with

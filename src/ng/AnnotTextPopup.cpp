@@ -153,6 +153,11 @@ bool ShowAnnotationTextPopup(MainWindow* win, Annotation* annot) {
     return true;
 }
 
+// ng's card never takes the focus
+bool ShowAnnotCardNoFocus(MainWindow* win, Annotation* annot) {
+    return ShowAnnotationTextPopup(win, annot);
+}
+
 bool ShowAnnotationTextPopupFromHover(MainWindow* win, Annotation* annot) {
     if (!ShowAnnotationTextPopup(win, annot)) {
         return false;

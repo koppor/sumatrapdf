@@ -1131,6 +1131,10 @@ void ShowSelectedAnnotationView(WindowTab* tab) {
         return;
     }
     Annotation* annot = tab->selectedAnnotation;
+    // the last jump's card doesn't belong to the new selection
+    if (!IsAnnotationTextPopupFromHover(win) && AnnotationTextPopupAnnot(win) != annot) {
+        HideAnnotationTextPopup(win);
+    }
     DisplayModel* dm = tab->AsFixed();
     if (AnnotationIsLive(annot) && dm) {
         int pageNo = annot->pageNo;
@@ -1143,6 +1147,30 @@ void ShowSelectedAnnotationView(WindowTab* tab) {
     }
     ScheduleRepaint(win, 0);
     ToolbarUpdateStateForWindow(win, false);
+}
+
+// The card of the annotation jumped to. Posted after ShowSelectedAnnotationView,
+// which goes to its page.
+static void ShowJumpedToCard(WindowTab* tab) {
+    MainWindow* win = FindMainWindowByTab(tab);
+    if (!IsMainWindowValidAndNotClosing(win) || !IsCurrentTab(win, tab)) {
+        return;
+    }
+    Annotation* annot = tab->selectedAnnotation;
+    DisplayModel* dm = tab->AsFixed();
+    if (!dm || !AnnotationIsLive(annot) || !dm->PageVisible(annot->pageNo)) {
+        return;
+    }
+    if (win->mouseAction != MouseAction::None || win->InPresentation() || IsEditingAnnotContents(win)) {
+        return;
+    }
+
+    // the next paint would scroll to it, too late to place the card
+    if (!tab->didScrollToSelectedAnnotation) {
+        dm->ScrollScreenToRect(annot->pageNo, dm->CvtToScreen(annot->pageNo, GetRect(annot)));
+        tab->didScrollToSelectedAnnotation = true;
+    }
+    ShowAnnotCardNoFocus(win, annot);
 }
 
 void GoToAdjacentAnnotation(MainWindow* win, bool next) {
@@ -1185,6 +1213,7 @@ void GoToAdjacentAnnotation(MainWindow* win, bool next) {
             if (AnnotationIsLive(annots[i])) {
                 // like picking it in the Annotations list: no property row over the text
                 SetSelectedAnnotation(tab, annots[i], true);
+                PostForTab(tab, ShowJumpedToCard, "ShowJumpedToCard");
                 return;
             }
         }
