@@ -28,8 +28,13 @@ static TempStr FindClaudeExecutableTemp() {
     }
     gClaudeExecutableSearched = true;
 
+    if (TempStr path = AIChatCliPathOverrideTemp(StrL("CLAUDE_CLI_PATH"))) {
+        gClaudeExecutablePath = str::Dup(path);
+        return gClaudeExecutablePath;
+    }
+
     StrVec candidates;
-    TempStr userProfile = AIChatHomeDirTemp();
+    TempStr userProfile = GetHomeDirTemp();
     if (len(userProfile) > 0) {
 #if OS_WIN
         candidates.Append(fmt("%s\\.local\\bin\\claude.exe", userProfile));
@@ -156,6 +161,58 @@ void AIChatLoadSessionHistory(MainWindow* win, Str sessionPath) {
 
 static const Str kClaudeSessionRoots[] = {StrL(".claude/projects")};
 
+// Claude can also end an unfinished turn under a "success" envelope; terminal_reason says why
+static Str ClaudeTerminalReason(Str reason) {
+    static const struct {
+        const char* reason;
+        const char* message;
+    } kReasons[] = {
+        {"api_error", "Claude gave up after repeated API errors."},
+        {"malformed_tool_use_exhausted", "Claude gave up after repeated malformed tool calls."},
+        {"budget_exhausted", "Claude stopped: the turn's token budget ran out."},
+        {"turn_setup_failed", "Claude could not start the turn."},
+        {"blocking_limit", "The conversation no longer fits the model's context window."},
+        {"prompt_too_long", "The conversation no longer fits the model's context window."},
+        {"rapid_refill_breaker", "Claude stopped: the context filled up again too quickly after compacting."},
+        {"image_error", "Claude stopped: an image in the conversation could not be processed."},
+        {"model_error", "Claude stopped: the model returned an error."},
+    };
+    for (const auto& item : kReasons) {
+        if (str::Eq(reason, Str(item.reason))) {
+            return Str(item.message);
+        }
+    }
+    return {};
+}
+
+// The error a "result" event reports, empty if the turn succeeded. Failures
+// come as is_error:true with subtype "error_during_execution", "error_max_turns"
+// etc.: the text is in "result" or, when the turn never started (e.g. resuming
+// a session that's gone), in "errors":["..."].
+TempStr ClaudeResultErrorTemp(Str line) {
+    Str reason = ClaudeTerminalReason(AIChatJsonStrTemp(line, StrL("terminal_reason")));
+    TempStr sub = AIChatJsonStrTemp(line, StrL("subtype"));
+    bool failed = str::Contains(line, StrL("\"is_error\":true")) || str::StartsWith(sub, StrL("error"));
+    if (!failed && len(reason) == 0) {
+        return {};
+    }
+    if (len(reason) > 0) {
+        return str::DupTemp(reason);
+    }
+    TempStr err = AIChatJsonStrTemp(line, StrL("result"));
+    Str errors;
+    if (len(err) == 0 && str::Cut(line, StrL("\"errors\":["), nullptr, &errors)) {
+        err = AIChatJsonStrTemp(fmt("{\"e\":%s", errors), StrL("e"));
+    }
+    if (len(err) == 0) {
+        err = AIChatJsonStrTemp(line, StrL("error"));
+    }
+    if (len(err) == 0) {
+        err = fmt("Claude Code failed (%s).", len(sub) > 0 ? sub : StrL("is_error"));
+    }
+    return err;
+}
+
 // --- The provider ---
 
 struct ClaudeCodeProvider : AIChatProvider {
@@ -168,10 +225,11 @@ struct ClaudeCodeProvider : AIChatProvider {
         webViewDataDirPrefix = StrL("ClaudeWebView");
         docUri = StrL("/AI-Chat-with-document#claude-code");
         defaultModel = StrL("opus");
-        optionItems = "Low\0Medium\0High\0Max\0";
-        optionCount = 4;
+        static const Str options[] = {TrN("Low"), TrN("Medium"), TrN("High"), TrN("Max")};
+        optionItems = options;
+        optionCount = dimofi(options);
         optionDefault = 1;
-        checkboxLabel = StrL("Skip Permissions");
+        checkboxLabel = TrN("Skip Permissions");
         generatesSessionId = true;
         // claude emits result before the process exits; don't wait for EOF
         terminateOnFinish = true;
@@ -220,21 +278,17 @@ struct ClaudeCodeProvider : AIChatProvider {
     TempStr BuildCmdLineTemp(const AIChatCmdArgs& args) override {
         Str efforts[] = {StrL("low"), StrL("medium"), StrL("high"), StrL("max")};
         Str permsFlag = args.flag ? StrL("--dangerously-skip-permissions") : StrL("");
-        TempStr sessionName = path::GetBaseNameTemp(args.filePath);
+        TempStr session = args.isNewSession ? fmt("--session-id %s --name %s", args.sessionId,
+                                                  QuoteCmdLineArgTemp(path::GetBaseNameTemp(args.filePath)))
+                                            : fmt("--resume %s", args.sessionId);
         TempStr sysPrompt = fmt("The user is currently reading the file: %s", args.filePath);
-        if (args.isNewSession) {
-            return fmt(
-                "%s -p --verbose --model %s --effort %s --output-format stream-json %s --session-id %s "
-                "--name %s --append-system-prompt %s %s",
-                QuoteCmdLineArgTemp(args.exePath), QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag,
-                args.sessionId, QuoteCmdLineArgTemp(sessionName), QuoteCmdLineArgTemp(sysPrompt),
-                QuoteCmdLineArgTemp(args.escapedInput));
-        }
+        // In print mode Claude trusts the working directory without asking.
+        // Keep it for session lookup, but never load the document folder's settings or hooks.
         return fmt(
-            "%s -p --verbose --model %s --effort %s --output-format stream-json %s --resume %s "
-            "--append-system-prompt %s %s",
-            QuoteCmdLineArgTemp(args.exePath), QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag,
-            args.sessionId, QuoteCmdLineArgTemp(sysPrompt), QuoteCmdLineArgTemp(args.escapedInput));
+            "%s -p --setting-sources user --verbose --model %s --effort %s --output-format stream-json %s %s "
+            "--append-system-prompt %s -- %s",
+            AIChatExeCmdTemp(args.exePath), QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag, session,
+            QuoteCmdLineArgTemp(sysPrompt), QuoteCmdLineArgTemp(args.escapedInput));
     }
 
     void ParseStreamLine(Str line, AIChatStreamCtx* ctx) override {
@@ -287,19 +341,15 @@ struct ClaudeCodeProvider : AIChatProvider {
             return;
         }
         if (str::Eq(eventType, StrL("result"))) {
-            TempStr sub = AIChatJsonStrTemp(line, StrL("subtype"));
-            if (sub && str::Eq(sub, StrL("error"))) {
-                TempStr err = AIChatJsonStrTemp(line, StrL("error"));
-                if (err) {
-                    AIChatPostUpdate(ctx, AIChatUpdateType::Error, err);
-                }
+            TempStr err = ClaudeResultErrorTemp(line);
+            if (len(err) > 0 && str::Contains(line, StrL("\"resume_target_not_found\""))) {
+                AIChatPostSessionLost(ctx, err);
+            } else if (len(err) > 0) {
+                AIChatPostUpdate(ctx, AIChatUpdateType::Error, err);
             }
             // claude emits result before the process exits; don't wait for EOF
-            if (sub &&
-                (str::Eq(sub, StrL("success")) || str::Eq(sub, StrL("completion")) || str::Eq(sub, StrL("error")))) {
-                AIChatPostUpdate(ctx, AIChatUpdateType::Flush, {});
-                AIChatPostUpdate(ctx, AIChatUpdateType::Finished, {});
-            }
+            AIChatPostUpdate(ctx, AIChatUpdateType::Flush, {});
+            AIChatPostUpdate(ctx, AIChatUpdateType::Finished, {});
         }
     }
 };

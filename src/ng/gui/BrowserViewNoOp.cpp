@@ -21,6 +21,14 @@ BrowserView* BrowserViewCreate(MainWindow*, HWND, BrowserViewCallback*, Str) {
     return nullptr;
 }
 
+BrowserView* BrowserViewCreateMarkdown(MainWindow*, BrowserViewCallback*, Str) {
+    return nullptr;
+}
+
+bool BrowserViewIsMarkdown(BrowserView*) {
+    return false;
+}
+
 void BrowserViewDelete(BrowserView*) {}
 
 void BrowserViewSetWindow(BrowserView*, MainWindow*) {}
@@ -94,6 +102,8 @@ void BrowserViewScrollKey(BrowserView*, int) {}
 gpui::El* BrowserViewBuild(BrowserView*, gpui::Ctx*, int) {
     return nullptr;
 }
+
+void BrowserViewSetHoles(BrowserView*, const Vec<Rect>&) {}
 
 void BrowserViewCreatePending(MainWindow*, gpui::Ctx*) {}
 void BrowserViewSetOwnHost(BrowserView*) {}

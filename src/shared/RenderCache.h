@@ -8,20 +8,23 @@ constexpr int kRenderDelayFailed = INT_MAX - 2;
 
 constexpr u16 kInvalidTileRes = (u16)-1;
 
-constexpr int kMaxPageRequests = 8;
-// keep this value reasonably low, else we'll run out of
-// GDI resources/memory when caching many larger bitmaps
-// TODO: this should be based on amount of memory taken by rendered pages
-// i.e. one big page can use as much memory as lots of small pages
-constexpr int kMaxBitmapsCached = 256;
+constexpr int kMaxPageRequests = 32;
+// Shared by all windows. Visible tiles may exceed this to avoid a render loop.
+constexpr i64 kMinRenderCacheBudget = 256 * 1024 * 1024;
+constexpr i64 RenderCacheBudget(u64 available, u64 cached) {
+    u64 freeBytes = available > cached ? available - cached : 0;
+    return std::max(kMinRenderCacheBudget, (i64)(freeBytes / 2));
+}
 
 // predictive rendering renders up to this many pages ahead, one at a time
 // (chained), so they don't flood the render queue
-constexpr int kMaxPredictiveRequests = 4;
+constexpr int kMaxPredictiveRequests = 16;
 constexpr int kRenderCacheAllPages = -1;
 
 struct PageInfo;
 struct Pixmap;
+struct RenderPageArgs;
+class EngineBase;
 
 namespace gpui {
 struct PaintCtx;
@@ -155,8 +158,9 @@ struct FinishedRequestInfo {
 };
 
 struct RenderCache {
-    BitmapCacheEntry* cache[kMaxBitmapsCached]{};
-    int cacheCount = 0;
+    Vec<BitmapCacheEntry*> cache;
+    i64 cacheBytes = 0;
+    i64 cacheBudgetOverride = 0; // tests use a small fixed budget
     // make sure to never ask for requestAccess in a cacheAccess
     // protected critical section in order to avoid deadlocks
     RecursiveMutex cacheAccess;
@@ -192,6 +196,8 @@ struct RenderCache {
     Color backgroundColor = 0;
     Color linkColor = 0;
     AtomicBool grayscalePageColors = 0;
+    // the night light's strength (FixedPageUI.NightLightStrength), 0 when off
+    AtomicInt nightLight = 0;
     // bumped by UpdateDocumentColors when page render colors / the PDF
     // document color mode change; renders started under an older epoch are
     // discarded instead of cached. Render threads read it: change it through
@@ -214,8 +220,6 @@ struct RenderCache {
     ~RenderCache();
 
     void RequestRendering(DisplayModel* dm, int pageNo);
-    void Render(DisplayModel* dm, int pageNo, int rotation, float zoom, RectF pageRect,
-                const Func1<PageRenderRequest*>& callback);
     void CancelRenderingBlocking(DisplayModel* dm);
     void AbortRendering(DisplayModel* dm);
     bool IsRenderingFor(DisplayModel* dm);
@@ -244,6 +248,8 @@ struct RenderCache {
     // no-op when there are threads; see the pump comment above
     void SchedulePump();
     void Add(PageRenderRequest& req, Pixmap* bmp);
+    // a page, uncached, in the colors the view shows it in (e.g. a thumbnail)
+    Pixmap* RenderInViewColors(EngineBase* engine, RenderPageArgs& args);
 
     u16 GetTileRes(DisplayModel* dm, int pageNo) const;
     u16 GetMaxTileRes(DisplayModel* dm, int pageNo, int rotation);
@@ -254,13 +260,14 @@ struct RenderCache {
     void RequestRendering(DisplayModel* dm, int pageNo, TilePosition tile, bool clearQueueForPage = true,
                           const PredictiveChain* chain = nullptr);
     void RequestPredictiveRendering(DisplayModel* dm, int originPageNo, const int* pages, int nPages);
-    bool Render(DisplayModel* dm, int pageNo, int rotation, float zoom, TilePosition* tile, RectF* pageRect,
+    bool Render(DisplayModel* dm, int pageNo, int rotation, float zoom, const TilePosition& tile,
                 const Func1<PageRenderRequest*>& renderFinishedCb, const PredictiveChain* chain = nullptr);
     void ClearQueueForDisplayModel(DisplayModel* dm, int pageNo = kRenderCacheAllPages, TilePosition* tile = nullptr);
     void AbortCurrentRequest(int threadIdx);
 
     BitmapCacheEntry* Find(DisplayModel* dm, int pageNo, int rotation, float zoom = kInvalidZoom,
                            TilePosition* tile = nullptr);
+    BitmapCacheEntry* FindStandIn(DisplayModel* dm, int pageNo, int rotation, TilePosition* tile, Size target);
     bool DropCacheEntry(BitmapCacheEntry* entry);
     bool DropCacheEntryIfNotUsed(BitmapCacheEntry* entry);
     bool IsCached(BitmapCacheEntry* entry);
@@ -272,8 +279,7 @@ struct RenderCache {
 #endif
     int PaintTile(gpui::PaintCtx* ctx, Rect bounds, DisplayModel* dm, int pageNo, TilePosition tile, Rect tileOnScreen,
                   bool renderMissing, bool* renderOutOfDateCue, bool* renderedReplacement);
-    void LogCacheSize();
-    i64 CacheBytes(int& nEntriesOut);
+    i64 CacheBytes(int& nEntriesOut, i64* budgetOut = nullptr);
 
     void RecordFinishedRequest(PageRenderRequest* req);
     void SerializeQueueState(str::Builder& s);

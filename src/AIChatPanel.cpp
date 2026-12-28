@@ -29,6 +29,8 @@
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "SumatraPDF.h"
+#include "SumatraDialogs.h"
+#include "SvgIcons.h"
 #include "Translations.h"
 #include "Theme.h"
 #include "DarkMode.h"
@@ -43,38 +45,28 @@
 constexpr UINT_PTR kTimerAutoSelectSession = 42;
 constexpr UINT_PTR kTimerWebViewSize = 43;
 
-// The chat page and its markdown-it.min.js are both served to WebView2 from the
-// provider's virtual host (https://<provider>/). NavigateToString/SetHtml does
-// not reliably load in the current WebView2 runtime (the page stays blank),
-// whereas Navigate() to a resource-served URL does - the same mechanism the
-// in-app manual and CHM viewers use. markdown-it.min.js comes from IDR_EMBEDDED_PAK.
-struct AIChatWebResources {
-    u8* markdownJs = nullptr; // owned (malloc); from GetEmbeddedFileData
-    int markdownJsLen = 0;
-    Str html; // owned; the chat page HTML
-};
-static AIChatWebResources gAIChatWebResources;
-
+// Serve only the chat page and its bundled dependencies on the provider's
+// virtual host. WebView2 copies each response and frees its owned data.
 static bool AIChatGetResource(void* ctx, Str path, WebViewResourceResult* res) {
-    auto* r = (AIChatWebResources*)ctx;
-    if (!r || !res || len(path) == 0) {
-        return false;
-    }
-    if (AIChatPathIs(path, StrL("index.html")) || str::Eq(path, StrL("/")) || str::Eq(path, StrL(""))) {
-        if (len(r->html) == 0) {
-            return false;
-        }
-        res->data = (const u8*)r->html.s;
-        res->dataLen = (size_t)r->html.len;
+    auto* provider = (AIChatProvider*)ctx;
+    if (AIChatPathIs(path, StrL("index.html")) || str::Eq(path, StrL("/"))) {
+        Str html = str::Dup(AIChatFormatChatHtmlTemp(provider->virtualHost, BgColorForProvider(provider)));
+        res->data = (const u8*)html.s;
+        res->dataLen = len(html);
         res->contentType = str::Dup(StrL("text/html; charset=utf-8"));
-        res->ownsData = false;
         return true;
     }
-    if (r->markdownJs && r->markdownJsLen > 0 && AIChatPathIs(path, StrL("markdown-it.min.js"))) {
-        res->data = r->markdownJs;
-        res->dataLen = (size_t)r->markdownJsLen;
-        res->contentType = str::Dup(StrL("text/javascript"));
-        res->ownsData = false;
+    for (Str name : {StrL("markdown-it.min.js"), StrL("temml.min.js"), StrL("temml.css")}) {
+        if (!AIChatPathIs(path, name)) {
+            continue;
+        }
+        int size = 0;
+        res->data = GetEmbeddedFileData(name, &size);
+        if (!res->data) {
+            return false;
+        }
+        res->dataLen = size;
+        res->contentType = str::Dup(str::EndsWith(name, StrL(".css")) ? StrL("text/css") : StrL("text/javascript"));
         return true;
     }
     return false;
@@ -122,7 +114,7 @@ static void UpdateAIChatPanelTitle(MainWindow* win, int labelDx) {
     if (!win || !win->aiChatLabel || !p) {
         return;
     }
-    Str docName = StrL("document");
+    Str docName = Tr("document");
     WindowTab* tab = win->CurrentTab();
     if (tab && !tab->IsAboutTab() && tab->filePath) {
         Str title = tab->GetTabTitle();
@@ -139,8 +131,7 @@ static void UpdateAIChatPanelTitle(MainWindow* win, int labelDx) {
         labelDx = HwndClientRect(win->hwndAiChatBox).dx;
     }
     int maxDx = AIChatLabelMaxTextDx(labelDx);
-    TempStr prefix = str::JoinTemp(p->TitleTemp(), StrL(" with "));
-    TempStr label = AIChatFitPanelTitleTemp(font, prefix, docName, maxDx);
+    TempStr label = AIChatFitPanelTitleTemp(font, p->TitleTemp(), docName, maxDx);
     win->aiChatLabel->SetText(label);
 }
 
@@ -169,52 +160,31 @@ static void LayoutAIChatBox(MainWindow* win) {
     }
 }
 
+// The panel itself stays left-to-right, like the sidebar's: it holds a browser,
+// and its rows reverse their own children.
+void UpdateAIChatPanelRtl(MainWindow* win, bool rtl) {
+    if (!win->hwndAiChatBox) {
+        return;
+    }
+    HwndSetRtl(win->hwndAiChatBox, false);
+    HWND browser = win->aiChatWebView ? win->aiChatWebView->hwnd : nullptr;
+    for (HWND h = GetWindow(win->hwndAiChatBox, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (h != browser) {
+            HwndSetRtlTree(h, rtl);
+        }
+    }
+    LayoutSetRtl(win->aiChatLayout, rtl);
+    LayoutAIChatBox(win);
+}
+
 // --- Session combo ---
 
-static void PopulateSessionCombo(MainWindow* win) {
-    AIChatProvider* p = CurrentProvider(win);
-    if (!win->aiChatSessionCombo || !p) {
+void AIChatSetSessionItems(MainWindow* win, StrVec& items, int sel) {
+    if (!win->aiChatSessionCombo) {
         return;
     }
-
-    StrVec items;
-    items.Append(StrL("+ New Session"));
-
-    WindowTab* tab = win->CurrentTab();
-    AIChatTabState* st = GetTabState(tab, win->aiChatProvider);
-    if (!tab || len(tab->filePath) == 0 || !st) {
-        win->aiChatSessionCombo->SetItems(items);
-        CbSetCurrentSelection(win->aiChatSessionCombo, 0);
-        return;
-    }
-
-    TempStr dir = path::GetDirTemp(tab->filePath);
-    Vec<AIChatSessionInfo> sessions;
-    p->CollectSessions(dir, sessions);
-
-    int selectedIdx = 0;
-    bool foundCurrent = false;
-    for (int i = 0; i < len(sessions); i++) {
-        Str display = sessions[i].display;
-        if (len(display) == 0) {
-            display = StrL("(no description)");
-        }
-        items.Append(ShortenStringUtf8Temp(display, 50));
-        if (st->sessionId && str::Eq(st->sessionId, sessions[i].sessionId)) {
-            selectedIdx = i + 1;
-            foundCurrent = true;
-        }
-    }
-
-    // if current tab has a session but it wasn't found on disk, add it anyway
-    if (st->sessionId && !foundCurrent) {
-        items.Append(StrL("(current session)"));
-        selectedIdx = len(sessions) + 1;
-    }
-
     win->aiChatSessionCombo->SetItems(items);
-    CbSetCurrentSelection(win->aiChatSessionCombo, selectedIdx);
-    AIChatFreeSessions(sessions);
+    CbSetCurrentSelection(win->aiChatSessionCombo, sel);
 }
 
 static void OnSessionComboChange(MainWindow* win) {
@@ -240,23 +210,17 @@ static void OnSessionComboChange(MainWindow* win) {
         return;
     }
 
-    // re-collect sessions to get the ID
-    TempStr dir = path::GetDirTemp(tab->filePath);
-    Vec<AIChatSessionInfo> sessions;
-    p->CollectSessions(dir, sessions);
-
-    int sessionIdx = sel - 1;
-    if (sessionIdx >= 0 && sessionIdx < len(sessions)) {
-        AIChatLog(p->logger, StrL("session"), sessions[sessionIdx].sessionId);
-        str::ReplaceWithCopy(&st->sessionId, sessions[sessionIdx].sessionId);
-        st->chatLog.Reset();
-        AIChatResetAPI(st);
-        WebViewClearChat(win);
-        p->LoadSessionHistory(win, st->sessionId, dir);
-        // LoadSessionHistory writes to the webview which rebuilds chatLog
+    Str sessionId = AIChatSessionIdAt(win, sel);
+    if (len(sessionId) == 0) {
+        return;
     }
-
-    AIChatFreeSessions(sessions);
+    AIChatLog(p->logger, StrL("session"), sessionId);
+    str::ReplaceWithCopy(&st->sessionId, sessionId);
+    st->chatLog.Reset();
+    AIChatResetAPI(st);
+    WebViewClearChat(win);
+    // LoadSessionHistory writes to the webview which rebuilds chatLog
+    p->LoadSessionHistory(win, st->sessionId, path::GetDirTemp(tab->filePath));
 }
 
 // --- Settings <-> UI ---
@@ -264,9 +228,18 @@ static void OnSessionComboChange(MainWindow* win) {
 static void PopulateModelCombo(MainWindow* win, AIChatProvider* p) {
     StrVec models;
     p->BuildModelsList(models);
+    bool isAPI = p->backend == AIChatBackend::CustomAPI;
+    bool showLabel = isAPI && len(models) < 2;
+    win->aiChatModelCombo->SetIsVisible(!showLabel);
+    win->aiChatModelLabel->SetIsVisible(showLabel);
+    if (showLabel) {
+        Str text = len(models) ? models[0] : Tr("No model set");
+        win->aiChatModelLabel->SetText(text);
+        win->aiChatModelLabel->SetTooltip(text);
+    }
     StrVec items;
     for (int i = 0; i < len(models); i++) {
-        items.Append(AIChatModelDisplayNameTemp(models[i], {}));
+        items.Append(isAPI ? models[i] : AIChatModelDisplayNameTemp(models[i], {}));
     }
     win->aiChatModelCombo->SetItems(items);
 }
@@ -300,6 +273,30 @@ static void ApplyAIChatSettingsToUI(MainWindow* win) {
     }
 }
 
+// a provider's model list arrived after its panel was built; keeps the
+// picked model, which is only saved on send
+void AIChatModelsChanged(AIChatProvider* p) {
+    for (MainWindow* win : gWindows) {
+        if (!win->aiChatModelCombo || CurrentProvider(win) != p) {
+            continue;
+        }
+        bool isAPI = p->backend == AIChatBackend::CustomAPI;
+        Str cur = isAPI ? p->GetModel() : HwndGetTextTemp(win->aiChatModelCombo->hwnd);
+        PopulateModelCombo(win, p);
+        StrVec models;
+        p->BuildModelsList(models);
+        int idx = AIChatFindModelInList(models, cur);
+        if (idx < 0) {
+            Str model = AIChatResolveModel(models, p->GetModel(), p->defaultModel);
+            idx = std::max(AIChatFindModelInList(models, model), 0);
+        }
+        CbSetCurrentSelection(win->aiChatModelCombo, idx);
+        if (isAPI) {
+            LayoutAIChatBox(win);
+        }
+    }
+}
+
 // Read current settings from UI controls and save
 static void SyncAIChatSettingsFromUI(MainWindow* win) {
     AIChatProvider* p = CurrentProvider(win);
@@ -326,6 +323,24 @@ static void SyncAIChatSettingsFromUI(MainWindow* win) {
 
 // --- Working state ---
 
+static void OnContextChanged(MainWindow* win) {
+    auto* st = GetTabState(win->CurrentTab(), win->aiChatProvider);
+    for (int i = 0; i < dimofi(win->aiChatContext); i++) {
+        if (win->aiChatContext[i]->IsChecked()) {
+            SetAIContext(st, (AIContext)i);
+            break;
+        }
+    }
+    UpdateAIChatPanelForCurrentTab(win);
+    if (win->aiChatRange->IsVisible()) SetFocus(win->aiChatRange->hwnd);
+}
+
+static void OnRangeChanged(MainWindow* win) {
+    if (win->aiChatProvider == (int)AIChatBackend::CustomAPI) {
+        SetAIPageRange(GetTabState(win->CurrentTab(), win->aiChatProvider), win->aiChatRange->GetTextTemp());
+    }
+}
+
 void UpdateAIChatPanelForCurrentTab(MainWindow* win) {
     if (!win || !win->hwndAiChatBox) {
         return;
@@ -338,13 +353,8 @@ void UpdateAIChatPanelForCurrentTab(MainWindow* win) {
 
     if (win->aiChatInput) {
         EnableWindow(win->aiChatInput->hwnd, enableInput);
-        WStr cue = WStrL(L"Ask about this document...");
-        if (!supported) {
-            cue = WStrL(L"Not available for this file type");
-        } else if (working) {
-            cue = WStrL(L"Agent is working...");
-        }
-        SendMessageW(win->aiChatInput->hwnd, EM_SETCUEBANNER, TRUE, (LPARAM)cue.s);
+        SendMessageW(win->aiChatInput->hwnd, EM_SETCUEBANNER, TRUE,
+                     (LPARAM)CWStrTemp(AIChatInputHint(supported, working)));
     }
     if (win->aiChatSessionCombo) {
         EnableWindow(win->aiChatSessionCombo->hwnd, enableInput);
@@ -355,10 +365,39 @@ void UpdateAIChatPanelForCurrentTab(MainWindow* win) {
     if (win->aiChatOptionCombo) {
         EnableWindow(win->aiChatOptionCombo->hwnd, enableInput);
     }
+    if (win->aiChatSettingsBtn) {
+        win->aiChatSettingsBtn->SetIsEnabled(enableInput);
+        win->aiChatSettingsBtn->SetTooltip(Tr("Settings..."));
+        if (win->aiChatModelLabel->IsVisible() && len(win->aiChatModelCombo->items) == 0) {
+            win->aiChatModelLabel->SetText(Tr("No model set"));
+            win->aiChatModelLabel->SetTooltip(Tr("No model set"));
+        }
+    }
     if (win->aiChatCheckbox) {
+        bool custom = win->aiChatProvider == (int)AIChatBackend::CustomAPI;
+        win->aiChatCheckbox->SetIsVisible(!custom);
+        AIContext mode = custom ? GetAIContext(st) : AIContext::None;
+        for (int i = 0; i < dimofi(win->aiChatContext); i++) {
+            auto* radio = win->aiChatContext[i];
+            radio->SetIsVisible(custom);
+            radio->SetIsEnabled(enableInput);
+            radio->SetIsChecked(mode == (AIContext)i);
+            HwndSetText(radio->hwnd, AIContextLabel((AIContext)i));
+        }
+        auto* range = win->aiChatRange;
+        range->SetIsVisible(mode == AIContext::Range);
+        range->SetIsEnabled(enableInput);
+        if (mode == AIContext::Range && !str::Eq(range->GetTextTemp(), st->apiRange)) {
+            range->SetText(st->apiRange);
+        }
         EnableWindow(win->aiChatCheckbox->hwnd, enableInput);
+        AIChatProvider* p = CurrentProvider(win);
+        if (p) {
+            HwndSetText(win->aiChatCheckbox->hwnd, Tr(p->checkboxLabel));
+        }
     }
     if (win->aiChatStopBtn) {
+        win->aiChatStopBtn->SetText(AIChatStopLabel(st));
         win->aiChatStopBtn->SetIsVisible(working);
         win->aiChatStopBtn->SetIsEnabled(working);
     }
@@ -379,7 +418,7 @@ void OnAIChatFinished(MainWindow* win, AIChatProvider* p, AIChatTabState* st, bo
     if (isActiveTab) {
         WebViewFlushBlock(win);
         SetAIChatWorking(win, false);
-        PopulateSessionCombo(win);
+        ScanAIChatSessions(win, AIChatScanMode::Populate);
     }
 }
 
@@ -455,14 +494,6 @@ static void AIChatReadThread(AIChatReadThreadCtx* ctx) {
 
 // --- Headless chat runner (for -dbg-control tests) ---
 
-static void AIChatReadAllPipe(HANDLE hPipe, str::Builder& out) {
-    char buf[4096];
-    DWORD n = 0;
-    while (ReadFile(hPipe, buf, sizeof(buf), &n, nullptr) && n > 0) {
-        out.Append(Str(buf, (int)n));
-    }
-}
-
 // Runs one chat turn synchronously with no UI: builds the command line, launches
 // the process, reads its whole stdout, then feeds each line through the real
 // provider parser while capturing the emitted text/errors. Same provider code
@@ -519,11 +550,9 @@ bool RunAIChatSync(AIChatBackend backend, Str filePath, Str message, Str& outTex
 
     str::Builder raw;
     raw.Reserve(4096);
-    AIChatReadAllPipe(launch.hReadPipe, raw);
-    CloseHandle(launch.hReadPipe);
+    bool exited = AIChatReadUntilExit(launch.hReadPipe, launch.hProcess, 5 * 60 * 1000, raw);
     launch.hReadPipe = nullptr;
-    DWORD waitRes = WaitForSingleObject(launch.hProcess, 5 * 60 * 1000);
-    if (waitRes == WAIT_TIMEOUT) {
+    if (!exited) {
         TerminateProcess(launch.hProcess, 1);
         AIChatCloseProcess(&launch.hProcess, false);
         outErr = str::Dup(StrL("chat timed out"));
@@ -630,7 +659,7 @@ static void SendAIChatMessage(MainWindow* win) {
     TempStr exePath = p->FindExecutableTemp();
     if (len(exePath) == 0) {
         AIChatLog(p->logger, StrL("error"), fmt("Cannot find %s executable", p->exeName));
-        WebViewAddError(win, fmt("Cannot find %s. Is %s installed?", p->exeName, p->name));
+        WebViewAddError(win, fmt(Tr("Cannot find %s. Is %s installed?").s, p->exeName, p->name));
         SetAIChatWorking(win, false);
         return;
     }
@@ -660,7 +689,7 @@ static void SendAIChatMessage(MainWindow* win) {
     AIChatProcessLaunchResult launch;
     if (!AIChatLaunchProcessWithStdoutPipe(cmdLine, dir, &launch)) {
         AIChatLog(p->logger, StrL("error"), fmt("Failed to launch %s process", p->exeName));
-        WebViewAddError(win, fmt("Failed to launch %s. Is it installed and in PATH?", p->exeName));
+        WebViewAddError(win, fmt(Tr("Failed to launch %s. Is it installed and in PATH?").s, p->exeName));
         SetAIChatWorking(win, false);
         return;
     }
@@ -728,8 +757,7 @@ static LRESULT CALLBACK WndProcAIChatBox(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         case WM_TIMER:
             if (wp == kTimerAutoSelectSession) {
                 KillTimer(hwnd, kTimerAutoSelectSession);
-                AutoSelectRecentSession(win);
-                PopulateSessionCombo(win);
+                ScanAIChatSessions(win, AIChatScanMode::AutoSelect);
             } else if (wp == kTimerWebViewSize) {
                 KillTimer(hwnd, kTimerWebViewSize);
                 if (win->aiChatWebView) {
@@ -748,7 +776,7 @@ static void OnAIChatSplitterMove(VirtSplitter::MoveEvent* ev) {
     }
     Point pcur = HwndGetCursorPos(win->hwndFrame);
     Rect rFrame = HwndClientRect(win->hwndFrame);
-    int dx = rFrame.dx - pcur.x;
+    int dx = gSettings->sidebarOnOppositeSide ? pcur.x : rFrame.dx - pcur.x;
     if (dx < kAIChatMinDx || dx > rFrame.dx / 2) {
         ev->resizeAllowed = false;
         return;
@@ -781,6 +809,31 @@ void RelayoutAIChatPanel(MainWindow* win) {
 
 // --- Lazy WebView2 init ---
 
+// the per-process WebView2 data dirs the chat panels used. Every window's
+// panel shares them (one WebView2 environment per process), so they are
+// deleted when the process exits, not when a panel closes
+static StrVec gAIChatWebViewDataDirs;
+
+// how long to wait for the WebView2 browser process to let go of the files
+constexpr int kDataDirDeleteTries = 20;
+constexpr int kDataDirDeleteRetryMs = 50;
+
+void DeleteAIChatWebViewDataDirs() {
+    for (Str dir : gAIChatWebViewDataDirs) {
+        for (int i = 0; i < kDataDirDeleteTries; i++) {
+            dir::RemoveAll(dir);
+            if (!dir::Exists(dir)) {
+                break;
+            }
+            ::Sleep(kDataDirDeleteRetryMs);
+        }
+        if (dir::Exists(dir)) {
+            logf("DeleteAIChatWebViewDataDirs: couldn't delete '%s'\n", dir);
+        }
+    }
+    gAIChatWebViewDataDirs.Reset();
+}
+
 static void DeleteAIChatWebView(MainWindow* win) {
     delete win->aiChatWebView;
     win->aiChatWebView = nullptr;
@@ -798,6 +851,8 @@ static void OnAIChatWebViewNavigated(void* ctx, Str, bool) {
         return;
     }
     if (win->aiChatWebView) {
+        // only now does the page's JS exist to eval into
+        win->aiChatWebViewReady = true;
         // the webview is created lazily, often before the panel has its final
         // size, leaving its window (and so the WebView2 controller) at 0x0. Now
         // that the page has loaded and the panel is laid out, re-run the layout
@@ -809,7 +864,7 @@ static void OnAIChatWebViewNavigated(void* ctx, Str, bool) {
 }
 
 static void EnsureWebViewReady(MainWindow* win) {
-    if (win->aiChatWebViewReady) {
+    if (win->aiChatWebView) {
         return;
     }
     if (!HasWebView()) {
@@ -826,21 +881,10 @@ static void EnsureWebViewReady(MainWindow* win) {
     // use unique data dir per process to avoid locking conflicts
     webView->dataDir =
         str::Dup(fmt("%s\\SumatraPDF\\%s_%d", localAppData, p->webViewDataDirPrefix, (int)GetCurrentProcessId()));
-    int markdownJsLen = 0;
-    u8* markdownJs = GetEmbeddedFileData(StrL("markdown-it.min.js"), &markdownJsLen);
-    if (!markdownJs || markdownJsLen <= 0) {
-        free(markdownJs);
-        delete webView;
-        return;
-    }
+    AppendIfNotExists(&gAIChatWebViewDataDirs, webView->dataDir);
     wstr::Free(webView->resourceUriPrefix);
     webView->resourceUriPrefix = wstr::Dup(ToWStrTemp(p->virtualHost));
-    // serve both the chat page and markdown-it.min.js from the virtual host
-    free(gAIChatWebResources.markdownJs);
-    gAIChatWebResources.markdownJs = markdownJs;
-    gAIChatWebResources.markdownJsLen = markdownJsLen;
-    str::ReplaceWithCopy(&gAIChatWebResources.html, AIChatFormatChatHtmlTemp(p->virtualHost, BgColorForProvider(p)));
-    webView->resourceProvider.ctx = &gAIChatWebResources;
+    webView->resourceProvider.ctx = p;
     webView->resourceProvider.getResource = AIChatGetResource;
 
     Rect rc = HwndClientRect(win->hwndAiChatBox);
@@ -850,14 +894,14 @@ static void EnsureWebViewReady(MainWindow* win) {
     webView->Create(wvArgs);
 
     if (webView->hwnd) {
+        // set first: the navigated handler looks for it
+        win->aiChatWebView = webView;
         TempStr url = fmt("%sindex.html", p->virtualHost);
         webView->Navigate(url);
         // make the webview visible, like the manual browser does; without this
         // the embedded controller stays hidden (isVisible defaults to false) and
         // the loaded page never paints
         webView->SetIsVisible(true);
-        win->aiChatWebView = webView;
-        win->aiChatWebViewReady = true;
         RelayoutAIChatPanel(win);
     } else {
         delete webView;
@@ -878,11 +922,19 @@ static void SetPanelProvider(MainWindow* win, int providerId) {
         return;
     }
     win->aiChatProvider = providerId;
+    // Custom AI has only one protocol. Use its option slot for settings.
+    bool showSettings = p->backend == AIChatBackend::CustomAPI && HasPermission(Perm::SavePreferences);
+    win->aiChatOptionCombo->SetIsVisible(!showSettings);
+    win->aiChatSettingsBtn->SetIsVisible(showSettings);
     if (win->aiChatCheckbox) {
-        HwndSetText(win->aiChatCheckbox->hwnd, p->checkboxLabel);
+        HwndSetText(win->aiChatCheckbox->hwnd, Tr(p->checkboxLabel));
     }
     if (win->aiChatOptionCombo) {
-        win->aiChatOptionCombo->SetItemsSeqStrings(p->optionItems);
+        StrVec options;
+        for (int i = 0; i < p->optionCount; i++) {
+            options.Append(Tr(p->optionItems[i]));
+        }
+        win->aiChatOptionCombo->SetItems(options);
     }
     ApplyAIChatSettingsToUI(win);
     UpdateAIChatPanelTitle(win, 0);
@@ -900,11 +952,17 @@ void UpdateAIChatTheme(MainWindow* win) {
     }
     Color bgCol = ThemeControlBackgroundColor();
     Color txtCol = ThemeWindowTextColor();
+    if (win->aiChatSettingsBtn) {
+        int dpi = win->frameDpi > 0 ? win->frameDpi : DpiGet();
+        SetDlgButtonIcon(win->aiChatSettingsBtn, Str(gIconSettings), dpi);
+    }
     if (win->aiChatInput) {
         win->aiChatInput->SetColors(txtCol, bgCol);
     }
     if (win->aiChatCheckbox) {
         win->aiChatCheckbox->SetColors(txtCol, bgCol);
+        for (auto* radio : win->aiChatContext) radio->SetColors(txtCol, bgCol);
+        win->aiChatRange->SetColors(txtCol, bgCol);
     }
     // the panel is created after the frame-wide dark mode pass, so its
     // controls (e.g. the checkbox) need their own subclass + theme pass
@@ -970,6 +1028,7 @@ void CreateAIChatPanel(MainWindow* win) {
         args.isRtl = IsUIRtl();
         win->aiChatModelCombo = new DropDown();
         win->aiChatModelCombo->Create(args);
+        win->aiChatModelLabel = NewVirtText({.font = font, .isRtl = IsUIRtl(), .ellipsis = true});
     }
 
     // effort / sandbox combo
@@ -982,20 +1041,48 @@ void CreateAIChatPanel(MainWindow* win) {
         win->aiChatOptionCombo->Create(args);
     }
 
+    // Custom AI settings replace the option combo.
+    {
+        auto* b = new VirtIconButton();
+        b->name = StrL("custom-ai-settings");
+        b->SetTooltip(Tr("Settings..."));
+        b->SetFlag(vwfPrimaryClickOnly, true);
+        b->onClick = MkFunc0(ShowCustomAISettings, win->hwndFrame);
+        win->aiChatSettingsBtn = b;
+    }
+
     // skip-permissions / always-approve / skip-sandbox checkbox
     {
         Checkbox::CreateArgs args;
         args.parent = win->hwndAiChatBox;
-        args.text = StrL("Skip Permissions");
+        args.text = Tr("Skip Permissions");
         args.font = font;
         args.isRtl = IsUIRtl();
         win->aiChatCheckbox = new Checkbox();
         win->aiChatCheckbox->Create(args);
     }
 
+    for (int i = 0; i < dimofi(win->aiChatContext); i++) {
+        auto* radio = NewDlgRadio(win->hwndAiChatBox, AIContextLabel((AIContext)i), font, false, i == 0);
+        radio->onStateChanged = MkFunc0(OnContextChanged, win);
+        radio->SetIsVisible(false);
+        win->aiChatContext[i] = radio;
+    }
+    {
+        Edit::CreateArgs args;
+        args.parent = win->hwndAiChatBox;
+        args.font = font;
+        args.withBorder = true;
+        args.cueText = StrL("1-5,8,12-15");
+        win->aiChatRange = new Edit();
+        win->aiChatRange->Create(args);
+        win->aiChatRange->onTextChanged = MkFunc0(OnRangeChanged, win);
+        win->aiChatRange->SetIsVisible(false);
+    }
+
     // stop button (hidden by default, shown when agent is working)
     {
-        auto* b = NewThemedButton(win->hwndAiChatBox, StrL("Stop"), font, false);
+        auto* b = NewThemedButton(win->hwndAiChatBox, Tr("Stop"), font, false);
         b->onClick = MkFunc0(StopAIChat, win);
         b->SetIsVisible(false);
         win->aiChatStopBtn = b;
@@ -1008,7 +1095,7 @@ void CreateAIChatPanel(MainWindow* win) {
         args.isMultiLine = true;
         args.idealSizeLines = 3;
         args.withBorder = true;
-        args.cueText = StrL("Ask about this document...");
+        args.cueText = AIChatInputHint(true, false);
         args.font = font;
         win->aiChatInput = new Edit();
         win->aiChatInput->Create(args);
@@ -1030,8 +1117,10 @@ void CreateAIChatPanel(MainWindow* win) {
         auto* optionsRow = new HBox();
         optionsRow->alignCross = CrossAxisAlign::CrossCenter;
         optionsRow->AddChild(win->aiChatModelCombo, 1);
+        optionsRow->AddChild(win->aiChatModelLabel, 1);
         optionsRow->AddChild(new Spacer(2, 0));
         optionsRow->AddChild(win->aiChatOptionCombo, 1);
+        optionsRow->AddChild(win->aiChatSettingsBtn);
         optionsRow->AddChild(new Spacer(8, 0));
         optionsRow->AddChild(win->aiChatCheckbox, 1);
 
@@ -1044,8 +1133,16 @@ void CreateAIChatPanel(MainWindow* win) {
         vbox->AddChild(inputRow);
         vbox->AddChild(new Spacer(0, 4));
         vbox->AddChild(optionsRow);
+        for (int i = 0; i < dimofi(win->aiChatContext); i += 2) {
+            auto* row = new HBox();
+            row->AddChild(win->aiChatContext[i], 1);
+            row->AddChild(win->aiChatContext[i + 1], 1);
+            vbox->AddChild(row);
+        }
+        vbox->AddChild(win->aiChatRange);
         win->aiChatLayout = vbox;
     }
+    UpdateAIChatPanelRtl(win, IsUIRtl());
 
     // initialize provider-specific parts (default: Claude)
     win->aiChatProvider = -1;
@@ -1064,10 +1161,14 @@ void UpdateAIChatDpi(MainWindow* win, int dpi) {
     win->aiChatLabel->font = labelFont;
     win->aiChatSessionCombo->SetFont(font);
     win->aiChatModelCombo->SetFont(font);
+    win->aiChatModelLabel->font = font;
     win->aiChatOptionCombo->SetFont(font);
     win->aiChatCheckbox->SetFont(font);
+    for (auto* radio : win->aiChatContext) radio->SetFont(font);
+    win->aiChatRange->SetFont(font);
     win->aiChatInput->SetFont(font);
     win->aiChatStopBtn->font = font;
+    SetDlgButtonIcon(win->aiChatSettingsBtn, Str(gIconSettings), dpi);
     int padY = DpiScaleByDpi(dpi, 5);
     int padX = DpiScaleByDpi(dpi, 12);
     win->aiChatStopBtn->textPadding = Insets{padY, padX, padY, padX};
@@ -1137,7 +1238,7 @@ void OnAIChatToggle(MainWindow* win, int providerId) {
         UpdateAIChatPanelTitle(win, 0);
         EnsureWebViewReady(win);
         UpdateAIChatPanelForCurrentTab(win);
-        PopulateSessionCombo(win);
+        ScanAIChatSessions(win, AIChatScanMode::Populate);
         EditSetFocus(win->aiChatInput);
         // if the webview was recreated (provider change), its navigationCompleted
         // callback replays the chat once the new page has loaded
@@ -1174,7 +1275,7 @@ void OnAIChatTabChanged(MainWindow* win) {
         return;
     }
 
-    PopulateSessionCombo(win);
+    ScanAIChatSessions(win, AIChatScanMode::Populate);
     WebViewClearChat(win);
 
     AIChatTabState* st = GetTabState(tab, win->aiChatProvider);
@@ -1208,13 +1309,8 @@ void DestroyAIChatPanel(MainWindow* win) {
         }
     }
 
-    // save webview dataDir before deleting so we can clean up
-    Str webViewDataDir;
     WebviewWnd* webView = win->aiChatWebView;
     win->aiChatWebView = nullptr;
-    if (webView) {
-        webViewDataDir = str::Dup(webView->dataDir);
-    }
     delete webView;
 
     // deleting the layout deletes the controls in it
@@ -1228,9 +1324,13 @@ void DestroyAIChatPanel(MainWindow* win) {
     win->aiChatLabel = nullptr;
     win->aiChatSessionCombo = nullptr;
     win->aiChatModelCombo = nullptr;
+    win->aiChatModelLabel = nullptr;
     win->aiChatOptionCombo = nullptr;
     win->aiChatCheckbox = nullptr;
+    for (auto& radio : win->aiChatContext) radio = nullptr;
+    win->aiChatRange = nullptr;
     win->aiChatStopBtn = nullptr;
+    win->aiChatSettingsBtn = nullptr;
     win->aiChatInput = nullptr;
 
     if (win->aiChatSplitter) {
@@ -1242,11 +1342,5 @@ void DestroyAIChatPanel(MainWindow* win) {
     if (win->hwndAiChatBox) {
         DestroyWindow(win->hwndAiChatBox);
         win->hwndAiChatBox = nullptr;
-    }
-
-    // clean up per-process WebView2 cache dir
-    if (webViewDataDir) {
-        dir::RemoveAll(webViewDataDir);
-        str::Free(webViewDataDir);
     }
 }

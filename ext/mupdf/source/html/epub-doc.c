@@ -180,9 +180,7 @@ static int count_laid_out_pages(fz_html *html)
 	/* SumatraPDF: a fixed-layout chapter is one page; overflow is clipped (#1293) */
 	if (html->meta_w > 0 && html->meta_h > 0)
 		return 1;
-	if (html->tree.root->s.layout.b > 0)
-		return ceilf(html->tree.root->s.layout.b / html->page_h);
-	return 1;
+	return fz_html_count_laid_out_pages(html);
 }
 
 static void
@@ -527,7 +525,7 @@ epub_run_page(fz_context *ctx, fz_page *page_, fz_device *dev, fz_matrix ctm, fz
 {
 	epub_page *page = (epub_page*)page_;
 
-	fz_draw_html(ctx, dev, ctm, page->html, page->number);
+	fz_draw_html(ctx, dev, ctm, page->html, page->number, cookie);
 }
 
 static fz_link *
@@ -1084,13 +1082,27 @@ epub_parse_header(fz_context *ctx, epub_document *doc)
 		manifest = fz_xml_find_down(package, "manifest");
 		spine = fz_xml_find_down(package, "spine");
 
+		/* SumatraPDF: a missing, broken or empty NCX falls back to the nav
+		document, and neither one failing fails the whole book. */
 		if (path_from_idref(ncx, manifest, base_uri, fz_xml_att(spine, "toc"), sizeof ncx))
 		{
-			epub_parse_ncx(ctx, doc, ncx);
+			fz_try(ctx)
+				epub_parse_ncx(ctx, doc, ncx);
+			fz_catch(ctx)
+			{
+				fz_report_error(ctx);
+				fz_warn(ctx, "ignoring epub ncx %s", ncx);
+			}
 		}
-		else if (path_from_prop(ncx, manifest, base_uri, "nav", sizeof(ncx)))
+		if (!doc->outline && path_from_prop(ncx, manifest, base_uri, "nav", sizeof(ncx)))
 		{
-			epub_parse_nav(ctx, doc, ncx);
+			fz_try(ctx)
+				epub_parse_nav(ctx, doc, ncx);
+			fz_catch(ctx)
+			{
+				fz_report_error(ctx);
+				fz_warn(ctx, "ignoring epub nav %s", ncx);
+			}
 		}
 
 		// count number of chapters
@@ -1323,6 +1335,142 @@ epub_recognize_content(fz_context *ctx, const fz_document_handler *handler, fz_s
 		fz_rethrow(ctx);
 
 	return ret;
+}
+
+/* SumatraPDF: use the same archive the reader opened for media overlays. */
+fz_archive *
+fz_epub_narration_archive(fz_document *doc)
+{
+	return doc && doc->drop_document == epub_drop_document ? ((epub_document *)doc)->zip : NULL;
+}
+
+typedef struct
+{
+	fz_html *html;
+	const char *id;
+	int *pages;
+	fz_rect *rects;
+	int count, max;
+	int previous_page;
+	float baseline;
+} epub_fragment;
+
+/* Collect the fragment's rendered flow boxes, including nested inline elements.
+ * The line geometry follows the SumatraPDF Plus media overlay implementation. */
+static void
+collect_epub_fragment(epub_fragment *fragment, fz_html_box *box, int within)
+{
+	for (; box && fragment->count < fragment->max; box = box->next)
+	{
+		int matches = within || (box->id && !strcmp(box->id, fragment->id));
+		if (box->type != BOX_FLOW)
+		{
+			collect_epub_fragment(fragment, box->down, matches);
+			continue;
+		}
+
+		fragment->previous_page = -1;
+		for (fz_html_flow *flow = box->u.flow.head; flow; flow = flow->next)
+		{
+			int in_target = matches;
+			for (fz_html_box *parent = flow->box; !in_target && parent && parent != box; parent = parent->up)
+				in_target = parent->id && !strcmp(parent->id, fragment->id);
+			if (!in_target)
+			{
+				fragment->previous_page = -1;
+				continue;
+			}
+			int image = flow->type == FLOW_IMAGE;
+			if ((!image && flow->type != FLOW_WORD) || flow->w <= 0 || flow->h <= 0)
+				continue;
+
+			fz_html *html = fragment->html;
+			float top = image ? flow->y : flow->y - 0.8f * flow->h;
+			int page = (int)(fz_max(top, 0) / html->page_h);
+			float x = flow->x + html->page_margin[L];
+			float y = top - page * html->page_h + html->page_margin[T];
+			fz_rect rect = fz_make_rect(x, y, x + flow->w, y + flow->h);
+			if (page == fragment->previous_page && fragment->baseline == flow->y)
+				fragment->rects[fragment->count - 1] = fz_union_rect(fragment->rects[fragment->count - 1], rect);
+			else
+			{
+				if (fragment->count == fragment->max)
+					break;
+				fragment->pages[fragment->count] = page;
+				fragment->rects[fragment->count++] = rect;
+				fragment->previous_page = page;
+				fragment->baseline = flow->y;
+			}
+		}
+	}
+}
+
+int
+fz_epub_fragment_rects(fz_context *ctx, fz_document *doc_, int chapter, const char *id,
+	int *pages, fz_rect *rects, int max)
+{
+	epub_document *doc = (epub_document *)doc_;
+	if (!fz_epub_narration_archive(doc_) || chapter < 0 || chapter >= doc->spine_len || !id || !*id || max <= 0)
+		return 0;
+
+	fz_html *html = epub_get_laid_out_html(ctx, doc, doc->spine[chapter]);
+	epub_fragment fragment = { html, id, pages, rects, 0, max, -1, 0 };
+	if (html->page_h > 0)
+		collect_epub_fragment(&fragment, html->tree.root, 0);
+	fz_drop_html(ctx, html);
+	return fragment.count;
+}
+
+static fz_html_box *
+find_epub_fragment_box(fz_html_box *box, const char *id)
+{
+	for (; box; box = box->next)
+	{
+		if (box->id && !strcmp(box->id, id))
+			return box;
+		if (box->type == BOX_FLOW)
+		{
+			for (fz_html_flow *flow = box->u.flow.head; flow; flow = flow->next)
+			{
+				for (fz_html_box *p = flow->box; p && p != box; p = p->up)
+					if (p->id && !strcmp(p->id, id))
+						return p;
+			}
+		}
+		else
+		{
+			fz_html_box *found = find_epub_fragment_box(box->down, id);
+			if (found)
+				return found;
+		}
+	}
+	return NULL;
+}
+
+int
+fz_epub_link_paragraph(fz_context *ctx, fz_document *doc_, int chapter, int page, const char *id, fz_rect *rect)
+{
+	epub_document *doc = (epub_document *)doc_;
+	if (!fz_epub_narration_archive(doc_) || chapter < 0 || chapter >= doc->spine_len || page < 0 || !id || !*id)
+		return 0;
+
+	fz_html *html = epub_get_laid_out_html(ctx, doc, doc->spine[chapter]);
+	fz_html_box *box = find_epub_fragment_box(html->tree.root, id);
+	/* Older EPUBs put an empty anchor inside each note paragraph. */
+	while (box && (box->type != BOX_BLOCK || !box->tag || strcmp(box->tag, "p")))
+		box = box->up;
+
+	*rect = fz_empty_rect;
+	if (box && html->page_h > 0)
+	{
+		float page_top = (float)page * html->page_h;
+		float x = box->s.layout.x + html->page_margin[L];
+		float y = fz_max(box->s.layout.y - page_top, 0) + html->page_margin[T];
+		float bottom = fz_min(box->s.layout.b - page_top, html->page_h) + html->page_margin[T];
+		*rect = fz_make_rect(x, y, x + box->s.layout.w, bottom);
+	}
+	fz_drop_html(ctx, html);
+	return !fz_is_empty_rect(*rect);
 }
 
 static const char *epub_extensions[] =

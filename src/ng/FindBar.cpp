@@ -38,8 +38,10 @@
 #include "Toolbar.h"
 #include "SvgIcons.h"
 #include "FindBar.h"
+#include "gui/Sidebar.h"
 #include "FindWindow.h"
 #include "AppHelpersCommon.h"
+#include "PdfTools.h"
 #include "FindWindowCommon.h"
 
 #include "SumatraLog.h"
@@ -198,7 +200,7 @@ void DeleteFindBar(MainWindow* win) {
 }
 
 // the compact overlay half of ShowFindBar
-void ShowCompactBar(MainWindow* win) {
+void ShowCompactBar(MainWindow* win, bool focus) {
     // one find UI at a time: SearchUIFloating can change while the window is up
     if (IsFindWindowVisible(win)) {
         HideFindWindow(win);
@@ -214,12 +216,12 @@ void ShowCompactBar(MainWindow* win) {
         gp::InputSetValue(win->findEdit, ToGpui(term));
     }
     win->findBar->visible = true;
-    win->findBar->wantFocus = true;
-    win->findBar->wantSelectAll = true;
+    win->findBar->wantFocus = focus;
+    win->findBar->wantSelectAll = focus;
     AppShellInvalidate(win);
 }
 
-void HideFindBar(MainWindow* win) {
+void HideFindBar(MainWindow* win, bool switchingTab) {
     win->searchStartMarked = false;
     // drop the cached results: they belong to this search/document and must not
     // be shown or navigated into after the find UI is reopened (e.g. on another
@@ -231,13 +233,13 @@ void HideFindBar(MainWindow* win) {
     }
     // drop the active TextSearch hit so closing find clears the highlight;
     // F3 still works (FindNext re-searches) and paints the new hit (#5802)
-    if (DisplayModel* dm = win->AsFixed()) {
+    if (DisplayModel* dm = win->AsFixed(); dm && !switchingTab) {
         if (dm->textSearch) {
             dm->textSearch->Reset();
         }
     }
     if (IsFindWindowVisible(win)) {
-        HideFindWindow(win);
+        HideFindWindow(win, switchingTab);
         return;
     }
     if (!win->findBar || !win->findBar->visible) {
@@ -330,6 +332,26 @@ void RecreateFindBar(MainWindow* win) {
     }
 }
 
+TempStr FindLanguageStateTemp(MainWindow* win) {
+    auto* edit = win->findEdit;
+    Str cue = edit ? FromGpui(edit->placeholder) : Str{};
+    bool ok = str::Eq(cue, Tr("Find")) && SidebarLanguageMatches(win);
+    return fmt("cue=%s translated=%d\n", cue, ok ? 1 : 0);
+}
+
+void FindEditGetSelection(MainWindow* win, int& start, int& end) {
+    auto sel = win->findEdit ? win->findEdit->selectedRange : gp::Selection{};
+    start = sel.start;
+    end = sel.end;
+}
+
+void FindBarLanguageChanged(MainWindow* win) {
+    // The compact bar and the floating window share this input.
+    if (win->findEdit) {
+        gp::InputSetPlaceholder(win->findEdit, ToGpui(Tr("Find")));
+    }
+}
+
 // the current document may not support find (e.g. switched to an image-only
 // doc); don't leave an orphaned, inert bar floating
 void FindBarReposition(MainWindow* win) {
@@ -379,18 +401,26 @@ static int FindBarEditDx(FindBar* bar) {
     return bar->editDx > 0 ? bar->editDx : DpiScale(kFindBarDefaultEditDx);
 }
 
+// The bar goes to the far end of the window: the right edge, or the left one for
+// a right-to-left UI, unless the sidebar is there (#6785)
+static bool FindBarOnLeft(MainWindow* win) {
+    const auto& ui = win->uiState;
+    if (ui.tocVisible || ui.middleVisible || ui.favVisible) {
+        return AppShellSidebarOnRight();
+    }
+    return IsUIRtl();
+}
+
 void FindBarView::OnGripDown(FindBarView* self, gp::Ctx*, const gp::MouseDownEvent* ev) {
     MainWindow* win = self->win;
     if (!IsMainWindowValidAndNotClosing(win) || !win->findBar || !win->findBar->ui) {
         return;
     }
     FindBarUI* ui = win->findBar->ui;
-    ui->gripGrabDx = ev->x - ui->cardBounds.x;
+    ui->gripGrabDx = FindBarOnLeft(win) ? ui->cardBounds.Right() - ev->x : ev->x - ui->cardBounds.x;
 }
 
-// orig's OnNcHitTest / OnGetMinMaxInfo: the bar is pinned to the right edge of
-// the frame, so dragging its left edge resizes the search field, never under
-// kFindBarMinEditDx and never past the frame's left edge
+// One end of the bar is pinned to the frame. Drag the other to resize.
 void FindBarView::OnGripDrag(FindBarView* self, gp::Ctx* cx, const gp::DragMoveEvent* ev) {
     MainWindow* win = self->win;
     if (!IsMainWindowValidAndNotClosing(win) || !win->findBar || !win->findBar->ui) {
@@ -402,9 +432,11 @@ void FindBarView::OnGripDrag(FindBarView* self, gp::Ctx* cx, const gp::DragMoveE
         return;
     }
     int currDx = FindBarEditDx(bar);
-    float left = ev->event.x - ui->gripGrabDx;
-    int dx = currDx + (int)(ui->cardBounds.x - left);
-    int maxDx = currDx + (int)ui->cardBounds.x;
+    bool onLeft = FindBarOnLeft(win);
+    float space = onLeft ? win->frameRc.dx - ui->cardBounds.Right() : ui->cardBounds.x;
+    float mouse = onLeft ? win->frameRc.dx - ev->event.x : ev->event.x;
+    int dx = currDx + (int)(space - mouse + ui->gripGrabDx);
+    int maxDx = currDx + (int)space;
     dx = limitValue(dx, DpiScale(kFindBarMinEditDx), std::max(DpiScale(kFindBarMinEditDx), maxDx));
     if (dx == currDx) {
         return;
@@ -466,6 +498,10 @@ void FindBarView::OnCmd(FindBarView* self, gp::Ctx* cx, const gp::ClickEvent*, i
             break;
         case CmdFindToggleMatchWholeWord:
             FindToggleMatchWholeWord(win);
+            break;
+        case CmdFindReplace:
+        case CmdFindRedact:
+            ShowPdfLayoutDialog(win, (int)cmdId);
             break;
         case kFindBarPinCmdId:
             ToggleFloatingFindUI(win);
@@ -562,12 +598,17 @@ gp::El* FindBarBuild(MainWindow* win, gp::Ctx* cx) {
     int rowPx = AppShellDpiPx(win, kFindBarRowPx);
     float pad = (float)AppShellDpiPx(win, kFindBarPadding);
     float gap = (float)AppShellDpiPx(win, kFindBarGap);
-    gp::El* card =
-        gp::Div(cx->a)->FlexRow()->ItemsCenter()->Gap(gap)->Pad(pad)->Bg(th.tokens.popover)->Border(1, th.border);
+    gp::El* card = gp::Div(cx->a)
+                       ->FlexRowDir(cx->app)
+                       ->ItemsCenter()
+                       ->Gap(gap)
+                       ->Pad(pad)
+                       ->Bg(th.tokens.popover)
+                       ->Border(1, th.border);
 
     // orig's ApplyFindHistory
     FindBarUI* ui = bar->ui;
-    const StrVec& history = FindHistory();
+    const StrVec& history = FindHistory(win);
     Str first = len(history) > 0 ? history[0] : Str{};
     if (!ui->ddHistory.app) {
         ui->ddHistory.Init(cx->app);
@@ -607,12 +648,19 @@ gp::El* FindBarBuild(MainWindow* win, gp::Ctx* cx) {
     card->Child(BarButton(bar, cx, StrL("find-word"), gp::IconName::None, {},
                           AppendCmdAccel(Tr("Match Whole Word"), CmdFindToggleMatchWholeWord),
                           CmdFindToggleMatchWholeWord, win->findMatchWholeWord, rowPx, gIconMatchWholeWord));
+    if (!OS_WASM && win->CurrentTab() && IsPdfDoc(win->CurrentTab())) {
+        card->Child(BarButton(bar, cx, StrL("find-replace"), gp::IconName::None, {},
+                              AppendCmdAccel(Tr("Find and Replace"), CmdFindReplace), CmdFindReplace, false, rowPx,
+                              gIconEditAnnotations));
+        card->Child(BarButton(bar, cx, StrL("find-redact"), gp::IconName::None, {}, Tr("Find and Redact"),
+                              CmdFindRedact, false, rowPx, gIconAnnotRedact));
+    }
     card->Child(BarButton(bar, cx, StrL("find-pin"), gp::IconName::ExternalLink, {}, Tr("Open in a window"),
                           kFindBarPinCmdId, false, rowPx));
     card->Child(
         BarButton(bar, cx, StrL("find-close"), gp::IconName::Close, {}, Tr("Close"), kFindBarCloseCmdId, false, rowPx));
 
-    // orig's PositionFindBar: the right edge of the frame's client area, and
+    // orig's PositionFindBar: an edge of the frame's client area, and
     // vertically centered on the toolbar's search button when there is one
     float top = (float)win->canvasRc.y + pad;
     Rect btn = GetToolbarButtonRect(win, CmdFindFirst);
@@ -621,9 +669,15 @@ gp::El* FindBarBuild(MainWindow* win, gp::Ctx* cx) {
         float barDy = (float)bar->ui->barDy;
         top = (float)btn.y + ((float)btn.dy / 2) - (barDy / 2);
     }
-    card->Absolute()->Right(pad)->Top(top)->BoundsOut(&bar->ui->cardBounds);
+    bool onLeft = FindBarOnLeft(win);
+    card->Absolute()->Top(top)->BoundsOut(&bar->ui->cardBounds);
+    if (onLeft) {
+        card->Left(pad);
+    } else {
+        card->Right(pad);
+    }
 
-    // orig's HTLEFT strip: the left edge is a sizing border
+    // orig's HTLEFT / HTRIGHT strip: the edge that isn't pinned is a sizing border
     gp::El* grip = gp::Div(cx->a)
                        ->W((float)AppShellDpiPx(win, kFindBarResizeGripDx))
                        ->H(gp::kFill)
@@ -632,7 +686,12 @@ gp::El* FindBarBuild(MainWindow* win, gp::Ctx* cx) {
                        ->OnMouseDown(gp::ListenTo(bar->ui->view, &FindBarView::OnGripDown))
                        ->OnDrag(GStrL("sumatra-find-grip"))
                        ->OnDragMove(gp::ListenTo(bar->ui->view, &FindBarView::OnGripDrag));
-    grip->Absolute()->Left(0)->Top(0);
+    grip->Absolute()->Top(0);
+    if (onLeft) {
+        grip->Right(0);
+    } else {
+        grip->Left(0);
+    }
     card->Child(grip);
 
     if (bar->wantFocus) {
@@ -664,4 +723,8 @@ bool IsFindHistoryOpen(MainWindow* win) {
     return FindWindowHistoryOpen(win);
 }
 
-void FindBarSyncHistory(MainWindow*) {}
+void FindBarSyncHistory(MainWindow* win) {
+    if (win->findBar && win->findBar->ui) {
+        win->findBar->ui->historyLen = -1;
+    }
+}

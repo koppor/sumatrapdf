@@ -216,6 +216,7 @@ void ShowSettingsDialog(MainWindow* win) {
 
 // orig's SettingsWnd::OnOk
 static void SettingsOk() {
+    SettingsApplyState before = GetSettingsApplyState();
     int layoutIdx = gSettingsDlg.ddLayout.sel;
     int nLayout = len(gSettingsDlg.ddLayout.titles);
     if (layoutIdx >= 0 && nLayout > 0 && layoutIdx == nLayout - 1) {
@@ -239,13 +240,11 @@ static void SettingsOk() {
          gSettings->defaultZoomFloat, (int)gSettings->showToc, (int)gSettings->useTabs);
 
     if (!SettingsRememberOpenedFiles()) {
-        FileHistoryClear(true);
+        FileHistoryClear(false);
         EmptyThumbnailCacheDirectory();
     }
     UpdateDocumentColors();
-    // note: ideally we would also update state for useTabs changes but that's complicated since
-    // to do it right we would have to convert tabs to windows
-    ApplySettingsToOpenWindows();
+    ApplyChangedSettingsAndRelayout(before);
     ScheduleSaveSettings();
     MaybeRedrawHomePage();
     CloseSettingsDialog();

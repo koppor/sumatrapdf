@@ -28,7 +28,10 @@ int SidebarIconDy(MainWindow*);
 int SidebarFilterFont(MainWindow*);
 // the same favorites pane, filling the canvas (the Favorites tab)
 gpui::El* SidebarBuildFavTab(MainWindow*, gpui::Ctx*);
+void SidebarLanguageChanged(MainWindow*);
+bool SidebarLanguageMatches(MainWindow*);
 void SidebarDelete(MainWindow*);
+void SidebarRefreshThumbnails(MainWindow*);
 void SidebarRefreshThumbnailPage(MainWindow*, int pageNo);
 TempStr SidebarThumbnailsResultTemp(int* exitCodeOut);
 
@@ -38,6 +41,7 @@ TocItem* SidebarTocSelection(MainWindow*);
 // expand the item's ancestors and scroll it into view
 void SidebarRevealTocItem(MainWindow*, TocItem*);
 void SidebarSetTocFilterText(MainWindow*, Str);
+void SidebarClearTocItems(MainWindow*);
 TempStr SidebarTocFilterTextTemp(MainWindow*);
 void SidebarSetTocRtl(MainWindow*, bool);
 
@@ -46,13 +50,14 @@ void SidebarSetFavModel(MainWindow*, FavTreeModel*);
 FavTreeModel* SidebarFavModel(MainWindow*);
 TempStr SidebarFavFilterTextTemp(MainWindow*);
 void SidebarFocusFavorites(MainWindow*);
+void SidebarFocusBookmarks(MainWindow*);
 void SidebarFocusTop(MainWindow*);
 void SidebarToggleThumbnails(MainWindow*);
 void SidebarToggleBookmarks(MainWindow*);
 void SidebarToggleFavorites(MainWindow*);
 void SidebarToggleLayers(MainWindow*);
 bool SidebarHasLayers(MainWindow*);
-bool SidebarOnKeyDown(MainWindow*, int vkey, bool ctrl, bool shift, bool alt);
+bool SidebarOnKeyDown(MainWindow*, int vkey, bool ctrl, bool shift, bool alt, bool held);
 // a typed character while a tree has the keyboard: the native tree's type-ahead
 bool SidebarOnChar(MainWindow*, u32 ch);
 // orig's WM_CONTEXTMENU from the keyboard while a tree has the focus: the
@@ -69,6 +74,8 @@ enum class SidebarSlot;
 bool SidebarPanelVisible(MainWindow*, SidebarSlot);
 bool SidebarPanelHasFocus(MainWindow*, SidebarSlot);
 bool SidebarHasFocus(MainWindow*);
+// the search field of Bookmarks or Favorites has the keyboard
+bool SidebarFilterHasFocus(MainWindow*, SidebarContent);
 bool SidebarMenuOpen(MainWindow*, gpui::Ctx* cx);
 void SidebarFocusPanel(MainWindow*, SidebarSlot);
 Pixmap* RenderPageThumb(EngineBase* engine, int pageNo, Location loc, int rotation);

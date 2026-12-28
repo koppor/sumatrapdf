@@ -1527,6 +1527,12 @@ svg_parse_font_attributes(fz_context *ctx, svg_document *doc, fz_xml *node, svg_
 		fz_rethrow(ctx);
 }
 
+static int
+svg_length_is_auto(const char *att)
+{
+	return att == NULL || strchr(att, '%') != NULL;
+}
+
 static void
 svg_run_svg(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, const svg_state *inherit_state)
 {
@@ -1550,6 +1556,12 @@ svg_run_svg(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, co
 		}
 
 		svg_parse_viewport(ctx, doc, root, &local_state);
+		/* SumatraPDF: the size svg_parse_document_bounds() took from the viewBox (#6725) */
+		if (root == doc->root && doc->is_inline && viewbox_att && (svg_length_is_auto(w_att) || svg_length_is_auto(h_att)))
+		{
+			local_state.viewport_w = doc->width;
+			local_state.viewport_h = doc->height;
+		}
 		svg_parse_viewbox(ctx, doc, root, &local_state);
 		svg_parse_common(ctx, doc, root, &local_state);
 
@@ -1767,12 +1779,6 @@ svg_image_intrinsic_size(fz_image *img, float *w, float *h)
 		*h = ih * (*w) / iw;
 }
 
-static int
-svg_length_is_auto(const char *att)
-{
-	return att == NULL || strchr(att, '%') != NULL;
-}
-
 /* First <image> with no width and no height. Nested <svg> is its own viewport. */
 static int
 svg_unsized_image_box(fz_context *ctx, svg_document *doc, fz_xml *node, float *w, float *h)
@@ -1814,6 +1820,7 @@ svg_run_image(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, 
 	svg_state local_state;
 	float x=0, y=0, w=0, h=0;
 	fz_image *img = NULL;
+	int clipped = 0;
 
 	char *href_att = fz_xml_att_alt(root, "xlink:href", "href");
 	char *x_att = fz_xml_att(root, "x");
@@ -1823,6 +1830,7 @@ svg_run_image(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, 
 
 	svg_begin_state(ctx, &local_state, inherit_state);
 	fz_var(img);
+	fz_var(clipped);
 	fz_try(ctx)
 	{
 		svg_parse_common(ctx, doc, root, &local_state);
@@ -1847,6 +1855,48 @@ svg_run_image(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, 
 		if (w <= 0 || h <= 0)
 			break; // out of try-catch
 
+		/* SumatraPDF: preserveAspectRatio, by default "xMidYMid meet", fits
+		 * the image in its box keeping its aspect ratio, aligned; "slice"
+		 * fills the box and is clipped to it. The image was stretched to the
+		 * box. (Idea from Vira Reader.) */
+		{
+			char *par_att = fz_xml_att(root, "preserveAspectRatio");
+			int align_x = 1, align_y = 1;
+			int preserve = svg_parse_preserve_aspect_ratio(par_att ? par_att : "xMidYMid meet", &align_x, &align_y);
+			float iw = img->w, ih = img->h;
+			int orientation = fz_image_orientation(ctx, img);
+			/* turned by 90 or 270 degrees: the image shows h x w */
+			if (orientation == 2 || orientation == 4 || orientation == 6 || orientation == 8)
+			{
+				iw = img->h;
+				ih = img->w;
+			}
+			if (preserve && iw > 0 && ih > 0)
+			{
+				int slice = par_att && strstr(par_att, "slice") != NULL;
+				float s = slice ? fz_max(w / iw, h / ih) : fz_min(w / iw, h / ih);
+				float fit_w = iw * s, fit_h = ih * s;
+				if (slice)
+				{
+					fz_path *path = fz_new_path(ctx);
+					fz_try(ctx)
+					{
+						fz_rectto(ctx, path, x, y, x + w, y + h);
+						fz_clip_path(ctx, dev, path, 0, local_state.transform, fz_infinite_rect);
+						clipped = 1;
+					}
+					fz_always(ctx)
+						fz_drop_path(ctx, path);
+					fz_catch(ctx)
+						fz_rethrow(ctx);
+				}
+				x += (w - fit_w) * align_x / 2;
+				y += (h - fit_h) * align_y / 2;
+				w = fit_w;
+				h = fit_h;
+			}
+		}
+
 		local_state.transform = fz_concat(fz_translate(x, y), local_state.transform);
 		local_state.transform = fz_concat(fz_scale(w, h), local_state.transform);
 		local_state.transform = fz_concat(fz_image_orientation_matrix(ctx, img), local_state.transform);
@@ -1854,6 +1904,8 @@ svg_run_image(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, 
 	}
 	fz_always(ctx)
 	{
+		if (clipped)
+			fz_pop_clip(ctx, dev);
 		fz_drop_image(ctx, img);
 		svg_end_state(ctx, &local_state);
 	}
@@ -2295,6 +2347,27 @@ svg_parse_document_bounds(fz_context *ctx, svg_document *doc, fz_xml *root)
 		doc->height = DEF_HEIGHT;
 		if (h_att)
 			doc->height = svg_parse_length(h_att, doc->height, DEF_FONTSIZE);
+	}
+
+	/* SumatraPDF: the CSS box of an <svg> in HTML isn't known here. Take a
+	 * percentage or missing side from the viewBox, not from a letter page,
+	 * so that no padding is drawn around the viewBox (#6725). */
+	if (doc->is_inline && viewbox_att && (svg_length_is_auto(w_att) || svg_length_is_auto(h_att)))
+	{
+		float min_x, min_y, box_w, box_h;
+		svg_lex_viewbox(viewbox_att, &min_x, &min_y, &box_w, &box_h);
+		if (box_w > 0 && box_h > 0)
+		{
+			if (!svg_length_is_auto(w_att) && doc->width > 0)
+				doc->height = doc->width * box_h / box_w;
+			else if (!svg_length_is_auto(h_att) && doc->height > 0)
+				doc->width = doc->height * box_w / box_h;
+			else
+			{
+				doc->width = box_w;
+				doc->height = box_h;
+			}
+		}
 	}
 
 	/* SumatraPDF: no viewBox and a percentage size. An unsized <image>

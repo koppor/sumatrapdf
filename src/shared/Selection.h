@@ -76,6 +76,16 @@ void OnSelectionStart(MainWindow* win, int x, int y, WPARAM key, bool forceRect 
 #endif
 void OnSelectionStop(MainWindow* win, int x, int y, bool aborted);
 TempStr GetSelectedTextTemp(WindowTab* tab, Str lineSep, bool& isTextOnlySelectionOut);
+
+// Ctrl+double-click: put back the text selection the double-click's first
+// (Ctrl+)click dropped, as ranges the word is added to. false if there was none
+bool RestoreSelectionToAddTo(MainWindow* win);
+
+// tell the application in DdeNotifyServer (if any) about a finished text
+// selection, or a click on a page at pt (the page's own units).
+// In SearchAndDDECommon.cpp
+void DdeNotifyTextSelected(MainWindow* win);
+void DdeNotifyPageClicked(MainWindow* win, int pageNo, PointF pt);
 #if defined(SUMATRA_NG)
 Pixmap* RenderSelectionsAsPixmap(DisplayModel* dm, const Vec<SelectionOnPage>& selections);
 #endif

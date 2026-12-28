@@ -269,7 +269,7 @@ bool FindWindowWnd::Create(MainWindow* mainWin) {
         CbSetCueBanner(edit, Tr("Find"));
         edit->onTextChanged = MkMethod0<FindWindowWnd, &FindWindowWnd::OnTextChanged>(this);
         edit->onCloseUp = MkMethod0<FindWindowWnd, &FindWindowWnd::OnHistoryCommitted>(this);
-        ApplyFindHistory(edit);
+        ApplyFindHistory(win, edit);
     }
 
     {
@@ -303,12 +303,12 @@ bool FindWindowWnd::Create(MainWindow* mainWin) {
     CreateButtons();
 
     {
-        auto* c = new VirtListBox();
+        auto* c = new VirtListBox(IsUIRtl());
         c->dpi = GetDpi();
         c->font = platformFont;
         c->onDrawItem = MkMethod1<FindWindowWnd, VirtListBox::DrawItemEvent*, &FindWindowWnd::DrawResultItem>(this);
         c->onSelectionChanged = MkMethod0<FindWindowWnd, &FindWindowWnd::OnResultSelected>(this);
-        c->onDoubleClick = MkMethod0<FindWindowWnd, &FindWindowWnd::OnResultSelected>(this);
+        c->onDoubleClick = MkFunc1(+[](FindWindowWnd* w, Point) { w->OnResultSelected(); }, this);
         c->SetModel(new FindResultsModel(win));
         results = c;
     }
@@ -335,6 +335,7 @@ void FindWindowWnd::BuildLayout() {
     auto* tools = new HBox();
     toolsLayout = tools;
     tools->alignCross = CrossAxisAlign::CrossCenter;
+    tools->rtl = IsUIRtl();
     tools->gap = status->font->averageCharWidth;
     statusBox = new MinDxBox(status, FindStatusDx(status->font, 0, false));
     tools->AddChild(statusBox);
@@ -347,11 +348,13 @@ void FindWindowWnd::BuildLayout() {
     header->alignCross = CrossAxisAlign::CrossCenter;
     header->colGap = gap;
     header->rowGap = gap;
+    header->rtl = IsUIRtl();
     header->AddChild(edit, 1);
     header->AddChild(tools);
 
     auto* pagesRow = new HBox();
     pagesRow->alignCross = CrossAxisAlign::CrossCenter;
+    pagesRow->rtl = IsUIRtl();
     pagesRow->AddChild(pagesLabel);
     pagesLabelGap = new Spacer(gap, 0);
     pagesRow->AddChild(pagesLabelGap);
@@ -495,7 +498,6 @@ void FindWindowWnd::DrawResultItem(VirtListBox::DrawItemEvent* ev) {
         return;
     }
     Gfx* gfx = ev->gfx;
-    HWND hwndList = lb->GetHwnd();
     Rect rc = ev->itemRect;
 
     // clip the whole row so a partially visible last item (LBS_NOINTEGRALHEIGHT)
@@ -521,37 +523,33 @@ void FindWindowWnd::DrawResultItem(VirtListBox::DrawItemEvent* ev) {
     rcText.x += pad;
     rcText.dx -= 2 * pad;
 
-    // Fixed-width page column (room for multi-digit labels) so the right edge
+    // Fixed-width page column (room for multi-digit labels) so the trailing edge
     // stays stable while the window is resized; long snippets ellipsize into it
     // instead of fighting a per-row measured width (#5692 / #5796).
     const FindMatch& fm = win->findMatches[ev->itemIndex];
     // ctrl is null between closing a document and loading the next one in the tab
-    TempStr pageStr = win->ctrl ? fmt("%s", win->ctrl->GetPageLabeTemp(fm.startPage)) : TempStr{};
+    TempStr pageStr = win->ctrl ? fmt("%s", win->ctrl->GetPageLabelTemp(fm.startPage)) : TempStr{};
     int pageGap = DpiScale(10);
     int pageColDx = DpiScale(40);
     Size pageSize = gfx->MeasureText(pageStr, lb->font);
     pageColDx = std::max(pageSize.dx + DpiScale(4), pageColDx);
-    Rect rcPage = rcText;
-    rcPage.x = std::max(rcText.x, rcText.x + rcText.dx - pageColDx);
-    rcPage.dx = rcText.x + rcText.dx - rcPage.x;
-
-    // snippet on the left, with the matched term highlighted
+    bool rtl = lb->isRtl;
     Rect rcSnippet = rcText;
-    rcSnippet.dx = std::max(0, rcPage.x - pageGap - rcSnippet.x);
+    Rect rcPage = VirtListBox::TakeColumn(rcSnippet, pageColDx, pageGap, rtl);
     if (rcSnippet.dx > 0) {
-        u32 drawFmt = gfxTextEllipsis | gfxTextVCenter | gfxTextLeft;
+        u32 drawFmt = gfxTextEllipsis | gfxTextVCenter | (rtl ? gfxTextRight | gfxTextRtl : gfxTextLeft);
         // clip snippet drawing so match highlights cannot bleed into the page
         // number column when the floating window is narrow (issue #5736); it
         // nests, so the outer row clip stays in effect afterwards
         gfx->PushClip(rcSnippet);
-        DrawMaybeHighlightedText(gfx, rcSnippet, fm.snippet, filterWords, hlScratch, colBg, false,
-                                 win->findMatchWholeWord, drawFmt, lb->font, colText);
+        DrawMaybeHighlightedText(gfx, rcSnippet, fm.snippet, filterWords, hlScratch, colBg, win->findMatchWholeWord,
+                                 drawFmt, lb->font, colText);
         gfx->PopClip();
     }
 
     // repaint the page column on top in case a prior draw left stray pixels
     gfx->FillRect(rcPage, colBg);
-    u32 pageFmt = gfxTextEllipsis | gfxTextVCenter | gfxTextRight;
+    u32 pageFmt = gfxTextEllipsis | gfxTextVCenter | (rtl ? gfxTextLeft : gfxTextRight);
     gfx->DrawText(pageStr, rcPage, pageFmt, lb->font, AccentColor(colText, 80));
 
     gfx->PopClip();
@@ -795,7 +793,13 @@ void FindWindowWnd::OnKeyDown(KeyEvent* ev) {
             break;
         }
         case VK_F3: {
-            FindNextOrPrev(!ev->isShift);
+            // only when it is bound to them: Shortcuts can bind it to another
+            // command, which its accelerator runs (#6722)
+            int cmd = SafeAcceleratorCmd(VK_F3, ev->isCtrl, ev->isShift, ev->isAlt, false, GetMarkupSelection(win));
+            if (cmd != CmdFindNext && cmd != CmdFindPrev) {
+                break;
+            }
+            FindNextOrPrev(cmd == CmdFindNext);
             ev->didHandle = true;
             break;
         }
@@ -908,7 +912,17 @@ static void PositionFindWindow(FindWindowWnd* w) {
     SetWindowPos(w->hwnd, HWND_TOP, r.x, r.y, r.dx, r.dy, SWP_NOACTIVATE);
 }
 
-void ShowFindWindow(MainWindow* win) {
+void SetTabFindWindowInputs(MainWindow* win, Str text, Str pages) {
+    if (auto* w = win->findWindow) {
+        w->suppressTextChanged = true;
+        w->edit->SetText(text);
+        w->editPages->SetText(pages);
+        w->suppressTextChanged = false;
+        w->savedSelPage = -1;
+    }
+}
+
+void ShowFindWindow(MainWindow* win, bool focus) {
     // hiding the bar aborts a running search or count (e.g. -search); restart below
     bool wasFinding = win->findThread != nullptr;
     bool wasCounting = win->findCountThread != nullptr;
@@ -943,9 +957,15 @@ void ShowFindWindow(MainWindow* win) {
     Rect wr = HwndWindowRect(w->hwnd);
     w->UpdateDpi(DpiGetForPoint(wr.x + (wr.dx / 2), wr.y + (wr.dy / 2)));
     w->Layout();
-    ShowWindow(w->hwnd, SW_SHOW);
-    win->findEdit->SetFocus();
-    CbEditSelectAll(win->findEdit);
+    ShowWindow(w->hwnd, focus ? SW_SHOW : SW_SHOWNOACTIVATE);
+    if (focus) {
+        win->findEdit->SetFocus();
+        CbEditSelectAll(win->findEdit);
+    }
+    if (!focus) {
+        // Restoring a tab: its cached rows and selection are installed next.
+        return;
+    }
     // populate the results list: show what's cached, and (re)run the search for
     // the current term so snippets get built now that the window is visible
     w->RefreshResults();
@@ -969,7 +989,7 @@ void ShowFindWindow(MainWindow* win) {
     }
 }
 
-void HideFindWindow(MainWindow* win) {
+void HideFindWindow(MainWindow* win, bool switchingTab) {
     if (!win->findWindow) {
         return;
     }
@@ -980,7 +1000,7 @@ void HideFindWindow(MainWindow* win) {
     ClearFindMatches(win);
     // drop the active TextSearch hit so closing find clears the highlight;
     // F3 still works (FindNext re-searches) and paints the new hit (#5802)
-    if (DisplayModel* dm = win->AsFixed()) {
+    if (DisplayModel* dm = win->AsFixed(); dm && !switchingTab) {
         if (dm->textSearch) {
             dm->textSearch->Reset();
         }
@@ -1038,6 +1058,39 @@ void FindWindowSetMatchWholeWordChecked(MainWindow* win, bool checked) {
     FindWindowSetBtnChecked(win, kBtnMatchWholeWord, checked);
 }
 
+bool FindWindowLanguageMatches(MainWindow* win) {
+    auto* w = win->findWindow;
+    if (!w) {
+        return true;
+    }
+    WCHAR cue[256]{};
+    SendMessageW(w->edit->hwnd, CB_GETCUEBANNER, (WPARAM)cue, dimof(cue));
+    if (!str::Eq(ToUtf8Temp(cue), Tr("Find")) || !str::Eq(HwndGetTextTemp(w->hwnd), Tr("Find"))) {
+        return false;
+    }
+    for (auto* b : w->btns) {
+        if (!str::Eq(b->tooltip, FindWindowButtonTooltip(b->id))) {
+            return false;
+        }
+    }
+    int n = win->ctrl ? std::max(win->ctrl->PageCount(), 1) : 1;
+    return str::Eq(w->pagesLabel->s, fmt(Tr("Limit to pages 1-%d:").s, n));
+}
+
+void FindWindowLanguageChanged(MainWindow* win) {
+    auto* w = win->findWindow;
+    if (!w) {
+        return;
+    }
+    CbSetCueBanner(w->edit, Tr("Find"));
+    for (auto* b : w->btns) {
+        b->SetTooltip(FindWindowButtonTooltip(b->id));
+    }
+    HwndSetText(w->hwnd, Tr("Find"));
+    WindowSetRtl(w, IsUIRtl());
+    FindWindowUpdatePagesLabel(win);
+}
+
 // repopulate the results list from win->findMatches (no-op if not visible).
 // allowNavigation=false for streamed partial updates: don't navigate the
 // document (navigation would cancel the in-flight count scan)
@@ -1081,7 +1134,7 @@ int FindWindowFontHeight(MainWindow* win) {
 
 void FindWindowSyncHistory(MainWindow* win) {
     if (win && win->findWindow && win->findWindow->edit) {
-        ApplyFindHistory(win->findWindow->edit);
+        ApplyFindHistory(win, win->findWindow->edit);
     }
 }
 

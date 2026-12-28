@@ -11,16 +11,18 @@
 
 #include "Theme.h"
 #include "FilterHighlightDraw.h"
-// the underlay of a matched range: a tint of the accent on the default
-// theme, a shade of the row on the others
-constexpr u8 kFilterMatchAlpha = 72;
 
-static void FillFilterMatchRect(Gfx* gfx, const Rect& r, Color bg) {
+// Ink that stays readable on a solid highlight underlay (black on yellow).
+static Color TextColorContrasting(Color bg) {
+    int lum = (GetRValue(bg) * 299 + GetGValue(bg) * 587 + GetBValue(bg) * 114) / 1000;
+    return lum >= 140 ? kColBlack : kColWhite;
+}
+
+static Color FilterMatchBgColor(Color bg) {
     if (IsCurrentThemeDefault()) {
-        gfx->FillRects(&r, 1, ThemeAccentColor(), kFilterMatchAlpha);
-        return;
+        return kColYellow;
     }
-    gfx->FillRect(r, AccentColor(bg, 40));
+    return AccentColor(bg, 40);
 }
 
 // approximate "is this UTF-8 byte part of a word character?": any byte >= 0x80
@@ -30,11 +32,11 @@ static bool IsWordByte(u8 b) {
     if (b >= 0x80) {
         return true;
     }
-    return IsCharAlphaNumericW((WCHAR)b) || b == '_';
+    return IsAlNumW(b) || b == '_';
 }
 
 void DrawMaybeHighlightedText(Gfx* gfx, Rect rc, Str text, const StrVec& filterWords, Vec<u8>& highlighted, Color colBg,
-                              bool isRtl, bool matchWholeWord, u32 drawFlags, PlatformFont* font, Color colText) {
+                              bool matchWholeWord, u32 drawFlags, PlatformFont* font, Color colText) {
     int nWords = len(filterWords);
     if (nWords == 0) {
         gfx->DrawText(text, rc, drawFlags, font, colText);
@@ -78,91 +80,29 @@ void DrawMaybeHighlightedText(Gfx* gfx, Rect rc, Str text, const StrVec& filterW
         }
     }
 
-    // collect contiguous highlighted ranges (up to 16)
-    struct ByteRange {
-        int start;
-        int end;
-    };
-    ByteRange byteRanges[16];
-    int nRanges = 0;
-    {
-        int pos = 0;
-        while (pos < textLen && nRanges < 16) {
-            if (hl[pos]) {
-                int start = pos;
-                while (pos < textLen && hl[pos]) {
-                    pos++;
-                }
-                byteRanges[nRanges++] = {start, pos};
-            } else {
-                pos++;
-            }
+    // Map the UTF-8 match mask to the indices used by DirectWrite and GDI+.
+    // Measure ranges in the final layout: the logical prefix of a match
+    // need not be to its left (or even contiguous) in bidirectional text.
+    GfxTextHighlights matches;
+    matches.color = FilterMatchBgColor(colBg);
+    int pos = 0;
+    int units = 0;
+    while (pos < textLen && matches.count < dimof(matches.ranges)) {
+        bool hit = hl[pos] != 0;
+        int start = units;
+        do {
+            units += Utf8CodepointNext(text, pos) > 0xffff ? 2 : 1;
+        } while (pos < textLen && (hl[pos] != 0) == hit);
+        if (hit) {
+            matches.ranges[matches.count++] = {start, units - start};
         }
     }
-
-    // measure the string for RTL positioning and the underlay's height
-    Size sizeTotal = gfx->MeasureText(text, font);
-    int strOriginX = rc.x;
-    if (isRtl) {
-        strOriginX = rc.x + rc.dx - sizeTotal.dx;
-    }
-    // the underlay covers the text's line, not the whole row
-    int hlY = rc.y;
-    int hlDy = rc.dy;
-    if ((drawFlags & gfxTextVCenter) && sizeTotal.dy < rc.dy) {
-        hlY = rc.y + ((rc.dy - sizeTotal.dy) / 2);
-        hlDy = sizeTotal.dy;
-    }
-
-    // compute pixel rectangles for each highlighted range
-    Rect highlightRects[16];
-    for (int i = 0; i < nRanges; i++) {
-        Size sizeStart = gfx->MeasureText(Str(text.s, byteRanges[i].start), font);
-        Size sizeEnd = gfx->MeasureText(Str(text.s, byteRanges[i].end), font);
-        highlightRects[i] = {strOriginX + sizeStart.dx, hlY, sizeEnd.dx - sizeStart.dx, hlDy};
-    }
-
-    // draw highlight background rectangles for matches
-    for (int i = 0; i < nRanges; i++) {
-        // highlightRects are computed from the full (untruncated) string, but
-        // the text is drawn clipped/ellipsized to rc. Clip to rc so a match
-        // in the truncated-away tail doesn't paint a stray box outside the label.
-        Rect clipped = highlightRects[i].Intersect(rc);
-        if (!clipped.IsEmpty()) {
-            FillFilterMatchRect(gfx, clipped, colBg);
-        }
-    }
-
-    // draw the whole string at once over the highlights
-    gfx->DrawText(text, rc, drawFlags, font, colText);
+    gfx->DrawText(text, rc, drawFlags, font, colText, matches.count ? &matches : nullptr);
 }
 
-// Sample the row background the TreeView already painted (indent/icon strip).
-// Falls back to kColorUnset if GetPixel fails.
-static Color SamplePaintedRowBackground(HDC hdc, Rect itemRc) {
-    if (itemRc.IsEmpty()) {
-        return kColorUnset;
-    }
-    int x = itemRc.x + 2;
-    if (x >= itemRc.x + itemRc.dx) {
-        x = itemRc.x;
-    }
-    int y = itemRc.y + (itemRc.dy / 2);
-    Color c = GetPixel(hdc, x, y);
-    if (c == CLR_INVALID) {
-        return kColorUnset;
-    }
-    return c;
-}
-
-// Colors for clearing/redrawing a TreeView label after default paint.
-// Selected+focus: system highlight. Selected unfocused: themed accent of
-// treeBg (not COLOR_BTNFACE — unreadable with light text in dark mode).
-// Non-selected: sample the painted row / treeBg / theme control bg.
-// treeBg/treeTxt are TreeView::bgColor/textColor (may be unset).
-// itemRc is the full row rect (TreeView_GetItemRect with textOnly=FALSE).
-void ResolveTreeFilterItemColors(HDC hdc, Rect itemRc, Color treeBg, Color treeTxt, bool isSelected, bool hasFocus,
-                                 Color* bgOut, Color* txtOut) {
+// Horizontal scrolling can move text into the indent, so use the tree's configured background.
+void ResolveTreeFilterItemColors(Color treeBg, Color treeTxt, bool isSelected, bool hasFocus, Color* bgOut,
+                                 Color* txtOut) {
     if (!bgOut || !txtOut) {
         ReportIf(true);
         return;
@@ -172,29 +112,9 @@ void ResolveTreeFilterItemColors(HDC hdc, Rect itemRc, Color treeBg, Color treeT
         *txtOut = GetSysColor(COLOR_HIGHLIGHTTEXT);
         return;
     }
-    if (isSelected) {
-        // Selected but unfocused (or multi-match "current page" rows): use a
-        // subtle accent of the themed tree background. Explorer-themed TreeView
-        // inactive selection is often a light gray even in dark mode; combined
-        // with light theme text that made the initial bookmark highlight
-        // unreadable (issue #5848). COLOR_BTNFACE has the same problem when
-        // system colors are not fully remapped.
-        Color base = !IsSpecialColor(treeBg) ? treeBg : ThemeControlBackgroundColor();
-        *bgOut = AccentColor(base, 40);
-        *txtOut = IsSpecialColor(treeTxt) ? ThemeWindowTextColor() : treeTxt;
-        return;
-    }
-
-    // Non-selected: match the already-painted themed row, not COLOR_WINDOW
-    // (white), which washed out dark/blue-ish sidebar backgrounds.
-    Color sampled = SamplePaintedRowBackground(hdc, itemRc);
-    if (!IsSpecialColor(sampled)) {
-        *bgOut = sampled;
-    } else if (!IsSpecialColor(treeBg)) {
-        *bgOut = treeBg;
-    } else {
-        *bgOut = ThemeControlBackgroundColor();
-    }
+    Color base = IsSpecialColor(treeBg) ? ThemeControlBackgroundColor() : treeBg;
+    // Theme the unfocused selection to keep dark-mode text legible (#5848).
+    *bgOut = isSelected ? AccentColor(base, 40) : base;
     *txtOut = IsSpecialColor(treeTxt) ? ThemeWindowTextColor() : treeTxt;
 }
 
@@ -225,7 +145,8 @@ static Size MeasureStyledTextPrefix(Gfx* gfx, Str text, int prefixLen, PlatformF
 // the tree's font (WM_GETFONT) so extents match the control's text; pass nullptr
 // to keep the HDC font.
 void DrawTreeItemFilterHighlight(Gfx* gfx, Rect labelRect, Str text, const StrVec& filterWords, Color bgCol,
-                                 Color txtCol, PlatformFont* font, int boldTextOffset, int boldTextLen) {
+                                 Color txtCol, PlatformFont* font, bool clearLabel, int boldTextOffset,
+                                 int boldTextLen) {
     // TreeView has already painted the row. We repaint only the text label:
     // solid bg (selection or window) so themed double-draw artifacts go away,
     // yellow/accent underlays for each match word, then the string in runs so
@@ -303,25 +224,30 @@ void DrawTreeItemFilterHighlight(Gfx* gfx, Rect labelRect, Str text, const StrVe
         textTop = std::max(textTop, labelRect.y);
     }
 
-    // clear label so we do not stack on top of the control's text
+    // Favorites still has the native label here. Bookmarks already cleared
+    // the whole row and may have painted a themed hover background (#6748).
     if (hasBold) {
         labelRect.dx = std::max(labelRect.dx, sizeFull.dx);
     }
-    gfx->FillRect(labelRect, bgCol);
+    if (clearLabel) {
+        gfx->FillRect(labelRect, bgCol);
+    }
 
+    Color highlightCol = FilterMatchBgColor(bgCol);
     for (int i = 0; i < nRanges; i++) {
         Size sizeStart = MeasureStyledTextPrefix(gfx, text, byteRanges[i].start, font, boldFont, boldStart, boldEnd);
         Size sizeEnd = MeasureStyledTextPrefix(gfx, text, byteRanges[i].end, font, boldFont, boldStart, boldEnd);
         Rect hr{labelRect.x + sizeStart.dx, textTop, sizeEnd.dx - sizeStart.dx, textBottom - textTop};
         Rect clipped = hr.Intersect(labelRect);
         if (!clipped.IsEmpty()) {
-            FillFilterMatchRect(gfx, clipped, bgCol);
+            gfx->FillRect(clipped, highlightCol);
         }
     }
 
-    // the underlay is a tint, so a match keeps the row's text color. Prefix
-    // extents keep run x positions aligned with underlays.
-    Color matchTxtCol = txtCol;
+    // Draw non-match runs in the row text color (white when selected+focused);
+    // match runs use ink that contrasts with the underlay so yellow+white does
+    // not wash out. Prefix extents keep run x positions aligned with underlays.
+    Color matchTxtCol = TextColorContrasting(highlightCol);
     int pos = 0;
     while (pos < textLen) {
         bool isHl = hl[pos] != 0;

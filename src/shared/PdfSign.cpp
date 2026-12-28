@@ -39,6 +39,36 @@ extern "C" {
 #include "base/GuessFileType.h"
 #include "EngineAll.h"
 #include "EngineMupdf.h"
+#include "ImageReader.h"
+
+#if OS_WIN
+static TempStr SignerSha256Temp(pdf_pkcs7_signer* signer) {
+    u8 hash[32];
+    if (!pkcs7_windows_signer_sha256(signer, hash)) {
+        return {};
+    }
+    return str::MemToHexTemp(Str((char*)hash, sizeofi(hash)));
+}
+
+TempStr SigningCertificateSha256Temp(Str path, Str password) {
+    auto* ctx = fz_new_context_windows(kFzStoreUnlimited);
+    if (!ctx) {
+        return {};
+    }
+    pdf_pkcs7_signer* signer = nullptr;
+    fz_var(signer);
+    fz_try(ctx) {
+        signer = pkcs7_windows_read_pfx(ctx, CStrTemp(path), CStrTemp(password));
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+    }
+    TempStr result = SignerSha256Temp(signer);
+    pdf_drop_signer(ctx, signer);
+    fz_drop_context_windows(ctx);
+    return result;
+}
+#endif
 
 // True when this widget is a signature field the document's author left for
 // someone to sign, i.e. a signature field with no signature in it yet. Its
@@ -81,8 +111,8 @@ void EngineMupdfGetUnsignedSignatureFields(EngineBase* engine, StrVec& names, Ve
     if (!epdf || !epdf->pdfdoc) {
         return;
     }
-    fz_context* ctx = epdf->BaseCtx();
     ScopedRecursiveMutex scope(&epdf->docLock);
+    fz_context* ctx = epdf->BaseCtx(scope);
 
     // finding the widgets means loading every page, which is O(pages). The
     // form's field tree says up front whether any signature field exists, so
@@ -135,8 +165,8 @@ int EngineMupdfCountSignedSignatures(EngineBase* engine) {
     if (!epdf || !epdf->pdfdoc) {
         return 0;
     }
-    fz_context* ctx = epdf->BaseCtx();
     ScopedRecursiveMutex scope(&epdf->docLock);
+    fz_context* ctx = epdf->BaseCtx(scope);
     int n = 0;
     pdf_page* page = nullptr;
     fz_var(page);
@@ -244,8 +274,8 @@ bool EngineMupdfSignDocument(EngineBase* engine, const PdfSignArgs& args, Str* e
     }
     // signing changes a form field value, which can regenerate appearances and
     // run form JavaScript, so it must happen on the base context (see BaseCtx)
-    fz_context* ctx = epdf->BaseCtx();
     ScopedRecursiveMutex scope(&epdf->docLock);
+    fz_context* ctx = epdf->BaseCtx(scope);
 
     pdf_pkcs7_signer* signer = nullptr;
     pdf_annot* widget = nullptr;
@@ -275,7 +305,15 @@ bool EngineMupdfSignDocument(EngineBase* engine, const PdfSignArgs& args, Str* e
         } else {
             signer = pkcs7_windows_read_pfx(ctx, CStrTemp(args.certPath), CStrTemp(args.certPassword));
         }
+        // Check the signer we actually use, even if the configured file was
+        // replaced after the server started.
+        if (len(args.requiredSha256) && !str::EqI(args.requiredSha256, SignerSha256Temp(signer))) {
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "unauthorized signing certificate");
+        }
 #else
+        if (len(args.requiredSha256)) {
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "certificate pinning unavailable");
+        }
         if (args.certThumbprint) {
             fz_throw(ctx, FZ_ERROR_ARGUMENT, "the system certificate store is unavailable");
         }
@@ -308,20 +346,26 @@ bool EngineMupdfSignDocument(EngineBase* engine, const PdfSignArgs& args, Str* e
         // into the transform. /SumatraCertify is the DocMDP level the same
         // patch turns into the certification, inside the signed section.
         pdf_begin_operation(ctx, epdf->pdfdoc, "Prepare signature");
-        pdf_obj* wobj = pdf_annot_obj(ctx, widget);
-        if (args.lockFields || args.lockDocument) {
-            pdf_obj* lock = pdf_dict_put_dict(ctx, wobj, PDF_NAME(Lock), 2);
-            pdf_dict_put(ctx, lock, PDF_NAME(Action), PDF_NAME(All));
-            if (args.lockDocument) {
-                pdf_dict_put_int(ctx, lock, PDF_NAME(P), 1);
+        fz_try(ctx) {
+            pdf_obj* wobj = pdf_annot_obj(ctx, widget);
+            if (args.lockFields || args.lockDocument) {
+                pdf_obj* lock = pdf_dict_put_dict(ctx, wobj, PDF_NAME(Lock), 2);
+                pdf_dict_put(ctx, lock, PDF_NAME(Action), PDF_NAME(All));
+                if (args.lockDocument) {
+                    pdf_dict_put_int(ctx, lock, PDF_NAME(P), 1);
+                }
+            } else if (len(args.fieldName) == 0) {
+                pdf_dict_del(ctx, wobj, PDF_NAME(Lock));
             }
-        } else if (len(args.fieldName) == 0) {
-            pdf_dict_del(ctx, wobj, PDF_NAME(Lock));
+            if (args.certifyLevel > 0) {
+                pdf_dict_puts_drop(ctx, wobj, "SumatraCertify", pdf_new_int(ctx, args.certifyLevel));
+            }
+            pdf_end_operation(ctx, epdf->pdfdoc);
         }
-        if (args.certifyLevel > 0) {
-            pdf_dict_puts_drop(ctx, wobj, "SumatraCertify", pdf_new_int(ctx, args.certifyLevel));
+        fz_catch(ctx) {
+            pdf_abandon_operation(ctx, epdf->pdfdoc);
+            fz_rethrow(ctx);
         }
-        pdf_end_operation(ctx, epdf->pdfdoc);
         if (args.imagePath) {
             Str imgData = file::ReadFile(args.imagePath);
             if (len(imgData) == 0) {

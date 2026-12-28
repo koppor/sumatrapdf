@@ -322,7 +322,7 @@ function readDer(buf: Buffer, pos: number): { body: Buffer; raw: Buffer } {
 }
 
 // RFC 3161 token over a signature value, as a TSA issues it
-function makeTimestampToken(tsa: Cert, chain: Cert[], imprintOf: Buffer, genTime: Date): Buffer {
+export function makeTimestampToken(tsa: Cert, chain: Cert[], imprintOf: Buffer, genTime: Date): Buffer {
   const tstInfo = seq(
     int(1),
     oid(OID_TSA_POLICY),
@@ -351,6 +351,7 @@ export type PdfSignSpec = {
   // what the signature carries besides the signer; the chain's top is usually left out
   extraCerts?: Cert[];
   signingTime?: Date;
+  certify?: 1 | 2 | 3;
   timestamp?: { tsa: Cert; chain: Cert[]; time: Date; forgeImprint?: boolean };
   // in the signature's SignedData
   crls?: Buffer[];
@@ -404,22 +405,20 @@ function assemblePdf(sigDict: string, spec: PdfSignSpec): Buffer {
   return Buffer.from(body, "latin1");
 }
 
-// Writes a one-page PDF with a PAdES signature made directly with these keys.
-export function writeSignedPdf(path: string, spec: PdfSignSpec): void {
+export function appendPdfRevision(pdf: Buffer, objects: [number, string][], size: number): Buffer {
+  const prev = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(pdf.toString("latin1"))![1];
+  let body = "";
+  let xref = "xref\n";
+  for (const [num, obj] of objects) {
+    xref += `${num} 1\n${String(pdf.length + body.length).padStart(10, "0")} 00000 n \n`;
+    body += `${num} 0 obj\n${obj}\nendobj\n`;
+  }
+  const trailer = `trailer\n<< /Size ${size} /Root 1 0 R /Prev ${prev} >>\nstartxref\n${pdf.length + body.length}\n%%EOF\n`;
+  return Buffer.concat([pdf, Buffer.from(body + xref + trailer, "latin1")]);
+}
+
+export function makePdfSignature(signedBytes: Buffer, spec: PdfSignSpec): Buffer {
   const signingTime = spec.signingTime ?? new Date();
-  const placeholder = "0".repeat(CONTENTS_HEX_LEN);
-  const dict = (range: string, contents: string) =>
-    `<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /M (${pdfDate(signingTime)}) ` +
-    `/ByteRange [${range}] /Contents <${contents}> >>`;
-
-  let pdf = assemblePdf(dict(BYTE_RANGE_PLACEHOLDER, placeholder), spec);
-  const contentsAt = pdf.indexOf(`<${placeholder}>`);
-  const afterContents = contentsAt + placeholder.length + 2;
-  const fmt = (n: number) => String(n).padStart(10, "0");
-  const range = `0 ${fmt(contentsAt)} ${fmt(afterContents)} ${fmt(pdf.length - afterContents)}`;
-  pdf = assemblePdf(dict(range, placeholder), spec);
-  const signedBytes = Buffer.concat([pdf.subarray(0, contentsAt), pdf.subarray(afterContents)]);
-
   const certs = [spec.signer, ...(spec.extraCerts ?? [])];
   const archive: Buffer[] = [];
   if (spec.archivedCrls?.length) {
@@ -441,14 +440,34 @@ export function writeSignedPdf(path: string, spec: PdfSignSpec): void {
       signedAttrs,
     });
 
-  let cms = sign().cms;
-  if (spec.timestamp) {
-    const { tsa, chain, time, forgeImprint } = spec.timestamp;
-    const imprint = forgeImprint ? sha256(Buffer.from("not the signature")) : sha256(sign().signature);
-    const token = makeTimestampToken(tsa, chain, imprint, time);
-    cms = sign([attr(OID_TIMESTAMP_TOKEN, token)]).cms;
+  if (!spec.timestamp) {
+    return sign().cms;
   }
-  const hex = cms.toString("hex");
+  const { tsa, chain, time, forgeImprint } = spec.timestamp;
+  const imprint = forgeImprint ? sha256(Buffer.from("not the signature")) : sha256(sign().signature);
+  const token = makeTimestampToken(tsa, chain, imprint, time);
+  return sign([attr(OID_TIMESTAMP_TOKEN, token)]).cms;
+}
+
+// Writes a one-page PDF with a PAdES signature made directly with these keys.
+export function writeSignedPdf(path: string, spec: PdfSignSpec): void {
+  const signingTime = spec.signingTime ?? new Date();
+  const placeholder = "0".repeat(CONTENTS_HEX_LEN);
+  const certification = spec.certify
+    ? ` /Reference [<< /Type /SigRef /TransformMethod /DocMDP /TransformParams << /Type /TransformParams /P ${spec.certify} /V /1.2 >> >>]`
+    : "";
+  const dict = (range: string, contents: string) =>
+    `<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /M (${pdfDate(signingTime)}) ` +
+    `/ByteRange [${range}] /Contents <${contents}>${certification} >>`;
+
+  let pdf = assemblePdf(dict(BYTE_RANGE_PLACEHOLDER, placeholder), spec);
+  const contentsAt = pdf.indexOf(`<${placeholder}>`);
+  const afterContents = contentsAt + placeholder.length + 2;
+  const fmt = (n: number) => String(n).padStart(10, "0");
+  const range = `0 ${fmt(contentsAt)} ${fmt(afterContents)} ${fmt(pdf.length - afterContents)}`;
+  pdf = assemblePdf(dict(range, placeholder), spec);
+  const signedBytes = Buffer.concat([pdf.subarray(0, contentsAt), pdf.subarray(afterContents)]);
+  const hex = makePdfSignature(signedBytes, { ...spec, signingTime }).toString("hex");
   if (hex.length > CONTENTS_HEX_LEN) {
     throw new Error("the signature doesn't fit the /Contents placeholder");
   }

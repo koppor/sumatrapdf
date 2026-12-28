@@ -41,7 +41,37 @@ inline bool TtsTakeFlag(bool* flag) {
 void TtsStop();
 void TtsRelease();
 
+// true from TtsStop until the next utterance is actually speaking. A stop can
+// deliver the end event late; that must not start another chunk of the old text.
+#if OS_WIN
+bool TtsSuppressIdle();
+#else
+inline bool TtsSuppressIdle() {
+    return false;
+}
+#endif
+
 bool TtsIsSpeaking();
+bool ReadAloudIsPlaying();
+bool ReadAloudNarrationTick(MainWindow*);
+bool ReadAloudNarrationRects(MainWindow*, Vec<Rect>&);
+void ReadAloudSetNarrationRate(float speed);
+
+#if OS_WIN
+enum class NarrationAudioState {
+    Loading,
+    Playing,
+    Ended,
+    Failed
+};
+bool NarrationAudioOpen(Str data);
+void NarrationAudioClose();
+void NarrationAudioSeek(double seconds);
+void NarrationAudioPause();
+void NarrationAudioResume();
+void NarrationAudioSetRate(float speed);
+NarrationAudioState NarrationAudioTick(double& position);
+#endif
 
 int TtsGetSpokenPosUtf8();
 
@@ -157,6 +187,7 @@ void ReadAloudPlaybackBarHide(MainWindow* win);
 void ReadAloudPlaybackBarForgetTab(MainWindow* win, WindowTab* tab);
 #if !defined(SUMATRA_NG)
 void ReadAloudPlaybackBarRelayout(HWND hwndCanvas);
+void ReadAloudLanguageChanged(MainWindow* win);
 #endif
 void ReadAloudPlaybackBarTick(MainWindow* win);
 
@@ -164,6 +195,7 @@ void ReadAloudPlaybackPauseOrResume();
 void ReadAloudPlaybackStop();
 void ReadAloudPlaybackBarDestroy(MainWindow* win);
 TempStr ReadAloudPlaybackBarStateTemp(int* exitCodeOut);
+TempStr ReadAloudNarrationStateTemp();
 #if defined(SUMATRA_NG)
 TempStr ReadAloudPlaybackBarTestTemp(Str action, int* exitCodeOut);
 gpui::El* ReadAloudPlaybackBarBuild(MainWindow* win, gpui::Ctx* cx);

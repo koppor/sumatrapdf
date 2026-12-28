@@ -14,6 +14,8 @@ enum class ImagesPdfResult {
     WriteFailed,
 };
 
+bool SaveHtmlReportPdf(Str html, Str dest);
+
 class PdfCreator {
   public:
     fz_context* ctx = nullptr;
@@ -22,6 +24,7 @@ class PdfCreator {
     PdfCreator();
     ~PdfCreator();
 
+    bool AddBlankPage(float width, float height) const;
     bool AddPageFromFzImage(fz_image* image, float imgDpi = 0) const;
 #if OS_WIN
     bool AddPageFromGdiplusBitmap(Gdiplus::Bitmap* bmp, float imgDpi = 0);
@@ -38,6 +41,6 @@ class PdfCreator {
 
     static void SetProducerName(Str name);
 
-    static bool SaveImageCollectionAsPdf(Str pdfFileName, EngineBase* engine);
+    static bool SaveImageCollectionAsPdf(Str pdfFileName, EngineBase* engine, AtomicInt* cancelled = nullptr);
     static ImagesPdfResult SaveImagesAsPdf(const StrVec& paths, Str dest, int* badIdxOut);
 };

@@ -17,6 +17,7 @@
 #include "Notifications.h"
 #include "EmbeddedResources.h"
 #include "NotificationsCommon.h"
+#include "Translations.h"
 
 // The progress notifications of lazy and per-chapter e-book layout, which
 // orig and ng show the same way.
@@ -28,7 +29,7 @@ int CalcPerc(int current, int total) {
     if (total <= 0) {
         total = 1;
     }
-    int perc = limitValue(100 * current / total, 0, 100);
+    int perc = limitValue((int)((i64)100 * current / total), 0, 100);
     return perc;
 }
 
@@ -117,14 +118,20 @@ static void ShowFontDownloadNotif(const FontDownloadMsg& m, bool repaintNow) {
 
     if (m.ev == FontDownloadEvent::Progress) {
         TempStr got = str::FormatSizeShortTemp(m.nDownloaded);
-        TempStr msg = m.total > 0 ? fmt("Downloading font %s: %s of %s", m.name, got, str::FormatSizeShortTemp(m.total))
-                                  : fmt("Downloading font %s: %s", m.name, got);
+        TempStr msg = m.total > 0
+                          ? fmt(Tr("Downloading font %s: %s of %s").s, m.name, got, str::FormatSizeShortTemp(m.total))
+                          : fmt(Tr("Downloading font %s: %s").s, m.name, got);
         if (!wnd) {
             args.msg = msg;
             args.timeoutMs = kNotifNoTimeout;
             wnd = ShowNotification(args);
         }
-        int perc = m.total > 0 ? CalcPerc((int)(std::min(m.nDownloaded, m.total) / 1024), (int)(m.total / 1024)) : 0;
+        int perc = 0;
+        if (m.total >= 1024) {
+            perc = CalcPerc((int)(std::min(m.nDownloaded, m.total) / 1024), (int)(m.total / 1024));
+        } else if (m.total > 0) {
+            perc = CalcPerc((int)std::min(m.nDownloaded, m.total), (int)m.total);
+        }
         if (wnd) {
             UpdateNotificationProgress(wnd, msg, perc);
         }
@@ -132,8 +139,8 @@ static void ShowFontDownloadNotif(const FontDownloadMsg& m, bool repaintNow) {
         // a fresh notification: this one has no progress bar
         RemoveNotificationsForGroup(win, kNotifFontDownload);
         bool ok = m.ev == FontDownloadEvent::Done;
-        args.msg = ok ? fmt("Downloaded font %s (%s)", m.name, str::FormatSizeShortTemp(m.total))
-                      : fmt("Failed to download font %s", m.name);
+        args.msg = ok ? fmt(Tr("Downloaded font %s (%s)").s, m.name, str::FormatSizeShortTemp(m.total))
+                      : fmt(Tr("Failed to download font %s").s, m.name);
         args.warning = !ok;
         args.timeoutMs = ok ? kNotifDefaultTimeOut : kNotif5SecsTimeOut;
         wnd = ShowNotification(args);
@@ -181,6 +188,7 @@ Kind kNotifZoomOrView = "zoomOrView";
 Kind kNotifCursorPos = "cursorPosHelper";
 Kind kNotifActionResponse = "responseToAction";
 Kind kNotifPageInfo = "pageInfoHelper";
+Kind kNotifTrimScan = "trimScan";
 // can have multiple of those
 Kind kNotifAdHoc = "notifAdHoc";
 // debug-only: continuous layout re-done because newly visible pages got measured

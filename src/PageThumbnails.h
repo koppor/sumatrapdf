@@ -26,6 +26,8 @@ struct PageThumbnailsCtrl : VirtListBox {
     int pageCount = 0;
     // palette: the keyboard / mouse selection; sidebar: the current page
     int selectedPage = 1;
+    Vec<int> ocrPages;
+    int ocrAnchor = 0;
     int cols = 1;
     int thumbDx = 0;
     int thumbDy = 0;
@@ -42,6 +44,7 @@ struct PageThumbnailsCtrl : VirtListBox {
     void SetBounds(Rect) override;
     void DrawRow(DrawItemEvent*);
     void OnThumbMouseDown(VirtMouseEvent*);
+    void OnThumbMouseUp(VirtMouseEvent*);
     void OnThumbMouseMove(VirtMouseEvent*);
     void OnThumbMouseWheel(VirtMouseEvent*);
     void OnThumbDoubleClick(VirtMouseEvent*);
@@ -64,4 +67,5 @@ struct PageThumbnailsCtrl : VirtListBox {
     void ResetCache();
 };
 
-Pixmap* RenderPageThumbnail(EngineBase*, int pageNo, Location, int rotation, int thumbDx, int thumbDy);
+Pixmap* RenderPageThumbnail(EngineBase*, int pageNo, Location, int rotation, int thumbDx, int thumbDy,
+                            bool inViewColors);

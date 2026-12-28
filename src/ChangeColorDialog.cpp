@@ -839,6 +839,7 @@ static HBox* SwatchRow(VirtCustom** items, int n, int gap) {
     row->alignMain = MainAxisAlign::MainStart;
     row->alignCross = CrossAxisAlign::CrossCenter;
     row->gap = gap;
+    row->rtl = IsUIRtl();
     for (int i = 0; i < n; i++) {
         row->AddChild(items[i]);
     }
@@ -1029,7 +1030,7 @@ void TabColorPicked(TabColorTarget* target, ChangeColorsArgs* args) {
     if (args->colorsChanged) {
         SaveCustomColors(args->colors);
     }
-    WindowTab* tab = FindTabByFilePath(target->filePath);
+    WindowTab* tab = FindTabByFilePath(target->filePath, target->win);
     bool tabValid = IsMainWindowValidAndNotClosing(target->win) && tab && tab->win == target->win && tab->ctrl;
     if (args->didSelect && tabValid) {
         tab->tabColor = args->color;

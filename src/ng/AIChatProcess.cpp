@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #endif
 
 TempStr AIChatFindExecutableTemp(const StrVec& fullPathCandidates, Str searchExeName, Str searchNameNoExt) {
@@ -25,28 +26,20 @@ TempStr AIChatFindExecutableTemp(const StrVec& fullPathCandidates, Str searchExe
             return str::DupTemp(fullPathCandidates[i]);
         }
     }
+    // PATH only, never the current directory (see FindExeInPathEnvTemp)
 #if OS_WIN
-    WCHAR pathW[MAX_PATH];
-    if (len(searchExeName) > 0 &&
-        SearchPathW(nullptr, ToWStrTemp(searchExeName).s, nullptr, MAX_PATH, pathW, nullptr) > 0) {
-        return ToUtf8Temp(pathW);
+    TempStr found = FindExeInPathEnvTemp(searchExeName);
+    if (len(found) == 0 && len(searchNameNoExt) > 0) {
+        found = FindExeInPathEnvTemp(str::JoinTemp(searchNameNoExt, StrL(".exe")));
     }
-    if (len(searchNameNoExt) > 0 &&
-        SearchPathW(nullptr, ToWStrTemp(searchNameNoExt).s, L".exe", MAX_PATH, pathW, nullptr) > 0) {
-        return ToUtf8Temp(pathW);
+    if (len(found) > 0) {
+        return found;
     }
 #elif !OS_WASM
     Str name = len(searchNameNoExt) > 0 ? searchNameNoExt : searchExeName;
-    const char* env = getenv("PATH");
-    if (len(name) > 0 && env) {
-        StrVec dirs;
-        Split(&dirs, Str(env), StrL(":"), true);
-        for (Str dir : dirs) {
-            TempStr candidate = path::JoinTemp(dir, name);
-            if (access(CStrTemp(candidate), X_OK) == 0 && !dir::Exists(candidate)) {
-                return candidate;
-            }
-        }
+    TempStr found = FindExeInPathEnvTemp(name);
+    if (len(found) > 0) {
+        return found;
     }
 #else
     (void)searchExeName;
@@ -91,8 +84,9 @@ bool AIChatLaunchProcessWithStdoutPipe(Str cmdLine, Str cwd, AIChatProcessLaunch
 
     PROCESS_INFORMATION pi = {};
     WCHAR* dirW = len(cwd) > 0 ? CWStrTemp(cwd) : nullptr;
-    BOOL ok =
-        CreateProcessW(nullptr, CWStrTemp(cmdLine), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dirW, &si, &pi);
+    DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    BOOL ok = CreateProcessW(nullptr, CWStrTemp(cmdLine), nullptr, nullptr, TRUE, flags, AIChatChildEnvBlockTemp(),
+                             dirW, &si, &pi);
     CloseHandle(hWritePipe);
     if (!ok) {
         CloseHandle(hReadPipe);
@@ -277,6 +271,13 @@ bool AIChatLaunchProcessWithStdoutPipe(Str cmdLine, Str cwd, AIChatProcessLaunch
     VecAppend(argv, (char*)nullptr);
     // the child must not allocate between fork and exec
     char* cwdZ = len(cwd) > 0 ? CStrTemp(cwd) : nullptr;
+    StrVec env;
+    AIChatChildEnv(env);
+    Vec<char*> envp;
+    for (Str entry : env) {
+        VecAppend(envp, CStrTemp(entry));
+    }
+    VecAppend(envp, (char*)nullptr);
 
     int fds[2];
     if (pipe(fds) != 0) {
@@ -297,6 +298,8 @@ bool AIChatLaunchProcessWithStdoutPipe(Str cmdLine, Str cwd, AIChatProcessLaunch
         if (cwdZ && chdir(cwdZ) != 0) {
             _exit(126);
         }
+        // execvp() passes environ to the CLI (PATH, which it searches, is kept)
+        environ = envp.els;
         execvp(argv[0], argv.els);
         _exit(127);
     }
@@ -395,6 +398,48 @@ bool AIChatRunCapture(Str cmdLine, int timeoutMs, str::Builder& out) {
     return true;
 }
 
+// ng: AIChatCommon.cpp's Windows loop with poll() in place of PeekNamedPipe
+bool AIChatReadUntilExit(void* hReadPipe, void* hProcess, int timeoutMs, str::Builder& out) {
+    int fd = hReadPipe ? *(int*)hReadPipe : -1;
+    u64 deadline = GetTickCount64() + (u64)timeoutMs;
+    bool exited = false;
+    bool eof = fd < 0;
+    bool ok = true;
+    for (;;) {
+        if (!eof) {
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            int res = poll(&pfd, 1, exited ? 0 : 10);
+            if (res > 0) {
+                char buf[4096];
+                int n = AIChatReadPipeChunk(hReadPipe, buf, sizeof(buf));
+                if (n > 0) {
+                    out.Append(Str(buf, n));
+                    continue;
+                }
+                // every writer closed its end
+                eof = true;
+            } else if (res < 0 && errno != EINTR) {
+                eof = true;
+            }
+        } else if (!exited) {
+            SleepInMs(10);
+        }
+        // one more pass after the exit drains what it wrote before exiting
+        if (exited) {
+            break;
+        }
+        if (GetTickCount64() >= deadline) {
+            ok = false;
+            break;
+        }
+        exited = AIChatWaitForProcess(hProcess, 0);
+    }
+    AIChatCloseReadPipe(hReadPipe);
+    return ok;
+}
+
 #else
 
 void AIChatCloseProcess(void** processHandle, bool) {
@@ -424,6 +469,10 @@ void AIChatTerminateProcess(void*) {}
 
 bool AIChatRunCapture(Str, int, str::Builder&) {
     return false;
+}
+
+bool AIChatReadUntilExit(void*, void*, int, str::Builder&) {
+    return true;
 }
 
 #endif

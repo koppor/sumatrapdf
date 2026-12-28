@@ -3,6 +3,8 @@
 
 #include "base/Base.h"
 
+#include <float.h>
+
 extern "C" {
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h>
@@ -67,7 +69,8 @@ static constexpr SeqStrings kMetadataWeak =
     "cad\0dwg\0plot\0engineering\0layout\0draft\0mechanical\0architect\0screenshot\0screen capture\0"
     "snipaste\0截图\0wps\0";
 
-// Producers that never emit CAD drawings; any match disables detection.
+// Producers that never emit CAD drawings; a match disables detection, except for
+// pages of thousands of hairlines (kBlacklistOverrideStrokes).
 static constexpr SeqStrings kMetadataBlacklist =
     "microsoft word\0libreoffice\0openoffice\0indesign\0itext\0pdflatex\0xelatex\0lualatex\0latex\0"
     " prince\0chrome\0skia/pdf\0mozilla\0calibre\0epub\0powerpoint\0excel\0onenote\0doctotext\0";
@@ -137,7 +140,7 @@ static void ScoreMetadataField(Str field, CadMetadataScore* acc) {
 }
 
 // Score Creator/Producer and the XMP metadata stream against the keyword lists.
-// A blacklist hit returns a large negative score that disables detection.
+// A blacklist hit returns -100.
 static int ScoreMetadata(fz_context* ctx, pdf_document* doc, bool* strongMatchOut) {
     CadMetadataScore acc;
     pdf_obj* trailer = pdf_trailer(ctx, doc);
@@ -356,16 +359,22 @@ static void AnalyzePage(fz_context* ctx, pdf_document* doc, int pageNo, CadPageS
     }
 }
 
+// Strokes on the sampled pages needed for page content to override a
+// blacklisted producer. Text documents with table rules have hundreds, CAD
+// sheets tens of thousands.
+constexpr int kBlacklistOverrideStrokes = 2000;
+
 // Score page content: CAD drawings are dominated by thin, gray, unfilled
 // strokes with little text, often on large pages with OCG layers.
 static int ScoreHeuristic(fz_context* ctx, pdf_document* doc, int pageCount, float maxPageSide, bool* rasterDominantOut,
-                          bool* hairlineVectorOut) {
+                          bool* hairlineVectorOut, int* strokesOut) {
     CadPageStats stats;
     stats.pageArea = maxPageSide * maxPageSide;
     int pages = pageCount > 2 ? 2 : pageCount;
     for (int i = 0; i < pages; i++) {
         AnalyzePage(ctx, doc, i, &stats);
     }
+    *strokesOut = stats.strokes;
 
     int score = 0;
     int strokeFillDenom = stats.strokes + stats.fills;
@@ -469,10 +478,12 @@ CadDetectResult DetectCadPdf(fz_context* ctx, pdf_document* doc) {
 
     bool strongMetadata = false;
     int metadataScore = ScoreMetadata(ctx, doc, &strongMetadata);
-    if (metadataScore <= -100) {
-        return res;
-    }
-    if (strongMetadata) {
+    // A blacklisted producer is not proof of a text document: CAD sheets are
+    // often merged or stamped with a PDF library such as iText. Only page content
+    // can outvote it, not a CAD name in the other field: some of those are PDF
+    // printers (pdfFactory), which print Word documents too.
+    bool blacklisted = metadataScore <= -100;
+    if (strongMetadata && !blacklisted) {
         res.enable = true;
         res.reason = CadEnhanceReason::Metadata;
         res.score = metadataScore;
@@ -504,12 +515,23 @@ CadDetectResult DetectCadPdf(fz_context* ctx, pdf_document* doc) {
     bool rasterDominant = false;
     bool hairlineVector = false;
     int heuristicScore = 0;
+    int strokes = 0;
     fz_var(heuristicScore);
+    fz_var(strokes);
     fz_try(ctx) {
-        heuristicScore = ScoreHeuristic(ctx, doc, pageCount, maxPageSide, &rasterDominant, &hairlineVector);
+        heuristicScore = ScoreHeuristic(ctx, doc, pageCount, maxPageSide, &rasterDominant, &hairlineVector, &strokes);
     }
     fz_catch(ctx) {
         fz_report_error(ctx);
+    }
+    if (blacklisted) {
+        if (hairlineVector && strokes >= kBlacklistOverrideStrokes && heuristicScore >= 80) {
+            res.enable = true;
+            res.reason = CadEnhanceReason::Heuristic;
+            res.score = heuristicScore;
+            res.hairlineVector = true;
+        }
+        return res;
     }
     res.score = heuristicScore + metadataScore;
     res.rasterDominant = rasterDominant;
@@ -656,28 +678,113 @@ fz_device* PdfCadEnhanceWrapDevice(fz_context* ctx, fz_device* inner) {
     return dev;
 }
 
-// ShowLineWeights; false draws every stroke one pixel wide (on screen only)
-static bool gShowLineWeights = true;
+// Render threads take one snapshot per page. ShowLineWeights off overrides
+// the saved level without losing it.
+static AtomicInt gLineWeightLevel = 10;
 
-void SetShowLineWeights(bool show) {
-    gShowLineWeights = show;
+void SetLineWeightLevel(int level) {
+    AtomicIntSet(&gLineWeightLevel, level);
 }
 
-bool GetShowLineWeights() {
-    return gShowLineWeights;
+int GetLineWeightLevel() {
+    return AtomicIntGet(&gLineWeightLevel);
 }
 
-// one device pixel wide: a width of 0 draws thinner, too faint with anti-aliasing
-static void hairline_stroke_path(fz_context* ctx, fz_device* dev, const fz_path* path, const fz_stroke_state* stroke,
-                                 fz_matrix ctm, fz_colorspace* colorspace, const float* color, float alpha,
-                                 fz_color_params color_params) {
-    fz_stroke_state* thin = fz_clone_stroke_state(ctx, stroke);
-    float expansion = fz_matrix_expansion(ctm);
-    thin->linewidth = expansion > 0 ? 1.f / expansion : 0;
+struct LineWeightDevice {
+    fz_device super;
+    float weight;
+    // the draw device's transform: page space to device pixels
+    fz_matrix deviceCtm;
+    fz_matrix deviceInv;
+};
+
+// copies a path into device space, the points it passes through on pixel centers
+struct HairlineSnap {
+    fz_path* out;
+    fz_matrix toDevice;
+};
+
+static fz_point HairlineDevicePt(HairlineSnap* s, float x, float y) {
+    return fz_transform_point(fz_make_point(x, y), s->toDevice);
+}
+
+// the middle of the pixel: a 1px line there fills one pixel row (or column)
+// instead of spreading over two half-gray ones (#6567)
+static fz_point HairlineSnapPt(HairlineSnap* s, float x, float y) {
+    fz_point p = HairlineDevicePt(s, x, y);
+    return fz_make_point(floorf(p.x) + 0.5f, floorf(p.y) + 0.5f);
+}
+
+static void hairline_moveto(fz_context* ctx, void* arg, float x, float y) {
+    auto* s = (HairlineSnap*)arg;
+    fz_point p = HairlineSnapPt(s, x, y);
+    fz_moveto(ctx, s->out, p.x, p.y);
+}
+
+static void hairline_lineto(fz_context* ctx, void* arg, float x, float y) {
+    auto* s = (HairlineSnap*)arg;
+    fz_point p = HairlineSnapPt(s, x, y);
+    fz_lineto(ctx, s->out, p.x, p.y);
+}
+
+// control points keep their place: snapping them would bend the curve
+static void hairline_curveto(fz_context* ctx, void* arg, float x1, float y1, float x2, float y2, float x3, float y3) {
+    auto* s = (HairlineSnap*)arg;
+    fz_point c1 = HairlineDevicePt(s, x1, y1);
+    fz_point c2 = HairlineDevicePt(s, x2, y2);
+    fz_point p = HairlineSnapPt(s, x3, y3);
+    fz_curveto(ctx, s->out, c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+}
+
+static void hairline_closepath(fz_context* ctx, void* arg) {
+    fz_closepath(ctx, ((HairlineSnap*)arg)->out);
+}
+
+static void line_weight_stroke_path(fz_context* ctx, fz_device* dev, const fz_path* path, const fz_stroke_state* stroke,
+                                    fz_matrix ctm, fz_colorspace* colorspace, const float* color, float alpha,
+                                    fz_color_params color_params) {
+    auto* ldev = (LineWeightDevice*)dev;
+    fz_matrix toDevice = fz_concat(ctm, ldev->deviceCtm);
+    float expansion = fz_matrix_expansion(toDevice);
+
+    fz_stroke_state* thin = nullptr;
+    fz_path* snapped = nullptr;
+    fz_var(thin);
+    fz_var(snapped);
     fz_try(ctx) {
-        fz_stroke_path(ctx, dev->passthrough, path, thin, ctm, colorspace, color, alpha, color_params);
+        thin = fz_clone_stroke_state(ctx, stroke);
+        if (ldev->weight > 0) {
+            // Blend one device pixel with the PDF width in path units. Keep
+            // the original geometry, caps, joins and dash pattern.
+            if (expansion >= FLT_EPSILON) {
+                thin->linewidth = (1.f - ldev->weight) / expansion + ldev->weight * stroke->linewidth;
+            }
+            fz_stroke_path(ctx, dev->passthrough, path, thin, ctm, colorspace, color, alpha, color_params);
+        } else {
+            // Level 1 snaps to the pixel grid so a line fills one solid row.
+            thin->linewidth = 1.f;
+            // ends on pixel centers: a square cap reaches the pixel edge, a butt cap stops half a pixel short
+            thin->start_cap = thin->end_cap = thin->dash_cap = FZ_LINECAP_SQUARE;
+            // dashes were in the path's units, the path is now in pixels
+            for (int i = 0; i < thin->dash_len; i++) {
+                thin->dash_list[i] *= expansion;
+            }
+            thin->dash_phase *= expansion;
+            fz_path_walker walker{};
+            walker.moveto = hairline_moveto;
+            walker.lineto = hairline_lineto;
+            walker.curveto = hairline_curveto;
+            walker.closepath = hairline_closepath;
+            snapped = fz_new_path(ctx);
+            HairlineSnap snap{snapped, toDevice};
+            fz_walk_path(ctx, path, &walker, &snap);
+            // the draw device applies deviceCtm: undo it so the snapped points stay put
+            fz_stroke_path(ctx, dev->passthrough, snapped, thin, ldev->deviceInv, colorspace, color, alpha,
+                           color_params);
+        }
     }
     fz_always(ctx) {
+        fz_drop_path(ctx, snapped);
         fz_drop_stroke_state(ctx, thin);
     }
     fz_catch(ctx) {
@@ -685,13 +792,19 @@ static void hairline_stroke_path(fz_context* ctx, fz_device* dev, const fz_path*
     }
 }
 
-// Wrap <inner> so that strokes ignore their width, like Acrobat's Line Weights
-// turned off. Takes ownership of <inner>: dropping the wrapper drops it.
-fz_device* PdfHairlineWrapDevice(fz_context* ctx, fz_device* inner) {
-    fz_device* dev = fz_new_passthrough_device_of_size(ctx, inner, sizeof(fz_device));
+// Levels 1-9 adjust stroke widths for display. Takes ownership of <inner>.
+// <deviceCtm> is the draw device's fz_matrix (zoom, rotation) as 6 floats, which
+// is not in the per-call CTM when running a display list with fz_identity.
+// Floats because fz_matrix can't be forward-declared in PdfCad.h.
+fz_device* PdfLineWeightWrapDevice(fz_context* ctx, fz_device* inner, const float* deviceCtm, int level) {
+    auto* ldev = (LineWeightDevice*)fz_new_passthrough_device_of_size(ctx, inner, sizeof(LineWeightDevice));
     fz_drop_device(ctx, inner);
-    dev->stroke_path = hairline_stroke_path;
-    return dev;
+    const float* m = deviceCtm;
+    ldev->weight = (level - 1) / 9.f;
+    ldev->deviceCtm = fz_make_matrix(m[0], m[1], m[2], m[3], m[4], m[5]);
+    ldev->deviceInv = fz_invert_matrix(ldev->deviceCtm);
+    ldev->super.stroke_path = line_weight_stroke_path;
+    return &ldev->super;
 }
 
 static unsigned char CadClampByte(float v) {

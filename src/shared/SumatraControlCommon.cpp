@@ -2,6 +2,7 @@
    License: GPLv3 */
 
 #include "base/Base.h"
+#include "base/File.h"
 #include "base/UITask.h"
 #include "base/Pixmap.h"
 #include "gui/UIModels.h"
@@ -21,6 +22,8 @@
 #include "SumatraTest.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
 #include "AnnotPlacement.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
@@ -34,6 +37,9 @@
 #include "ImageSaveCropResize.h"
 #include "base/GuessFileType.h"
 #include "FindWindow.h"
+#include "FindInFilesCommon.h"
+#include "ProgressUpdateUI.h"
+#include "TextSearch.h"
 #include "FindBar.h"
 #include "Toolbar.h"
 #include "LinkFollow.h"
@@ -48,6 +54,8 @@
 #include "Annotation.h"
 #include "Menu.h"
 #include "EngineAll.h"
+#include "PdfContentEdit.h"
+#include "ContentEditCommon.h"
 #include "EutlTrust.h"
 #include "CommandPalette.h"
 #include "PdfTools.h"
@@ -56,9 +64,12 @@
 #include "ReadingBar.h"
 #include "NavFilesInFolder.h"
 #include "PerfLog.h"
+#include "PdfToolsCommon.h"
 #include "SumatraPDFCommon.h"
 #include "SumatraControl.h"
+#include "Cli.h"
 #include "SumatraControlCommon.h"
+#include "MarginGaps.h"
 
 static bool WriteControlResponse(ControlConn h, ControlRequest* req);
 
@@ -73,6 +84,157 @@ void LayoutProbeNote(MainWindow* win) {
 // Parts of the -dbg-control channel that orig and ng have in common. ng has no
 // listener thread on wasm, so nothing calls them there.
 #if !OS_WASM
+
+// Window MCP has no general control or file API. While the stdio thread
+// waits, use the UI's document and selection only on the UI thread.
+struct WindowMcpTask {
+    WindowMcpRequest* request;
+    DoneEvent done;
+};
+
+static void HandleWindowMcp(WindowMcpTask* task) {
+    defer {
+        task->done.Set();
+    };
+    auto& req = *task->request;
+    MainWindow* win = len(gWindows) ? gWindows[0] : nullptr;
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    EngineBase* engine = tab ? tab->GetEngine() : nullptr;
+    if (!engine || !tab->ctrl || !str::Eq(path::NormalizeTemp(tab->filePath), req.document)) {
+        req.error = StrL("the shared document must be loaded and selected in the original window");
+        return;
+    }
+    if (!HasPermission(Perm::DiskAccess | Perm::CopySelection) || !engine->allowsCopyingText) {
+        req.error = StrL("copying from this document is disabled");
+        return;
+    }
+    if (str::Eq(req.tool, StrL("go_to_page"))) {
+        if (!tab->ctrl->ValidPageNo(req.page)) {
+            req.error = StrL("page outside the document");
+            return;
+        }
+        tab->ctrl->GoToPage(req.page, true);
+    } else if (str::Eq(req.tool, StrL("selection"))) {
+        bool textOnly = false;
+        req.selection.Append(GetSelectedTextTemp(tab, StrL("\n"), textOnly));
+    } else if (str::Eq(req.tool, StrL("highlight_selection"))) {
+        AnnotCreateArgs args{AnnotationType::Highlight};
+        if (!EngineMupdfIsPdf(engine) || !win->showSelection || !tab->selectionOnPage ||
+            !MakeAnnotationsFromSelection(tab, &args)) {
+            req.error = StrL("select text or an area in an editable PDF first");
+            return;
+        }
+        RefreshAnnotationLists(tab);
+        MainWindowRerender(win);
+    } else if (req.command) {
+        RunWindowRead(req, engine);
+    }
+    req.page = tab->ctrl->CurrentPageNo();
+}
+
+void DispatchWindowMcp(WindowMcpRequest& req) {
+    WindowMcpTask task{&req};
+    uitask::Post(MkFunc0(HandleWindowMcp, &task), "WindowMcp");
+    task.done.Wait();
+}
+
+void TestSplitView(ControlRequest* req) {
+    auto* win = len(gWindows) ? gWindows[0] : nullptr;
+    if (str::Eq(StringArg(req, 0), StrL("compare"))) {
+        AppendTestResult(req, 0, ComparisonStatusTemp(win));
+        return;
+    }
+    auto* other = SplitOther(win);
+    if (!other) {
+        AppendTestResult(req, 0, StrL("closed"));
+        return;
+    }
+    auto* dm = win->AsFixed();
+    auto size = dm->totalViewPortSize;
+    auto size2 = other->totalViewPortSize;
+    AppendTestResult(
+        req, 0,
+        fmt("%d %d %d %d %d %d %d %d %d %d %d", dm->CurrentPageNo(), other->CurrentPageNo(), (int)dm->splitStacked,
+            (int)dm->splitSecond, (int)(dm->GetEngine() == other->GetEngine()), size.dx, size.dy, size2.dx, size2.dy,
+            (int)dm->GetZoomVirtual(), (int)other->GetZoomVirtual()));
+}
+
+void TestFindInFiles(ControlRequest* req) {
+    MainWindow* win = nullptr;
+    auto* search = FileSearchForTest(&win);
+    if (!search) {
+        AppendTestResult(req, 1, StrL("closed"));
+        return;
+    }
+    Str op = StringArg(req, 0);
+    if (str::Eq(op, StrL("start"))) {
+        Str opts = StringArg(req, 3);
+        search->Start(StringArg(req, 1), StringArg(req, 2), str::Contains(opts, StrL("tabs")),
+                      str::Contains(opts, StrL("recursive")), str::Contains(opts, StrL("regex")),
+                      str::Contains(opts, StrL("case")));
+    } else if (str::Eq(op, StrL("stop"))) {
+        search->Stop();
+    } else if (str::Eq(op, StrL("open"))) {
+        i32 index = -1;
+        IntArg(req, 1, index);
+        search->Open(win, index);
+        DisplayModel* dm = win->AsFixed();
+        if (dm) {
+            AppendTestResult(req, 0,
+                             fmt("%s %d %s", win->ctrl->GetFilePath(), dm->textSearch->startPage,
+                                 dm->textSearch->ExtractTextTemp(StrL(" "))));
+            return;
+        }
+    }
+    str::Builder out;
+    out.Append(fmt("running=%d %s\n", search->job ? 1 : 0, search->status));
+    for (auto& row : search->rows) {
+        out.Append(row.page ? row.label : row.path);
+        out.AppendChar('\n');
+    }
+    AppendTestResult(req, 0, ToStrTemp(out));
+}
+
+void TestPdfAdjustment(ControlRequest* req) {
+    WindowTab* tab = len(gWindows) ? gWindows[0]->CurrentTab() : nullptr;
+    EngineBase* engine = tab ? tab->GetEngine() : nullptr;
+    Str action = StringArg(req, 0);
+    if (!EngineMupdfIsPdf(engine)) {
+        AppendError(req, StrL("Expected an open PDF"));
+        return;
+    }
+    if (str::Eq(action, StrL("detect"))) {
+        i32 page = 0;
+        if (!IntArg(req, 1, page) || page < 1 || page > engine->PageCount()) {
+            AppendError(req, StrL("Expected a PDF page number"));
+            return;
+        }
+        AppendTestResult(req, 0, fmt("%.1f", (double)DetectPdfPageSkew(engine, page)));
+        return;
+    }
+    Vec<int> pages;
+    PdfPageAdjustment adjustment;
+    i32 flip = 0;
+    i32 trim = 0;
+    Str path = StringArg(req, 5);
+    if (!ParseDeletePages(StringArg(req, 1), engine->PageCount(), pages) ||
+        !ParsePdfAdjustAngle(StringArg(req, 2), adjustment.angle) || !IntArg(req, 3, flip) || flip < 0 ||
+        flip > (int)PdfPageFlip::Both || !IntArg(req, 4, trim) || !len(path)) {
+        AppendError(req, StrL("Expected page range, angle, flip, trim and output path"));
+        return;
+    }
+    adjustment.flip = (PdfPageFlip)flip;
+    adjustment.trimCorners = trim != 0;
+    bool ok = false;
+    if (str::Eq(action, StrL("preview"))) {
+        Pixmap* px = RenderPdfAdjustment(engine, pages[0], adjustment, kPdfAdjustPreviewSize);
+        ok = px && SavePixmapAsImageFile(px, path);
+        FreePixmap(px);
+    } else if (str::Eq(action, StrL("save"))) {
+        ok = SaveAdjustedPdf(engine, pages, adjustment, path);
+    }
+    AppendTestResult(req, ok ? 0 : 1, ok ? StrL("OK") : StrL("PDF page adjustment failed"));
+}
 
 // Boxes the current page actually declares (issue #814). Optional int arg is pageNo.
 TempStr PageBoxesResultTemp(int pageNo, int* exitCodeOut) {
@@ -565,7 +727,7 @@ ControlServeResult ServeControlRequest(ControlConn h, ControlExecFn execOnUi) {
     }
     res.hadRequest = true;
     res.isQuit = ControlCmdEndsListener(req->cmd);
-    if (req->cmd == (u16)ControlFrameCmd::CrashMe) {
+    if (req->cmd == (u16)ControlCmd::CrashMe) {
         log(StrL("ControlCmd::CrashMe\n"));
         CrashMe();
     }
@@ -616,6 +778,231 @@ TempStr ScrollStateResultTemp(int* exitCodeOut) {
     }
     *exitCodeOut = 0;
     return fmt("OK page=%d x=%g y=%g visible=%d\n", ss.page, ss.x, ss.y, nVisible);
+}
+
+// op "boxes": "OK" then one line per page,
+//   page=N media=x,y,dx,dy layout=x,y,dx,dy zbox=x,y,dx,dy zoom=Z trimmed=E header=0|1 footer=0|1
+// op "gaps": "OK" then one line per gap: above=N below=M badge=x,y,dx,dy open=0|1 trimmed=0|1
+// op "scan" / "wait": "OK state=none|running|done pages=N hfTop=T hfBottom=B headers=0|1"
+TempStr TrimTestResultTemp(Str op, int* exitCodeOut) {
+    *exitCodeOut = 2;
+    MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+    DisplayModel* dm = win && win->IsDocLoaded() ? win->AsFixed() : nullptr;
+    if (!dm) {
+        return fmt("NOTREADY no-doc\n");
+    }
+    str::Builder res;
+    if (str::Eq(op, StrL("boxes"))) {
+        res.Append(StrL("OK\n"));
+        for (int pageNo = 1; pageNo <= dm->PageCount(); pageNo++) {
+            RectF m = dm->PageMediaBox(pageNo);
+            RectF l = dm->PageMediaBoxForLayout(pageNo);
+            RectF z = dm->PageZoomBox(pageNo);
+            const PageTrimInfo* t = dm->PageTrim(pageNo);
+            bool hasBody = t && t->hasBody;
+            res.Append(fmt("page=%d media=%g,%g,%g,%g", pageNo, m.x, m.y, m.dx, m.dy));
+            res.Append(fmt(" layout=%g,%g,%g,%g", l.x, l.y, l.dx, l.dy));
+            res.Append(fmt(" zbox=%g,%g,%g,%g", z.x, z.y, z.dx, z.dy));
+            res.Append(fmt(" zoom=%g trimmed=%d", (double)dm->GetZoomReal(pageNo), dm->PageMarginTrimmedEdges(pageNo)));
+            res.Append(fmt(" header=%d footer=%d\n", (int)(hasBody && t->body.hasHeader),
+                           (int)(hasBody && t->body.hasFooter)));
+        }
+    } else if (str::Eq(op, StrL("gaps"))) {
+        res.Append(StrL("OK\n"));
+        Vec<MarginGap> gaps;
+        CollectMarginGaps(win, gaps);
+        for (const MarginGap& g : gaps) {
+            res.Append(fmt("above=%d below=%d badge=%d,%d,%d,%d open=%d trimmed=%d\n", g.above, g.below, g.badge.x,
+                           g.badge.y, g.badge.dx, g.badge.dy, (int)MarginGapOpen(dm, g), (int)MarginGapTrimmed(dm, g)));
+        }
+    } else if (str::Eq(op, StrL("scan")) || str::Eq(op, StrL("wait"))) {
+        Str state = StrL("none");
+        if (dm->trimScanRunning) {
+            state = StrL("running");
+        } else if (len(dm->pageTrims) > 0) {
+            state = StrL("done");
+        }
+        res.Append(fmt("OK state=%s pages=%d hfTop=%g hfBottom=%g headers=%d cache=%d\n", state, len(dm->pageTrims),
+                       (double)dm->hfTopPt, (double)dm->hfBottomPt, (int)dm->trimScanHasBands,
+                       (int)dm->trimScanFromCache));
+    } else {
+        return fmt("ERROR unknown op '%s'\n", op);
+    }
+    *exitCodeOut = 0;
+    return str::DupTemp(ToStr(res));
+}
+
+static Str ContentKindName(PdfElemKind kind) {
+    switch (kind) {
+        case PdfElemKind::Text:
+            return StrL("text");
+        case PdfElemKind::Image:
+            return StrL("image");
+        case PdfElemKind::Path:
+            return StrL("path");
+        case PdfElemKind::Shading:
+            return StrL("shading");
+        case PdfElemKind::Form:
+            return StrL("form");
+    }
+    return StrL("?");
+}
+
+// op "list" page: "OK" then one line per element
+//   idx kind bbox=x,y,dx,dy bg=0|1 size=F text='...'
+// op "move" page idx dx dy / "scale" page idx sx sy (around the element's
+// top-left) / "delete" page idx / "settext" page idx utf8: "OK" or "ERR reason".
+// Each op loads the page's content fresh and is one undo step.
+// The mode: "mode" on|off, "state" -> "OK on=0|1 sel=page:idx hover=page:idx
+// editing=0|1", "select" page idx, "selrect" -> "OK x y dx dy" (canvas pixels).
+TempStr ContentEditTestResultTemp(Str op, Str pageArg, Str idxArg, Str a, Str b, int* exitCodeOut) {
+    *exitCodeOut = 2;
+    MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+    DisplayModel* dm = win && win->IsDocLoaded() ? win->AsFixed() : nullptr;
+    if (!dm) {
+        return fmt("NOTREADY no-doc\n");
+    }
+    if (str::Eq(op, StrL("export-review"))) {
+        Str err = ExportAnnotationsTemp(win->CurrentTab(), pageArg);
+        *exitCodeOut = len(err) ? 2 : 0;
+        return fmt("%s", len(err) ? err : StrL("OK"));
+    }
+    if (str::Eq(op, StrL("review"))) {
+        Vec<Annotation*> annots;
+        auto* engine = dm->GetEngine();
+        int page = ParseInt(pageArg);
+        if (page < 1 || page > dm->PageCount()) return fmt("ERR bad page");
+        EngineMupdfLoadAnnotsForPage(engine, page);
+        EngineMupdfGetPageAnnotations(engine, page, annots);
+        int index = ParseInt(idxArg);
+        if (!VecIsValidIndex(annots, index)) return fmt("ERR bad annotation");
+        auto* annot = annots[index];
+        SetSelectedAnnotation(win->CurrentTab(), annot);
+        if (len(a)) SetReviewStatus(annot, (ReviewStatus)ParseInt(a));
+        *exitCodeOut = 0;
+        return fmt("OK %s", ReviewLabel(GetReviewStatus(annot)));
+    }
+    if (str::Eq(op, StrL("pdf-size"))) {
+        PdfSizeBreakdown sizes;
+        if (!EngineMupdfSizeBreakdown(dm->GetEngine(), sizes)) return fmt("ERR unavailable");
+        *exitCodeOut = 0;
+        return fmt("%lld %lld %lld %lld %lld %lld", sizes.total, sizes.images, sizes.fonts, sizes.content,
+                   sizes.attachments, sizes.other);
+    }
+    // Drive the same fields, validation and action as both PDF tool dialogs.
+    if (str::Eq(op, StrL("pdf-tool"))) {
+        int cmd = GetCommandIdByName(pageArg);
+        auto* tab = win->CurrentTab();
+        if (!IsPdfDoc(tab) || !len(PdfLayoutTitle(cmd))) return fmt("ERR not a PDF tool");
+        PdfLayoutForm form;
+        form.Init(cmd, tab, dm->CurrentPageNo());
+        StrVec fields;
+        Split(&fields, idxArg, StrL("\t"), false);
+        if (len(fields) != form.n) return fmt("ERR expected %d fields, got %d", form.n, len(fields));
+        for (int i = 0; i < form.n; i++) {
+            auto* field = form.rows[i];
+            if (len(field->choices)) {
+                field->sel = ParseInt(fields[i]);
+                if (field->sel < 0 || field->sel >= len(field->choices)) return fmt("ERR bad choice");
+            } else
+                field->text = fields[i];
+        }
+        Str err = form.Validate(dm->PageCount(), tab->filePath, a);
+        if (len(err)) return fmt("ERR %s", err);
+        if (form.InPlace())
+            form.RunInPlace(tab, str::Eq(b, StrL("next")));
+        else {
+            auto* job = form.NewJob(dm->GetEngine(), tab->filePath, a);
+            if (!job || RunPdfToolJobNow(job) != 0) return fmt("ERR save failed");
+        }
+        *exitCodeOut = 0;
+        if (form.presetCommand) return fmt("OK %s", FindCustomCommand(form.presetCommand)->definition);
+        return fmt("OK %s", form.Hint());
+    }
+    if (str::Eq(op, StrL("mode"))) {
+        bool want = str::Eq(pageArg, StrL("on"));
+        if (want != IsContentEditOn(win)) {
+            ToggleContentEdit(win);
+        }
+        *exitCodeOut = want == IsContentEditOn(win) ? 0 : 2;
+        return fmt("%s on=%d\n", Str(*exitCodeOut == 0 ? "OK" : "ERR"), (int)IsContentEditOn(win));
+    }
+    if (str::Eq(op, StrL("state"))) {
+        *exitCodeOut = 0;
+        return fmt("OK %s\n", ContentEditStateTemp(win));
+    }
+    if (str::Eq(op, StrL("selrect"))) {
+        Rect rc;
+        if (!ContentEditSelectionRect(win, &rc)) {
+            return fmt("ERR no selection\n");
+        }
+        *exitCodeOut = 0;
+        return fmt("OK %d %d %d %d\n", rc.x, rc.y, rc.dx, rc.dy);
+    }
+    int pageNo = ParseInt(pageArg);
+    if (pageNo < 1 || pageNo > dm->PageCount()) {
+        return fmt("ERR bad page '%s'\n", pageArg);
+    }
+    if (str::Eq(op, StrL("select"))) {
+        bool sel = ContentEditSelect(win, pageNo, ParseInt(idxArg));
+        *exitCodeOut = sel ? 0 : 2;
+        return fmt("%s\n", Str(sel ? "OK" : "ERR can't select (mode off or no such element)"));
+    }
+    EngineBase* engine = dm->GetEngine();
+    PdfPageContent* pc = PdfContentLoad(engine, pageNo);
+    if (!pc) {
+        return fmt("ERR can't load the content of page %d\n", pageNo);
+    }
+    str::Builder res;
+    bool ok = true;
+    if (str::Eq(op, StrL("list"))) {
+        res.Append(StrL("OK\n"));
+        for (int i = 0; i < PdfContentCount(pc); i++) {
+            PdfElem* el = PdfContentElem(pc, i);
+            res.Append(fmt("%d %s bbox=%g,%g,%g,%g bg=%d size=%g text='%s'\n", i, ContentKindName(el->kind),
+                           (double)el->bbox.x, (double)el->bbox.y, (double)el->bbox.dx, (double)el->bbox.dy,
+                           (int)el->background, (double)el->fontSize, el->text));
+        }
+    } else {
+        int idx = ParseInt(idxArg);
+        PdfElem* el = PdfContentElem(pc, idx);
+        if (!el) {
+            PdfContentFree(pc);
+            return fmt("ERR bad element '%s'\n", idxArg);
+        }
+        const char* err = nullptr;
+        if (str::Eq(op, StrL("move"))) {
+            PdfEditMatrix m;
+            m.e = (float)atof(CStrTemp(a));
+            m.f = (float)atof(CStrTemp(b));
+            ok = PdfContentTransformElem(engine, pc, idx, m);
+        } else if (str::Eq(op, StrL("scale"))) {
+            PdfEditMatrix m;
+            m.a = (float)atof(CStrTemp(a));
+            m.d = (float)atof(CStrTemp(b));
+            m.e = el->bbox.x * (1 - m.a);
+            m.f = el->bbox.y * (1 - m.d);
+            ok = PdfContentTransformElem(engine, pc, idx, m);
+        } else if (str::Eq(op, StrL("delete"))) {
+            ok = PdfContentDeleteElem(engine, pc, idx);
+        } else if (str::Eq(op, StrL("settext"))) {
+            ok = PdfContentSetText(engine, pc, idx, a, &err);
+        } else {
+            PdfContentFree(pc);
+            return fmt("ERR unknown op '%s'\n", op);
+        }
+        if (!ok) {
+            res.Append(fmt("ERR %s\n", Str(err ? err : "the page could not be changed")));
+        } else {
+            res.Append(StrL("OK\n"));
+            // the mode's loaded pages no longer match
+            ContentEditForgetPages(win);
+            ContentEditRefreshAfterEdit(win);
+        }
+    }
+    PdfContentFree(pc);
+    *exitCodeOut = ok ? 0 : 2;
+    return str::DupTemp(ToStr(res));
 }
 
 // "CmdToggleMirror on" => "OK hasState=1 known=1 on=0": whether the definition
@@ -791,14 +1178,14 @@ TempStr WordCountResultTemp(int* exitCodeOut) {
     return fmt("OK %s\n", msg);
 }
 
-// the first window's Show Selected Text notification (#6496): "OK <text>"
+// the Show Selected Text window's text (#6496, #6668): "OK <text>"
 TempStr SelectedTextResultTemp(int* exitCodeOut) {
     *exitCodeOut = 2;
     if (len(gWindows) == 0 || !gWindows[0]->IsDocLoaded()) {
         return str::DupTemp(StrL("NOTREADY no-doc\n"));
     }
     *exitCodeOut = 0;
-    return fmt("OK %s", SelectedTextNotifMsgTemp(gWindows[0]));
+    return fmt("OK %s", SelectedTextWindowTextTemp());
 }
 
 // the first window's page info tip (#6492): "OK <text>", "OK" while it's not shown
@@ -840,7 +1227,8 @@ TempStr PageInfoBarResultTemp(int* exitCodeOut) {
                done.dy, done.dx, hex(ProgressBarDoneColor()), hex(ProgressBarRestColor()));
 }
 
-// action: "get" | "r2l" | "presentation" | "fullscreen"
+// action: "get" | "r2l" | "presentation" | "fullscreen" | "pages" | "columns" |
+// "zoom50-at-last" | "zoom200-at-last"
 // Reports the current page layout and whether presentation / windowed
 // fullscreen is on. presentation/fullscreen toggle that mode first.
 TempStr DisplayModeResultTemp(Str action, int* exitCodeOut) {
@@ -862,6 +1250,13 @@ TempStr DisplayModeResultTemp(Str action, int* exitCodeOut) {
         return finish(StrL("NOTREADY no-doc"), 2);
     }
 
+    if (str::EqI(action, StrL("next-file-hint"))) {
+        NotificationWnd* hint = GetNotificationForGroup(win, kNotifNextFileHint);
+        if (hint && NotificationTab(hint) == win->CurrentTab()) {
+            return finish(NotificationGetMessageTemp(hint), 0);
+        }
+        return finish({}, 0);
+    }
     bool reportR2L = str::EqI(action, StrL("r2l"));
     // "pages": the pages shown, for stepping one page in facing view (#6487)
     if (str::EqI(action, StrL("pages"))) {
@@ -883,6 +1278,51 @@ TempStr DisplayModeResultTemp(Str action, int* exitCodeOut) {
             first = false;
         }
         return finish(StrL(""), 0);
+    }
+    // "columns": resolved multi-column layout state, for issue #4184
+    if (str::EqI(action, StrL("columns"))) {
+        DisplayModel* dm = win->AsFixed();
+        if (!dm) {
+            return finish(StrL("ERROR not-fixed-page"), 1);
+        }
+        int nContentBoxes = 0;
+        for (int pageNo = 1; pageNo <= dm->PageCount(); pageNo++) {
+            nContentBoxes += dm->GetPageInfo(pageNo)->contentBox.IsEmpty() ? 0 : 1;
+        }
+        out.Append(fmt("OK columns=%d automatic=%d configured=%d contentBoxes=%d shown=", dm->GetLayoutColumns(),
+                       dm->GetAutomaticColumns() ? 1 : 0, dm->GetColumns(), nContentBoxes));
+        bool first = true;
+        for (int pageNo = 1; pageNo <= dm->PageCount(); pageNo++) {
+            if (!dm->PageShown(pageNo)) {
+                continue;
+            }
+            if (!first) {
+                out.AppendChar(',');
+            }
+            out.Append(fmt("%d", pageNo));
+            first = false;
+        }
+        return finish(StrL(""), 0);
+    }
+    // "zoom50-at-last": 50% (or 200%) around the middle of the last page shown,
+    // like Ctrl + wheel with the mouse over it (#4184)
+    bool zoomOutAtLast = str::EqI(action, StrL("zoom50-at-last"));
+    if (zoomOutAtLast || str::EqI(action, StrL("zoom200-at-last"))) {
+        DisplayModel* dm = win->AsFixed();
+        if (!dm) {
+            return finish(StrL("ERROR not-fixed-page"), 1);
+        }
+        int last = 0;
+        for (int pageNo = 1; pageNo <= dm->PageCount(); pageNo++) {
+            last = dm->PageShown(pageNo) ? pageNo : last;
+        }
+        if (last == 0) {
+            return finish(StrL("ERROR no-page-shown"), 1);
+        }
+        Rect r = dm->GetPageInfo(last)->pageOnScreen;
+        Point pt(r.x + (r.dx / 2), r.y + (r.dy / 2));
+        dm->SetZoomVirtual(zoomOutAtLast ? 50.f : 200.f, &pt);
+        return finish(fmt("OK page=%d", last), 0);
     }
     if (str::EqI(action, StrL("zoom-real"))) {
         return finish(fmt("OK zoomReal=%g", win->ctrl->GetZoomVirtual(true)), 0);

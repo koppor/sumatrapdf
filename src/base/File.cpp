@@ -3,7 +3,10 @@
 
 #include "base/Base.h"
 #include "base/AutoWin.h"
-#if !OS_WIN
+#include "base/UITask.h"
+#if OS_WIN
+#include <io.h>
+#else
 #include <limits.h>
 #include <unistd.h>
 #endif
@@ -59,7 +62,6 @@ bool FileTimeEq(const FILETIME& a, const FILETIME& b) {
 
 // Defined in Win.cpp; avoid pulling all of Win.h into this file.
 void LogLastError(DWORD err = 0);
-Str GetLastErrorAsStr(Arena* arena);
 
 // Same value as HINSTANCE in WinMain for this image (exe or DLL).
 // Using __ImageBase (not GetModuleHandle(nullptr)) so DLL builds report the
@@ -117,20 +119,61 @@ TempWStr GetModulePathTemp(HMODULE mod, int initialCch) {
     }
 }
 
+// "C:\dir" or "\\server\share": not "dir", ".", "\dir" (current drive) or
+// "C:dir" (current dir of drive C)
+static bool IsFullyQualifiedDir(Str dir) {
+    if (len(dir) >= 3 && str::IsAlNum(dir.s[0]) && dir.s[1] == ':' && path::IsSep(dir.s[2])) {
+        return true;
+    }
+    return len(dir) >= 3 && path::IsSep(dir.s[0]) && path::IsSep(dir.s[1]);
+}
+
+TempStr FindExeInPathEnvTemp(Str exeName) {
+    if (len(exeName) == 0) {
+        return {};
+    }
+    DWORD size = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (size == 0) {
+        return {};
+    }
+    WCHAR* buf = AllocArrayTemp<WCHAR>((int)size + 1);
+    DWORD n = GetEnvironmentVariableW(L"PATH", buf, size);
+    if (n == 0 || n >= size) {
+        return {};
+    }
+    TempStr envPath = ToUtf8Temp(WStr(buf, (int)n));
+    StrVec dirs;
+    Split(&dirs, envPath, StrL(";"), true);
+    for (Str dir : dirs) {
+        // an entry can be quoted: "C:\Program Files\x"
+        str::TrimWSInPlace(dir, str::TrimOpt::Both);
+        if (len(dir) >= 2 && dir.s[0] == '"' && dir.s[len(dir) - 1] == '"') {
+            dir = Str(dir.s + 1, len(dir) - 2);
+        }
+        if (!IsFullyQualifiedDir(dir)) {
+            continue;
+        }
+        TempStr exe = path::JoinTemp(dir, exeName);
+        if (path::GetType(exe) == path::Type::File) {
+            return exe;
+        }
+    }
+    return {};
+}
+
 // Path of this process image (exe or DLL that contains this code).
 TempStr GetSelfExePathTemp() {
     return ToUtf8Temp(GetModulePathTemp((HMODULE)&__ImageBase, MAX_PATH + 1));
 }
 
-// Directory containing GetSelfExePathTemp().
+#endif
 
 int FileTimeDiffInSecs(const FILETIME& ft1, const FILETIME& ft2) {
     i64 diff = (i64)FileTimeToU64(ft1) - (i64)FileTimeToU64(ft2);
     return (int)(diff / (i64)kFileTimeTicksPerSec);
 }
 
-#endif
-
+// Directory containing GetSelfExePathTemp().
 TempStr GetSelfExeDirTemp() {
     TempStr path = GetSelfExePathTemp();
 #if !OS_WIN
@@ -301,7 +344,7 @@ static bool MatchWildcardsRec(Str fileName, Str filter) {
             return len(fileName) > 0 &&
                    MatchWildcardsRec(Str(fileName.s + 1, fileName.len - 1), Str(filter.s + 1, filter.len - 1));
         default:
-            return tolower((u8)fileName.s[0]) == tolower((u8)filter.s[0]) &&
+            return len(fileName) > 0 && tolower((u8)fileName.s[0]) == tolower((u8)filter.s[0]) &&
                    MatchWildcardsRec(Str(fileName.s + 1, fileName.len - 1), Str(filter.s + 1, filter.len - 1));
     }
 }
@@ -341,7 +384,7 @@ bool IsWslMount(Str path) {
         return false;
     }
     char drive = (char)tolower((unsigned char)path.s[5]);
-    return drive >= 'a' && drive <= 'z' && (IsSep(path.s[6]) || path.s[6] == '\0');
+    return drive >= 'a' && drive <= 'z' && (path.len == 6 || IsSep(path.s[6]));
 }
 
 TempStr WslUncToUnixTemp(Str path) {
@@ -515,6 +558,8 @@ struct DriveAvailEntry {
 static DriveAvailEntry* gDriveAvailHead = nullptr;
 constexpr u64 kDriveAvailTtlMs = 4ull * 60ull * 1000ull; // 4 minutes
 
+static UINT GetCachedDriveType(char drive);
+
 // Fill keyOut with a non-fixed drive key ("X" or "\\server\share"). Returns
 // false for fixed drives, relative paths, and paths we do not guard.
 static bool GetNonFixedDriveKey(Str path, char* keyOut, int keyCap) {
@@ -591,9 +636,7 @@ static bool GetNonFixedDriveKey(Str path, char* keyOut, int keyCap) {
     if (drive < 'A' || drive > 'Z') {
         return false;
     }
-    WCHAR root[] = LR"(?:\)";
-    root[0] = (WCHAR)drive;
-    UINT type = GetDriveTypeW(root);
+    UINT type = GetCachedDriveType(drive);
     // Guard everything that is not a local fixed disk. DRIVE_NO_ROOT_DIR is a
     // disconnected mapping — still use the availability cache.
     if (type == DRIVE_FIXED || type == DRIVE_UNKNOWN) {
@@ -669,6 +712,7 @@ bool GetCachedAttributesEx(Str path, WIN32_FILE_ATTRIBUTE_DATA* out) {
     if (len(path) == 0 || !out) {
         return false;
     }
+    LOG_UI_BLOCKING_OP("path::GetCachedAttributesEx '%s'", path);
 
     const bool network = IsOnNetworkDrive(path);
 
@@ -799,6 +843,7 @@ static TempWStr LongPathTemp(WStr path) {
 }
 
 static TempWStr NormalizeTemp(WStr path) {
+    LOG_UI_BLOCKING_OP("path::NormalizeTemp '%s'", path);
     WCHAR* pathZ = CWStrTemp(path);
     // GetFullPathNameW is path-string math only (relative→absolute, collapse
     // . / ..). It does not require the path to exist and does not hit the
@@ -885,19 +930,29 @@ bool IsSame(Str path1, Str path2) {
     if (str::EqI(path1, path2)) {
         return true;
     }
-
-    TempStr base1 = path::GetBaseNameTemp(path1);
-    TempStr base2 = path::GetBaseNameTemp(path2);
-    if (!str::EqI(base1, base2)) {
+    // Different file names are different files, without opening them: callers
+    // compare one path to every open tab (#6669). Not when a name may be an 8.3
+    // short name (FOO~1.PDF), which only the file system can match. A junction
+    // changes the folder, not the name, so it still gets matched below; only a
+    // hard link under another name is missed.
+    TempStr base1 = GetBaseNameTemp(path1);
+    TempStr base2 = GetBaseNameTemp(path2);
+    bool mayBeShortName = str::Contains(base1, StrL("~")) || str::Contains(base2, StrL("~"));
+    if (!mayBeShortName && !str::EqI(base1, base2)) {
         return false;
     }
+    LOG_UI_BLOCKING_OP("path::IsSame '%s' and '%s'", path1, path2);
 
     WCHAR* path1W = CWStrTemp(path1);
     WCHAR* path2W = CWStrTemp(path2);
     bool isSame = false;
     bool needFallback = true;
-    HANDLE h1 = CreateFileW(path1W, 0, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    HANDLE h2 = CreateFileW(path2W, 0, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE h1 = CreateFileW(path1W, 0, share, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    HANDLE h2 = INVALID_HANDLE_VALUE;
+    if (h1 != INVALID_HANDLE_VALUE) {
+        h2 = CreateFileW(path2W, 0, share, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    }
 
     if (h1 != INVALID_HANDLE_VALUE && h2 != INVALID_HANDLE_VALUE) {
         BY_HANDLE_FILE_INFORMATION fi1, fi2;
@@ -907,8 +962,12 @@ bool IsSame(Str path1, Str path2) {
         }
     }
 
-    CloseHandle(h1);
-    CloseHandle(h2);
+    if (h1 != INVALID_HANDLE_VALUE) {
+        CloseHandle(h1);
+    }
+    if (h2 != INVALID_HANDLE_VALUE) {
+        CloseHandle(h2);
+    }
 
     if (!needFallback) {
         return isSame;
@@ -920,6 +979,9 @@ bool IsSame(Str path1, Str path2) {
 }
 
 bool HasVariableDriveLetter(Str path) {
+    if (len(path) < 2 || path.s[1] != ':') {
+        return false;
+    }
     char root[] = R"(?:\)";
     root[0] = (char)toupper((u8)path.s[0]);
     if (root[0] < 'A' || 'Z' < root[0]) {
@@ -936,33 +998,37 @@ bool HasVariableDriveLetter(Str path) {
     return false;
 }
 
-// Drive-letter -> is-network cache. Mappings change rarely and
-// IsOnNetworkDrive() runs in front of every cached attribute query, so keep a
-// short TTL rather than querying the drive for each call.
-constexpr u64 kDriveIsNetCacheTtlMs = 60ull * 1000ull;
-static Mutex gDriveIsNetMutex;
-static u64 gDriveIsNetTick[26];
-static bool gDriveIsNet[26];
+// Drive-letter -> GetDriveTypeW cache. Mappings change rarely and
+// IsOnNetworkDrive() / GetNonFixedDriveKey() run in front of every cached
+// attribute query, so keep a short TTL rather than querying the drive each call.
+constexpr u64 kDriveTypeCacheTtlMs = 60ull * 1000ull;
+static Mutex gDriveTypeMutex;
+static u64 gDriveTypeTick[26];
+static UINT gDriveType[26];
 
 // drive is an upper-case letter 'A'..'Z'
-static bool IsNetworkDriveLetter(char drive) {
+static UINT GetCachedDriveType(char drive) {
     int idx = drive - 'A';
     u64 now = GetTickCount64();
     {
-        AutoUnlockMutex lock(&gDriveIsNetMutex);
-        u64 tick = gDriveIsNetTick[idx];
-        if (tick != 0 && (now - tick) <= kDriveIsNetCacheTtlMs) {
-            return gDriveIsNet[idx];
+        AutoUnlockMutex lock(&gDriveTypeMutex);
+        u64 tick = gDriveTypeTick[idx];
+        if (tick != 0 && (now - tick) <= kDriveTypeCacheTtlMs) {
+            return gDriveType[idx];
         }
     }
     WCHAR root[] = LR"(?:\)";
     root[0] = (WCHAR)drive;
     // resolved locally from the mount point, unlike WNetGetConnection
-    bool isNet = GetDriveTypeW(root) == DRIVE_REMOTE;
-    AutoUnlockMutex lock(&gDriveIsNetMutex);
-    gDriveIsNetTick[idx] = now;
-    gDriveIsNet[idx] = isNet;
-    return isNet;
+    UINT type = GetDriveTypeW(root);
+    AutoUnlockMutex lock(&gDriveTypeMutex);
+    gDriveTypeTick[idx] = now;
+    gDriveType[idx] = type;
+    return type;
+}
+
+static bool IsNetworkDriveLetter(char drive) {
+    return GetCachedDriveType(drive) == DRIVE_REMOTE;
 }
 
 // PathIsNetworkPathW() answers this for a drive-letter path by going through
@@ -1018,6 +1084,7 @@ bool IsCloudPlaceholder(Str path) {
 // "fixed NTFS cloud-placeholder". Slow saves / opens are usually explained by
 // the drive, not by the document. Can be slow on a network drive: log only.
 TempStr StorageInfoTemp(Str path) {
+    LOG_UI_BLOCKING_OP("path::StorageInfoTemp '%s'", path);
     WCHAR fullPath[MAX_PATH]{};
     if (!GetFullPathNameW(CWStrTemp(path), dimof(fullPath), fullPath, nullptr)) {
         return str::DupTemp(StrL("unknown"));
@@ -1214,21 +1281,37 @@ bool IsAbsolute(Str path) {
 }
 
 TempStr GetNonVirtualTemp(Str virtualPath) {
+    LOG_UI_BLOCKING_OP("path::GetNonVirtualTemp '%s'", virtualPath);
     HANDLE hFile = CreateFileW(CWStrTemp(virtualPath), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
         return virtualPath;
     }
 
-    WCHAR realPath[MAX_PATH * 4];
-    DWORD ret = GetFinalPathNameByHandleW(hFile, realPath, dimof(realPath), FILE_NAME_NORMALIZED);
+    WCHAR buf[MAX_PATH * 4];
+    WCHAR* realPath = buf;
+    DWORD ret = GetFinalPathNameByHandleW(hFile, realPath, dimof(buf), FILE_NAME_NORMALIZED);
+    // too small: ret is the size needed, including the NUL
+    if (ret >= dimof(buf)) {
+        DWORD cch = ret;
+        realPath = AllocArrayTemp<WCHAR>((int)cch);
+        ret = realPath ? GetFinalPathNameByHandleW(hFile, realPath, cch, FILE_NAME_NORMALIZED) : 0;
+        if (ret >= cch) {
+            ret = 0;
+        }
+    }
 
     CloseHandle(hFile);
-    if (ret <= 0) {
+    if (ret == 0) {
         return virtualPath;
     }
 
-    TempStr res = ToUtf8Temp(realPath);
+    // \\?\UNC\server\share => \\server\share, \\?\C:\dir => C:\dir
+    TempStr res = ToUtf8Temp(WStr(realPath, (int)ret));
+    Str uncPrefix = StrL("\\\\?\\UNC\\");
+    if (str::StartsWithI(res, uncPrefix)) {
+        return str::JoinTemp(StrL("\\\\"), Str(res.s + len(uncPrefix), len(res) - len(uncPrefix)));
+    }
     str::TrimPrefix(res, StrL("\\\\?\\"));
     return res;
 }
@@ -1238,8 +1321,6 @@ TempStr GetNonVirtualTemp(Str virtualPath) {
 } // namespace path
 
 namespace file {
-
-thread_local CopyProgressCb gFileCopyProgressCb;
 
 Str ReadFile(Str path) {
     return ReadFileWithArena(path, nullptr);
@@ -1272,6 +1353,7 @@ int ReadN(Str path, u8* buf, size_t toRead) {
 }
 
 Str ReadFileWithArena(Str filePath, Arena* a) {
+    LOG_UI_BLOCKING_OP("file::ReadFileWithArena '%s'", filePath);
     char* d = nullptr;
     int res;
     int size = 0;
@@ -1326,6 +1408,19 @@ FILE* OpenFILE(Str path) {
     return _wfopen(CWStrTemp(path), L"rb");
 }
 
+bool GetReadStamp(FILE* f, ReadStamp& stamp) {
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(f));
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+    }
+    stamp.size = (i64)(((u64)info.nFileSizeHigh << 32) | info.nFileSizeLow);
+    stamp.mtime = FileTimeToU64(info.ftLastWriteTime);
+    stamp.device = info.dwVolumeSerialNumber;
+    stamp.id = ((u64)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    return stamp.size >= 0;
+}
+
 bool WriteFile(Str path, Str d) {
     const void* data = (const void*)d.s;
     size_t dataLen = (size_t)d.len;
@@ -1352,7 +1447,7 @@ bool WriteFile(Str path, Str d) {
     return true;
 }
 
-FileHandle OpenReadOnly(Str path) {
+static FileHandle OpenReadOnly(Str path) {
     return CreateFileW(CWStrTemp(path), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
                        nullptr);
 }
@@ -1361,10 +1456,6 @@ void Close(FileHandle h) {
     if (h != kInvalidFileHandle && h != nullptr) {
         CloseHandle(h);
     }
-}
-
-bool Flush(FileHandle h) {
-    return FlushFileBuffers(h) != 0;
 }
 
 // Reads up to toRead bytes from the front of the file, zero-filling the rest of
@@ -1428,6 +1519,7 @@ Str ReadFileWithArena(Str filePath, Arena* a) {
     if (len(filePath) == 0) {
         return {};
     }
+    LOG_UI_BLOCKING_OP("file::ReadFileWithArena '%s'", filePath);
     HANDLE h = OpenForSequentialRead(filePath);
     if (h == INVALID_HANDLE_VALUE) {
         return {};
@@ -1650,8 +1742,8 @@ bool SetAttributes(Str path, DWORD attrs) {
 }
 
 bool SetModificationTime(Str path, FILETIME lastMod) {
-    AutoCloseHandle h(
-        CreateFileW(CWStrTemp(path), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+    AutoCloseHandle h(CreateFileW(CWStrTemp(path), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                  OPEN_EXISTING, 0, nullptr));
     if (!h.IsValid()) {
         return false;
     }
@@ -1670,6 +1762,7 @@ bool SetZoneIdentifier(Str filePath, int zoneId) {
 }
 
 bool DeleteZoneIdentifier(Str filePath) {
+    LOG_UI_BLOCKING_OP("file::DeleteZoneIdentifier '%s'", filePath);
     TempStr path = str::JoinTemp(filePath, StrL(":Zone.Identifier"));
     if (DeleteFileW(CWStrTemp(path))) {
         return true;
@@ -1706,6 +1799,52 @@ bool RenameReplace(Str newPath, Str oldPath) {
     }
     DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
     return MoveFileExW(CWStrTemp(oldPath), CWStrTemp(newPath), flags) != 0;
+}
+
+// Write a sibling temporary file, then rename it over path: a crash or a full
+// disk mid-write leaves the previous file intact. Deliberately no
+// FlushFileBuffers / MOVEFILE_WRITE_THROUGH: they wait until the data is on the
+// disk, and caches don't need to survive a power cut right after they were
+// written. The rename itself waits until other programs that have path open
+// (indexer, sync tool, antivirus) let go of it: 11 s on a user's laptop, #6651.
+// So settings, saved from the UI thread often, are not written with this.
+bool WriteFileAtomic(Str path, Str data) {
+    if (len(path) == 0) {
+        return false;
+    }
+    LOG_UI_BLOCKING_OP("file::WriteFileAtomic '%s'", path);
+    u64 t0 = GetTickCount64();
+    TempStr dir = path::GetDirTemp(path);
+    WCHAR tempPathW[MAX_PATH]{};
+    if (!GetTempFileNameW(len(dir) ? CWStrTemp(dir) : L".", L"tmp", 0, tempPathW)) {
+        return false;
+    }
+    Str tempPath = ToUtf8Temp(tempPathW);
+    u64 t1 = GetTickCount64();
+    bool ok = false;
+    u64 t2 = t1;
+    {
+        HANDLE h = CreateFileW(tempPathW, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            ok = WriteAll(h, data);
+            t2 = GetTickCount64();
+            ok = CloseHandle(h) && ok;
+        }
+    }
+    u64 t3 = GetTickCount64();
+    // not RenameReplace: its MOVEFILE_WRITE_THROUGH waits for the disk
+    ok = ok && MoveFileExW(tempPathW, CWStrTemp(path), MOVEFILE_REPLACE_EXISTING);
+    u64 t4 = GetTickCount64();
+    // which step is slow when a save stalls (antivirus scans on close, ...)
+    if (t4 - t0 > 500) {
+        logf("WriteFileAtomic: %d ms for %d bytes: temp name %d, write %d, close %d, rename %d ms\n", (int)(t4 - t0),
+             len(data), (int)(t1 - t0), (int)(t2 - t1), (int)(t3 - t2), (int)(t4 - t3));
+    }
+    if (ok) {
+        return true;
+    }
+    Delete(tempPath);
+    return false;
 }
 
 bool OverwriteAtomicRetry(Str dst, Str src, int retryCount, int retrySleepMs) {
@@ -1785,6 +1924,17 @@ bool WriteAll(FileHandle h, Str data) {
 
 #endif
 
+bool ReadStampMatchesPath(Str path, const ReadStamp& stamp) {
+    FILE* f = OpenFILE(path);
+    if (!f) {
+        return false;
+    }
+    ReadStamp current;
+    bool matches = GetReadStamp(f, current) && current == stamp;
+    fclose(f);
+    return matches;
+}
+
 } // namespace file
 
 namespace dir {
@@ -1812,7 +1962,7 @@ bool Create(Str dir) {
     if (ok) {
         return true;
     }
-    return ERROR_ALREADY_EXISTS == GetLastError();
+    return ERROR_ALREADY_EXISTS == GetLastError() && Exists(dir);
 }
 
 // Create dir and all missing parents (like mkdir -p). Uses SHCreateDirectoryExW
@@ -1911,8 +2061,6 @@ bool HasWriteAccess(Str dir) {
 
 } // namespace dir
 
-TempStr GetHomeDirTemp();
-
 bool FileSystemEntryExists(Str s) {
     return path::GetType(s) != path::Type::None;
 }
@@ -1930,6 +2078,7 @@ TempStr GetDownloadsDirTemp() {
     return res;
 }
 
+// %USERPROFILE%, as Node / Rust tools resolve ~; the profile folder when unset
 TempStr GetHomeDirTemp() {
     WCHAR buf[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
@@ -1953,7 +2102,14 @@ TempStr GetHomeDirTemp() {
         combined[pos] = 0;
         return ToUtf8Temp(WStr(combined, pos));
     }
-    return {};
+
+    PWSTR pathW = nullptr;
+    TempStr res;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &pathW)) && pathW) {
+        res = ToUtf8Temp(pathW);
+    }
+    CoTaskMemFree(pathW);
+    return res;
 }
 
 #endif

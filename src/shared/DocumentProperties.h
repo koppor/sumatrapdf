@@ -19,4 +19,8 @@ bool IsHwndInPropertiesWindow(HWND hwnd);
 bool IsPropertiesDialogVisible();
 gpui::El* PropertiesDialogBuild(MainWindow* win, gpui::Ctx* cx);
 TempStr PropertiesDialogButtonsTemp(int* exitCodeOut);
+// clicks Update EU Trusted List. tests/ad-hoc-issue-6667.ts.
+TempStr PropertiesDialogClickUpdateEutlTemp(int* exitCodeOut);
+// clicks the Cancel link next to it
+TempStr PropertiesDialogClickCancelEutlTemp(int* exitCodeOut);
 TempStr PropertiesDialogTextTemp(int* exitCodeOut);

@@ -22,7 +22,6 @@ struct Constraints {
     bool HasTightHeight() const;
     Constraints Inset(int width, int height) const;
     bool IsTight() const;
-    bool IsZero() const;
     Constraints Loosen() const;
     Constraints LoosenHeight() const;
     Constraints LoosenWidth() const;
@@ -34,8 +33,6 @@ Constraints ExpandInf();
 Constraints ExpandHeight(int width);
 Constraints Loose(Size size);
 Constraints Tight(Size size);
-
-using NeedLayout = Func0;
 
 // works like css visibility property
 enum class Visibility {
@@ -67,6 +64,8 @@ struct ILayout {
     virtual int MinIntrinsicWidth(int height) = 0;
     virtual Size Layout(Constraints bc) = 0;
     virtual void SetBounds(Rect);
+    // for the ones that arrange their children or text by direction; see LayoutSetRtl()
+    virtual void SetRtl(bool) {}
 
     // walking a layout tree: containers return their children, leaves nothing.
     // Lets code find things in a tree it didn't build (see CollectVirtCtrls())
@@ -80,6 +79,7 @@ struct ILayout {
 };
 
 bool IsCollapsed(ILayout*);
+void LayoutSetRtl(ILayout* root, bool rtl);
 
 // padding.go
 
@@ -123,8 +123,6 @@ enum class MainAxisAlign : u8 {
     MainCenter,
     // Children will be packed together at the bottom or right of the box
     MainEnd,
-    // Children will be spaced apart
-    SpaceAround,
     // Children will be spaced apart, but the first and last children will but the ends of the box.
     SpaceBetween,
     // Children will be allocated equal space.
@@ -200,6 +198,7 @@ struct HBox : ILayout {
 
     void SetBoundsForChild(int i, ILayout* v, int posX, int posY, int posX2, int posY2) const;
 
+    void SetRtl(bool v) override { rtl = v; }
     int LayoutChildCount() override;
     ILayout* LayoutChildAt(int) override;
 
@@ -221,8 +220,6 @@ constexpr Alignment AlignEnd = 0x7fff;
 struct Align : ILayout {
     Alignment HAlign = AlignStart; // Horizontal alignment of child widget.
     Alignment VAlign = AlignStart; // Vertical alignment of child widget.
-    float WidthFactor = 0;         // If greater than zero, ratio of container width to child width.
-    float HeightFactor = 0;        // If greater than zero, ratio of container height to child height.
     ILayout* Child = nullptr;
     Size childSize;
 
@@ -278,7 +275,6 @@ struct Overlay : ILayout {
 
     OverlayChild& AddChild(ILayout* child);
     OverlayChild& AddChild(ILayout* child, CrossAxisAlign alignH, CrossAxisAlign alignV);
-    int ChildrenCount() const;
 };
 
 // HBox that wraps onto the next row when children do not fit the available width.
@@ -298,6 +294,7 @@ struct Wrap : ILayout {
     int MinIntrinsicWidth(int height) override;
     void SetBounds(Rect) override;
 
+    void SetRtl(bool v) override { rtl = v; }
     int LayoutChildCount() override;
     ILayout* LayoutChildAt(int) override;
 
@@ -343,6 +340,8 @@ struct Table : ILayout {
     // space between adjacent columns / rows
     int colGap = 0;
     int rowGap = 0;
+    // the first column is the rightmost one, and cells align from the right
+    bool rtl = false;
     Insets padding{};
 
     Table();
@@ -353,6 +352,7 @@ struct Table : ILayout {
     Size Layout(Constraints bc) override;
     void SetBounds(Rect) override;
 
+    void SetRtl(bool v) override { rtl = v; }
     int LayoutChildCount() override;
     ILayout* LayoutChildAt(int) override;
 

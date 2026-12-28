@@ -18,8 +18,55 @@ Chinese-community fork "Sumatra PDF Plus", GPLv3, same license as upstream).
   their base predates recent gen-code.ts changes, so **regenerate, never take their
   generated `Settings.h/cpp`, `Commands.h/cpp` diffs verbatim**.
 
-**Last reviewed commit on `plus/main`: `c8387b1bb`** ("Bump to 3.7.18…", 2026-07-26).
+**Last reviewed commit on `plus/main`: `428407f303`** ("Release SumatraPDF Plus 3.7.180", 2026-12-26).
 Update this marker after every review pass.
+
+### Review pass 2026-12-25 (`c8387b1bb` → `428407f303`, 430 commits)
+
+Triaged from commit messages and release notes; only the diffs of likely generic
+fixes were read. Most commits are mixed "Release 3.7.x" commits.
+
+**Ported this pass:**
+
+- `f6ae2201` (part) CSS `rgba()` alpha is 0..1; `@import` loads its sheet (own
+  loader, also for `<style>`)
+- `a717971f` (part) a `/CropBox` without an area falls back to the `/MediaBox`
+- `558c4b70` (part) Ctrl+wheel steps one `ZoomLevels` level per notch, not per message
+- `c1f80207` (part) dropped paths longer than `MAX_PATH`; their open dialog hook isn't
+  needed, we use `IFileOpenDialog`
+
+**Already fine in master:** log / arena growth crash (`16bd9f4f`), `BS` errors on text
+markup (`d6b3f6ac`), image width percentages applied twice (`51a0bb44`), wheel-up page
+turn in continuous view (`2c1ce458`), Ctrl+S crash with the annotation list open
+(`b6df627e`: `CloseAnnotationUiForTab` empties the list before the engine is freed;
+`tests/annot-filter-save.ts` saves with the list open), hidden window after cancelling
+quit with unsaved annotations (`3fe1ebc7`), taskbar over fullscreen, also after a theme
+change or a fullscreen start (`ce047665`, `6ea44e67`), resize flicker (`b7249bfc`; not
+measured), page number flicker (`f0df716b`, `49f20f15`: our toolbar has no native page
+boxes).
+
+**Different on purpose:** `d9b6a9fe` reloads a changed file when it is opened again. We
+reload it when it changes; with `ReloadModifiedDocuments = false` reopening only selects
+the tab.
+
+**Needs a test file:**
+
+- `882a24b0` prefer the built-in Symbol font for matrix brackets
+- `ea047261` line breaks in CJK free text use the rich (HTML) layout
+
+**Product decisions:** DOCX rendering (their `office.c` grew by ~6,600 lines; now ported as
+`src/mupdf/docx.c`, except for what `docx-rendering-plan.md` says is not taken).
+
+- Remove PDF permissions: ported as `CmdPdfRemovePermissions`, the Decrypt PDF job under its
+  own name, shown only for a PDF with restrictions
+- Locate the current chapter: `CmdExpandToCurrentPage` had it; added their button in the
+  Bookmarks header and finding the chapter while the bookmarks are filtered
+- Export pages as images: covered by Convert to Images (`CmdConvertPdfToImages`), which has
+  more formats and document types
+- Limit on open documents: not wanted
+
+**Skip:** branding and update feed, OCR stack, AI bookmarks, online voices, Chinese
+dictionary and official-document rules, dark mode image heuristics, dialog / icon polish.
 
 ### Review pass 2026-07-26 (`37bba7a39` → `c8387b1bb`, 90 commits)
 

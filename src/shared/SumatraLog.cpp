@@ -12,6 +12,13 @@
 #endif
 #include "SumatraLog.h"
 
+Str CommandLineForLog(Str cmdLine) {
+    if (str::ContainsI(cmdLine, StrL("sendmeafile-api-key"))) {
+        return StrL("(command line contains an upload key)");
+    }
+    return cmdLine;
+}
+
 #if OS_WIN
 constexpr const WCHAR* kPipeName = L"\\\\.\\pipe\\LOCAL\\ArsLexis-Logger";
 #endif
@@ -125,6 +132,22 @@ static void* hLogPipe = nullptr;
 static void logToPipe(Str) {}
 #endif
 
+#if OS_WIN
+// s may not be NUL-terminated. Copies through a stack buffer, not the
+// allocator, so it stays safe during crash handling.
+static void OutputDebugStr(Str s) {
+    char buf[512];
+    int off = 0;
+    while (off < len(s)) {
+        int n = std::min(len(s) - off, (int)dimof(buf) - 1);
+        memcpy(buf, s.s + off, (size_t)n);
+        buf[n] = 0;
+        OutputDebugStringA(buf);
+        off += n;
+    }
+}
+#endif
+
 void log(Str s) {
     if (gDestroyedLogging) {
         return;
@@ -132,7 +155,7 @@ void log(Str s) {
     if (gReducedLogging) {
         // in reduced logging mode, we do want to log to at least the debugger
 #if OS_WIN
-        OutputDebugStringA(s.s);
+        OutputDebugStr(s);
 #else
         // ng: no debugger output channel on POSIX; stderr is the equivalent
         fwrite(s.s, 1, (size_t)s.len, stderr);
@@ -156,7 +179,7 @@ void log(Str s) {
     if (!skipLog) {
 #if OS_WIN
         if (gLogToDebugger || IsDebuggerPresent()) {
-            OutputDebugStringA(s.s);
+            OutputDebugStr(s);
         }
 #else
         if (gLogToDebugger) {
@@ -224,18 +247,18 @@ void StartLogToFile(Str path, bool removeIfExists) {
     }
 }
 
+Str CopyCurrentLog(Arena* arena) {
+    ScopedMutex lock(&gLogMutex);
+    if (!gLogBuf || len(*gLogBuf) == 0) {
+        return {};
+    }
+    return str::Dup(arena, ToStr(*gLogBuf));
+}
+
 bool WriteCurrentLogToFile(Str path) {
-    Str slice;
-    {
-        ScopedMutex lock(&gLogMutex);
-        if (!gLogBuf) {
-            return false;
-        }
-        Str current = ToStr(*gLogBuf);
-        if (len(current) == 0) {
-            return false;
-        }
-        slice = str::Dup(current);
+    Str slice = CopyCurrentLog(nullptr);
+    if (len(slice) == 0) {
+        return false;
     }
     AutoCall freeSlice((void (*)(Str))str::Free, slice);
     bool ok = dir::CreateForFile(path);
@@ -421,7 +444,7 @@ void LogParentProcessChain() {
         seen[nSeen++] = parentPid;
 
         TempStr path = GetProcessImagePathTemp(parentPid);
-        TempStr cmd = GetProcessCommandLineTemp(parentPid);
+        Str cmd = CommandLineForLog(GetProcessCommandLineTemp(parentPid));
         if (path && cmd) {
             logf("  [%d] pid=%u path='%s'\n      cmdline='%s'\n", depth, parentPid, path, cmd);
         } else if (path) {

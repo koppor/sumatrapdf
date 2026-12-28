@@ -5,6 +5,7 @@
 // DocCanvas.cpp so the event handler stays wiring-only.
 
 #include "base/Base.h"
+#include "base/GuessFileType.h"
 
 #include "gui/UIModels.h"
 
@@ -12,6 +13,7 @@
 #include "DocController.h"
 #include "DisplayMode.h"
 #include "EngineBase.h"
+#include "EngineAll.h"
 #include "DisplayModel.h"
 #include "MainWindow.h"
 #include "RefHover.h"
@@ -50,6 +52,8 @@ static bool ScheduleLink(RefHoverState* s, DisplayModel* dm, int x, int y, IPage
     Rect pageScreenRect = PageRectOnCanvas(dm, srcPage);
     RefHoverSchedule(s, delayMs, screenPt, destPage, destPt.x, destPt.y, destZoom, srcPage, srcRect, pageScreenRect);
     s->pending.noteRef = dest->isNoteRef;
+    s->pending.destRegion = EngineMupdfEpubLinkPreview(dm->GetEngine(), dest);
+    s->pending.brokenPdfFootnote = dest->isBrokenPdfFootnote;
     return true;
 }
 
@@ -80,8 +84,16 @@ static bool IsRepeatedMove(MainWindow* win, int x, int y) {
 }
 
 void RefHoverOnCanvasMouseMove(RefHoverState*& s, MainWindow* win, DocController* ctrl, ILinkHandler* linkHandler,
-                               DisplayModel* dm, int x, int y, IPageElement* el, int srcPageNo, int hoverDelayMs) {
-    if (IsRepeatedMove(win, x, y)) {
+                               DisplayModel* dm, int x, int y, IPageElement* el, int srcPageNo, int hoverDelayMs,
+                               bool annotationTakesHover) {
+    // Record the move even when the annotation wins, so returning to the
+    // previous link at the same pixel can open its preview again.
+    bool repeated = IsRepeatedMove(win, x, y);
+    if (annotationTakesHover) {
+        RefHoverHide(s);
+        return;
+    }
+    if (repeated) {
         return;
     }
     if (hoverDelayMs < 0) {
@@ -133,6 +145,9 @@ void RefHoverOnCanvasMouseMove(RefHoverState*& s, MainWindow* win, DocController
 
 void RefHoverOnCanvasMouseLeave(RefHoverState* s, int hoverDelayMs) {
     if (!s) {
+        return;
+    }
+    if (hoverDelayMs < 0 && s->pending.noteRef && s->pending.destPage > 0 && !s->visible) {
         return;
     }
     RefHoverScheduleHide(s, hoverDelayMs);

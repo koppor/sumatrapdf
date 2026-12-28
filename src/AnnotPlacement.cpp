@@ -29,6 +29,7 @@
 #include "AnnotEditToolbar.h"
 #include "Notifications.h"
 #include "MainWindow.h"
+#include "ContentEditCommon.h"
 #include "Canvas.h"
 #include "CanvasCommon.h"
 #include "Selection.h"
@@ -41,6 +42,8 @@
 #include "AnnotPlacement.h"
 #include "AnnotPlacementCommon.h"
 #include "AnnotPlacementCursors.h"
+#include "LaserPointerCursor.h"
+#include "PdfScriptEvents.h"
 
 // measure at a big size and scale down: GDI+ rounds a lot at 12 px
 constexpr float kFreeTextMeasureSize = 96.f;
@@ -116,6 +119,34 @@ static void SetInkAnnotationPlacementCursor() {
     }
 }
 
+// a circle as big as what the eraser reaches: dark with a light ring, so it
+// shows on any page
+static const char* kEraserCursorSvg =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+  <circle cx="12" cy="12" r="11" stroke="#ffffff" stroke-width="2" />
+  <circle cx="12" cy="12" r="10" stroke="#000000" stroke-width="1.5" />
+</svg>)";
+
+static HCURSOR gCursorEraser = nullptr;
+
+static void SetEraserCursor() {
+    static int cursorDx = 0;
+    int dx = (2 * DpiScale(kInkEraserRadiusPx)) + 1;
+    // the dpi of the window's screen can change
+    if (!gCursorEraser || dx != cursorDx) {
+        if (gCursorEraser) {
+            DestroyCursor(gCursorEraser);
+        }
+        gCursorEraser = CreateSvgPlacementCursor(kEraserCursorSvg, dx, dx, ThemeWindowTextColor(), dx / 2, dx / 2);
+        cursorDx = dx;
+    }
+    if (gCursorEraser) {
+        SetCursor(gCursorEraser);
+    } else {
+        SetCursorCached(IDC_CROSS);
+    }
+}
+
 void SetPlacementCursor(MainWindow* win) {
     switch (KindOf(win)) {
         case AnnotPlacementKind::Text:
@@ -123,6 +154,9 @@ void SetPlacementCursor(MainWindow* win) {
             break;
         case AnnotPlacementKind::Ink:
             SetInkAnnotationPlacementCursor();
+            break;
+        case AnnotPlacementKind::Eraser:
+            SetEraserCursor();
             break;
         case AnnotPlacementKind::FreeText:
         case AnnotPlacementKind::Stamp:
@@ -149,6 +183,10 @@ void PlacementFocusFrame(MainWindow* win) {
 
 void PlacementCaptureMouse(MainWindow* win) {
     SetCapture(win->hwndCanvas);
+}
+
+void PlacementArmInkHoldTimer(MainWindow* win) {
+    SetTimer(win->hwndCanvas, kInkHoldTimerID, kInkHoldMs, nullptr);
 }
 
 // runs the create-annotation command the placement was started for
@@ -216,6 +254,7 @@ void StartAnnotationPlacement(MainWindow* win, int cmdId) {
         CancelDrag(win);
     }
     EndCurrentPlacement(win);
+    ExitContentEdit(win);
 
     AnnotPlacement& p = win->annotPlacement;
     p.Reset();
@@ -516,6 +555,23 @@ static void PaintInkPlacement(MainWindow* win, HDC hdc, DisplayModel* dm) {
     // every vertex, so a 40% highlighter looks closer to solid while dragging
     pen.SetLineJoin(Gdiplus::LineJoinRound);
 
+    // held still: the shape it will become instead of the stroke
+    Vec<Point> outline;
+    bool closed = false;
+    if (InkSnapOutline(win, dm, outline, closed)) {
+        int n = len(outline);
+        Gdiplus::Point* opts = AllocArrayTemp<Gdiplus::Point>(n);
+        for (int i = 0; i < n; i++) {
+            opts[i] = Gdiplus::Point(outline[i].x, outline[i].y);
+        }
+        if (closed) {
+            gs.DrawPolygon(&pen, opts, n);
+        } else {
+            gs.DrawLines(&pen, opts, n);
+        }
+        return;
+    }
+
     // a temp array, not a Vec: Gdiplus::Point isn't trivially copyable
     Gdiplus::Point* pts = AllocArrayTemp<Gdiplus::Point>(len(p.points));
     int pointIdx = 0;
@@ -565,6 +621,9 @@ static bool PointDumpCursor(AnnotPlacementKind kind, bool active) {
 }
 
 bool PlacementDumpCursor(MainWindow*, AnnotPlacementKind kind, bool active) {
+    if (active && kind == AnnotPlacementKind::Eraser) {
+        return gCursorEraser && GetCursor() == gCursorEraser;
+    }
     return PointDumpCursor(kind, active);
 }
 
@@ -591,7 +650,9 @@ TempStr AnnotationPlacementStateTemp(MainWindow* win) {
         out.Append(
             StrL("inkPlacement active=0 notification=0 cursor=0 mouseDown=0 strokes=0 points=0 cmd=0 page=-1 "
                  "message=\n"));
+        out.Append(StrL("inkSnap shape=0 points=0\n"));
         out.Append(StrL("highlighterPlacement active=0 notification=0 cmd=0 message=\n"));
+        out.Append(EraserPlacementDumpLineTemp(nullptr));
         return ToStrTemp(out);
     }
 
@@ -658,12 +719,22 @@ TempStr AnnotationPlacementStateTemp(MainWindow* win) {
             ink ? len(p.points) : 0, ink ? p.cmdId : 0, ink ? p.pageNo : -1, message));
     }
     {
+        Vec<Point> outline;
+        bool closed = false;
+        DisplayModel* sdm = win->AsFixed();
+        bool snapped = sdm && ink && InkSnapOutline(win, sdm, outline, closed);
+        out.Append(fmt("inkSnap shape=%d points=%d\n", ink ? p.inkShape : 0, snapped ? len(outline) : 0));
+    }
+    {
         bool on = KindOf(win) == AnnotPlacementKind::Highlighter;
         NotificationWnd* notif = GetNotificationForGroup(win, kNotifHighlighterPlacement);
         Str message = NotificationGetMessageTemp(notif);
         out.Append(fmt("highlighterPlacement active=%d notification=%d cmd=%d message=%s\n", on ? 1 : 0, notif ? 1 : 0,
                        on ? p.cmdId : 0, message));
     }
+    out.Append(EraserPlacementDumpLineTemp(win));
+    out.Append(LaserTrailStateTemp(win->laserTrail, IsLaserPointerActive()));
+    out.Append(PdfScriptEventsStateTemp());
     return ToStrTemp(out);
 }
 

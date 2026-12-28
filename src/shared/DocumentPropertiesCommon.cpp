@@ -358,108 +358,6 @@ TempStr AddTimeZone(TempStr s, int timeZone) {
     return fmt("%s %s%02d:%02d", s, tzSign, hours, mins);
 }
 
-// a parsed document date: the SYSTEMTIME fields we show, on every platform
-struct PropDate {
-    int year = 0;
-    int month = 0;
-    int day = 0;
-    int hour = 0;
-    int minute = 0;
-    int second = 0;
-};
-
-// See: http://www.verypdf.com/pdfinfoeditor/pdf-date-format.htm
-// Format:  "D:YYYYMMDDHHMMSSxxxxxxx"
-// Example: "D:20091222171933-05'00'"
-static bool PdfDateParseA(Str date, PropDate* timeOut, int* timeZoneOut) {
-    if (len(date) == 0) {
-        return false;
-    }
-
-    *timeOut = PropDate();
-    *timeZoneOut = 0;
-
-    Str slice = date;
-    // "D:" at the beginning is optional
-    str::TrimPrefix(slice, StrL("D:"));
-    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-    Str end = str::Parse(slice,
-                         "%4d%2d%2d"
-                         "%2d%2d%2d",
-                         &year, &month, &day, &hour, &minute, &second);
-    if (!end.s) {
-        return false;
-    }
-    timeOut->year = year;
-    timeOut->month = month;
-    timeOut->day = day;
-    timeOut->hour = hour;
-    timeOut->minute = minute;
-    timeOut->second = second;
-    // parse optional timezone: Z, +HH'MM', -HH'MM' (or +HH'MM, +HHMM, +HH)
-    if (end.s[0] == 'Z') {
-        *timeZoneOut = 0;
-    } else if (end.s[0] == '+' || end.s[0] == '-') {
-        int sign = (end.s[0] == '+') ? 1 : -1;
-        int tzHour = 0;
-        int tzMin = 0;
-        Str tz = Str(end.s + 1, end.len - 1);
-        Str tzEnd = str::Parse(tz, "%2d'%2d", &tzHour, &tzMin);
-        if (!tzEnd.s) {
-            tzEnd = str::Parse(tz, "%2d:%2d", &tzHour, &tzMin);
-        }
-        if (!tzEnd.s) {
-            str::Parse(tz, "%2d", &tzHour);
-        }
-        *timeZoneOut = sign * ((tzHour * 100) + tzMin);
-    }
-    return true;
-    // don't bother about the day of week, we won't display it anyway
-}
-
-// See: ISO 8601 specification
-// Format:  "YYYY-MM-DDTHH:MM:SSZ"
-// Example: "2011-04-19T22:10:48Z"
-static bool IsoDateParse(Str date, PropDate* timeOut, int* timeZoneOut) {
-    if (len(date) == 0) {
-        return false;
-    }
-
-    *timeOut = PropDate();
-    *timeZoneOut = 0;
-
-    int year = 0, month = 0, day = 0;
-    Str end = str::Parse(date, "%4d-%2d-%2d", &year, &month, &day);
-    if (end.s) { // time is optional
-        timeOut->year = year;
-        timeOut->month = month;
-        timeOut->day = day;
-        int hour = 0, minute = 0, second = 0;
-        Str timeEnd = str::Parse(end, "T%2d:%2d:%2d", &hour, &minute, &second);
-        if (timeEnd.s) {
-            timeOut->hour = hour;
-            timeOut->minute = minute;
-            timeOut->second = second;
-            // parse optional timezone: Z, +HH:MM, -HH:MM
-            if (timeEnd.s[0] == 'Z') {
-                *timeZoneOut = 0;
-            } else if (timeEnd.s[0] == '+' || timeEnd.s[0] == '-') {
-                int sign = (timeEnd.s[0] == '+') ? 1 : -1;
-                int tzHour = 0;
-                int tzMin = 0;
-                Str tz = Str(timeEnd.s + 1, timeEnd.len - 1);
-                Str tzEnd = str::Parse(tz, "%2d:%2d", &tzHour, &tzMin);
-                if (!tzEnd.s) {
-                    str::Parse(tz, "%2d%2d", &tzHour, &tzMin);
-                }
-                *timeZoneOut = sign * ((tzHour * 100) + tzMin);
-            }
-        }
-    }
-    return end.s != nullptr;
-    // don't bother about the day of week, we won't display it anyway
-}
-
 static TempStr FormatDateTemp(const PropDate& date, int timeZone) {
 #if OS_WIN
     SYSTEMTIME st{};
@@ -509,7 +407,7 @@ static TempStr FormatDateTemp(const PropDate& date, int timeZone) {
     if (strftime(buf, dimof(buf), format, &tm) == 0) {
         return {};
     }
-    return AddTimeZone(Str(buf), timeZone);
+    return AddTimeZone(str::DupTemp(Str(buf)), timeZone);
 #endif
 }
 
@@ -521,9 +419,9 @@ void AppendDateProp(str::Builder& out, Str key, Str val, bool isPdfDate) {
         return;
     }
     if (isPdfDate) {
-        ok = PdfDateParseA(val, &date, &timeZone);
+        ok = ParsePdfDate(val, &date, &timeZone);
     } else {
-        ok = IsoDateParse(val, &date, &timeZone);
+        ok = ParseIsoDate(val, &date, &timeZone);
     }
     if (!ok) {
         return;
@@ -655,7 +553,26 @@ static void AddImageProperties(EngineBase* engine, int pageNo, str::Builder& out
     out.Append(header);
     out.AppendChar('\n');
     for (int i = 0; i < nImageProps; i++) {
-        AppendPropTranslated(out, imageProps[i].prop, imageProps[i].val);
+        DocProp prop = imageProps[i].prop;
+        Str val = imageProps[i].val;
+        // these EXIF values are fixed words chosen by EngineImages (marked with
+        // TrN there); the others come from the file and stay as they are
+        switch (prop) {
+            case DocProp::Flash:
+            case DocProp::ExposureProgram:
+            case DocProp::MeteringMode:
+            case DocProp::WhiteBalance:
+            case DocProp::ResolutionUnit:
+            case DocProp::YCbCrPositioning:
+            case DocProp::LightSource:
+            case DocProp::ColorSpace:
+            case DocProp::SceneType:
+                val = trans::GetTranslation(val);
+                break;
+            default:
+                break;
+        }
+        AppendPropTranslated(out, prop, val);
     }
 }
 
@@ -663,7 +580,7 @@ void GetPropsText(DocController* ctrl, str::Builder& out) {
     ReportIf(!ctrl);
 
     Str path = gPluginMode ? gPluginURL : Str(ctrl->GetFilePath());
-    AppendProp(out, Tr("File:"), len(path) == 0 ? StrL("(not available)") : PathForDisplayTemp(path));
+    AppendProp(out, Tr("File:"), len(path) == 0 ? Tr("(not available)") : PathForDisplayTemp(path));
 
     DisplayModel* dm = ctrl->AsFixed();
     i64 fileSize = file::GetSize(path); // can be gPluginURL
@@ -788,12 +705,12 @@ static TempStr HexBytesTemp(const BYTE* p, int n, bool reverse) {
 }
 
 static TempStr CertNameTemp(PCCERT_CONTEXT cert, DWORD flags) {
-    char buf[512];
-    DWORD n = CertGetNameStringA(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, flags, nullptr, buf, dimof(buf));
+    WCHAR buf[512];
+    DWORD n = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, flags, nullptr, buf, dimof(buf));
     if (n <= 1) {
         return {};
     }
-    return str::DupTemp(Str(buf));
+    return ToUtf8Temp(WStr(buf, (int)n - 1));
 }
 
 static void AppendOneCert(str::Builder& out, PdfSigCert* c) {
@@ -844,10 +761,42 @@ void AppendCertsText(str::Builder& out, PdfSigCert* certs) {
 #endif // OS_WIN
 
 #if OS_WIN
+static void PostEutlProgress() {
+    uitask::Post(MkFunc0Void(OnEutlUpdateProgress), "EutlUpdateProgress");
+}
+
+// it takes about a minute: say it's on it, and how far it got (#6667)
+TempStr EutlUpdateButtonLabelTemp(EutlUpdateJob* job) {
+    if (!job) {
+        return str::DupTemp(Tr("Update EU Trusted List"));
+    }
+    if (EutlUpdateIsCanceled(job)) {
+        return str::DupTemp(Tr("Canceling..."));
+    }
+    int done = 0;
+    int total = 0;
+    EutlGetProgress(&done, &total);
+    if (total <= 0) {
+        return str::DupTemp(Tr("Updating..."));
+    }
+    return fmt("%s %d/%d", Tr("Updating..."), done, total);
+}
+
+bool EutlUpdateIsCanceled(EutlUpdateJob* job) {
+    return job && AtomicBoolGet(&job->cancel);
+}
+
+void EutlUpdateCancel(EutlUpdateJob* job) {
+    if (job) {
+        AtomicBoolSet(&job->cancel, true);
+    }
+}
+
 void EutlUpdateThread(EutlUpdateJob* job) {
+    EutlSetOnProgress(PostEutlProgress);
     Str err;
     if (job->update) {
-        job->ok = EutlUpdate(&err);
+        job->ok = EutlUpdate(&err, &job->cancel);
     }
     if (job->engine) {
         EngineMupdfFetchRevocation(job->engine);
@@ -868,6 +817,7 @@ void GetFontsThread(GetFontsData* data) {
     auto* result = new GetFontsResult;
     result->hwnd = data->hwnd;
     result->win = data->win;
+    result->showNo = data->showNo;
     if (val) {
         result->fontsText.Append(StrL("\n"));
         result->fontsText.Append(Tr("Fonts:"));

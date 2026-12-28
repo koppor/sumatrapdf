@@ -7,7 +7,6 @@ struct TabGroup;
 struct MainWindow;
 struct Annotation;
 struct Shortcut;
-struct TabState;
 
 void FreeTabGroup(TabGroup* group);
 void SetTabGroupFiles(TabGroup* group, MainWindow* win);
@@ -17,8 +16,6 @@ void SyncTabGroup(MainWindow* win);
 TempStr TabGroupInfoTemp(TabGroup* group);
 Str ScrollbarModeDisplayName(int idx);
 int FindMatchIndex(MainWindow* win, int page, int glyph);
-TabState* FindSessionTabState(Str fp);
-void RefreshLazyTabStatePointers();
 int FindCurrentMatchIndex(MainWindow* win);
 int FindFirstMatchFromPage(MainWindow* win);
 int FieldFontPx(Annotation* widget, Rect rc);
@@ -27,7 +24,6 @@ Shortcut* FindScreenshotShortcutEntry();
 void RemoveScreenshotShortcutEntry();
 TempStr FavoritePromptTemp(Str pageLabel);
 bool AnnotationHasText(Annotation* annot);
-Color TabTextColorForBackground(Color text, Color tabBg);
 Str SelectIfChildOf(Str cameFrom, Str dir);
 
 enum class TabGroupDialogMode {
@@ -50,7 +46,7 @@ Color PopupRuleColor();
 // --- shared by AppHelpersCommon.cpp and each app's FindBar.cpp ---
 
 // implemented by each app
-void ShowCompactBar(MainWindow* win);
+void ShowCompactBar(MainWindow* win, bool focus);
 
 // --- shared by AppHelpersCommon.cpp and each app's ImageEditHostSumatra.cpp ---
 

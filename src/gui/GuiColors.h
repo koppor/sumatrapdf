@@ -88,13 +88,6 @@ enum {
 };
 extern Color gColsSplitter[kColSplitterCount];
 
-//--- VirtFill
-enum {
-    kColFillBg,
-    kColFillCount,
-};
-extern Color gColsFill[kColFillCount];
-
 //--- VirtLine
 enum {
     kColLineFg,
@@ -125,7 +118,9 @@ extern Color gColsRichText[kColRichCount];
 //--- TabsCtrl / TabCtrl
 enum {
     kColTabText,
-    // the active tab and the strip behind the tabs
+    kColTabActiveText,
+    kColTabBarBg,
+    // the active tab
     kColTabBg,
     // the inactive tab; its hovered shade is derived from it
     kColTabInactiveBg,

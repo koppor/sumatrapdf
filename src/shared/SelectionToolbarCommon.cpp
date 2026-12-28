@@ -24,6 +24,8 @@
 #include "SelectionToolbar.h"
 #include "SelectionToolbarCommon.h"
 
+Kind kNotifCopiedToClipboard = "notifCopiedToClipboard";
+
 // candidate buttons; per-window visibility/enabled state comes from
 // GetCommandVisibility (hidden buttons are dropped, disabled ones grayed)
 static const SelectionToolbarButton gCandidateButtons[] = {
@@ -31,6 +33,7 @@ static const SelectionToolbarButton gCandidateButtons[] = {
     {CmdTranslateSelection, StrL("Translate"), {}, Str(gIconTranslate)},
     {CmdReadAloudSelection, StrL("Read Aloud"), {}, Str(gIconSpeak)},
     {CmdCreateAnnotHighlight, StrL("Highlight"), {}, Str(gIconAnnotHighlight)},
+    {CmdAddComment, TrN("Add Comment"), {}, Str(gIconAnnotComment)},
     {CmdCreateAnnotUnderline, StrL("Underline"), {}, Str(gIconAnnotUnderline)},
     {CmdCreateAnnotSquiggly, StrL("Squiggly"), {}, Str(gIconAnnotSquiggly)},
     {CmdCreateAnnotStrikeOut, StrL("Strike Out"), {}, Str(gIconAnnotStrikeOut)},

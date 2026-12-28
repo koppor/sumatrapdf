@@ -13,13 +13,16 @@ import { EXE, ROOT, USE_NG, cmdId, runStandalone, SLOW_BUILD_FACTOR, writeAppdat
 import {
   ensureModifierKeysUp,
   findChildWindow,
+  getClientRect,
   getWindowRect,
   getControlText,
   getWindowText,
   getWorkArea,
   postMessage,
+  sendMessage,
   sleep,
   VK_DOWN,
+  VK_ESCAPE,
   VK_RETURN,
   VK_UP,
   WM_KEYDOWN,
@@ -62,7 +65,7 @@ const ZOOM_LEVELS = [
   "Fit by Orientation",
   "Fit Content",
   "Fit Visible",
-  "Shrink To Fit",
+  "Shrink to Fit",
   "6400%",
   "3200%",
   "1600%",
@@ -173,6 +176,32 @@ async function walk(client: ControlClient, edit: number, vkey: number): Promise<
 async function zoomLabel(client: ControlClient): Promise<string> {
   const raw = String((await client.request(ControlCommand.TestDisplayMode, ["get"]))[1] ?? "");
   return /zoom=(.+)$/m.exec(raw)?.[1]?.trim() ?? "";
+}
+
+const EM_CHARFROMPOS = 0x00d7;
+
+// #6702: opened at a level whose name is longer than "Fit Page", the field got
+// its text while it was still sized for its initial text, scrolled to the end
+// to keep the caret in view, and stayed scrolled once layout widened it: it
+// showed "entation" and blank space. The whole name must show from its start.
+async function checkLongNameNotScrolled(client: ControlClient, pid: number, frame: number): Promise<void> {
+  sendCommand(frame, cmdId("CmdZoomFitByOrientation"));
+  await sleep(300);
+  sendCommand(frame, cmdId("CmdZoomCustom"));
+  const dlg = await waitForDialog(client, pid);
+  const edit = USE_NG ? dlg : findChildWindow(dlg, "Edit");
+  await editText(client, edit, "Fit by Orientation", "the field did not start on Fit by Orientation");
+  if (!USE_NG) {
+    const cr = getClientRect(edit);
+    const lp = (Math.floor((cr.bottom - cr.top) / 2) << 16) | 2;
+    const first = Number(sendMessage(edit, EM_CHARFROMPOS, 0, lp) & 0xffffn);
+    if (first !== 0) {
+      const text = getControlText(edit);
+      throw new Error(`custom-zoom-dialog: the field is scrolled to char ${first} ('${text.slice(first)}')`);
+    }
+  }
+  await pressKey(edit, VK_ESCAPE);
+  await waitForDialogGone(client, pid);
 }
 
 // More levels than the screen has room for: the list gives rows back rather
@@ -306,6 +335,8 @@ export async function testit(): Promise<void> {
       if (zoom2 !== "fit page") {
         throw new Error(`custom-zoom-dialog: the dialog zoomed to ${zoom2}, want fit page`);
       }
+
+      await checkLongNameNotScrolled(client, pid, frame);
     },
     ["-appdata", appdata, "-window-pos", "1100x900@40x40", "-zoom", "100", pdf],
   );

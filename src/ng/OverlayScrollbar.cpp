@@ -87,12 +87,20 @@ void SetState(OverlayScrollbar* sb, State newState) {
     PaintScrollbar(sb);
 }
 
+// the search's matches on a vertical bar (see SetFindMarkers)
+void OverlayScrollbarSetFindMarkers(OverlayScrollbar* sb, const Vec<float>& markers, float current, Color col,
+                                    Color currentCol) {
+    if (sb && SetFindMarkers(sb, markers, current, col, currentCol)) {
+        PaintScrollbar(sb);
+    }
+}
+
 void OverlayScrollbarHide(OverlayScrollbar* sb) {
     // Created on the first overlay tick. Close still hides them before that.
     if (!sb) {
         return;
     }
-    HideScrollbarWindow(sb);
+    HideScrollbarWindow(sb, HideReason::Away);
 }
 
 // Restart the thin-bar auto-hide countdown (showAfterScrollMs). SetState only
@@ -183,7 +191,7 @@ void OverlayScrollbarOnMouse(OverlayScrollbar* sb, bool overOwner, bool overScro
     }
     if (IsThick(sb) && !overOwner) {
         // Mouse left the owner area while thick - transition to hidden
-        HideScrollbarWindow(sb);
+        HideScrollbarWindow(sb, HideReason::Idle);
     }
 }
 
@@ -237,7 +245,8 @@ static bool ThumbReachedClick(OverlayScrollbar* sb) {
     }
 }
 
-bool OverlayScrollbarTick(OverlayScrollbar* sb, int elapsedMs, bool ownerActive) {
+// Auto-hide and auto-repeat continue while an inactive window scrolls (#6795).
+static bool OverlayScrollbarTick(OverlayScrollbar* sb, int elapsedMs) {
     if (!sb) {
         return false;
     }
@@ -251,13 +260,9 @@ bool OverlayScrollbarTick(OverlayScrollbar* sb, int elapsedMs, bool ownerActive)
         sb->repeatIsInitial = false;
         sb->repeat.Arm(RepeatDelayMs(false));
     }
-    // orig's poll: only scrollbars whose owner is in the active window show
-    if (!ownerActive && IsActive(sb) && IsVisible(sb) && !sb->isDragging) {
-        HideScrollbarWindow(sb);
-    }
     // orig's kTimerAutoHide
     if (sb->autoHide.Tick(elapsedMs) && !sb->isDragging) {
-        HideScrollbarWindow(sb);
+        HideScrollbarWindow(sb, HideReason::Idle);
     }
     return was != sb->state;
 }
@@ -318,6 +323,22 @@ static void OnPaintScrollbar(gp::PaintCtx* ctx, gp::El* e, void* user) {
     Rect thumbRc = GetThumbRect(sb);
     Color thumbCol = sb->mouseOverThumb ? ThemeThumbHoverColor() : ThemeThumbColor();
     fillRect(thumbRc, thumbCol);
+
+    // find matches, over the thumb and opaque so they're seen on it
+    Vec<Rect> markers;
+    Rect currentMarker;
+    GetFindMarkerRects(sb, markers, &currentMarker);
+    if (len(markers) > 0 || !currentMarker.IsEmpty()) {
+        u8 barAlpha = alpha;
+        alpha = 255;
+        for (Rect& r : markers) {
+            fillRect(r, sb->findMarkerColor);
+        }
+        if (!currentMarker.IsEmpty()) {
+            fillRect(currentMarker, sb->findMarkerCurrentColor);
+        }
+        alpha = barAlpha;
+    }
 
     if (!thick) {
         return;
@@ -661,7 +682,7 @@ gp::El* OverlayScrollbarBuild(gp::Ctx* cx, OverlayScrollbar* sb, Str id, int bar
     gpc::PopupMenu* menu = TrackPopup(cx, BuildScrollbarMenu(cx, sb, id));
     sb->popupIdx = menu->state.id.index;
     sb->popupGen = menu->state.id.gen;
-    return gpc::ContextMenu::New(cx, GpuiDup(cx->a, fmt("%s-ctx", id)))->Child(box)->Menu(menu)->IntoEl();
+    return BuildContextMenu(gpc::ContextMenu::New(cx, GpuiDup(cx->a, fmt("%s-ctx", id)))->Child(box)->Menu(menu));
 }
 
 // --- the two bars of a window -----------------------------------------------
@@ -726,7 +747,7 @@ void OverlayScrollbarsOnMouse(MainWindow* win, int x, int y, bool onCanvas) {
     OverlayScrollbar* v = win->overlayScrollV;
     OverlayScrollbar* h = win->overlayScrollH;
     // orig's GetScrollbarScreenRect: the proximity band is always thick wide
-    bool overV = onCanvas && x >= canvasDx - v->thickWidth;
+    bool overV = onCanvas && (IsUIRtl() ? x < v->thickWidth : x >= canvasDx - v->thickWidth);
     bool overH = onCanvas && y >= canvasDy - h->thickWidth;
     OverlayScrollbarOnMouse(v, onCanvas, overV, true);
     OverlayScrollbarOnMouse(h, onCanvas, overH, true);
@@ -745,10 +766,8 @@ void OverlayScrollbarsTick(MainWindow* win, int elapsedMs) {
     if (!win->overlayScrollV) {
         return;
     }
-    // orig's IsOrIsParentOf(GetForegroundWindow(), hwndOwner)
-    bool ownerActive = win->gpuiWin && win->gpuiWin->active;
-    bool changed = OverlayScrollbarTick(win->overlayScrollV, elapsedMs, ownerActive);
-    changed |= OverlayScrollbarTick(win->overlayScrollH, elapsedMs, ownerActive);
+    bool changed = OverlayScrollbarTick(win->overlayScrollV, elapsedMs);
+    changed |= OverlayScrollbarTick(win->overlayScrollH, elapsedMs);
     if (changed) {
         AppShellInvalidate(win);
     }

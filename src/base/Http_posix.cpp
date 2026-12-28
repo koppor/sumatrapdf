@@ -5,16 +5,14 @@
 
 #if defined(GPUI_HAVE_CURL) && GPUI_HAVE_CURL
 #include <curl/curl.h>
-#else
-#include <sys/wait.h>
 #endif
 
 #include "base/File.h"
 #include "base/Http.h"
 
-// ng: was Http_mac.cpp. Linux and macOS link libcurl; wasm keeps the command
-// fallback (a no-op in practice). The portable half of the API is in Http.cpp,
-// outside its OS_WIN block.
+// ng: was Http_mac.cpp. Linux and macOS link libcurl; wasm uses XHR for the
+// web API calls and stubs the rest. The portable half of the API is in
+// Http.cpp, outside its OS_WIN block.
 
 static constexpr DWORD kHttpErrorSuccess = 0;
 static constexpr DWORD kHttpErrorFailure = 1;
@@ -37,11 +35,16 @@ struct DownloadState {
     const Func1<HttpProgress*>* cbProgress = nullptr;
     i64 maxSize = -1;
     HttpProgress progress{};
+    AtomicBool* cancel = nullptr;
 };
 
 static size_t WriteDownload(char* data, size_t size, size_t count, void* userData) {
     size_t n = size * count;
     auto* state = (DownloadState*)userData;
+    // returning 0 aborts the transfer (CURLE_WRITE_ERROR)
+    if (state->cancel && AtomicBoolGet(state->cancel)) {
+        return 0;
+    }
     if (n > INT64_MAX || (state->maxSize >= 0 && state->progress.nDownloaded > state->maxSize - (i64)n)) {
         return 0;
     }
@@ -80,11 +83,31 @@ static curl_slist* AppendHeaders(curl_slist* list, Str headers) {
     return list;
 }
 
-static bool PerformRequest(CURL* curl, HttpRsp* rspOut) {
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, AppendResponse);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &rspOut->data);
+struct LimitedBody {
+    str::Builder* out = nullptr;
+    i64 maxBytes = -1;
+    bool tooBig = false;
+};
+
+// returning less than n aborts the transfer (CURLE_WRITE_ERROR)
+static size_t AppendLimited(char* data, size_t size, size_t count, void* userData) {
+    size_t n = size * count;
+    auto* body = (LimitedBody*)userData;
+    if (body->maxBytes >= 0 && (i64)len(*body->out) + (i64)n > body->maxBytes) {
+        body->tooBig = true;
+        return 0;
+    }
+    return AppendResponse(data, size, count, body->out);
+}
+
+// maxBytes < 0: no limit; a longer body fails with ERROR_FILE_TOO_LARGE
+static bool PerformRequest(CURL* curl, HttpRsp* rspOut, i64 maxBytes = -1) {
+    LimitedBody body{&rspOut->data, maxBytes};
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, AppendLimited);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
     CURLcode code = curl_easy_perform(curl);
-    rspOut->error = (DWORD)code;
+    // Win32 ERROR_FILE_TOO_LARGE, as Http.cpp reports it
+    rspOut->error = body.tooBig ? (DWORD)223 : (DWORD)code;
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     rspOut->httpStatusCode = (DWORD)status;
@@ -113,7 +136,7 @@ static bool PostUrl(Str url, Str headers, Str body, HttpRsp* rspOut) {
     return ok && IsHttpRspOk(rspOut);
 }
 
-bool HttpGet(Str urlA, HttpRsp* rspOut) {
+bool HttpGetInto(Str urlA, HttpRsp* rspOut, i64 maxBytes) {
     logf("HttpGet: url: '%s'\n", urlA);
     rspOut->data.Reset();
     rspOut->error = kHttpErrorSuccess;
@@ -124,25 +147,27 @@ bool HttpGet(Str urlA, HttpRsp* rspOut) {
         return false;
     }
     SetCurlDefaults(curl, urlA);
-    bool ok = PerformRequest(curl, rspOut);
+    bool ok = PerformRequest(curl, rspOut, maxBytes);
     curl_easy_cleanup(curl);
     return ok && IsHttpRspOk(rspOut);
 }
 
-bool HttpGetToFile(Str urlA, Str destFilePath, const Func1<HttpProgress*>& cbProgress, i64 maxSize) {
+bool HttpGetToFile(Str urlA, Str destFilePath, const Func1<HttpProgress*>& cbProgress, i64 maxSize,
+                   AtomicBool* cancel) {
     logf("HttpGetToFile: url: '%s', file: '%s'\n", urlA, destFilePath);
-    FILE* file = fopen(CStrTemp(destFilePath), "wb");
+    TempStr partPath = str::JoinTemp(destFilePath, StrL(".part"));
+    FILE* file = fopen(CStrTemp(partPath), "wb");
     if (!file) {
         return false;
     }
     CURL* curl = curl_easy_init();
     if (!curl) {
         fclose(file);
-        file::Delete(destFilePath);
+        file::Delete(partPath);
         return false;
     }
 
-    DownloadState state{file, &cbProgress, maxSize};
+    DownloadState state{file, &cbProgress, maxSize, {}, cancel};
     SetCurlDefaults(curl, urlA);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteDownload);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &state);
@@ -151,13 +176,16 @@ bool HttpGetToFile(Str urlA, Str destFilePath, const Func1<HttpProgress*>& cbPro
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_cleanup(curl);
     bool ok = fclose(file) == 0 && code == CURLE_OK && status == 200;
+    if (ok) {
+        ok = file::RenameReplace(destFilePath, partPath);
+    }
     if (!ok) {
-        file::Delete(destFilePath);
+        file::Delete(partPath);
     }
     return ok;
 }
 
-bool HttpPostUrl(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut) {
+bool HttpPostUrlInto(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut) {
     str::Builder headers;
     if (len(contentType) > 0) {
         headers.Append(fmt("Content-Type: %s", contentType));
@@ -259,11 +287,11 @@ enum class HttpMethod {
 
 // Body into rspOut->data, capped. Ok: 200 for a GET, any 2xx for a POST.
 static bool InMemoryRequest(const char* what, HttpMethod method, Str url, Str contentType, Str extraHeaders, Str body,
-                            HttpRsp* rspOut) {
+                            HttpRsp* rspOut, HttpPostTarget target = HttpPostTarget::SumatraWeb) {
     rspOut->data.Reset();
     rspOut->error = kHttpErrorSuccess;
     rspOut->httpStatusCode = kHttpNoStatus;
-    if (!OnlineURLAllowed(url)) {
+    if (target == HttpPostTarget::SumatraWeb && !OnlineURLAllowed(url)) {
         rspOut->error = kHttpErrInvalidParam;
         logf("%s: url: '%s' status: %d\n", Str(what), url, -1);
         return false;
@@ -296,31 +324,33 @@ static bool InMemoryRequest(const char* what, HttpMethod method, Str url, Str co
     CURLcode code = curl_easy_perform(curl);
     NoteStatus(curl, rspOut);
     DWORD sc = rspOut->httpStatusCode;
-    // a received response is not a transport error
-    rspOut->error = sc != kHttpNoStatus ? kHttpErrorSuccess : (DWORD)code;
-    bool ok = isPost ? (sc >= 200 && sc < 300) : sc == kHttpOk200;
+    // a transfer cut short after the status line is a failure
+    rspOut->error = (DWORD)code;
+    bool ok = code == CURLE_OK && (isPost ? (sc >= 200 && sc < 300) : sc == kHttpOk200);
     logf("%s: url: '%s' status: %d\n", Str(what), url, (int)sc);
     curl_slist_free_all(list);
     curl_easy_cleanup(curl);
     return ok;
 }
 
-bool HttpGetWithHeaders(Str url, Str extraHeaders, HttpRsp* rspOut) {
+bool HttpGetWithHeadersInto(Str url, Str extraHeaders, HttpRsp* rspOut) {
     return InMemoryRequest("HttpGetWithHeaders", HttpMethod::Get, url, Str(), extraHeaders, Str(), rspOut);
 }
 
-bool HttpDeleteWithHeaders(Str url, Str extraHeaders, HttpRsp* rspOut) {
+bool HttpDeleteWithHeadersInto(Str url, Str extraHeaders, HttpRsp* rspOut) {
     return InMemoryRequest("HttpDeleteWithHeaders", HttpMethod::Delete, url, Str(), extraHeaders, Str(), rspOut);
 }
 
 // A 3xx is an error; redirects are not followed.
-bool HttpPostUrlNoRedirect(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut) {
-    return InMemoryRequest("HttpPostUrlNoRedirect", HttpMethod::Post, url, contentType, extraHeaders, body, rspOut);
+bool HttpPostUrlNoRedirectInto(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut,
+                               HttpPostTarget target) {
+    return InMemoryRequest("HttpPostUrlNoRedirect", HttpMethod::Post, url, contentType, extraHeaders, body, rspOut,
+                           target);
 }
 
 // Does not follow redirects. A body over 50 MiB deletes the partial file.
 // Writes destPath.part and renames it, so a failure keeps the last good copy.
-bool HttpDownloadWithHeaders(Str url, Str extraHeaders, Str destPath, HttpRsp* rspOut) {
+bool HttpDownloadWithHeadersInto(Str url, Str extraHeaders, Str destPath, HttpRsp* rspOut) {
     rspOut->data.Reset();
     rspOut->error = kHttpErrorSuccess;
     rspOut->httpStatusCode = kHttpNoStatus;
@@ -356,7 +386,7 @@ bool HttpDownloadWithHeaders(Str url, Str extraHeaders, Str destPath, HttpRsp* r
     NoteStatus(curl, rspOut);
     DWORD sc = rspOut->httpStatusCode;
     bool ok = code == CURLE_OK && sc == kHttpOk200;
-    if (code != CURLE_OK && sc == kHttpNoStatus) {
+    if (code != CURLE_OK) {
         rspOut->error = (DWORD)code;
     }
     if (pf.tooBig || code == CURLE_FILESIZE_EXCEEDED) {
@@ -469,10 +499,11 @@ static bool WasmRequest(const char* what, Str method, Str url, Str contentType, 
     }
     int sc = WasmXhr(method.s, len(method), url.s, len(url), contentType.s, len(contentType), body.s, len(body));
     int n = WasmXhrTextLen();
-    if (n > 0 && n <= kHttpMemBodyCap) {
-        char* buf = AllocArrayTemp<char>(n + 1);
-        WasmXhrTake(buf, n + 1);
-        rspOut->data.Append(Str(buf, n));
+    if (n > 0) {
+        int copy = std::min(n, kHttpMemBodyCap);
+        char* buf = AllocArrayTemp<char>(copy + 1);
+        WasmXhrTake(buf, copy + 1);
+        rspOut->data.Append(Str(buf, copy));
     }
     logf("%s: url: '%s' status: %d\n", Str(what), url, sc);
     if (sc <= 0) {
@@ -484,15 +515,15 @@ static bool WasmRequest(const char* what, Str method, Str url, Str contentType, 
     return isPost ? (sc >= 200 && sc < 300) : sc == 200;
 }
 
-bool HttpGetWithHeaders(Str url, Str, HttpRsp* rspOut) {
+bool HttpGetWithHeadersInto(Str url, Str, HttpRsp* rspOut) {
     return WasmRequest("HttpGetWithHeaders", StrL("GET"), url, Str(), Str(), rspOut);
 }
 
-bool HttpDeleteWithHeaders(Str url, Str, HttpRsp* rspOut) {
+bool HttpDeleteWithHeadersInto(Str url, Str, HttpRsp* rspOut) {
     return WasmRequest("HttpDeleteWithHeaders", StrL("DELETE"), url, Str(), Str(), rspOut);
 }
 
-bool HttpPostUrlNoRedirect(Str url, Str contentType, Str, Str body, HttpRsp* rspOut) {
+bool HttpPostUrlNoRedirectInto(Str url, Str contentType, Str, Str body, HttpRsp* rspOut, HttpPostTarget) {
     return WasmRequest("HttpPostUrlNoRedirect", StrL("POST"), url, contentType, body, rspOut);
 }
 
@@ -500,7 +531,7 @@ bool HttpPostUrlNoRedirect(Str url, Str contentType, Str, Str body, HttpRsp* rsp
 constexpr DWORD kWasmErrFileTooLarge = 223;
 constexpr i64 kWasmDownloadMaxBytes = (i64)50 << 20;
 
-bool HttpDownloadWithHeaders(Str url, Str, Str destPath, HttpRsp* rspOut) {
+bool HttpDownloadWithHeadersInto(Str url, Str, Str destPath, HttpRsp* rspOut) {
     rspOut->data.Reset();
     rspOut->error = kHttpErrorSuccess;
     rspOut->httpStatusCode = (DWORD)-1;
@@ -524,209 +555,33 @@ bool HttpDownloadWithHeaders(Str url, Str, Str destPath, HttpRsp* rspOut) {
     return sc == 200;
 }
 #else
-bool HttpGetWithHeaders(Str, Str, HttpRsp* rspOut) {
+bool HttpGetWithHeadersInto(Str, Str, HttpRsp* rspOut) {
     return NotSupported(rspOut);
 }
 
-bool HttpDeleteWithHeaders(Str, Str, HttpRsp* rspOut) {
+bool HttpDeleteWithHeadersInto(Str, Str, HttpRsp* rspOut) {
     return NotSupported(rspOut);
 }
 
-bool HttpPostUrlNoRedirect(Str, Str, Str, Str, HttpRsp* rspOut) {
+bool HttpPostUrlNoRedirectInto(Str, Str, Str, Str, HttpRsp* rspOut, HttpPostTarget) {
     return NotSupported(rspOut);
 }
 
-bool HttpDownloadWithHeaders(Str, Str, Str, HttpRsp* rspOut) {
+bool HttpDownloadWithHeadersInto(Str, Str, Str, HttpRsp* rspOut) {
     return NotSupported(rspOut);
 }
 #endif
 
-static void AppendShellQuoted(str::Builder* cmd, Str s) {
-    cmd->AppendChar('\'');
-    for (int i = 0; i < s.len; i++) {
-        char c = s.s[i];
-        if (c == '\'') {
-            cmd->Append(StrL("'\\''"));
-        } else {
-            cmd->AppendChar(c);
-        }
-    }
-    cmd->AppendChar('\'');
+bool HttpGetInto(Str, HttpRsp* rspOut, i64) {
+    return NotSupported(rspOut);
 }
 
-static bool RunShellCommand(Str command) {
-    int res = system(CStrTemp(command));
-    if (res < 0) {
-        return false;
-    }
-    return WIFEXITED(res) && WEXITSTATUS(res) == 0;
+bool HttpGetToFile(Str, Str, const Func1<HttpProgress*>&, i64, AtomicBool*) {
+    return false;
 }
 
-static TempStr NewTempFilePathTemp(Str prefix) {
-    TempStr path = GetTempFilePathTemp(prefix);
-    if (path) {
-        file::Delete(path);
-    }
-    return path;
-}
-
-static int ReadHttpStatusCode(Str statusPath) {
-    Str status = file::ReadFile(statusPath);
-    if (len(status) == 0) {
-        return 0;
-    }
-    return ParseInt(status);
-}
-
-static bool AppendCurlBase(str::Builder* cmd, Str outPath, Str statusPath) {
-    (void)statusPath;
-    bool ok = cmd->Append(StrL("curl --location --silent --show-error --user-agent 'SumatraPdfHTTP' --output "));
-    AppendShellQuoted(cmd, outPath);
-    ok = ok && cmd->Append(StrL(" --write-out '%{http_code}' "));
-    ok = ok && cmd->Append(StrL(" --max-time 30 "));
-    ok = ok && cmd->Append(StrL(" "));
-    return ok;
-}
-
-static void AppendStatusRedirect(str::Builder* cmd, Str statusPath) {
-    cmd->Append(StrL(" > "));
-    AppendShellQuoted(cmd, statusPath);
-}
-
-static void AppendHeaders(str::Builder* cmd, str::Builder* headers) {
-    if (!headers || len(*headers) == 0) {
-        return;
-    }
-
-    Str h = ToStr(*headers);
-    int start = 0;
-    for (int i = 0; i <= h.len; i++) {
-        if (i < h.len && h.s[i] != '\n' && h.s[i] != '\r') {
-            continue;
-        }
-        if (i > start) {
-            cmd->Append(StrL(" --header "));
-            AppendShellQuoted(cmd, Str(h.s + start, i - start));
-        }
-        if (i < h.len && h.s[i] == '\r' && i + 1 < h.len && h.s[i + 1] == '\n') {
-            i++;
-        }
-        start = i + 1;
-    }
-}
-
-bool HttpGet(Str urlA, HttpRsp* rspOut) {
-    logf("HttpGet: url: '%s'\n", urlA);
-    rspOut->data.Reset();
-    rspOut->error = kHttpErrorSuccess;
-    rspOut->httpStatusCode = 0;
-
-    TempStr bodyPath = NewTempFilePathTemp(StrL("sumatra-http-body-"));
-    TempStr statusPath = NewTempFilePathTemp(StrL("sumatra-http-status-"));
-    if (len(bodyPath) == 0 || len(statusPath) == 0) {
-        rspOut->error = kHttpErrorFailure;
-        return false;
-    }
-
-    str::Builder cmd;
-    str::BuilderReserve(cmd, 1024);
-    bool ok = AppendCurlBase(&cmd, bodyPath, statusPath);
-    AppendShellQuoted(&cmd, urlA);
-    AppendStatusRedirect(&cmd, statusPath);
-    ok = ok && RunShellCommand(ToStr(cmd));
-    rspOut->httpStatusCode = (DWORD)ReadHttpStatusCode(statusPath);
-    if (ok) {
-        Str body = file::ReadFile(bodyPath);
-        if (body) {
-            ok = rspOut->data.Append(body);
-        }
-    }
-    if (!ok) {
-        rspOut->error = kHttpErrorFailure;
-    }
-    file::Delete(bodyPath);
-    file::Delete(statusPath);
-    return IsHttpRspOk(rspOut);
-}
-
-bool HttpGetToFile(Str urlA, Str destFilePath, const Func1<HttpProgress*>& cbProgress, i64 maxSize) {
-    logf("HttpGetToFile: url: '%s', file: '%s'\n", urlA, destFilePath);
-    TempStr statusPath = NewTempFilePathTemp(StrL("sumatra-http-status-"));
-    if (len(statusPath) == 0) {
-        return false;
-    }
-
-    str::Builder cmd;
-    str::BuilderReserve(cmd, 1024);
-    bool ok = AppendCurlBase(&cmd, destFilePath, statusPath);
-    if (maxSize >= 0) {
-        cmd.Append(fmt(" --max-filesize %lld ", maxSize));
-    }
-    AppendShellQuoted(&cmd, urlA);
-    AppendStatusRedirect(&cmd, statusPath);
-    ok = ok && RunShellCommand(ToStr(cmd));
-    int statusCode = ReadHttpStatusCode(statusPath);
-    ok = ok && statusCode == 200;
-    if (ok) {
-        HttpProgress progress{};
-        progress.nDownloaded = file::GetSize(destFilePath);
-        cbProgress.Call(&progress);
-    } else {
-        file::Delete(destFilePath);
-    }
-    file::Delete(statusPath);
-    return ok;
-}
-
-// POST body to url with an explicit Content-Type and optional extra headers.
-// Blocking; rspOut carries the status code and the response body.
-bool HttpPostUrl(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut) {
-    rspOut->data.Reset();
-    rspOut->error = kHttpErrorSuccess;
-    rspOut->httpStatusCode = 0;
-
-    TempStr bodyPath = NewTempFilePathTemp(StrL("sumatra-http-post-body-"));
-    TempStr outPath = NewTempFilePathTemp(StrL("sumatra-http-post-out-"));
-    TempStr statusPath = NewTempFilePathTemp(StrL("sumatra-http-status-"));
-    if (len(bodyPath) == 0 || len(outPath) == 0 || len(statusPath) == 0) {
-        rspOut->error = kHttpErrorFailure;
-        return false;
-    }
-
-    bool ok = file::WriteFile(bodyPath, body ? body : Str());
-    if (ok) {
-        str::Builder cmd;
-        str::BuilderReserve(cmd, 1024);
-        ok = AppendCurlBase(&cmd, outPath, statusPath);
-        cmd.Append(StrL(" --request POST "));
-        if (len(contentType) > 0) {
-            cmd.Append(StrL(" --header "));
-            AppendShellQuoted(&cmd, str::JoinTemp(StrL("Content-Type: "), contentType));
-        }
-        str::Builder headers;
-        headers.Append(HttpNormalizeHeadersTemp(extraHeaders));
-        AppendHeaders(&cmd, &headers);
-        cmd.Append(StrL(" --data-binary @"));
-        AppendShellQuoted(&cmd, bodyPath);
-        cmd.Append(StrL(" "));
-        AppendShellQuoted(&cmd, url);
-        AppendStatusRedirect(&cmd, statusPath);
-        ok = ok && RunShellCommand(ToStr(cmd));
-    }
-    rspOut->httpStatusCode = (DWORD)ReadHttpStatusCode(statusPath);
-    if (ok) {
-        Str out = file::ReadFile(outPath);
-        if (out) {
-            ok = rspOut->data.Append(out);
-        }
-    }
-    if (!ok) {
-        rspOut->error = kHttpErrorFailure;
-    }
-    file::Delete(bodyPath);
-    file::Delete(outPath);
-    file::Delete(statusPath);
-    return IsHttpRspOk(rspOut);
+bool HttpPostUrlInto(Str, Str, Str, Str, HttpRsp* rspOut) {
+    return NotSupported(rspOut);
 }
 
 #endif
@@ -770,29 +625,31 @@ bool OnlineURLAllowed(Str url) {
 #if defined(GPUI_HAVE_CURL) && GPUI_HAVE_CURL
 struct HttpStreamState {
     CURL* curl;
-    HttpStreamSink* sink;
+    const HttpStreamCallbacks& callbacks;
+    HttpStreamCancel& cancel;
     bool gotStatus = false;
 };
 
 static size_t WriteStream(char* bytes, size_t size, size_t count, void* context) {
     auto* state = (HttpStreamState*)context;
     size_t n = size * count;
-    if (n > INT_MAX || state->sink->IsCanceled()) return 0;
+    if (n > INT_MAX || state->cancel.IsCanceled()) return 0;
     if (!state->gotStatus) {
         long status = 0;
         curl_easy_getinfo(state->curl, CURLINFO_RESPONSE_CODE, &status);
-        state->sink->OnStatus((int)status);
+        state->callbacks.onStatus(state->callbacks.ctx, (int)status);
         state->gotStatus = true;
     }
-    return state->sink->OnData(Str(bytes, (int)n)) ? n : 0;
+    const auto& callbacks = state->callbacks;
+    return !state->cancel.IsCanceled() && callbacks.onData(callbacks.ctx, Str(bytes, (int)n)) ? n : 0;
 }
 
 static int CancelStream(void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-    return ((HttpStreamSink*)context)->IsCanceled() ? 1 : 0;
+    return ((HttpStreamCancel*)context)->IsCanceled() ? 1 : 0;
 }
 
-bool HttpPostStream(Str url, Str headers, Str body, HttpStreamSink* sink, HttpStreamCancel*) {
-    if (sink->IsCanceled()) return false;
+bool HttpPostStream(Str url, Str headers, Str body, const HttpStreamCallbacks& callbacks, HttpStreamCancel& cancel) {
+    if (cancel.IsCanceled()) return false;
     CURL* curl = curl_easy_init();
     if (!curl) return false;
     SetCurlDefaults(curl, url);
@@ -803,26 +660,27 @@ bool HttpPostStream(Str url, Str headers, Str body, HttpStreamSink* sink, HttpSt
     curl_slist* list = AppendHeaders(nullptr, headers);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.s);
+    // a null POSTFIELDS makes curl read the body from stdin
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.s ? body.s : "");
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)len(body));
-    HttpStreamState state{curl, sink};
+    HttpStreamState state{curl, callbacks, cancel};
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteStream);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &state);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CancelStream);
-    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, sink);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &cancel);
     CURLcode code = curl_easy_perform(curl);
     if (!state.gotStatus) {
         long status = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-        sink->OnStatus((int)status);
+        callbacks.onStatus(callbacks.ctx, (int)status);
     }
     curl_slist_free_all(list);
     curl_easy_cleanup(curl);
-    return code == CURLE_OK && !sink->IsCanceled();
+    return code == CURLE_OK && !cancel.IsCanceled();
 }
 #else
-bool HttpPostStream(Str, Str, Str, HttpStreamSink*, HttpStreamCancel*) {
+bool HttpPostStream(Str, Str, Str, const HttpStreamCallbacks&, HttpStreamCancel&) {
     return false;
 }
 #endif

@@ -30,6 +30,7 @@
 #include "CommandAvailability.h"
 #include "ExternalViewers.h"
 #include "Menu.h"
+#include "PdfTools.h"
 #include "Notifications.h"
 #include "Translations.h"
 #include "SumatraPDF.h"
@@ -68,6 +69,7 @@
 #include "HomePage.h"
 #include "ImageSaveCropResize.h"
 #include "MainWindowCommon.h"
+#include "LaserPointerCursor.h"
 
 #include "SumatraLog.h"
 
@@ -75,6 +77,9 @@
 // ng: the render requests go to the shared RenderCache (the render happens on
 // a worker thread and comes back through uitask); the scrollbar update fills
 // the canvas' CanvasScrollInfo the way orig fills the canvas HWND's SCROLLINFO.
+// SumatraPDFCommon.cpp
+void ShowTrimScanProgress(MainWindow* win, int done, int total);
+
 struct ControllerCallbackHandler : DocControllerCallback {
     MainWindow* win{nullptr};
 
@@ -100,8 +105,13 @@ struct ControllerCallbackHandler : DocControllerCallback {
                 UpdateWindowTitle(win);
             }
         }
+        bool pageChanged = pageNo != win->currPageNo;
         win->currPageNo = pageNo;
         UpdateTocSelection(win, pageNo);
+        if (pageChanged) {
+            win->annotPlacement.inkGroupId = 0;
+            AnnotFilterPageChanged(win);
+        }
         ShowPageInfoIfWanted(win);
         AppShellInvalidate(win);
     }
@@ -115,6 +125,7 @@ struct ControllerCallbackHandler : DocControllerCallback {
         if (gRenderCache) {
             gRenderCache->RequestRendering(dm, pageNo);
         }
+        ScheduleAutoOcr(win, dm);
     }
     void RequestPredictiveRendering(DisplayModel* dm, int originPageNo, const int* pages, int nPages) override {
         if (gRenderCache) {
@@ -126,7 +137,6 @@ struct ControllerCallbackHandler : DocControllerCallback {
             gRenderCache->FreeForDisplayModel(dm);
         }
     }
-    void RenderThumbnail(DisplayModel*, Size, const OnBitmapRendered*) override {}
     void GotoLink(IPageDestination* dest) override {
         if (win->linkHandler) {
             win->linkHandler->GotoLink(dest);
@@ -144,6 +154,14 @@ struct ControllerCallbackHandler : DocControllerCallback {
             UpdateTocSelection(win, dm->CurrentPageNo());
         }
         AppShellInvalidate(win);
+    }
+    void TrimScanProgress(DisplayModel* dm, int done, int total) override {
+        // a scan that ended (or was cancelled) removes the notification whichever
+        // tab is showing; progress only shows for the tab that is
+        bool ended = total <= 0 || done >= total;
+        if (ended || win->AsFixed() == dm) {
+            ShowTrimScanProgress(win, done, total);
+        }
     }
 };
 
@@ -313,6 +331,8 @@ void SelectTocItemInTree(MainWindow* win, TocItem* tocItem) {
 }
 
 MainWindow::MainWindow(gpui::Window* w) {
+    static u64 nextLifetimeId = 0;
+    lifetimeId = ++nextLifetimeId;
     static int nextTestId = 1;
     testId = nextTestId++;
     gpuiWin = w;
@@ -329,6 +349,7 @@ MainWindow::MainWindow(gpui::Window* w) {
 }
 
 MainWindow::~MainWindow() {
+    delete laserTrail;
     isBeingClosed = true;
     StripGroupsDelete(this);
     FinishStressTest(this);
@@ -460,7 +481,7 @@ void MainWindow::ChangePresentationMode(WindowMode mode) {
 void FillAppCommandCtx(AppCommandCtx& ctx, MainWindow* win) {
     ctx.allowToggleMenuBar = true;
     ctx.ttsAvailable = TtsIsAvailable();
-    ctx.clipboardHasImage = ImageEditHasClipboard(win);
+    ctx.clipboardHasImage = ImageEditHasClipboard;
     ctx.clipboardReadAsync = OS_WASM;
     ctx.hasLayers = SidebarHasLayers(win);
     ctx.hasSignatures = TabHasSignatures(ctx.tab);

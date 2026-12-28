@@ -94,10 +94,9 @@ TranslateRun RunTranslateCli(Str cmdLine, Str cwd, str::Builder& output) {
         return TranslateRun::LaunchFailed;
     }
 
-    AIChatReadPipeToEnd(launch.hReadPipe, output);
+    bool exited = AIChatReadUntilExit(launch.hReadPipe, launch.hProcess, 5 * 60 * 1000, output);
     launch.hReadPipe = nullptr;
-
-    if (!AIChatWaitForProcess(launch.hProcess, 5 * 60 * 1000)) {
+    if (!exited) {
         AIChatTerminateProcess(launch.hProcess);
         AIChatCloseProcess(&launch.hProcess, false);
         return TranslateRun::TimedOut;
@@ -108,7 +107,7 @@ TranslateRun RunTranslateCli(Str cmdLine, Str cwd, str::Builder& output) {
 
 static bool TranslateDlgTestResult(bool ok, Str text);
 
-// backend: 0=Claude, 1=Grok, 2=Codex, 3=AntiGravity; -1: no translation, the
+// backend: 0=Claude, 1=Grok, 2=Codex, 3=AntiGravity, 4=Custom AI; -1: no translation, the
 // open dialog shows `text` as a result (srcLang "error": as a failure)
 TempStr SelectionTranslateResultTemp(int backend, Str srcLang, Str dstLang, Str text, int* exitCode) {
     if (backend < 0) {
@@ -125,6 +124,8 @@ TempStr SelectionTranslateResultTemp(int backend, Str srcLang, Str dstLang, Str 
         chatBackend = AIChatBackend::Codex;
     } else if (backend == 3) {
         chatBackend = AIChatBackend::AntiGravity;
+    } else if (backend == 4) {
+        chatBackend = AIChatBackend::CustomAPI;
     }
     Str msg;
     bool ok = RunTranslation(chatBackend, srcLang, dstLang, text, msg);
@@ -171,7 +172,10 @@ struct TranslateDlg {
 
 static TranslateDlg gTranslate;
 
+static void ShowTranslateSettings(void (*onSaved)() = nullptr);
+
 struct TranslateView {
+    static void OnSettings(TranslateView*, gp::Ctx*, const gp::ClickEvent*) { ShowTranslateSettings(); }
     static void OnTranslate(TranslateView* self, gpui::Ctx* cx, const gpui::ClickEvent*);
     static void OnClose(TranslateView* self, gpui::Ctx* cx, const gpui::ClickEvent*);
 };
@@ -183,12 +187,19 @@ bool IsSelectionTranslateDialogVisible() {
     return gTranslate.visible && !gTranslate.tw;
 }
 
+bool IsSelectionTranslateDialogOpen() {
+    return gTranslate.visible;
+}
+
 static void TranslateOpenToolWindow(MainWindow* win, Str selText);
 static void TranslateToolShowResult();
 
 void CloseSelectionTranslateDialog() {
     if (!gTranslate.visible) {
         return;
+    }
+    if (CustomAISettingsIn(gTranslate.tw)) {
+        CloseCustomAISettings();
     }
     gTranslate.visible = false;
     if (gTranslate.tw) {
@@ -233,18 +244,13 @@ static TranslateEngine DlgEngine() {
 // SelectionTranslateTaskData / SelectionTranslateDoneData)
 struct TranslateTaskData {
     int generation = 0;
-    AIChatBackend backend = AIChatBackend::Grok;
-    Str srcLang;
-    Str dstLang;
-    Str text;
+    // prepared on the UI thread, which reads gSettings
+    TranslationJob job;
     bool ok = false;
     Str msg;
 };
 
 static void FreeTranslateTask(TranslateTaskData* d) {
-    str::Free(d->srcLang);
-    str::Free(d->dstLang);
-    str::Free(d->text);
     str::Free(d->msg);
     delete d;
 }
@@ -282,7 +288,7 @@ static bool TranslateDlgTestResult(bool ok, Str text) {
 
 static void SelectionTranslateThread(TranslateTaskData* data) {
     Str result;
-    bool ok = RunTranslation(data->backend, data->srcLang, data->dstLang, data->text, result);
+    bool ok = RunTranslationJob(data->job, result);
     if (!ok && len(result) == 0) {
         result = str::Dup(Tr("Translation failed."));
     }
@@ -303,6 +309,14 @@ static void StartTranslation() {
         return;
     }
 
+    if (DlgEngine() == TranslateEngine::CustomAI && !IsEngineAvailable(TranslateEngine::CustomAI)) {
+        ShowTranslateSettings([] {
+            if (gTranslate.visible && DlgEngine() == TranslateEngine::CustomAI) {
+                StartTranslation();
+            }
+        });
+        return;
+    }
     TranslateEngine curEngine = ResolveEngine(DlgEngine());
     MaybeSaveTranslatePrefs(curEngine, srcLang, dstLang);
 
@@ -323,10 +337,12 @@ static void StartTranslation() {
 
     auto* task = new TranslateTaskData();
     task->generation = gTranslate.generation;
-    task->backend = gTranslate.backend;
-    task->srcLang = str::Dup(srcLang);
-    task->dstLang = str::Dup(dstLang);
-    task->text = str::Dup(text);
+    Str error;
+    if (!PrepareTranslation(gTranslate.backend, srcLang, dstLang, text, task->job, error)) {
+        task->msg = error;
+        OnTranslateDone(task);
+        return;
+    }
     RunAsync(MkFunc0(SelectionTranslateThread, task), StrL("SelectionTranslate"));
 }
 
@@ -372,7 +388,7 @@ static void FillEngineSelect(TranslateEngine selected) {
     VecReset(gTranslate.engines);
     int selIdx = 0;
     for (TranslateEngine engine : gAllEngines) {
-        if (!IsEngineAvailable(engine)) {
+        if (!IsEngineAvailable(engine) && !(engine == TranslateEngine::CustomAI && CanConfigureCustomAI())) {
             continue;
         }
         if (engine == selected) {
@@ -475,13 +491,11 @@ static Str TranslateToolTitle() {
 
 // orig's Relayout(): the window keeps its size, or grows to what the content
 // needs once the result rows are shown
-static void TranslateToolShowResult() {
+static void GrowTranslateTool(Size want) {
     ToolWindow* tw = gTranslate.tw;
     if (!tw) {
         return;
     }
-    Size want = gTranslate.toolClient;
-    want.dy += kTrResultRowsDy;
     ToolWindowSetMinClient(tw, want);
     gp::Window* gw = ToolWindowGpui(tw);
     if (!gw) {
@@ -494,6 +508,20 @@ static void TranslateToolShowResult() {
     }
 }
 
+static void TranslateToolShowResult() {
+    Size want = gTranslate.toolClient;
+    want.dy += kTrResultRowsDy;
+    GrowTranslateTool(want);
+}
+
+static void ShowTranslateSettings(void (*onSaved)()) {
+    ShowCustomAISettings(gTranslate.win, gTranslate.tw, onSaved);
+    if (CustomAISettingsIn(gTranslate.tw)) {
+        // Leave room for four edits, key controls, test status and footer.
+        GrowTranslateTool(Size(std::max(gTranslate.toolClient.dx, 540), kTrBaseDy + kTrResultRowsDy));
+    }
+}
+
 static gp::El* TranslateToolBuild(MainWindow*, gp::Ctx* cx) {
     if (!gTranslate.visible || !gTranslate.tw) {
         return nullptr;
@@ -502,6 +530,9 @@ static gp::El* TranslateToolBuild(MainWindow*, gp::Ctx* cx) {
         gTranslateView = gp::EntityNewState<TranslateView>(cx->app);
     }
     gTranslate.ddEngine.PollChanged(cx->app);
+    if (CustomAISettingsIn(gTranslate.tw)) {
+        return CustomAISettingsBuild(gTranslate.win, cx);
+    }
     if (gTranslate.toolWantsFocus) {
         gTranslate.toolWantsFocus = false;
         gp::InputFocus(gTranslate.editSrcText, cx->app, cx->win);
@@ -554,6 +585,11 @@ static gp::El* TranslateToolBuild(MainWindow*, gp::Ctx* cx) {
     engineRow->Child(DlgFieldLabel(cx, Tr("Translate with"), labelDx));
     engineRow->Child(gp::Div(cx->a)->Flex1()->MinW(0)->Child(
         gTranslate.ddEngine.Build(cx, StrL("translate-engine"), gp::kFill, busy)));
+    if (DlgEngine() == TranslateEngine::CustomAI && CanConfigureCustomAI()) {
+        engineRow->Child(DlgGhostButton(cx, GStrL("translate-settings"), Tr("Settings..."),
+                                        gp::ListenTo(gTranslateView, &TranslateView::OnSettings),
+                                        gTranslate.translating));
+    }
     controls->Child(engineRow);
     gp::El* langRow = DlgFieldRow(cx);
     langRow->Child(DlgFieldLabel(cx, Tr("From:"), labelDx));
@@ -604,14 +640,18 @@ static bool TranslateToolOnCaptureKey(MainWindow*, gp::Ctx* cx, const gp::KeyEve
     if (!isEsc && !isCtrlW) {
         return false;
     }
-    CloseSelectionTranslateDialog();
+    if (CustomAISettingsIn(gTranslate.tw)) {
+        CloseCustomAISettings();
+    } else {
+        CloseSelectionTranslateDialog();
+    }
     return true;
 }
 
 // Enter is the default button's; a multi-line edit keeps it
 // (WindowBase::ActivateOnEnter)
 static bool TranslateToolOnKey(MainWindow*, gp::Ctx*, const gp::KeyEvent* ev) {
-    if (!gTranslate.visible || ev->vk != VK_RETURN || ev->ctrl || ev->alt) {
+    if (!gTranslate.visible || CustomAISettingsIn(gTranslate.tw) || ev->vk != VK_RETURN || ev->ctrl || ev->alt) {
         return false;
     }
     StartTranslation();
@@ -620,6 +660,9 @@ static bool TranslateToolOnKey(MainWindow*, gp::Ctx*, const gp::KeyEvent* ev) {
 }
 
 static void TranslateToolOnClosed(MainWindow*) {
+    if (CustomAISettingsIn(gTranslate.tw)) {
+        CloseCustomAISettings();
+    }
     gTranslate.tw = nullptr;
     CloseSelectionTranslateDialog();
 }
@@ -628,26 +671,31 @@ static void TranslateToolOnClosed(MainWindow*) {
 // sizes: the source edit is as wide as the selection's longest line, between
 // 40 and 120 average characters; the language row needs its two combos
 static Size TranslateToolClientSize(MainWindow* win, Str selText) {
-    int dpi = std::max(AppShellWindowDpi(win), 96);
-    PlatformFont* font = GetDefaultGuiFont();
-    int textDx = 0;
+    gp::PaintCtx* paint = win->gpuiWin ? &win->gpuiWin->paint : nullptr;
+    float fontPx = (float)kToolDlgTextFontPx;
+    auto textW = [&](Str s) {
+        if (paint && paint->pa && len(s) > 0) {
+            return gp::MeasureText(paint, ToGpui(s), fontPx, 0).w;
+        }
+        int dpi = std::max(AppShellWindowDpi(win), 96);
+        return (float)PlatformFontMeasureText(GetDefaultGuiFont(), s).dx * 96.f / (float)dpi;
+    };
+    float textDx = 0;
     for (int off = 0; off < selText.len;) {
         Str rest = Str(selText.s + off, selText.len - off);
         int nl = str::IndexOfChar(rest, '\n');
         int lineLen = nl >= 0 ? nl : rest.len;
-        textDx = std::max(PlatformFontMeasureText(font, Str(rest.s, lineLen)).dx, textDx);
+        textDx = std::max(textW(Str(rest.s, lineLen)), textDx);
         off += lineLen + (nl >= 0 ? 1 : 0);
     }
-    int acw = font->averageCharWidth;
-    if (acw <= 0) {
-        acw = std::max(PlatformFontMeasureText(font, StrL("x")).dx, 1);
+    float acw = textW(StrL("x"));
+    if (acw < 1) {
+        acw = 1;
     }
-    int editDx = std::clamp(textDx, kTrEditIdealChars * acw, kTrEditMaxChars * acw) + MulDiv(kTrEditExtraDx, dpi, 96);
-    int fromDx = PlatformFontMeasureText(font, Tr("From:")).dx;
-    int toDx = PlatformFontMeasureText(font, Tr("To:")).dx;
-    int langRowDx = fromDx + toDx + MulDiv(2 * 4 + 2 * kTrLangComboDx, dpi, 96);
-    int dx = std::max(editDx, langRowDx);
-    return Size(MulDiv(dx, 96, dpi) + 2 * (int)kToolDlgPadDx, kTrBaseDy);
+    float editDx = std::clamp(textDx, kTrEditIdealChars * acw, kTrEditMaxChars * acw) + (float)kTrEditExtraDx;
+    float langRowDx = textW(Tr("From:")) + textW(Tr("To:")) + 2 * 4 + 2 * (float)kTrLangComboDx;
+    float dx = std::max(editDx, langRowDx);
+    return Size((int)(dx + 0.5f) + 2 * (int)kToolDlgPadDx, kTrBaseDy);
 }
 
 static void TranslateOpenToolWindow(MainWindow* win, Str selText) {
@@ -704,6 +752,11 @@ gp::El* SelectionTranslateDialogBuild(MainWindow* win, gp::Ctx* cx) {
     engineRow->Child(gp::TextEl(cx->a, ToGpui(Tr("Translate with")))->Font(13)->Fg(th.foreground));
     engineRow->Child(
         gp::Div(cx->a)->Flex1()->MinW(0)->Child(gTranslate.ddEngine.Build(cx, StrL("translate-engine"), gp::kFill)));
+    if (DlgEngine() == TranslateEngine::CustomAI && CanConfigureCustomAI()) {
+        engineRow->Child(DlgGhostButton(cx, GStrL("translate-settings"), Tr("Settings..."),
+                                        gp::ListenTo(gTranslateView, &TranslateView::OnSettings),
+                                        gTranslate.translating));
+    }
     body->Child(engineRow);
 
     gp::El* langRow = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->ItemsCenter()->Gap(6);
@@ -757,4 +810,22 @@ gp::El* SelectionTranslateDialogBuild(MainWindow* win, gp::Ctx* cx) {
         ->W(560)
         ->OnClose(gp::ListenTo(gTranslateView, &TranslateView::OnClose))
         ->IntoEl(gp::WindowSize(cx->win));
+}
+
+// the Alt+T translation tip is drawn by the canvas (TranslateTipBuild)
+void TranslateTipShowUI(MainWindow* win) {
+    AppShellInvalidate(win);
+}
+
+void TranslateTipHideUI(MainWindow* win) {
+    AppShellInvalidate(win);
+}
+
+TempStr TranslateTipUITextTemp(MainWindow* win) {
+    Str text;
+    Rect anchor;
+    if (!TranslateTipFor(win, text, anchor)) {
+        return {};
+    }
+    return str::DupTemp(text);
 }

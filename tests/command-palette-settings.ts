@@ -156,7 +156,7 @@ export async function testit(): Promise<void> {
     await typeQuery(client, frame, "=Toolbar = over", 1);
 
     // more enums: ThumbnailsType, a nested PageGrid.Units, an optional display mode
-    await typeQuery(client, frame, "=ThumbnailsType =", 2);
+    await typeQuery(client, frame, "=ThumbnailsType =", 3);
     await typeQuery(client, frame, "=Units =", 4);
     await typeQuery(client, frame, "=ComicBookUI.DefaultDisplayMode =", 8); // "" is not a row
 
@@ -171,6 +171,7 @@ export async function testit(): Promise<void> {
       ["=ToolbarPosition = bottom", "ToolbarPosition"],
       ["=Units = cm", "FixedPageUI.PageGrid.Units"],
       ["=FixedPageUI.TextColor = #112233", "FixedPageUI.TextColor"],
+      ["=MiddleClickScrollAcceleration = 2.5", "MiddleClickScrollAcceleration"],
       ["=SmoothScroll", "SmoothScroll"],
     ]) {
       await typeQuery(client, frame, q, 1);
@@ -186,6 +187,7 @@ export async function testit(): Promise<void> {
       ToolbarPosition: "bottom",
       "FixedPageUI.PageGrid.Units": "cm",
       "FixedPageUI.TextColor": "#112233",
+      MiddleClickScrollAcceleration: "2.5",
       SmoothScroll: "false",
     };
     const got = await nonDefaultSettings(client, frame);

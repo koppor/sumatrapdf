@@ -31,6 +31,7 @@
 #endif
 #endif
 
+#include "base/UITask.h"
 #include "base/File.h"
 
 static bool StatPath(Str path, struct stat& st) {
@@ -128,6 +129,16 @@ TempStr ShortPathTemp(Str path) {
 
 bool IsSame(Str path1, Str path2) {
     if (str::IsNull(path1) || str::IsNull(path2)) {
+        return false;
+    }
+    if (str::Eq(path1, path2)) {
+        return true;
+    }
+    // different file names are different files, without a stat of each:
+    // callers compare one path to every open tab (#6669). A symlinked folder
+    // still matches below; only a hard link under another name is missed.
+    // Ignoring case: macOS volumes usually do; on Linux stat decides.
+    if (!str::EqI(GetBaseNameTemp(path1), GetBaseNameTemp(path2))) {
         return false;
     }
 
@@ -292,6 +303,26 @@ TempStr GetTempFilePathTemp(Str filePrefix) {
 }
 
 // Path of this process image (exe or DLL that contains this code).
+// see File.h. An empty entry in $PATH means the current directory: skipped too
+TempStr FindExeInPathEnvTemp(Str exeName) {
+    const char* env = getenv("PATH");
+    if (len(exeName) == 0 || !env) {
+        return {};
+    }
+    StrVec dirs;
+    Split(&dirs, Str(env), StrL(":"), true);
+    for (Str dir : dirs) {
+        if (!path::IsAbsolute(dir)) {
+            continue;
+        }
+        TempStr exe = path::JoinTemp(dir, exeName);
+        if (access(CStrTemp(exe), X_OK) == 0 && !dir::Exists(exe)) {
+            return exe;
+        }
+    }
+    return {};
+}
+
 TempStr GetSelfExePathTemp() {
 #if OS_DARWIN
     char buf[PATH_MAX];
@@ -325,8 +356,16 @@ FILE* OpenFILE(Str path) {
     return fopen(CStrTemp(path), "rb");
 }
 
-FileHandle OpenReadOnly(Str path) {
-    return open(CStrTemp(path), O_RDONLY);
+bool GetReadStamp(FILE* f, ReadStamp& stamp) {
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        return false;
+    }
+    stamp.size = st.st_size;
+    stamp.mtime = FileTimeToU64(FileTimeFromTimespec(StatModificationTime(st)));
+    stamp.device = (u64)st.st_dev;
+    stamp.id = (u64)st.st_ino;
+    return true;
 }
 
 // Opens path for reading and writing, creating it when createIfMissing.
@@ -363,14 +402,13 @@ bool WriteAll(FileHandle h, Str data) {
             }
             return false;
         }
+        if (n == 0) {
+            return false;
+        }
         d += n;
         left -= (size_t)n;
     }
     return true;
-}
-
-bool Flush(FileHandle h) {
-    return fsync(h) == 0;
 }
 
 bool Exists(Str path) {
@@ -583,6 +621,35 @@ bool RenameReplace(Str newPath, Str oldPath) {
     return Rename(newPath, oldPath);
 }
 
+bool WriteFileAtomic(Str path, Str data) {
+    if (len(path) == 0) {
+        return false;
+    }
+    LOG_UI_BLOCKING_OP("file::WriteFileAtomic '%s'", path);
+    u64 t0 = GetTickCount64();
+    TempStr dir = path::GetDirTemp(path);
+    char* tempPath = CStrTemp(path::JoinTemp(len(dir) ? dir : StrL("."), StrL(".tmp.XXXXXX")));
+    int fd = mkstemp(tempPath);
+    if (fd < 0) {
+        return false;
+    }
+    // no fsync: it waits for the disk, see the Windows version
+    bool ok = WriteAll(fd, data);
+    ok = close(fd) == 0 && ok;
+    u64 t1 = GetTickCount64();
+    ok = ok && RenameReplace(path, Str(tempPath));
+    u64 t2 = GetTickCount64();
+    if (t2 - t0 > 500) {
+        logf("WriteFileAtomic: %d ms for %d bytes: write %d, rename %d ms\n", (int)(t2 - t0), len(data), (int)(t1 - t0),
+             (int)(t2 - t1));
+    }
+    if (ok) {
+        return true;
+    }
+    unlink(tempPath);
+    return false;
+}
+
 bool OverwriteAtomicRetry(Str dst, Str src, int retryCount, int retrySleepMs) {
     if (len(dst) == 0 || len(src) == 0) {
         return false;
@@ -619,11 +686,6 @@ bool OverwriteAtomicRetry(Str dst, Str src, int retryCount, int retrySleepMs) {
 }
 
 } // namespace file
-
-int FileTimeDiffInSecs(const FILETIME& ft1, const FILETIME& ft2) {
-    i64 diff = (i64)FileTimeToU64(ft1) - (i64)FileTimeToU64(ft2);
-    return (int)(diff / (i64)kFileTimeTicksPerSec);
-}
 
 namespace dir {
 
@@ -670,8 +732,8 @@ bool CreateAll(Str dir, int* errOut) {
     return false;
 }
 
-// deletes everything inside dir; also removes dir itself when removeDir.
-// a missing dir counts as success, matching the previous RemoveAll behavior.
+// Deletes everything inside dir; also removes dir itself when removeDir.
+// Continues past per-entry errors to match Windows DeleteDirContents.
 static bool RemoveDirContentsZ(const char* dir, bool removeDir) {
     DIR* d = opendir(dir);
     if (!d) {
@@ -679,6 +741,7 @@ static bool RemoveDirContentsZ(const char* dir, bool removeDir) {
     }
     AutoCall closeDir(closedir, d);
 
+    bool ok = true;
     for (;;) {
         errno = 0;
         dirent* ent = readdir(d);
@@ -692,23 +755,24 @@ static bool RemoveDirContentsZ(const char* dir, bool removeDir) {
         TempStr child = path::JoinTemp(Str(dir), Str(ent->d_name));
         struct stat st;
         if (lstat(child.s, &st) != 0) {
-            return false;
+            ok = false;
+            continue;
         }
         if (S_ISDIR(st.st_mode)) {
             if (!RemoveDirContentsZ(child.s, true)) {
-                return false;
+                ok = false;
             }
         } else if (unlink(child.s) != 0) {
-            return false;
+            ok = false;
         }
     }
     if (errno != 0) {
-        return false;
+        ok = false;
     }
     if (!removeDir) {
-        return true;
+        return ok;
     }
-    return rmdir(dir) == 0;
+    return rmdir(dir) == 0 && ok;
 }
 
 bool RemoveAll(Str dir) {
@@ -743,6 +807,7 @@ bool HasWriteAccess(Str dir) {
 
 } // namespace dir
 
+// $HOME; empty when unset
 TempStr GetHomeDirTemp() {
     const char* home = getenv("HOME");
     if (!home || !home[0]) {

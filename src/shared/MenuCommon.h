@@ -3,13 +3,23 @@
 
 // --- shared by MenuCommon.cpp and each app's Menu.cpp ---
 
+struct MenuDef;
+struct AppCommandCtx;
+struct WindowTab;
+
+bool HideContextMenuEntry(const MenuDef* menu, const MenuDef& item, const AppCommandCtx& ctx);
+bool IsEditMenuDef(const MenuDef* menu);
+void EditMenuEntryState(const MenuDef* menu, int cmdId, bool* remove, bool* disable);
+void GetEditMenuCmds(Vec<int>& out);
+bool IsOcrMenuChecked(WindowTab* tab, int cmdId);
 bool ShowDebugMenu();
+void GetMenuBarTitles(StrVec& out);
 struct FileHistoryEntry {
     Str path;
     int cmdId;
 };
 void SetFileHistoryCmdIds(Vec<FileHistoryEntry>& files);
-TempStr CleanupURLForClipbardCopyTemp(Str s);
+TempStr CleanupURLForClipboardCopyTemp(Str s);
 
 // the fixed entries of the zoom menu
 struct ZoomMenuId {
@@ -22,3 +32,4 @@ int CmdIdFromVirtualZoom(float virtualZoom);
 float ZoomMenuItemToZoom(int menuItemId);
 
 bool CmdIdInList(uintptr_t cmdId, uintptr_t* idsList, int n);
+int PageLayoutCommand(DisplayMode mode, DisplayModel* dm);

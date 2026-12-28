@@ -16,7 +16,29 @@
 #include "DisplayMode.h"
 #include "Translations.h"
 #include "EmbeddedResources.h"
+#include "Installer.h"
 #include "SumatraPDF.h"
+#include "Cli.h"
+#include "SplitView.h"
+#include "ComparePdf.h"
+
+// The tools link CommandAvailability and DisplayModel without a viewer
+// window. Split and comparison commands are unavailable, and no comparison
+// can be active when the display model closes.
+bool CanSplitCommand(MainWindow*, int, bool) {
+    return false;
+}
+
+bool CanCompareCommand(MainWindow*, int) {
+    return false;
+}
+
+void EndComparison(DisplayModel*) {}
+
+// The engine test tools link MarkdownModel without the CLI or a reader UI.
+TempStr ReadModeMarkdownTemp(EngineBase*, int) {
+    return {};
+}
 
 // EngineMupdf asks the app how the user configured ebook rendering
 struct EBookUI;
@@ -53,6 +75,19 @@ bool CanAccessDisk() {
     return true;
 }
 
+#if OS_WIN
+bool CanInstallPortable() {
+    return false;
+}
+#endif
+
+#if OS_DARWIN
+// FileAssociations_mac.mm, which the tools don't link
+bool CanConfigureFileAssociations() {
+    return false;
+}
+#endif
+
 bool AnnotationsAreDisabled() {
     return false;
 }
@@ -77,6 +112,8 @@ void SetCurrentLanguageAndRefreshUI(Str langCode) {
     SetCurrentLang(langCode);
 }
 
+void RefreshUIForLanguage() {}
+
 #if !OS_WIN
 // AppShell.cpp (gpui) asks the OS; the tools go by $LANG alone
 void GetSystemPreferredLocales(StrVec&) {}
@@ -88,7 +125,9 @@ void UpdateFixedPageScrollbarsVisibility() {}
 
 void ApplySettingsToWindowsUi() {}
 
-void ReloadSettingsUpdateWindows(bool) {}
+void ApplyLineWeightSettings() {}
+
+void ReloadSettingsUpdateWindows() {}
 
 void MaybeRedrawHomePage() {}
 
@@ -99,7 +138,9 @@ SettingsApplyState GetSettingsApplyState() {
 void ApplyChangedSettingsAndRelayout(const SettingsApplyState&) {}
 
 SeqStrings gScrollbarModeNames = "windows\0smart\0overlay\0hidden\0";
-SeqStrings gToolbarModeNames = "show\0hide\0overlay\0";
+void SetToolbarMode(int) {}
+void SetFullscreenToolbarMode(int) {}
+void SyncLegacyToolbarSettings() {}
 SeqStrings gToolbarPositionNames = "top\0bottom\0";
 
 // ng: bodies copied from orig SumatraPDF.cpp; the model asks for them, the
@@ -124,7 +165,7 @@ bool ShowTransparencyGrid() {
 void GetPrintersInfo(str::Builder&) {}
 
 void ShowTextInWindowDialog(Str, Str) {}
-void ShowTextInWindow(MainWindow*, Str, Str) {}
+void ShowTextInWindow(MainWindow*, Str, Str, const TextWindowOption*) {}
 void SetTextViewWindowText(Str) {}
 bool IsTextViewWindowTitle(Str) {
     return false;
@@ -229,3 +270,8 @@ void ExplorerQuickLookApplyFromSettings() {}
 bool ApplyReadAloudVoiceFromSettings() {
     return false;
 }
+
+// the MouseMode commands are in SumatraPDFCommon.cpp, app-target only
+void CreateMouseModeCommands() {}
+void CreateToolbarModeCommands() {}
+void CreateColumnMenuCommands() {}

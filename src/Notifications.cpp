@@ -25,6 +25,8 @@
 #include "WindowTab.h"
 
 #include "Theme.h"
+#include "Toolbar.h"
+#include "PageInfoBar.h"
 #include "Notifications.h"
 #include "NotificationsCommon.h"
 
@@ -175,12 +177,54 @@ static int GetForSameHwnd(NotificationWnd* wnd, NotificationWnd* wnds[kMaxNotifs
     return GetForHwnd(parent, wnds);
 }
 
+// how much of the canvas's top and bottom is covered by chrome that pops over it
+// instead of resizing it: a revealed hidden caption (plus the toolbar pushed
+// down below it) and the shown auto-hide overlay toolbar (#6683)
+static void CanvasCoveredInsets(HWND hwndCanvas, int* topOut, int* bottomOut) {
+    *topOut = 0;
+    *bottomOut = 0;
+    MainWindow* win = FindMainWindowByHwnd(hwndCanvas);
+    if (!win || win->hwndCanvas != hwndCanvas) {
+        return;
+    }
+    Rect canvas = ToolbarCanvasRectInFrame(win);
+    int coverTop = canvas.y;
+    int coverBottom = canvas.y + canvas.dy;
+    if (win->captionOverlayShown) {
+        coverTop = std::max(coverTop, win->captionRect.y + win->captionRect.dy);
+        if (win->toolbarYBeforeCaption >= 0 && HwndIsVisible(win->hwndToolbar)) {
+            Rect r = ChildPosWithinParent(win->hwndToolbar);
+            coverTop = std::max(coverTop, r.y + r.dy);
+        }
+    }
+    Rect tb = OverlayToolbarShownRect(win);
+    if (!tb.IsEmpty()) {
+        if (ToolbarAtBottom()) {
+            coverBottom = std::min(coverBottom, tb.y);
+        } else {
+            coverTop = std::max(coverTop, tb.y + tb.dy);
+        }
+    }
+    *topOut = std::max(0, coverTop - canvas.y);
+    *bottomOut = std::max(0, canvas.y + canvas.dy - coverBottom);
+    if (PageInfoBarOverlays(win)) {
+        *bottomOut = std::max(*bottomOut, PageInfoBarDy(win));
+    }
+}
+
 // hwndCanvas is the parent of the notification windows
 void RelayoutNotifications(HWND hwndCanvas) {
     NotificationWnd* wnds[kMaxNotifs];
     int nWnds = GetForHwnd(hwndCanvas, wnds);
     if (nWnds == 0) {
         return;
+    }
+    for (int i = 0; i < nWnds; i++) {
+        NotificationWnd* wnd = wnds[i];
+        // the UI language changed while it was up
+        if (WindowSetRtl(wnd, IsUIRtl())) {
+            wnd->Layout(HwndGetTextTemp(wnd->hwnd));
+        }
     }
 
     Rect frame = HwndClientRect(hwndCanvas);
@@ -189,6 +233,9 @@ void RelayoutNotifications(HWND hwndCanvas) {
     if (frame.IsEmpty()) {
         return;
     }
+    int coveredTop = 0;
+    int coveredBottom = 0;
+    CanvasCoveredInsets(hwndCanvas, &coveredTop, &coveredBottom);
     int dyPadding = DpiScale(kPadding);
     bool isRtl = IsUIRtl();
     // running vertical offset per position so multiple notifications in the same
@@ -252,7 +299,8 @@ void RelayoutNotifications(HWND hwndCanvas) {
         // the bar is attached flush to the bottom edge (no margin); corner
         // toasts keep their margin
         int barYMargin = isBar ? 0 : yMargin;
-        int y = atBottom ? (frame.dy - rect.dy - barYMargin - yOffset[idx]) : (yMargin + yOffset[idx]);
+        int y = atBottom ? (frame.dy - coveredBottom - rect.dy - barYMargin - yOffset[idx])
+                         : (coveredTop + yMargin + yOffset[idx]);
         // keep fully inside the canvas (guards empty/partial layout races)
         x = std::max(x, 0);
         y = std::max(y, 0);
@@ -491,9 +539,9 @@ void NotificationWnd::Layout(Str message) {
         bool drawRich = parsed && (parsed == richMsg || parsed->HasRichContent());
 
         if (drawRich) {
-            // rich text: the words lay themselves out (links included). Note: no
-            // RTL word reordering, same as the home page tips.
+            // rich text: the words lay themselves out (links included)
             txtCtrl->txtFmt = gfxTextLeft;
+            parsed->SetRtl(IsUIRtl());
             parsed->font = font;
             // link commands go to the top-level window (the main frame)
             parsed->hwndForCmds = GetAncestor(hwnd, GA_ROOT);
@@ -511,8 +559,11 @@ void NotificationWnd::Layout(Str message) {
                 message = parsed->PlainTextTemp();
                 HwndSetText(hwnd, message);
             }
-            uint fmt = DT_SINGLELINE | DT_NOPREFIX;
-            u32 gfxFmt = gfxTextSingleLine;
+            // "first\nsecond" is two lines; measured as one, the second
+            // poked out of the bottom
+            bool multiLine = str::ContainsChar(message, '\n');
+            uint fmt = multiLine ? DT_NOPREFIX : DT_SINGLELINE | DT_NOPREFIX;
+            u32 gfxFmt = multiLine ? gfxTextLeft : gfxTextSingleLine;
             if (isRtl) {
                 fmt |= DT_RIGHT | DT_RTLREADING;
                 gfxFmt |= gfxTextRight | gfxTextRtl;
@@ -632,18 +683,14 @@ Size NotifProgressCtrl::GetIdealSize() {
     return {0, h};
 }
 
+// flat: a light track with the done part in the progress color over it
 void NotifProgressCtrl::Paint(VirtPaintCtx& ctx) {
     Rect rc = ctx.bounds;
-    int progressWidth = rc.dx;
-
-    Color col = ThemeNotificationsProgressColor();
-    ctx.gfx->DrawRect(rc, col);
-
-    rc.x += 2;
-    rc.dx = (progressWidth - 3) * notif->progressPerc / 100;
-    rc.y += 2;
-    rc.dy -= 3;
-    ctx.gfx->FillRect(rc, col);
+    ctx.gfx->FillRect(rc, ThemeNotificationsProgressTrackColor(notif->Colors().bg));
+    rc.dx = rc.dx * std::clamp(notif->progressPerc, 0, 100) / 100;
+    if (rc.dx > 0) {
+        ctx.gfx->FillRect(rc, ThemeNotificationsProgressColor());
+    }
 }
 
 void NotificationWnd::UpdateMessage(Str msg, int timeoutMs, bool highlight) {
@@ -667,7 +714,7 @@ bool UpdateNotificationProgress(NotificationWnd* wnd, Str msg, int perc) {
     }
     ReportIf(perc < 0 || perc > 100);
     wnd->progressPerc = perc;
-    wnd->UpdateMessage(msg);
+    wnd->UpdateMessage(msg, wnd->timeoutMs, wnd->highlight);
     return true;
 }
 
@@ -873,14 +920,14 @@ NotificationWnd* ShowPlainWarningNotification(HWND hwndParent, Str msg, int time
 }
 
 void NotificationUpdateMessage(NotificationWnd* wnd, Str msg, int timeoutInMS, bool highlight) {
-    if (!wnd) {
+    if (NotificationIndexOf(wnd) < 0) {
         return;
     }
     wnd->UpdateMessage(msg, timeoutInMS, highlight);
 }
 
 TempStr NotificationGetMessageTemp(NotificationWnd* wnd) {
-    if (!wnd) {
+    if (NotificationIndexOf(wnd) < 0) {
         return {};
     }
     return HwndGetTextTemp(wnd->hwnd);

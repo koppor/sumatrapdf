@@ -3,7 +3,6 @@
 
 #include "base/Base.h"
 #include "base/ByteReaderWriter.h"
-#include "base/File.h"
 
 #include <LzmaDec.h>
 #include <Bra.h>
@@ -46,11 +45,10 @@ struct ISzAllocatorAlloc : ISzAlloc {
 };
 
 /* code adapted from https://gnunet.org/svn/gnunet/src/util/crypto_crc.c (public domain) */
-static bool crc_table_ready = false;
 static u32 crc_table[256];
 
 static u32 lzma_crc32(u32 crc32, const u8* data, size_t data_len) {
-    if (!crc_table_ready) {
+    static const bool crc_table_ready = []() {
         u32 i, j;
         u32 h = 1;
         crc_table[0] = 0;
@@ -60,8 +58,9 @@ static u32 lzma_crc32(u32 crc32, const u8* data, size_t data_len) {
                 crc_table[i + j] = crc_table[j] ^ h;
             }
         }
-        crc_table_ready = true;
-    }
+        return true;
+    }();
+    (void)crc_table_ready;
 
     crc32 = crc32 ^ 0xFFFFFFFF;
     while (data_len-- > 0) {
@@ -151,6 +150,38 @@ constexpr int kHeaderStartSize = 4 + 4;
 // 4 * u32 + FILETIME + name
 constexpr int kFileEntryMinSize = (4 * 4) + 8 + 1;
 
+// callers join an entry name with a destination dir and write the file there,
+// so it must be a relative path that stays inside it: no absolute or UNC path,
+// no drive letter (C:x), no empty, "." or ".." component, and no ':' (which
+// would also name an NTFS alternate stream)
+bool IsSafeEntryName(Str name) {
+    if (len(name) == 0) {
+        return false;
+    }
+    const char* compStart = name.s;
+    const char* end = name.s + name.len;
+    for (const char* p = name.s;; p++) {
+        bool atEnd = (p == end);
+        if (!atEnd && (*p == ':' || *p == 0)) {
+            return false;
+        }
+        if (!atEnd && *p != '\\' && *p != '/') {
+            continue;
+        }
+        int n = (int)(p - compStart);
+        if (n == 0) {
+            return false;
+        }
+        if (compStart[0] == '.' && (n == 1 || (n == 2 && compStart[1] == '.'))) {
+            return false;
+        }
+        if (atEnd) {
+            return true;
+        }
+        compStart = p + 1;
+    }
+}
+
 bool ParseSimpleArchive(const u8* archiveHeader, int dataLen, SimpleArchive* archiveOut) {
     if (dataLen < kHeaderStartSize) {
         return false;
@@ -197,6 +228,10 @@ bool ParseSimpleArchive(const u8* archiveHeader, int dataLen, SimpleArchive* arc
         if (br.Char() != '\0' || memchr(fi->name.s, 0, (size_t)nameLen)) {
             return false;
         }
+        if (!IsSafeEntryName(fi->name)) {
+            logf("lzma::ParseSimpleArchive: unsafe entry name '%s'\n", fi->name);
+            return false;
+        }
     }
 
     if (br.Offset() + 4 > dataLen) {
@@ -213,10 +248,10 @@ bool ParseSimpleArchive(const u8* archiveHeader, int dataLen, SimpleArchive* arc
     for (u32 i = 0; i < filesCount; i++) {
         fi = &archiveOut->files[i];
         // overflow check
-        int compressedSize = (int)fi->compressedSize;
-        if (compressedSize > dataLen || br.Offset() + compressedSize > dataLen) {
+        if (fi->compressedSize > (u32)(dataLen - br.Offset())) {
             return false;
         }
+        int compressedSize = (int)fi->compressedSize;
         fi->compressedData = archiveHeader + br.Offset();
         br.Skip(compressedSize);
     }

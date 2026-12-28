@@ -9,14 +9,17 @@
 
 import { ControlClient, ControlCommand } from "./control.ts";
 import { IS_MAC } from "./host.ts";
-import { makeOnePagePdf, runStandalone, tmpPath } from "./util.ts";
+import { makeOnePagePdf, runStandalone, tmpPath, USE_NG } from "./util.ts";
 import {
   clientToScreen,
   getExtendedFrameBounds,
   getWindowRect,
   getWorkArea,
+  isZoomed as isWindowMaximized,
   postMessage,
+  showWindow,
   sleep,
+  SW_RESTORE,
   WM_SYSCOMMAND,
 } from "./winapi.ts";
 import { killAndWait, launchControlled } from "./win-automation.ts";
@@ -48,7 +51,10 @@ export async function testit(): Promise<void> {
     const vis = getExtendedFrameBounds(frame);
     const clientTop = clientToScreen(frame, 0, 0).y;
     const state = `window ${JSON.stringify(wr)} visible ${JSON.stringify(vis)} client top ${clientTop}`;
-    if (vis.left <= wr.left || vis.right >= wr.right || vis.bottom >= wr.bottom) {
+    // ng's gpui frame is client-drawn to the edge (gpui f86230ca): no
+    // invisible borders, it resizes from inside. Only the maximized
+    // overhang, the bug itself, applies to it.
+    if (!USE_NG && (vis.left <= wr.left || vis.right >= wr.right || vis.bottom >= wr.bottom)) {
       throw new Error(`issue-6259: restored, the frame has no invisible resize borders: ${state}`);
     }
     if (clientTop !== wr.top || vis.top !== wr.top) {
@@ -70,6 +76,9 @@ export async function testit(): Promise<void> {
     }
     console.log("issue-6259: OK");
   } finally {
+    if (isWindowMaximized(frame)) {
+      showWindow(frame, SW_RESTORE);
+    }
     client.close();
     await killAndWait(proc);
   }

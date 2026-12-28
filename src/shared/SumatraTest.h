@@ -19,10 +19,20 @@ TempStr ContextMenuSelectionResultTemp(Str word1, Str word2, Str cursorWord, int
 TempStr ClickClearsSelectionResultTemp(Str word, int* exitCodeOut = nullptr);
 TempStr RectSelectionDragResultTemp(Str word, int* exitCodeOut = nullptr);
 TempStr DrawRectSelectionResultTemp(Str word, int* exitCodeOut = nullptr);
-TempStr RotatedTextMouseDragResultTemp(Str word, int* exitCodeOut = nullptr);
-TempStr SelectWordEdgesResultTemp(Str word, int* exitCodeOut = nullptr);
+// double-clicks word1 on page 1, then Ctrl+double-clicks word2: reports
+// "ranges=<n> text=<the selected text, ranges joined by |>"
+TempStr CtrlDoubleClickWordsResultTemp(Str word1, Str word2, int* exitCodeOut = nullptr);
+TempStr TranslateTipTestResultTemp(Str action, int* exitCodeOut = nullptr);
+// screen point in the middle of word on page 1, false if it isn't there
+bool WordCenterOnScreen(DisplayModel* dm, Str word, Point* ptOut);
+// each app: a double-click at pt on the canvas, with Ctrl held if ctrl
+void TestDoubleClickAt(MainWindow* win, Point pt, bool ctrl);
+// drags the mouse over word; anyText: it doesn't have to be rotated
+TempStr RotatedTextMouseDragResultTemp(Str word, int* exitCodeOut = nullptr, bool anyText = false);
+TempStr SelectWordEdgesResultTemp(Str word, int pageNo, int* exitCodeOut);
 TempStr GoToFindMatchResultTemp(Str word, Str typed, int* exitCodeOut = nullptr);
-TempStr ScrollToLinkResultTemp(int minViewportDelta, int* exitCodeOut = nullptr);
+// zoom: percent, or a virtual zoom such as kZoomFitPage
+TempStr ScrollToLinkResultTemp(int minViewportDelta, int* exitCodeOut = nullptr, float zoom = 200);
 TempStr GetTocResultTemp(Str path, int* exitCodeOut = nullptr);
 TempStr MigrateTabResultTemp(int srcWin, int tabIdx, int dstWin, int* exitCodeOut);
 TempStr PageLinksResultTemp(Str path, int pageNo, int* exitCodeOut = nullptr, const PointF* hit = nullptr);
@@ -56,11 +66,12 @@ TempStr ToggleFormButtonResultTemp(int pageNo, int idx, int* exitCodeOut = nullp
 TempStr SetFormChoiceResultTemp(int pageNo, int idx, Str value, int* exitCodeOut = nullptr);
 void DiscardUnsavedChangesInAllTabs();
 TempStr ResolveUnsavedChangesResultTemp(Str action, Str path, int* exitCodeOut = nullptr);
-TempStr RefHoverResultTemp(Str action, int x, int y, int* exitCodeOut = nullptr);
+TempStr RefHoverResultTemp(Str action, int x, int y, int pageNo = 0, int* exitCodeOut = nullptr);
 TempStr TemporaryFileResultTemp(Str action, int* exitCodeOut = nullptr);
 TempStr PageInfoResultTemp(int* exitCodeOut = nullptr);
 TempStr SidebarThumbnailsResultTemp(int* exitCodeOut = nullptr);
 TempStr FrameNcStripsResultTemp(int* exitCodeOut = nullptr);
+TempStr FrameTopEdgeResultTemp(Str action, int* exitCodeOut = nullptr);
 TempStr WheelWhileClosingResultTemp(int* exitCodeOut = nullptr);
 TempStr TouchSelResultTemp(Str action, Str word, int* exitCodeOut = nullptr);
 

@@ -1,11 +1,14 @@
 /* Copyright 2022 the SumatraPDF project authors (see AUTHORS file).
    License: Simplified BSD (see COPYING.BSD) */
 
+// what the Http* calls return: new'd, never null, the caller deletes it
 struct HttpRsp {
     Str url;
     str::Builder data;
     DWORD error = (DWORD)-1;
     DWORD httpStatusCode = (DWORD)-1;
+    // the request worked: no error and a status the call accepts (see each)
+    bool ok = false;
 
     HttpRsp() = default;
     ~HttpRsp();
@@ -17,17 +20,28 @@ struct HttpProgress {
 
 bool IsHttpRspOk(const HttpRsp*);
 
-bool HttpGet(Str url, HttpRsp* rspOut);
-bool HttpGetToFile(Str url, Str destFilePath, const Func1<HttpProgress*>& cbProgress, i64 maxSize = -1);
+bool HttpPost(Str server, int port, Str url, str::Builder* headers, str::Builder* data, str::Builder* outResp = nullptr,
+              DWORD* outStatusCode = nullptr);
+// maxBytes < 0: no limit. A longer body fails (ERROR_FILE_TOO_LARGE) rather
+// than arriving cut short.
+HttpRsp* HttpGet(Str url, i64 maxBytes = -1);
+// cancel: set from another thread to stop the download between chunks
+bool HttpGetToFile(Str url, Str destFilePath, const Func1<HttpProgress*>& cbProgress, i64 maxSize = -1,
+                   AtomicBool* cancel = nullptr);
 
-bool HttpPostUrl(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut);
+HttpRsp* HttpPostUrl(Str url, Str contentType, Str extraHeaders, Str body);
 TempStr HttpNormalizeHeadersTemp(Str headers);
 
 bool OnlineURLAllowed(Str url);
-bool HttpGetWithHeaders(Str url, Str extraHeaders, HttpRsp* rspOut);
-bool HttpDeleteWithHeaders(Str url, Str extraHeaders, HttpRsp* rspOut);
-bool HttpPostUrlNoRedirect(Str url, Str contentType, Str extraHeaders, Str body, HttpRsp* rspOut);
-bool HttpDownloadWithHeaders(Str url, Str extraHeaders, Str destPath, HttpRsp* rspOut);
+HttpRsp* HttpGetWithHeaders(Str url, Str extraHeaders);
+HttpRsp* HttpDeleteWithHeaders(Str url, Str extraHeaders);
+enum class HttpPostTarget {
+    SumatraWeb,
+    ConfiguredServer
+};
+HttpRsp* HttpPostUrlNoRedirect(Str url, Str contentType, Str extraHeaders, Str body,
+                               HttpPostTarget target = HttpPostTarget::SumatraWeb);
+HttpRsp* HttpDownloadWithHeaders(Str url, Str extraHeaders, Str destPath);
 #if !OS_WIN
 TempStr HttpErrorMsgTemp(DWORD err);
 #endif
@@ -40,23 +54,29 @@ constexpr int kMaxUrlEncodedLen = 8192;
 
 TempStr URLEncodeMayTruncateTemp(Str s, int maxEncodedLen = 0, bool* didTruncateOut = nullptr);
 
-struct HttpStreamSink {
-    virtual ~HttpStreamSink() = default;
-    virtual void OnStatus(int status) = 0;
-    virtual bool OnData(Str bytes) = 0;
-    virtual bool IsCanceled() = 0;
+struct HttpStreamCallbacks {
+    void* ctx;
+    void (*onStatus)(void* ctx, int status);
+    bool (*onData)(void* ctx, Str bytes);
 };
 
 struct HttpStreamCancel {
+    HttpStreamCancel();
+    ~HttpStreamCancel();
+    HttpStreamCancel(const HttpStreamCancel&) = delete;
+    HttpStreamCancel& operator=(const HttpStreamCancel&) = delete;
     void Cancel();
     bool IsCanceled();
 
   private:
     AtomicBool canceled = 0;
 #if OS_WIN
-    AtomicPtr request = nullptr;
-    friend bool HttpPostStream(Str, Str, Str, HttpStreamSink*, HttpStreamCancel*);
+    // signaled by Cancel(); HttpPostStream waits on it next to its request
+    void* event = nullptr;
+    friend bool HttpPostStream(Str, Str, Str, const HttpStreamCallbacks&, HttpStreamCancel&);
 #endif
 };
 
-bool HttpPostStream(Str url, Str headers, Str body, HttpStreamSink* sink, HttpStreamCancel* cancel);
+// Both callbacks run on the calling thread. Status precedes data, and returning
+// false from onData stops the stream. The bytes are valid until onData returns.
+bool HttpPostStream(Str url, Str headers, Str body, const HttpStreamCallbacks&, HttpStreamCancel&);

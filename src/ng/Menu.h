@@ -5,13 +5,7 @@ struct AppCommandCtx;
 using BuildMenuCtx = AppCommandCtx;
 struct MainWindow;
 
-struct MenuDef {
-    Str title;
-    // ng: UINT_PTR -> uintptr_t (same type, portable spelling)
-    uintptr_t idOrSubmenu = 0;
-};
-
-#define kMenuSeparator "-----"
+struct MenuDef;
 
 // ng: orig builds an HMENU. We build this tree instead and the gpui shell
 // turns it into AppMenuBar / PopupMenu elements. Same labels, same order,
@@ -40,10 +34,10 @@ void DeleteMenuModel(MenuModel*);
 MenuModel* BuildMenuFromDef(MenuDef* menuDefs, BuildMenuCtx* ctx);
 // the menu bar: one top-level entry per menu, each with a submenu
 MenuModel* BuildMenu(MainWindow* win);
-TempStr MainMenuResultTemp(MainWindow* win);
+TempStr MainMenuResultTemp(MainWindow* win, bool installed = false);
 TempStr FavoritesMenuIdsTemp(MainWindow* win);
 TempStr FileHistoryMenuIdsTemp(MainWindow* win);
-TempStr ContextMenuAtPointResultTemp(MainWindow* win, int x, int y);
+TempStr ContextMenuAtPointResultTemp(MainWindow* win, int x, int y, int invoke = 0);
 void RemoveBadMenuSeparators(MenuModel* menu);
 
 // orig edits an HMENU with these; here they edit the model
@@ -75,8 +69,8 @@ void WindowContextMenuCommand(MainWindow* win, int cmdId);
 bool CommandUsesContextMenuPoint(int cmdId);
 
 // orig's OnAboutContextMenu: the home page's per-file menu
-MenuModel* BuildHomeContextMenu(MainWindow* win, Str filePath);
-void HomeContextMenuCommand(MainWindow* win, Str filePath, int cmdId);
+MenuModel* BuildHomeContextMenu(MainWindow* win, const StrVec& paths);
+void HomeContextMenuCommand(MainWindow* win, const StrVec& paths, int cmdId);
 
 int CmdIdFromVirtualZoom(float virtualZoom);
 float ZoomMenuItemToZoom(int menuItemId);

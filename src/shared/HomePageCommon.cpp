@@ -2,14 +2,22 @@
    License: GPLv3 */
 
 #include "base/Base.h"
+#include "base/Dict.h"
 #include "base/File.h"
 #include "base/GuessFileType.h"
+#include "base/Launch.h"
+#include "base/Pixmap.h"
 #include "base/UITask.h"
+#if OS_WIN
+#include "base/Win.h"
+#endif
 
 #include "gui/UIModels.h"
 
 #include "Settings.h"
+#include "Annotation.h"
 #include "AppSettings.h"
+#include "Commands.h"
 #include "DisplayMode.h"
 #include "DocController.h"
 #include "PagePosition.h"
@@ -23,10 +31,165 @@
 #include "SumatraConfig.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "Notifications.h"
+#include "ServerFiles.h"
+#include "TextSelection.h"
+#include "SumatraPDFCommon.h"
 #include "HomePage.h"
 #include "HomePageCommon.h"
 
 #include "SumatraLog.h"
+
+static int FindHomePath(const StrVec& paths, Str path) {
+#if OS_WIN
+    return paths.FindI(path);
+#else
+    return paths.Find(path);
+#endif
+}
+
+bool HomeSelection::Contains(Str path) const {
+    return FindHomePath(paths, path) >= 0;
+}
+
+void HomeSelection::Toggle(Str path) {
+    explicitSelection = true;
+    int idx = FindHomePath(paths, path);
+    if (idx >= 0) {
+        paths.RemoveAt(idx);
+    } else {
+        paths.AppendNonEmpty(path);
+    }
+}
+
+void HomeSelection::Clear() {
+    paths.Reset();
+    EndDrag();
+    explicitSelection = true;
+}
+
+void HomeSelection::Reset() {
+    Clear();
+    explicitSelection = false;
+}
+
+void HomeSelection::BeginDrag(Point pt, HomeDragMode mode) {
+    if (mode == HomeDragMode::Add) {
+        dragBase = paths;
+    }
+    dragging = true;
+    anchor = pt;
+}
+
+void HomeSelection::UpdateDrag(Point pt, Rect viewport) {
+    explicitSelection = true;
+    paths = dragBase;
+    marquee = Rect::FromXY(pt, anchor).Intersect(viewport);
+}
+
+void HomeSelection::AddDragHit(Str path, Rect bounds) {
+    if (!marquee.Intersect(bounds).IsEmpty() && !Contains(path)) {
+        paths.AppendNonEmpty(path);
+    }
+}
+
+void HomeSelection::EndDrag() {
+    dragging = false;
+    marquee = {};
+    dragBase.Reset();
+}
+
+void HomeSelection::MenuPaths(Str target, const Vec<FileState*>& visible, StrVec& out) const {
+    if (!paths.IsEmpty() && (len(target) == 0 || Contains(target))) {
+        for (FileState* fs : visible) {
+            if (Contains(fs->filePath)) {
+                out.Append(fs->filePath);
+            }
+        }
+        if (!out.IsEmpty()) {
+            return;
+        }
+    }
+    out.AppendNonEmpty(target);
+}
+
+bool HomeFilesAllPinned(const StrVec& paths) {
+    for (Str path : paths) {
+        FileState* fs = FileHistoryFindByPath(path);
+        if (!fs || !fs->isPinned) {
+            return false;
+        }
+    }
+    return !paths.IsEmpty();
+}
+
+static void ToggleHomeFilesPinned(MainWindow* win, const StrVec& paths) {
+    bool pin = !HomeFilesAllPinned(paths);
+    for (Str path : paths) {
+        FileState* fs = FileHistoryFindByPath(path);
+        if (fs) {
+            fs->isPinned = pin;
+        }
+    }
+    ScheduleSaveSettings();
+    win->RedrawAll(true);
+}
+
+static void ShowHomeFilesInFolder(MainWindow* win, const StrVec& paths) {
+    if (paths.IsEmpty() || !CanAccessDisk() || gPluginMode) {
+        return;
+    }
+    if (len(paths) == 1) {
+        ShowFileInFolder(win, paths[0]);
+        return;
+    }
+
+    StrVec dirs;
+    Vec<int> dirIndexes;
+    for (Str path : paths) {
+        TempStr dir = path::GetDirTemp(path::NormalizeTemp(path));
+        int idx = FindHomePath(dirs, dir);
+        if (idx < 0) {
+            idx = len(dirs);
+            dirs.Append(dir);
+        }
+        VecAppend(dirIndexes, idx);
+    }
+    for (int i = 0; i < len(dirs); i++) {
+        StrVec files;
+        for (int j = 0; j < len(paths); j++) {
+            if (dirIndexes[j] == i) {
+                files.Append(paths[j]);
+            }
+        }
+        if (FilePickerIsSumatraPDF() || OS_WASM || len(files) == 1) {
+            ShowFileInFolder(win, files[0]);
+            continue;
+        }
+        OpenFilesInDefaultManager(dirs[i], files);
+    }
+}
+
+bool RunHomeFilesCommand(MainWindow* win, const StrVec& paths, int cmd) {
+    if (len(paths) < 2) {
+        return false;
+    }
+    switch (cmd) {
+        case CmdShowInFolder:
+            ShowHomeFilesInFolder(win, paths);
+            return true;
+        case CmdPinSelectedDocument:
+            ToggleHomeFilesPinned(win, paths);
+            return true;
+        case CmdUploadToServer:
+            RunServerFilesBatch(win, paths, ServerFileAction::Upload);
+            return true;
+        case CmdDeleteFromServer:
+            RunServerFilesBatch(win, paths, ServerFileAction::Delete);
+            return true;
+    }
+    return false;
+}
 
 // Home page state that orig and ng keep the same way: the tip of the day and
 // promo lines, and how many files the page lists.
@@ -106,16 +269,17 @@ constexpr int kAboutCommitDigits = 6;
 void AboutSourceRow(Str* text, Str* url) {
     static Str gText;
     static Str gUrl;
-    if (str::IsNull(gText)) {
-        if (len(gitCommidId) > 0) {
-            gText = str::Dup(Str(gitCommidId.s, std::min(len(gitCommidId), kAboutCommitDigits)));
-            gUrl = str::Dup(fmt("https://github.com/sumatrapdfreader/sumatrapdf/commit/%s", gitCommidId));
+    if (str::IsNull(gUrl)) {
+        if (len(gitCommitId) > 0) {
+            gText = str::Dup(Str(gitCommitId.s, std::min(len(gitCommitId), kAboutCommitDigits)));
+            gUrl = str::Dup(fmt("https://github.com/sumatrapdfreader/sumatrapdf/commit/%s", gitCommitId));
         } else {
-            gText = str::Dup(StrL("local build"));
+            gText = {};
             gUrl = str::Dup(StrL("https://github.com/sumatrapdfreader/sumatrapdf"));
         }
     }
-    *text = gText;
+    // translated on each call: the UI language can change
+    *text = len(gText) == 0 ? Tr("local build") : gText;
     *url = gUrl;
 }
 
@@ -123,11 +287,7 @@ void AboutSourceRow(Str* text, Str* url) {
 // the history files the home page shows, in its sort order, matching searchQuery
 void CollectHomePageFiles(Str searchQuery, Vec<FileState*>& fileStates, StrVec& filterWords) {
     Vec<FileState*> allFileStates;
-    if (gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(allFileStates);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(allFileStates);
-    }
+    FileHistoryGetHomePageOrder(allFileStates);
 
     bool hasFilter = len(searchQuery) > 0;
     if (hasFilter) {
@@ -151,11 +311,7 @@ void CollectHomePageFiles(Str searchQuery, Vec<FileState*>& fileStates, StrVec& 
 
 int CountHomePageFiles() {
     Vec<FileState*> all;
-    if (gSettings && gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(all);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(all);
-    }
+    FileHistoryGetHomePageOrder(all);
     int n = 0;
     for (FileState* fs : all) {
         if (fs && len(fs->filePath) > 0) {
@@ -223,21 +379,21 @@ void LayoutHomeHeader(const HomeHeaderIn& in, HomeHeaderOut& out) {
     PlaceHomeHeader(in, in.pageX, in.pageDx, out, true);
 }
 
-// "Page 24 of 47" while a document is being read, otherwise its page count;
-// a chapter position ("3:12") is shown as stored
+// "Page 24 of 47" while a document is being read, otherwise its page count.
 TempStr HomeThumbnailMetaTemp(FileState* fs, float* progressOut) {
     *progressOut = 0;
     bool showProgress = gSettings && gSettings->showHomePageReadingProgress;
     StoredPagePos pos = ParseStoredPagePos(fs->pageNo);
-    if (showProgress && len(pos.bookmark) > 0) {
+    int pageNo = FileStateProgressPage(fs, pos);
+    if (showProgress && pageNo == 0) {
         return FormatFileStateProgressTemp(fs);
     }
     if (fs->pageCount <= 0) {
         return {};
     }
-    if (showProgress && pos.pageNo > 1 && pos.pageNo <= fs->pageCount) {
-        *progressOut = (float)pos.pageNo / (float)fs->pageCount;
-        return fmt(Tr("Page %d of %d").s, pos.pageNo, fs->pageCount);
+    if (showProgress && pageNo > 1 && pageNo <= fs->pageCount) {
+        *progressOut = (float)pageNo / (float)fs->pageCount;
+        return fmt(Tr("Page %d of %d").s, pageNo, fs->pageCount);
     }
     if (fs->pageCount == 1) {
         return str::DupTemp(Tr("1 page"));
@@ -254,8 +410,11 @@ struct HomeFileSizeEntry {
     bool lookingUp = false;
 };
 static Vec<HomeFileSizeEntry> gHomeFileSizes;
+static dict::StrToInt* gHomeFileSizeIdx = nullptr; // path -> index in gHomeFileSizes
 // re-looked up after this, so a file that changed shows its new size
 constexpr u64 kHomeFileSizeTtlMs = 60 * 1000;
+// a local lookup is cheap, but ng redraws every frame and would repeat it per frame
+constexpr u64 kLocalFileSizeTtlMs = 2 * 1000;
 
 struct HomeFileSizeLookup {
     Str path;
@@ -263,12 +422,22 @@ struct HomeFileSizeLookup {
 };
 
 static HomeFileSizeEntry* FindHomeFileSize(Str path) {
-    for (HomeFileSizeEntry& e : gHomeFileSizes) {
-        if (str::Eq(e.path, path)) {
-            return &e;
-        }
+    int idx = -1;
+    if (!gHomeFileSizeIdx || !gHomeFileSizeIdx->Get(path, &idx)) {
+        return nullptr;
     }
-    return nullptr;
+    return &gHomeFileSizes[idx];
+}
+
+static HomeFileSizeEntry* AddHomeFileSize(Str path) {
+    if (!gHomeFileSizeIdx) {
+        gHomeFileSizeIdx = new dict::StrToInt();
+    }
+    gHomeFileSizeIdx->Insert(path, len(gHomeFileSizes));
+    HomeFileSizeEntry* e = VecAppendBlanks(gHomeFileSizes, 1);
+    e->path = str::Dup(path);
+    e->size = kHomeFileSizePending;
+    return e;
 }
 
 static void HomeFileSizeDone(HomeFileSizeLookup* res) {
@@ -305,16 +474,19 @@ static bool SizeLookupMayBlock(Str path) {
 // size of a file the Home page lists: -1 if unknown, kHomeFileSizePending while
 // being looked up
 i64 GetHomeFileSize(Str path) {
-    if (!SizeLookupMayBlock(path)) {
-        return file::GetSize(path);
-    }
     HomeFileSizeEntry* e = FindHomeFileSize(path);
     if (!e) {
-        e = VecAppendBlanks(gHomeFileSizes, 1);
-        e->path = str::Dup(path);
-        e->size = kHomeFileSizePending;
+        e = AddHomeFileSize(path);
     }
-    bool stale = e->size == kHomeFileSizePending || GetTickCount64() - e->lookedUpMs > kHomeFileSizeTtlMs;
+    u64 now = GetTickCount64();
+    if (!SizeLookupMayBlock(path)) {
+        if (e->size == kHomeFileSizePending || now - e->lookedUpMs > kLocalFileSizeTtlMs) {
+            e->size = file::GetSize(path);
+            e->lookedUpMs = now;
+        }
+        return e->size;
+    }
+    bool stale = e->size == kHomeFileSizePending || now - e->lookedUpMs > kHomeFileSizeTtlMs;
     if (stale && !e->lookingUp) {
         e->lookingUp = true;
         auto* res = new HomeFileSizeLookup{str::Dup(path), -1};
@@ -437,21 +609,12 @@ TempStr GetAppVersionTemp() {
     return s;
 }
 
-// "3.7 64-bit, built Oct 14 2026 01:46"
+// "3.7 pre-release debug 64-bit, built Oct 14 2026 01:46"
 TempStr AboutVersionLineTemp() {
     Str built = StrL(__DATE__ " " __TIME__);
     // without the seconds
     built.len = std::max(0, len(built) - 3);
-    return fmt("%s %s, built %s", currentVersion, BitnessStr(), built);
-}
-
-// the line under the rows that says this isn't a release build
-Str AboutNoteText() {
-#if defined(PRE_RELEASE_VER)
-    return StrL("pre-release build");
-#elif IS_DEBUG
-    return StrL("debug build, for testing only");
-#else
-    return {};
-#endif
+    Str channel = gIsPreReleaseBuild ? StrL(" pre-release") : StrL("");
+    Str debug = gIsDebugBuild ? StrL(" debug") : StrL("");
+    return fmt(Tr("%s%s%s %s, built %s").s, currentVersion, channel, debug, BitnessStr(), built);
 }

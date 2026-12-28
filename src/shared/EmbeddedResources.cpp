@@ -26,8 +26,6 @@
 
 #if OS_WIN
 EXTERN_C IMAGE_DOS_HEADER __ImageBase;
-
-static LoadedDataResource gEmbeddedData{};
 #else
 extern "C" const u8 gEmbeddedLzsa[];
 extern "C" const u8 gEmbeddedLzsaEnd[];
@@ -38,27 +36,15 @@ static bool gEmbeddedTried = false;
 // render threads load fonts from it while the ui thread reads other files
 static Mutex gEmbeddedMutex;
 
-#if OS_WIN
-// PdfPreview.dll, PdfFilter.dll and sumatrapdf-tool.exe carry no archive of
-// their own: they read the one in SumatraPDF.exe installed next to them.
-static HMODULE GetArchiveModule() {
-    HMODULE self = (HMODULE)&__ImageBase;
-    if (FindResourceW(self, MAKEINTRESOURCEW(IDR_EMBEDDED_PAK), RT_RCDATA)) {
-        return self;
-    }
-    TempStr path = GetPathInExeDirTemp(StrL("SumatraPDF.exe"));
-    WStr wpath = ToWStrTemp(path);
-    return LoadLibraryExW(wpath.s, nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
-}
-#endif
-
-// Returns a read-only view valid for the lifetime of the executable.
+// Only our own module can provide a view valid for the module's lifetime.
 Str GetEmbeddedLzsa() {
 #if OS_WIN
-    if (!gEmbeddedData.data && !LockDataResource(IDR_EMBEDDED_PAK, &gEmbeddedData, GetArchiveModule())) {
-        return {};
-    }
-    return Str((char*)gEmbeddedData.data, gEmbeddedData.dataSize);
+    static const LoadedDataResource data = []() {
+        LoadedDataResource res{};
+        LockDataResource(IDR_EMBEDDED_PAK, &res, (HMODULE)&__ImageBase);
+        return res;
+    }();
+    return data.data ? Str((char*)data.data, data.dataSize) : Str();
 #else
     return Str((char*)gEmbeddedLzsa, (int)((uintptr_t)gEmbeddedLzsaEnd - (uintptr_t)gEmbeddedLzsa));
 #endif
@@ -90,31 +76,70 @@ lzma::SimpleArchive* GetEmbeddedArchive() {
     return &gEmbeddedArchive;
 }
 
+static u8* ExtractEmbeddedFile(lzma::SimpleArchive* archive, Str name, int* outSize) {
+    int idx = lzma::GetIdxFromName(archive, name);
+    u8* data = lzma::GetFileDataByIdx(archive, idx, nullptr);
+    if (data && outSize) {
+        *outSize = (int)archive->files[idx].uncompressedSize;
+    }
+    return data;
+}
+
+#if OS_WIN
+// PdfPreview.dll, PdfFilter.dll and sumatrapdf-tool.exe use the adjacent EXE.
+// The parsed archive borrows pointers into the mapped resource. Keep it local
+// and return only the extracted bytes, or dllhost can pin the EXE even after
+// unloading PdfPreview.dll. The font cache owns the extracted fonts.
+static u8* ExtractFromInstalledExe(Str name, int* outSize) {
+    TempStr path = GetPathInExeDirTemp(StrL("SumatraPDF.exe"));
+    HMODULE module =
+        LoadLibraryExW(CWStrTemp(path), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    if (!module) {
+        return nullptr;
+    }
+    defer {
+        FreeLibrary(module);
+    };
+    LoadedDataResource res{};
+    lzma::SimpleArchive archive{};
+    if (!LockDataResource(IDR_EMBEDDED_PAK, &res, module) || !res.data ||
+        !lzma::ParseSimpleArchive(res.data, res.dataSize, &archive)) {
+        return nullptr;
+    }
+    return ExtractEmbeddedFile(&archive, name, outSize);
+}
+#endif
+
 // Returns malloc'd, NUL-terminated data; the caller frees it.
 u8* GetEmbeddedFileData(Str name, int* outSize) {
     if (outSize) {
         *outSize = 0;
     }
-    if (len(name) == 0 || !EnsureEmbeddedArchiveLoaded()) {
+    if (len(name) == 0) {
         return nullptr;
     }
     if (str::Contains(name, StrL("/"))) {
         name = str::DupTemp(name);
         str::TransCharsInPlace(name, StrL("/"), StrL("\\"));
     }
-    int idx = lzma::GetIdxFromName(&gEmbeddedArchive, name);
-    u8* data = lzma::GetFileDataByIdx(&gEmbeddedArchive, idx, nullptr);
-    if (data && outSize) {
-        *outSize = (int)gEmbeddedArchive.files[idx].uncompressedSize;
+#if OS_WIN
+    if (len(GetEmbeddedLzsa()) == 0) {
+        return ExtractFromInstalledExe(name, outSize);
     }
-    return data;
+#endif
+    auto* archive = GetEmbeddedArchive();
+    return archive ? ExtractEmbeddedFile(archive, name, outSize) : nullptr;
 }
 
+// loadMutex is held while the font loads (maybe downloads), so only callers
+// wanting this font wait. data / size are final once loaded is set.
 struct EmbeddedFont {
-    EmbeddedFont* next;
+    EmbeddedFont* next = nullptr;
     Str name;
-    u8* data;
-    int size;
+    u8* data = nullptr;
+    int size = 0;
+    bool loaded = false;
+    Mutex loadMutex;
 };
 
 static Mutex gFontsMutex;
@@ -217,11 +242,8 @@ static TempStr FontEnvTemp(Str name) {
     char buf[1024];
     WasmJsGetEnv(name.s, len(name), buf, (int)sizeof(buf));
     return str::DupTemp(Str(buf));
-#elif OS_WIN
-    return GetEnvVariableTemp(name);
 #else
-    const char* v = getenv(CStrTemp(name));
-    return str::DupTemp(Str((char*)(v ? v : "")));
+    return GetEnvVariableTemp(name);
 #endif
 }
 
@@ -242,10 +264,10 @@ static TempStr FontCacheDirTemp() {
     }
     return path::JoinTemp(dir, StrL(kAppName), StrL("fonts"));
 #else
-    const char* home = getenv("HOME");
+    TempStr home = GetHomeDirTemp();
 #if OS_DARWIN
-    if (home && *home) {
-        TempStr dir = path::JoinTemp(Str((char*)home), StrL("Library/Application Support"));
+    if (len(home) > 0) {
+        TempStr dir = path::JoinTemp(home, StrL("Library/Application Support"));
         dir = path::JoinTemp(dir, StrL(kAppName));
         return path::JoinTemp(dir, StrL("fonts"));
     }
@@ -254,8 +276,8 @@ static TempStr FontCacheDirTemp() {
     if (xdg && *xdg) {
         return path::JoinTemp(Str((char*)xdg), StrL(kAppName), StrL("fonts"));
     }
-    if (home && *home) {
-        TempStr dir = path::JoinTemp(Str((char*)home), StrL(".config"));
+    if (len(home) > 0) {
+        TempStr dir = path::JoinTemp(home, StrL(".config"));
         dir = path::JoinTemp(dir, StrL(kAppName));
         return path::JoinTemp(dir, StrL("fonts"));
     }
@@ -320,6 +342,14 @@ static void OnFontDownloadChunk(FontDownloadProgress* p, HttpProgress* hp) {
 }
 #endif
 
+#if !OS_WASM
+// per process and thread: other instances, PdfPreview.dll and sumatrapdf-tool
+// share the font cache
+static TempStr UniquePartPathTemp(Str dest) {
+    return fmt("%s.%llu.%llu.part", dest, GetCurrProcessId(), (u64)GetCurrentThreadId());
+}
+#endif
+
 static bool DownloadFont(Str name, Str url, Str dest) {
     if (!dir::CreateForFile(dest)) {
         logf("font cache: cannot create '%s'\n", dest);
@@ -332,7 +362,7 @@ static bool DownloadFont(Str name, Str url, Str dest) {
     WasmPersistSettings();
     return true;
 #else
-    TempStr part = str::JoinTemp(dest, StrL(".part"));
+    TempStr part = UniquePartPathTemp(dest);
     FontDownloadProgress p;
     p.name = name;
     p.total = FontMapSize(name);
@@ -457,11 +487,13 @@ static void LoadFontFromCacheOrNet(Str name, EmbeddedFont* f) {
             dlUrl = str::JoinTemp(base, StrL("/"), Str(file));
         }
         logf("font '%s': downloading\n", name);
-        if (!DownloadFont(name, dlUrl, path)) {
+        // another process may have downloaded it while ours failed
+        bool downloaded = DownloadFont(name, dlUrl, path);
+        data = ReadKeptFont(path);
+        if (!downloaded && len(data) == 0) {
             logf("font '%s': download failed\n", name);
             return;
         }
-        data = ReadKeptFont(path);
         if (len(data) > 0 && !FontMatchesFileName(Str(file), data)) {
             logf("font '%s': downloaded file doesn't match its sha1, not kept\n", name);
             ReportFontDownload(name, 0, 0, FontDownloadEvent::Failed);
@@ -538,23 +570,42 @@ static void LoadSystemSubstitute(Str name, EmbeddedFont* f) {
 // else the font cache or a download.
 static const u8* LoadEmbeddedFont(const char* fileName, int* size) {
     Str name(fileName);
-    AutoUnlockMutex lock(&gFontsMutex);
-    for (EmbeddedFont* f = gFonts; f; f = f->next) {
-        if (str::Eq(f->name, name)) {
+    EmbeddedFont* f = nullptr;
+    {
+        AutoUnlockMutex lock(&gFontsMutex);
+        for (EmbeddedFont* el = gFonts; el; el = el->next) {
+            if (str::Eq(el->name, name)) {
+                f = el;
+                break;
+            }
+        }
+        if (f && f->loaded) {
             *size = f->size;
             return f->data;
         }
+        if (!f) {
+            f = new EmbeddedFont();
+            f->name = str::Dup(name);
+            ListInsertFront(&gFonts, f);
+        }
     }
-    EmbeddedFont* f = AllocStruct<EmbeddedFont>();
-    f->name = str::Dup(name);
-    f->data = GetEmbeddedFileData(fmt("fonts\\%s", name), &f->size);
-    if (!f->data) {
-        LoadSystemSubstitute(name, f);
+
+    // gFontsMutex is not held here: a download must not block other fonts
+    AutoUnlockMutex loadLock(&f->loadMutex);
+    if (!f->loaded) {
+        EmbeddedFont tmp;
+        tmp.data = GetEmbeddedFileData(fmt("fonts\\%s", name), &tmp.size);
+        if (!tmp.data) {
+            LoadSystemSubstitute(name, &tmp);
+        }
+        if (!tmp.data) {
+            LoadFontFromCacheOrNet(name, &tmp);
+        }
+        AutoUnlockMutex lock(&gFontsMutex);
+        f->data = tmp.data;
+        f->size = tmp.size;
+        f->loaded = true;
     }
-    if (!f->data) {
-        LoadFontFromCacheOrNet(name, f);
-    }
-    ListInsertFront(&gFonts, f);
     *size = f->size;
     return f->data;
 }
@@ -563,21 +614,15 @@ void InstallEmbeddedFontLoader() {
     fz_set_builtin_font_loader(LoadEmbeddedFont);
 }
 
-// whether the loader tried this font in this session and got nothing. TryLock:
-// the loader holds the lock while it downloads, the UI must not wait for that
+// whether the loader tried this font in this session and got nothing
 static bool FontFailedThisSession(Str name) {
-    if (!gFontsMutex.TryLock()) {
-        return false;
-    }
-    bool failed = false;
+    AutoUnlockMutex lock(&gFontsMutex);
     for (EmbeddedFont* f = gFonts; f; f = f->next) {
         if (str::Eq(f->name, name)) {
-            failed = !f->data;
-            break;
+            return f->loaded && !f->data;
         }
     }
-    gFontsMutex.Unlock();
-    return failed;
+    return false;
 }
 
 static void AppendPadded(str::Builder& b, Str s, int width) {

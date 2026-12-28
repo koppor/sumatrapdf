@@ -36,12 +36,13 @@
 #include "DarkMode.h"
 #include "FindBar.h"
 #include "AppHelpersCommon.h"
+#include "AIChatTypes.h"
+#include "WindowTab.h"
 #include "FindWindowCommon.h"
 
 // the bar's buttons, in order; btns[], the icons and these must line up
-constexpr int kFindBarBtnCmds[] = {
-    CmdFindPrev,      CmdFindNext,       CmdFindToggleMatchCase, CmdFindToggleMatchWholeWord,
-    kFindBarPinCmdId, kFindBarCloseCmdId};
+constexpr int kFindBarBtnCmds[] = {CmdFindPrev,    CmdFindNext,   CmdFindToggleMatchCase, CmdFindToggleMatchWholeWord,
+                                   CmdFindReplace, CmdFindRedact, kFindBarPinCmdId,       kFindBarCloseCmdId};
 constexpr int kFindBarBtnCount = dimof(kFindBarBtnCmds);
 
 // width of the "n / m" status slot, wide enough for the largest count it will
@@ -81,6 +82,9 @@ struct FindBarWnd : WindowBase {
     // set while Layout() runs so the WM_SIZE its own SetWindowPos generates
     // doesn't re-enter Layout()
     bool inLayout = false;
+    // set while UpdateDpi() runs: deleting the bar then is a use-after-free
+    // (crash 2026-11-23-10-29-3b90)
+    bool inUpdateDpi = false;
     Func1List<MainWindow*> onWindowMoved;
 
     FindBarWnd() = default;
@@ -120,6 +124,10 @@ static TempStr FindBarButtonTooltip(int cmd) {
             return AppendCmdAccel(Tr("Match Case"), cmd);
         case CmdFindToggleMatchWholeWord:
             return AppendCmdAccel(Tr("Match Whole Word"), cmd);
+        case CmdFindReplace:
+            return AppendCmdAccel(Tr("Find and Replace"), cmd);
+        case CmdFindRedact:
+            return Tr("Find and Redact");
         case kFindBarPinCmdId:
             return Tr("Open in a window");
         case kFindBarCloseCmdId:
@@ -138,8 +146,8 @@ FindBarWnd::~FindBarWnd() {
 // the icons come from the shared cache, which renders them for the current
 // theme and size
 void FindBarWnd::UpdateButtonIcons(int dpi) {
-    static const char* icons[] = {gIconChevronUp,      gIconChevronDown,    gIconMatchCase,
-                                  gIconMatchWholeWord, gIconArrowsDiagonal, gIconClose};
+    static const char* icons[] = {gIconChevronUp,       gIconChevronDown, gIconMatchCase,      gIconMatchWholeWord,
+                                  gIconEditAnnotations, gIconAnnotRedact, gIconArrowsDiagonal, gIconClose};
     if (dpi <= 0) {
         dpi = GetDpi();
     }
@@ -214,7 +222,7 @@ bool FindBarWnd::Create(MainWindow* mainWin) {
         CbSetCueBanner(edit, Tr("Find"));
         edit->onTextChanged = MkMethod0<FindBarWnd, &FindBarWnd::OnTextChanged>(this);
         edit->onCloseUp = MkMethod0<FindBarWnd, &FindBarWnd::OnHistoryCommitted>(this);
-        ApplyFindHistory(edit);
+        ApplyFindHistory(win, edit);
         if (!win->findEdit) {
             // don't steal it from the floating find window: this can run while
             // that one is up (RecreateFindBar on a theme change)
@@ -253,6 +261,7 @@ void FindBarWnd::BuildLayout() {
 
     auto* row = new HBox();
     row->alignCross = CrossAxisAlign::CrossCenter;
+    row->rtl = IsUIRtl();
     row->AddChild(edit, 1);
     gapAfterEdit = new Spacer(gap, 0);
     row->AddChild(gapAfterEdit);
@@ -282,6 +291,10 @@ void FindBarWnd::Layout(int forceBarDx) {
     // WM_SIZE can arrive from CreateCustom, before the tree exists
     if (!layout) {
         return;
+    }
+    for (auto* b : btns) {
+        if (b && (b->id == CmdFindReplace || b->id == CmdFindRedact))
+            b->SetIsVisible(win->CurrentTab() && IsPdfDoc(win->CurrentTab()));
     }
     if (forceBarDx > 0) {
         Rect wr = HwndWindowRect(hwnd);
@@ -320,6 +333,7 @@ void FindTextChanged(MainWindow* win, bool suppressed) {
 namespace {
 struct PickedTermData {
     MainWindow* win = nullptr;
+    u64 tabId = 0;
     Str term;
     ~PickedTermData() { str::Free(term); }
 };
@@ -329,6 +343,9 @@ static void StartPickedFindTask(PickedTermData* d) {
     AutoDelete del(d);
     MainWindow* win = d->win;
     if (!IsMainWindowValidAndNotClosing(win) || !win->findEdit) {
+        return;
+    }
+    if (!win->CurrentTab() || win->CurrentTab()->lifetimeId != d->tabId) {
         return;
     }
     if (!str::Eq(win->findEdit->GetTextTemp(), d->term)) {
@@ -343,10 +360,11 @@ static void StartPickedFindTask(PickedTermData* d) {
 // the combo then finishes the close-up against a selection we just deleted -
 // leaving the edit empty while the status still counted the old term.
 void StartPickedFindTerm(MainWindow* win, Str term) {
-    if (!win || len(term) == 0) {
+    if (!win || !win->CurrentTab() || len(term) == 0) {
         return;
     }
     auto* d = new PickedTermData;
+    d->tabId = win->CurrentTab()->lifetimeId;
     d->win = win;
     d->term = str::Dup(term);
     uitask::Post(MkFunc0<PickedTermData>(StartPickedFindTask, d), "TaskFindHistoryPick");
@@ -396,13 +414,27 @@ void FindBarWnd::OnGetMinMaxInfo(WindowBase::GetMinMaxInfoEvent* ev) {
     mmi->ptMaxTrackSize.y = barDy;
 }
 
-// The bar is pinned to the right edge of the frame, so only its left edge
-// can be dragged; report that edge as a sizing border and the default
-// handling turns a drag there into a resize.
+// The bar goes to the far end of the window: the right edge, or the left one for
+// a right-to-left UI, unless the sidebar is there (#6785)
+static bool FindBarOnLeft(MainWindow* win) {
+    bool sidebarOnRight = IsUIRtl() != gSettings->sidebarOnOppositeSide;
+    const auto& ui = win->uiState;
+    if (ui.sidebarTopVisible || ui.sidebarMiddleVisible || ui.sidebarBottomVisible) {
+        return sidebarOnRight;
+    }
+    return IsUIRtl();
+}
+
+// One end of the bar is pinned to the frame, so only the other can be dragged;
+// report that edge as a sizing border and the default handling turns a drag
+// there into a resize.
 void FindBarWnd::OnNcHitTest(WindowBase::NcHitTestEvent* ev) {
     Rect wr = HwndWindowRect(hwnd);
-    if (ev->screenPos.x < wr.x + DpiScale(kFindBarResizeGripDx)) {
-        ev->result = HTLEFT;
+    int gripDx = DpiScale(kFindBarResizeGripDx);
+    bool onLeft = FindBarOnLeft(win);
+    bool inGrip = onLeft ? ev->screenPos.x >= wr.Right() - gripDx : ev->screenPos.x < wr.x + gripDx;
+    if (inGrip) {
+        ev->result = onLeft ? HTRIGHT : HTLEFT;
         ev->didHandle = true;
     }
 }
@@ -417,6 +449,8 @@ void FindBarWnd::UpdateDpi(int dpi) {
     if (!layout || !edit) {
         return;
     }
+    logf("FindBarWnd::UpdateDpi: bar=0x%p dpi=%d layoutDpi=%d\n", this, dpi, layoutDpi);
+    inUpdateDpi = true;
     int prevDpi = layoutDpi > 0 ? layoutDpi : 96;
     PlatformFont* appFont = GetAppFontForDpi(dpi);
     edit->SetFont(appFont);
@@ -454,6 +488,7 @@ void FindBarWnd::UpdateDpi(int dpi) {
     } else {
         Layout();
     }
+    inUpdateDpi = false;
 }
 
 void FindBarWnd::OnDpiChanged(WindowBase::DpiChangedEvent* ev) {
@@ -471,9 +506,8 @@ void FindBarWnd::OnDpiChanged(WindowBase::DpiChangedEvent* ev) {
 }
 
 void FindBarWnd::OnKeyDown(KeyEvent* ev) {
-    // the find edit lives in this owned popup, not as a child of the frame, so
-    // the frame's edit accelerator table doesn't reach it; handle the find keys
-    // here (Esc, Enter/Shift+Enter, F3/Shift+F3)
+    // the find keys that aren't shortcuts (Esc, Enter/Shift+Enter). F3 is one:
+    // FindAcceleratorsForHwnd() gives this popup the edit table (#6722)
     switch (ev->vkey) {
         case 'F':
             if (ev->isCtrl && !ev->isAlt) {
@@ -486,10 +520,9 @@ void FindBarWnd::OnKeyDown(KeyEvent* ev) {
             ev->didHandle = true;
             break;
         case VK_RETURN:
-        case VK_F3:
             // Enter forces a pending debounced search to start now (find the
             // first match) instead of advancing to the next one (issue #4626)
-            if (ev->vkey == VK_RETURN && FindFlushPendingSearch(win)) {
+            if (FindFlushPendingSearch(win)) {
                 ev->didHandle = true;
                 break;
             }
@@ -517,6 +550,10 @@ void FindBarWnd::OnCommand(WindowBase::CommandEvent* ev) {
             break;
         case CmdFindToggleMatchWholeWord:
             FindToggleMatchWholeWord(win);
+            break;
+        case CmdFindReplace:
+        case CmdFindRedact:
+            HwndPostCommand(win->hwndFrame, cmd);
             break;
         case kFindBarPinCmdId:
             ToggleFloatingFindUI(win); // pop out into the floating window
@@ -554,6 +591,10 @@ void DeleteFindBar(MainWindow* win) {
     if (!bar) {
         return;
     }
+    logf("DeleteFindBar: bar=0x%p inUpdateDpi=%d inLayout=%d\n", bar, (int)bar->inUpdateDpi, (int)bar->inLayout);
+    // the bar's own code is still on the stack: report to get the stack of
+    // whatever nested call deletes it
+    ReportIf(bar->inUpdateDpi || bar->inLayout);
     // Null first: DestroyWindow can re-enter RecreateFindBar / DeleteFindBar
     // (nested WM_DPICHANGED) and would otherwise double-free the bar.
     win->findBar = nullptr;
@@ -597,6 +638,7 @@ void RecreateFindBar(MainWindow* win) {
     if (!win->findBar) {
         return;
     }
+    logf("RecreateFindBar: win=0x%p bar=0x%p\n", win, win->findBar);
     // stop any in-flight find/count that captured the old bar's state
     AbortFinding(win, true);
     FindBarWnd* oldBar = win->findBar;
@@ -620,7 +662,7 @@ void RecreateFindBar(MainWindow* win) {
     }
 }
 
-// Position the bar at the right edge of the window so it doesn't cover the
+// Position the bar at the far edge of the window so it doesn't cover the
 // toolbar (issue #5739). The x is always the same as if the toolbar were hidden;
 // only the y follows the toolbar: centered on the search icon when the toolbar
 // is shown, else just below the frame top.
@@ -628,11 +670,11 @@ static void PositionFindBar(FindBarWnd* bar) {
     MainWindow* win = bar->win;
     Rect btn = GetToolbarButtonScreenRect(win, CmdFindFirst);
     Rect fr = HwndWindowRect(win->hwndFrame);
-    // Align to the right edge of the client area, not the outer window rect:
+    // Align to the edge of the client area, not the outer window rect:
     // HwndWindowRect includes the resize border (and sits off-screen when maximized),
     // which pushed the bar a few pixels too far right (#5762).
     Rect frClient = HwndMapLtrClientRectToScreen(win->hwndFrame, HwndClientRect(win->hwndFrame));
-    int cx = frClient.x + frClient.dx - bar->barDx;
+    int cx = FindBarOnLeft(win) ? frClient.x : frClient.Right() - bar->barDx;
     int cy;
     if (btn.IsEmpty()) {
         cy = fr.y + bar->barDy;
@@ -644,7 +686,7 @@ static void PositionFindBar(FindBarWnd* bar) {
     SetWindowPos(bar->hwnd, HWND_TOP, r.x, r.y, r.dx, r.dy, SWP_NOACTIVATE);
 }
 
-void ShowCompactBar(MainWindow* win) {
+void ShowCompactBar(MainWindow* win, bool focus) {
     // one find UI at a time: SearchUIFloating can change while the window is up
     if (IsFindWindowVisible(win)) {
         HideFindWindow(win);
@@ -668,14 +710,16 @@ void ShowCompactBar(MainWindow* win) {
     FindBarSetMatchCaseChecked(win, win->findMatchCase);
     FindBarSetMatchWholeWordChecked(win, win->findMatchWholeWord);
     PositionFindBar(bar);
-    ShowWindow(bar->hwnd, SW_SHOW);
-    win->findEdit->SetFocus();
-    CbEditSelectAll(win->findEdit);
+    ShowWindow(bar->hwnd, focus ? SW_SHOW : SW_SHOWNOACTIVATE);
+    if (focus) {
+        win->findEdit->SetFocus();
+        CbEditSelectAll(win->findEdit);
+    }
     // the restored term is only a starting point, not a search request: hitting
     // Ctrl+F must not re-run the last search behind the user's back
 }
 
-void HideFindBar(MainWindow* win) {
+void HideFindBar(MainWindow* win, bool switchingTab) {
     win->searchStartMarked = false;
     // drop the cached results: they belong to this search/document and must not
     // be shown or navigated into after the find UI is reopened (e.g. on another
@@ -688,13 +732,13 @@ void HideFindBar(MainWindow* win) {
     }
     // drop the active TextSearch hit so closing find clears the highlight;
     // F3 still works (FindNext re-searches) and paints the new hit (#5802)
-    if (DisplayModel* dm = win->AsFixed()) {
+    if (DisplayModel* dm = win->AsFixed(); dm && !switchingTab) {
         if (dm->textSearch) {
             dm->textSearch->Reset();
         }
     }
     if (IsFindWindowVisible(win)) {
-        HideFindWindow(win);
+        HideFindWindow(win, switchingTab);
         return;
     }
     if (!win->findBar) {
@@ -763,9 +807,23 @@ bool IsFindHistoryOpen(MainWindow* win) {
     return win->findEdit && CbIsDropped(win->findEdit);
 }
 
+// Update both edits so changing between the compact and floating UI
+// never resurrects the previous tab's query.
+void SetTabFindInputs(MainWindow* win, Str text, Str pages) {
+    if (!win->findEdit && len(text) > 0) {
+        win->findBar = CreateFindBar(win);
+    }
+    if (auto* bar = win->findBar) {
+        bar->suppressTextChanged = true;
+        bar->edit->SetText(text);
+        bar->suppressTextChanged = false;
+    }
+    SetTabFindWindowInputs(win, text, pages);
+}
+
 void FindBarSyncHistory(MainWindow* win) {
     if (win && win->findBar && win->findBar->edit) {
-        ApplyFindHistory(win->findBar->edit);
+        ApplyFindHistory(win, win->findBar->edit);
     }
 }
 
@@ -833,6 +891,55 @@ void ToggleFloatingFindUI(MainWindow* win) {
         }
         str::Free(state.text);
         str::Free(state.pages);
+    }
+}
+
+// Inspect the controls themselves, including hidden ones retained for reuse.
+TempStr FindLanguageStateTemp(MainWindow* win) {
+    WCHAR cue[256]{};
+    bool ok = FindWindowLanguageMatches(win);
+    if (auto* bar = win->findBar) {
+        SendMessageW(bar->edit->hwnd, CB_GETCUEBANNER, (WPARAM)cue, dimof(cue));
+        ok &= str::Eq(ToUtf8Temp(cue), Tr("Find"));
+        for (auto* b : bar->btns) {
+            ok &= str::Eq(b->tooltip, FindBarButtonTooltip(b->id));
+        }
+    }
+    auto matches = [&](Edit* edit, Str expected) {
+        if (!edit) {
+            return true;
+        }
+        SendMessageW(edit->hwnd, EM_GETCUEBANNER, (WPARAM)cue, dimof(cue));
+        return str::Eq(ToUtf8Temp(cue), expected);
+    };
+    ok &= matches(win->tocFilterEdit, Tr("Search Bookmarks"));
+    ok &= matches(win->favFilterEdit, Tr("Search Favorites"));
+    if (win->findEdit) {
+        SendMessageW(win->findEdit->hwnd, CB_GETCUEBANNER, (WPARAM)cue, dimof(cue));
+    }
+    return fmt("cue=%s translated=%d\n", ToUtf8Temp(cue), ok ? 1 : 0);
+}
+
+void FindEditGetSelection(MainWindow* win, int& start, int& end) {
+    start = end = 0;
+    if (win->findEdit) {
+        CbEditGetSelection(win->findEdit, start, end);
+    }
+}
+
+void FindBarLanguageChanged(MainWindow* win) {
+    auto* w = win->findBar;
+    if (!w) {
+        return;
+    }
+    CbSetCueBanner(w->edit, Tr("Find"));
+    for (auto* b : w->btns) {
+        b->SetTooltip(FindBarButtonTooltip(b->id));
+    }
+    // the bar is not a child of the frame, which changes its own direction
+    if (WindowSetRtl(w, IsUIRtl())) {
+        w->Layout(w->barDx);
+        FindBarReposition(win);
     }
 }
 

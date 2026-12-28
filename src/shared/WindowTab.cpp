@@ -20,6 +20,7 @@
 #include "MarkdownModel.h"
 #include "DisplayModel.h"
 #include "SumatraPDF.h"
+#include "SumatraConfig.h"
 #include "MainWindow.h"
 #include "Selection.h"
 #include "ReadAloud.h"
@@ -28,13 +29,29 @@
 #include "ReadingAutoScroll.h"
 #include "ReadingBar.h"
 #include "AnnotEditToolbar.h"
+#include "RefHover.h"
 #endif
 #include "AIChatTypes.h"
 #include "AIChatCommon.h"
 #include "HexViewCommon.h"
+#include "PdfTools.h"
+#if OS_WIN && !defined(SUMATRA_NG)
+#include "SumatraCrashCommon.h"
+#endif
 #include "WindowTab.h"
+#include "FileThumbnails.h"
+
+TabFindState::~TabFindState() {
+    str::Free(text);
+    str::Free(pages);
+    for (auto& match : matches) {
+        str::Free(match.snippet);
+    }
+}
 
 WindowTab::WindowTab(MainWindow* win) {
+    static u64 nextLifetimeId = 0;
+    lifetimeId = ++nextLifetimeId;
     this->win = win;
 }
 
@@ -55,13 +72,25 @@ static void DeleteOpenCacheCopyOf(WindowTab* self, Str path) {
 }
 
 void WindowTab::SetFilePath(Str path) {
+#if OS_WIN && !defined(SUMATRA_NG)
+    crashOpenFile = TrackCrashOpenFile(crashOpenFile, path);
+#endif
     type = Type::Document;
     isExtraHome = false;
     bool changed = filePath && !path::IsSame(filePath, path);
     if (changed) {
+#if !defined(SUMATRA_NG)
+        ClearPendingFolderLoad();
+#endif
         DeleteOpenCacheCopyOf(this, filePath);
         temporaryFileNotified = false;
+        delete savedFind;
+        savedFind = nullptr;
+        findHistory.Reset();
         str::FreePtr(&pendingFindText);
+        pendingFileMatch = {};
+        pendingSplitSource = 0;
+        pendingCompareCommand = 0;
     }
     str::ReplaceWithCopy(&filePath, path);
     tooltipFileSize = kTabFileSizeUnknown;
@@ -120,10 +149,23 @@ bool WindowTab::IsNonDocumentTab() const {
 }
 
 #if !defined(SUMATRA_NG)
+void WindowTab::ClearPendingFolderLoad() {
+    if (!pendingFolderLoad) {
+        return;
+    }
+    pendingFolderLoad = nullptr;
+    loadStartedAt = 0;
+    loadCopyBytesCopied = -1;
+    loadCopyBytesTotal = 0;
+}
+
 // frees a finished background load that was never attached
 void WindowTab::DropPendingLoad() {
     if (!pendingLoadArgs) {
         return;
+    }
+    if (pendingFolderLoad == pendingLoadArgs) {
+        ClearPendingFolderLoad();
     }
     // LoadArgs dtor releases any leftover engine; drop ctrl first so we do
     // not double-delete through both paths if both were set
@@ -136,6 +178,9 @@ void WindowTab::DropPendingLoad() {
 #endif
 
 WindowTab::~WindowTab() {
+#if OS_WIN && !defined(SUMATRA_NG)
+    TrackCrashOpenFile(crashOpenFile, {});
+#endif
     logf("~WindowTab: 0x%p, dm: 0x%p\n", this, AsFixed());
 #if OS_WIN
     delete signatures;
@@ -175,6 +220,8 @@ WindowTab::~WindowTab() {
     FileWatcherUnsubscribe(watcher);
     watcher = nullptr;
     delete selectionOnPage;
+    delete ocrBatchReport;
+    delete sidebarToc;
     HexViewFree(hex);
     hex = nullptr;
 #if !defined(SUMATRA_NG)
@@ -182,7 +229,10 @@ WindowTab::~WindowTab() {
     // but gMostRecentlyOpenedDoc is only for dde commands
     // so doesn't need to be kept for long
     gMostRecentlyOpenedDoc = nullptr;
+    delete pushedCitations;
 #endif
+    // ThumbnailsType lastread: the thumbnail of the page it was left at
+    RefreshThumbnailOnClose(ctrl, skipHistory);
     // waits for in-flight renders off the UI thread; deletes on the UI thread
     DeleteControllerAsync(ctrl);
     ctrl = nullptr;
@@ -198,6 +248,7 @@ WindowTab::~WindowTab() {
     frameTitle = {};
     str::Free(loadErrorReason);
     loadErrorReason = {};
+    delete savedFind;
     str::Free(pendingFindText);
     pendingFindText = {};
     str::Free(readAloudText);
@@ -231,6 +282,20 @@ MarkdownModel* WindowTab::AsMarkdown() const {
     return ctrl ? ctrl->AsMarkdown() : nullptr;
 }
 
+bool WindowTab::IsReadMode() const {
+    MarkdownModel* md = AsMarkdown();
+    return md && md->readSource;
+}
+
+bool WindowTab::CanToggleReadMode() const {
+    if (IsReadMode()) {
+        return true;
+    }
+    EngineBase* engine = GetEngine();
+    return !OS_WASM && engine && EngineMupdfIsPdf(engine) && HasPermission(Perm::CopySelection) &&
+           (gDisableDocumentRestrictions || engine->allowsCopyingText);
+}
+
 BrowserDocController* WindowTab::AsBrowser() const {
     return ctrl ? ctrl->AsBrowser() : nullptr;
 }
@@ -256,7 +321,7 @@ Str WindowTab::GetTabTitle() const {
     }
     if (len(filePath) == 0) {
         if (IsAboutTab()) {
-            return StrL("Home");
+            return Tr("Home");
         }
         if (IsFavoritesTab()) {
             // same label as Favorites menu / sidebar header
@@ -352,9 +417,8 @@ bool SaveDataToFile(HWND hwndParent, Str fileName, Str data) {
     ofn.lpstrFilter = fileFilter.s;
 
     ofn.nFilterIndex = 1;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
 
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return false;
     }
     return file::WriteFile(ToUtf8Temp(dstFileName), data);
@@ -363,8 +427,8 @@ bool SaveDataToFile(HWND hwndParent, Str fileName, Str data) {
 
 // the loading tab's message: "Loading foo.pdf ... 3s" or, while a network-drive
 // comic is copied to the local cache, "Copying foo.cbz: 1 MB / 40 MB 3s"
-TempStr LoadingMessageTemp(WindowTab* tab) {
-    TempStr basename = path::GetBaseNameTemp(tab->filePath);
+TempStr LoadingMessageTemp(WindowTab* tab, Str filePath) {
+    TempStr basename = path::GetBaseNameTemp(filePath ? filePath : tab->filePath);
     TempStr msg;
     if (tab->loadCopyBytesCopied >= 0) {
         TempStr copied = str::FormatSizeShortTemp(tab->loadCopyBytesCopied, nullptr);

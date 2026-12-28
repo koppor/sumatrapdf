@@ -454,10 +454,13 @@ add_line_to_block(fz_context *ctx, fz_stext_page *page, fz_stext_block *block, c
 #define STEXT_CLUSTER_CONT 0x8000 /* fz_stext_char.flags is 16 bits; mupdf uses up to 1024 */
 
 /* FontDescriptor ascent/descent is sometimes the font-wide glyph bbox
- * (Cambria Math: 3.12 / -2.46). Past 3em that box is not a text metric:
- * use the glyph ink for the vertical edges, or 0.8/-0.2 when the ink is
- * empty or still that tall. Advances stay on the origin. */
-#define STEXT_TALL_FONT_EM 3.0f
+ * (Cambria Math: 3.12 / -2.46 in #6348, Source Han Sans CN: 1.81 / -1.05
+ * in #6710). Past 2em that box is not a text metric; real ones, CJK
+ * included, stay well under it. Then every glyph gets the 0.8/-0.2 em box,
+ * grown to its ink when that is taller (a big integral) but never past
+ * the font box. A box from the ink alone would make thin glyphs such as
+ * a period or CJK "one" a sliver. Advances stay on the origin. */
+#define STEXT_TALL_FONT_EM 2.0f
 
 static int
 font_span_tall(fz_context *ctx, fz_font *font)
@@ -512,22 +515,17 @@ add_char_to_line(fz_context *ctx, fz_stext_page *page, fz_stext_line *line, fz_m
 		}
 		else if (font_span_tall(ctx, font))
 		{
-			float gh = 0;
+			a.y = 0.8f;
+			d.y = -0.2f;
 			if (glyph >= 0)
 			{
 				bounds = fz_bound_glyph(ctx, font, glyph, fz_identity);
 				bounded = 1;
-				gh = bounds.y1 - bounds.y0;
-			}
-			if (gh > 0.01f && gh <= STEXT_TALL_FONT_EM)
-			{
-				a.y = bounds.y1;
-				d.y = bounds.y0;
-			}
-			else
-			{
-				a.y = 0.8f;
-				d.y = -0.2f;
+				if (bounds.y1 - bounds.y0 > 0.01f)
+				{
+					a.y = fz_max(a.y, fz_min(bounds.y1, fz_font_ascender(ctx, font)));
+					d.y = fz_min(d.y, fz_max(bounds.y0, fz_font_descender(ctx, font)));
+				}
 			}
 		}
 		else
@@ -624,9 +622,10 @@ static int may_add_space(int lastchar)
 	/* Basic latin, greek, cyrillic, hebrew, arabic,
 	 * general punctuation,
 	 * superscripts and subscripts,
-	 * and currency symbols.
+	 * currency symbols, and Hangul.
 	 */
-	return (lastchar != ' ' && (lastchar < 0x700 || (lastchar >= 0x2000 && lastchar <= 0x20CF)));
+	return (lastchar != ' ' && (lastchar < 0x700 || (lastchar >= 0x2000 && lastchar <= 0x20CF) ||
+		ucdn_get_script(lastchar) == UCDN_SCRIPT_HANGUL));
 }
 
 #define FAKEBOLD_THRESHOLD_RECIP (1.0f / FAKE_BOLD_MAX_DIST)
@@ -1691,6 +1690,16 @@ fz_stext_end_metatext(fz_context *ctx, fz_device *dev)
 
 	if (!tdev->metatext)
 		return; /* Mismatched pop. Live with it. */
+
+	if (tdev->metatext->type == FZ_METATEXT_REFLOW_BREAK)
+	{
+		const char *sep = tdev->metatext->text;
+		if (sep && tdev->lastline)
+			tdev->lastline->flags |= *sep == '\n' ? FZ_STEXT_LINE_FLAGS_REFLOW_HARD :
+				*sep == ' ' ? FZ_STEXT_LINE_FLAGS_REFLOW_SPACE : FZ_STEXT_LINE_FLAGS_REFLOW_JOIN;
+		pop_metatext(ctx, tdev);
+		return;
+	}
 
 	if (tdev->metatext->type != FZ_METATEXT_ACTUALTEXT || (tdev->opts.flags & FZ_STEXT_IGNORE_ACTUALTEXT) != 0)
 	{
@@ -3096,6 +3105,8 @@ fz_new_stext_device_for_page(fz_context *ctx, fz_stext_page *page, const fz_stex
 	dev->last_was_fake_bold = 1;
 	if (opts)
 		dev->opts = *opts;
+
+	dev->super.hints |= FZ_WANT_REFLOW_BREAKS;
 
 	/* If we are ignoring images, then it'd be nice to skip the decode costs. BUT we still need them to tell
 	 * us the bounds for ActualText, so we can only actually skip them if we are ignoring actualtext too. */

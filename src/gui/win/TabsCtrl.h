@@ -6,8 +6,6 @@
 // VirtCloseButton. Include after gui/VirtCtrl.h (and its PlatformFont/Gfx
 // prerequisites).
 
-constexpr int kTabMinDx = 100;
-
 struct TabsCtrl;
 struct TabInfo;
 struct TabCtrl;
@@ -16,8 +14,6 @@ struct TabGroupHeader;
 struct VirtRoot;
 struct VirtCloseButton;
 struct VirtMouseEvent;
-
-constexpr Color kTabDefaultBgCol = (Color)-1;
 
 struct TabInfo {
     Str text;
@@ -67,7 +63,7 @@ struct TabsCtrl : VirtCtrl {
     struct MouseState {
         int tabIdx = -1;
         bool overClose = false;
-        // if true, mouse is over right half of the tab rectangle
+        // over the trailing half of the tab (bottom half in a column)
         // used to make drag&drop determine a better position for drop
         bool inRightHalf = false;
         TabInfo* tabInfo = nullptr;
@@ -125,6 +121,10 @@ struct TabsCtrl : VirtCtrl {
     int ctrlID = 0;
     bool withToolTips = false;
     bool inTitleBar = false;
+    int rowDy = 0; // positive for a vertical strip
+    TabColumn column;
+    void LayoutColumn(Rect);
+    Rect TabBounds(int idx);
     bool draggingTab = false;
     // dx of tab if there's more space available
     int tabDefaultDx = 300;
@@ -170,9 +170,6 @@ struct TabsCtrl : VirtCtrl {
     // must not change the tabs directly: that deletes the button being clicked
     Func0 onPlusClick;
 
-    // colors: kColTab* (the unselected and hovered shades are derived from
-    // kColTabBg; a tab with a TabInfo::tabColor of its own overrides it)
-
     Size tabSize{-1, -1};
 
     TabsCtrl();
@@ -194,7 +191,6 @@ struct TabsCtrl : VirtCtrl {
     int InsertTab(int idx, TabInfo*, bool update = true);
     TabInfo* GetTab(int idx);
     int TabDx(int idx);
-    void SwapTabs(int idx1, int idx2);
 
     void SetTextAndTooltip(int idx, Str text, Str tooltip);
     void SetPageText(int idx, Str);

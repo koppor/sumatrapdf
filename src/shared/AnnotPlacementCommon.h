@@ -9,9 +9,14 @@ extern Kind kNotifPolyLineAnnotationPlacement;
 extern Kind kNotifShapeAnnotationPlacement;
 extern Kind kNotifInkAnnotationPlacement;
 extern Kind kNotifHighlighterPlacement;
+extern Kind kNotifEraserPlacement;
+// how far from the cursor the eraser reaches, in screen pixels at 96 dpi
+constexpr int kInkEraserRadiusPx = 10;
 void FreeTextPlacementArgs(int cmdId, AnnotCreateArgs& args);
 int FreeTextFontSize(const AnnotCreateArgs& args);
 float FreeTextPadding(const AnnotCreateArgs& args);
+float FreeTextPadding(int borderWidth);
+float FreeTextWrappedHeight(int lines, int fontSize, int borderWidth);
 Str FreeTextPlacementContent(const AnnotCreateArgs& args);
 AnnotPlacementKind KindOf(MainWindow* win);
 Kind NotifGroupForKind(AnnotPlacementKind kind);
@@ -47,6 +52,14 @@ constexpr float kStampAnnotDefaultDx = 190.f;
 
 bool AppendInkPoint(MainWindow* win, DisplayModel* dm, Point pt);
 
+// Hold the pen this still for this long at the end of an ink stroke and it
+// snaps to the shape it resembles (from the SumatraPDF+ fork)
+constexpr int kInkHoldSlackPx = 4;
+constexpr int kInkHoldMs = 550;
+bool InkSnapOutline(MainWindow* win, DisplayModel* dm, Vec<Point>& out, bool& closed);
+// implemented by each app: (re)start the hold countdown
+void PlacementArmInkHoldTimer(MainWindow* win);
+
 // implemented by each app: what placement asks of the window system
 void PlacementFocusFrame(MainWindow* win);
 void PlacementHideHover(MainWindow* win);
@@ -60,6 +73,7 @@ void PlacementRunCreateCmd(MainWindow* win, int cmdId, Point pt);
 bool IsDragDistance(int x1, int x2, int y1, int y2);
 
 TempStr PointPlacementDumpLineTemp(MainWindow* win, AnnotPlacementKind kind, Str key, bool svgCursor);
+TempStr EraserPlacementDumpLineTemp(MainWindow* win);
 
 constexpr float kStampAnnotDefaultDy = 50.f;
 

@@ -31,6 +31,8 @@ function makelzsa_files()
     "ByteReaderWriter.*",
     "CmdLineArgs.h",
     "CmdLineArgs.cpp",
+    "DbgHelpDyn.h",
+    "DbgHelpDyn.cpp",
     "DirScan.h",
     "DirScan.cpp",
     "File.h",
@@ -40,6 +42,7 @@ function makelzsa_files()
     "LzmaSimpleArchive.*",
     "Pixmap.*",
     "StrQueue.*",
+    "UITask.*",
     "WinDynCalls.h",
     "WinDynCalls.cpp",
     "Win.*",
@@ -275,9 +278,13 @@ function sumatrapdf_files()
     "AvifReader.*",
     "DarkMode.*",
     "AddFavoriteDialog.*",
+    "CustomizeToolbarDialog.cpp",
+    "ManageStampsDialog.cpp",
     "OpenFromUrlDialog.*",
     "AdvancedSettingsDialog.*",
     "PDFScriptDialog.*",
+    "IssueReport.*",
+    "IssueReportDialog.cpp",
     "PDFScript.*",
     "PDFScriptCommon.*",
     "AdvancedSettingsDialogCommon.*",
@@ -289,7 +296,10 @@ function sumatrapdf_files()
     "ChangeLanguageDialog.*",
     "ChangeScrollbarDialog.*",
     "ChangeThemeDialog.*",
+    "CustomAISettingsDialog.cpp",
     "CustomZoomDialog.*",
+    "ConfigureViewDialog.*",
+    "ConfigureViewCommon.*",
     "PageGridDialog.*",
     "PageGridDialogCommon.*",
     "SignDocumentDialog.*",
@@ -326,6 +336,13 @@ function sumatrapdf_files()
     "AnnotPlacement.*",
     "AnnotPlacementCursors_win.*",
     "AnnotPlacementCommon.*",
+    "InkShapes.*",
+    "SmartMargins.*",
+    "PdfContentEdit.*",
+    "ContentEditCommon.*",
+    "ContentEdit.*",
+    "MarginGaps.*",
+    "TrimDialog.*",
     "AnnotTextPopup.*",
     "AnnotEditToolbar.*",
     "AnnotEditToolbarCommon.*",
@@ -341,6 +358,7 @@ function sumatrapdf_files()
     "MarkdownToc.*",
     "EmbeddedResources.*",
     "AIChatCommon.*",
+    "AIChatEnv.cpp",
     "AIChatAPI.*",
     "AIChatTypes.h",
     "AIChatPanel.*",
@@ -375,6 +393,10 @@ function sumatrapdf_files()
     "FindBar.*",
     "FindBarCommon.*",
     "FindWindow.*",
+    "FindInFiles.*",
+    "FindInFilesCommon.*",
+    "SplitView.*",
+    "ComparePdf.*",
     "FormFields.*",
     "FormFieldsCommon.*",
     "ImageReader.h",
@@ -394,6 +416,8 @@ function sumatrapdf_files()
     "Cli.*",
     "AnnotationsExport.*",
     "AppHelpersCommon.*",
+    "PdfScriptEvents.*",
+    "SessionStateCommon.*",
     "BrowserViewCommon.*",
     "Installer.*",
     "InstallerCommon.cpp",
@@ -409,10 +433,15 @@ function sumatrapdf_files()
     "MenuCommon.*",
     "ImageReplace.*",
     "MenuDefs.*",
+    "MouseMode.*",
     "NavFilesInFolder.*",
     "NavFilesInFolderCommon.*",
     "Notifications.*",
     "NotificationsCommon.*",
+    "Ocr.h",
+    "OcrCache.*",
+    "OcrExternal.cpp",
+    "Ocr_win.cpp",
     "PdfSync.*",
     "PdfTools.*",
     "PdfToolsCommon.*",
@@ -472,6 +501,7 @@ function sumatrapdf_files()
     "VirtualDesktop.h",
     "SumatraPDF.h",
     "SumatraPDF.rc",
+    "ToolPipe.h",
     "DocumentProperties.*",
     "DocumentPropertiesCommon.*",
     "EutlTrust.*",
@@ -556,7 +586,6 @@ end
 
 function base_files()
   files_in_dir("src/base", {
-    "ApiHook.*",
     "Archive.*",
     "Base.h",
     "Base.cpp",
@@ -584,16 +613,13 @@ function base_files()
     "Http.h",
     "Http.cpp",
     "JsonParser.*",
-    "Log.h",
     "LzmaSimpleArchive.*",
     "Pixmap.*",
-    "RegistryPaths.*",
     "AutoWin.h",
     "SettingsUtil.*",
     "SquareTreeParser.*",
     "StrQueue.*",
     "TgaReader.*",
-    "TxtParser.*",
     "UITask.*",
     "WinDynCalls.h",
     "WinDynCalls.cpp",
@@ -618,7 +644,7 @@ function gui_files()
     "GfxDirect2D.cpp",
     "GuiColors.*",
     "Layout.*",
-    "PasswordDialog.*",
+    "PasswordDialog.h",
     "PlatformFont.*",
     "PlatformText.*",
     "PlatformWindow.h",
@@ -632,6 +658,7 @@ function gui_files()
     "*.h",
     "*.cpp",
   })
+  files { "src/shared/gui/TabColors.h" }
 end
 
 function engines_files()
@@ -647,6 +674,7 @@ function engines_files()
     "EngineBase.*",
     "CachedObjects.*",
     "EngineCreate.*",
+    "OfficeConvert_win.cpp",
     "EngineDjvuDec.*",
     "EngineEbook.*",
     "EngineImages.*",
@@ -685,7 +713,7 @@ function cmark_gfm_files()
     "syntax_extension.c", "utf8.c",
   })
   files_in_dir("ext/cmark-gfm/extensions", {
-    "autolink.c", "core-extensions.c", "ext_scanners.c", "highlight.c", "strikethrough.c",
+    "autolink.c", "core-extensions.c", "ext_scanners.c", "highlight.c", "texmath.c", "strikethrough.c",
     "table.c", "tagfilter.c", "tasklist.c", "autoheaderid.c",
   })
 end
@@ -702,6 +730,8 @@ function mupdf_files()
     "src/shared/mupdf/pkcs7-windows.h",
     "src/shared/mupdf/load-jxl.cpp",
     "src/shared/mupdf/load-jxl.h",
+    "src/shared/mupdf/pades-revisions.cpp",
+    "src/shared/mupdf/pades-revisions.h",
     "src/shared/mupdf/ofd.c",
     "src/shared/mupdf/ofd-crypto.c",
     "src/shared/mupdf/ofd-crypto.h",
@@ -710,6 +740,8 @@ function mupdf_files()
     "src/shared/mupdf/ofd.h",
     "src/shared/mupdf/ofd-seal.c",
     "src/shared/mupdf/ofd-seal.h",
+    "src/mupdf/docx.c",
+    "src/mupdf/docx.h",
   }
 
   files_in_dir("ext/mupdf/source/cbz", {
@@ -1188,6 +1220,7 @@ function tesseract_files()
 end
 
 function leptonica_files()
+  files { "src/mupdf/ocr-orientation.c" }
   files { "ext/leptonica/src/*.h" }
   files { "ext/mupdf/source/fitz/leptonica-wrap.c" }
   files_in_dir("ext/leptonica/src", {
@@ -1247,6 +1280,7 @@ function leptonica_files()
     "fhmtauto.c",
     "fhmtgenlow.1.c",
     "fmorphauto.c",
+    "flipdetect.c",
     "fmorphgen.1.c",
     "fmorphgenlow.1.c",
     "fpix1.c",
@@ -1685,10 +1719,11 @@ end
 
 function search_filter_files()
   files_in_dir("src/ifilter", {
-    "CPdfFilter.*",
+    "EpubFilter.*",
     "FilterBase.h",
     "PdfFilter.*",
     "SearchFilterDll.cpp",
+    "TeXFilter.*",
   })
   files_in_dir("src/base", {
     "Archive.*",
@@ -1714,65 +1749,6 @@ function search_filter_files()
     "RegistrySearchFilter.*",
     "SumatraLog.*",
   })
-
-  filter { "configurations:Debug or DebugFull" }
-  files_in_dir("src/ifilter", {
-    "TeXFilter.*",
-    "EpubFilter.*",
-  })
-  files {
-    "src/shared/EbookDoc.*",
-    "src/shared/MobiDoc.*",
-    "src/PalmDbReader.*",
-  }
-  filter {}
-end
-
-function pdf_preview2_files()
-  files_in_dir("src/previewer2", {
-    "PdfPreview.*",
-    "PdfPreviewDll.cpp",
-  })
-
-  files_in_dir("src", {
-    "CrashHandlerNoOp.cpp",
-    "RegistryPreview.*",
-    "SumatraConfig.*",
-    "base/Base.*",
-    "gui/Dpi.h",
-    "gui/Dpi.cpp",
-    "base/File.h",
-    "base/File.cpp",
-    "base/Log.h",
-    "base/LogNoOp.cpp",
-    "base/WinDynCalls.h",
-    "base/WinDynCalls.cpp",
-    "base/Win.*",
-  })
-end
-
-function search_filter2_files()
-  files_in_dir("src/ifilter2", {
-    "CPdfFilter.*",
-    "FilterBase.h",
-    "PdfFilter.*",
-    "SearchFilterDll.cpp",
-  })
-  files_in_dir("src", {
-    "CrashHandlerNoOp.cpp",
-    "RegistrySearchFilter.*",
-    "SumatraConfig.*",
-    "base/Base.*",
-    "gui/Dpi.h",
-    "gui/Dpi.cpp",
-    "base/File.h",
-    "base/File.cpp",
-    "base/Log.h",
-    "base/LogNoOp.cpp",
-    "base/WinDynCalls.h",
-    "base/WinDynCalls.cpp",
-    "base/Win.*",
-  })
 end
 
 function a_gumbo_files()
@@ -1785,9 +1761,7 @@ end
 
 function sumatrapdf_tool_files()
   files_in_dir("src", {
-    "CrashHandlerNoOp.cpp",
-    "EmbeddedResources.*",
-    "SumatraLog.*",
     "sumatrapdf-tool.cpp",
+    "ToolPipe.h",
   })
 end

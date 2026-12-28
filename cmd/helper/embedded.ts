@@ -11,12 +11,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import type { Toolchain } from "./ng-toolchain";
+import { macMinVersion, type Toolchain } from "./ng-toolchain";
 import { genPDFScripts } from "../gen-pdf-scripts";
 
 const root = resolve(import.meta.dir, "../..");
-// scripts from ext/ the app embeds as is (markdown rendering, pele, code highlighting)
-export const extScripts = ["markdown-it.min.js", "pele.min.js", "microlighter.min.js"];
+// scripts from ext/ the app embeds as is (markdown rendering, pele, code highlighting, math)
+export const extScripts = ["markdown-it.min.js", "pele.min.js", "microlighter.min.js", "temml.min.js", "temml.css"];
 
 // base 14 and Charis SIL (EPUB); the CJK and Noto fallbacks download on first use,
 // as in orig (cmd/pack-embedded-prebuild.cmd)
@@ -53,6 +53,7 @@ export type PackOptions = {
   compress: boolean;
   /** false leaves the fonts out; the app downloads them (see cmd/upload-fonts.ts) */
   fonts: boolean;
+  linuxWindowIcon?: boolean;
 };
 
 const packDefaults: PackOptions = { manual: true, compress: true, fonts: true };
@@ -78,6 +79,10 @@ export async function packEmbedded(
   if (!existsSync(translations)) writeChanged(translations, "");
   inputs.set("translations.txt", translations);
   for (const name of extScripts) inputs.set(name, join(inputRoot, "ext", name));
+  if (opts.linuxWindowIcon) {
+    const icon = "sumatrapdf-64.png";
+    inputs.set(icon, join(inputRoot, "src/ng/linux/icons", icon));
+  }
   if (opts.fonts) {
     for (const [forge, patterns] of fontPatterns) {
       const fontDir = join(inputRoot, "ext/mupdf/resources/fonts", forge);
@@ -121,6 +126,7 @@ export async function embedLzsa(tc: Toolchain, archive: string, dir: string): Pr
       "-x",
       "assembler-with-cpp",
       `-DEMBEDDED_LZSA="${archive.replaceAll("\\", "/")}"`,
+      ...(tc.plat === "mac" ? [`-mmacosx-version-min=${macMinVersion}`] : []),
       "-c",
       wrapper,
       "-o",

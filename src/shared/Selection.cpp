@@ -491,7 +491,29 @@ void UpdateRectangularSelectionEdit(MainWindow* win, int x, int y) {
     }
     int dx = x - win->dragStart.x;
     int dy = y - win->dragStart.y;
-    win->selectionRect = ApplySelectionEdgeDrag(win->selectionEditOrig, win->selectionDragEdge, dx, dy);
+    auto edge = win->selectionDragEdge;
+    Rect orig = win->selectionEditOrig;
+    bool left = edge == SelectionDragEdge::TopLeft || edge == SelectionDragEdge::BottomLeft;
+    bool right = edge == SelectionDragEdge::TopRight || edge == SelectionDragEdge::BottomRight;
+    left = left || edge == SelectionDragEdge::Left;
+    right = right || edge == SelectionDragEdge::Right;
+    bool top =
+        edge == SelectionDragEdge::TopLeft || edge == SelectionDragEdge::TopRight || edge == SelectionDragEdge::Top;
+    bool bottom = edge == SelectionDragEdge::BottomLeft || edge == SelectionDragEdge::BottomRight ||
+                  edge == SelectionDragEdge::Bottom;
+    Rect resized = ApplySelectionEdgeDrag(orig, edge, dx, dy);
+    if (win->lockSelectionRatio && edge != SelectionDragEdge::Move && !orig.IsEmpty()) {
+        double scaleX = resized.dx / (double)orig.dx;
+        double scaleY = resized.dy / (double)orig.dy;
+        double scale = fabs(scaleX - 1) > fabs(scaleY - 1) ? scaleX : scaleY;
+        scale = std::max(scale, 1.0 / std::min(orig.dx, orig.dy));
+        int width = (int)lround(orig.dx * scale);
+        int height = (int)lround(orig.dy * scale);
+        int x0 = left ? orig.x + orig.dx - width : right ? orig.x : orig.x + (orig.dx - width) / 2;
+        int y0 = top ? orig.y + orig.dy - height : bottom ? orig.y : orig.y + (orig.dy - height) / 2;
+        resized = {x0, y0, width, height};
+    }
+    win->selectionRect = resized;
     win->selectionMeasure = win->AsFixed() ? win->AsFixed()->CvtFromScreen(win->selectionRect).Size() : SizeF();
 }
 
@@ -509,6 +531,12 @@ void PaintTransparentRectangles(Gfx* gfx, Rect screenRc, Vec<Rect>& rects, Color
     screenRc.Inflate(clipPad, clipPad);
     for (int i = 0; i < len(rects); i++) {
         Rect rc = rects[i];
+        // a page off screen has an empty rect. Padded, it became a tiny square
+        // at the canvas corner that passed the intersection below, one per
+        // page (from the SumatraPDF+ fork)
+        if (rc.IsEmpty()) {
+            continue;
+        }
         if (!drawBorder && pad > 0) {
             rc.Inflate(pad, pad);
         }
@@ -829,8 +857,6 @@ void UpdateTextSelection(MainWindow* win, bool select) {
         return;
     }
 
-#if !defined(SUMATRA_NG)
-#endif
     DisplayModel* dm = win->AsFixed();
     if (select) {
         int pageNo = dm->GetPageNoByPoint(win->selectionRect.BR());
@@ -870,7 +896,7 @@ TempStr GetSelectedTextTemp(WindowTab* tab, Str lineSep, bool& isTextOnlySelecti
     if (!dm) {
         return {};
     }
-    if (dm->GetEngine()->isImageCollection) {
+    if (!dm->GetEngine()->CanSelectPageText()) {
         return {};
     }
 
@@ -887,6 +913,7 @@ TempStr GetSelectedTextTemp(WindowTab* tab, Str lineSep, bool& isTextOnlySelecti
         Str text = dm->GetTextInRegion(sel.pageNo, sel.rect);
         if (text) {
             selections.Append(text);
+            str::Free(text);
         }
     }
     if (len(selections) == 0) {
@@ -924,14 +951,16 @@ Pixmap* RenderSelectionsAsPixmap(DisplayModel* dm, const Vec<SelectionOnPage>& s
             continue;
         }
         i64 pixels = (i64)pixmap->width * pixmap->height;
-        if (pixels <= 0 || pixels > kMaxPixels || totalHeight > kMaxPixels - pixels) {
+        int nextMaxW = std::max(maxWidth, pixmap->width);
+        i64 nextTotalH = totalHeight + pixmap->height;
+        if (pixels <= 0 || pixels > kMaxPixels || nextTotalH > INT_MAX || (i64)nextMaxW * nextTotalH > kMaxPixels) {
             FreePixmap(pixmap);
             tooBig = true;
             break;
         }
         VecAppend(pixmaps, pixmap);
-        totalHeight += pixmap->height;
-        maxWidth = std::max(maxWidth, pixmap->width);
+        totalHeight = nextTotalH;
+        maxWidth = nextMaxW;
     }
 
     if (tooBig || len(pixmaps) == 0 || totalHeight > INT_MAX) {
@@ -1027,11 +1056,10 @@ void CopySelectionAsImageToClipboard(MainWindow* win) {
 // first rectangle. Off Windows, gpui's clipboard is text only.
 void CopySelectionToClipboard(MainWindow* win) {
     WindowTab* tab = win->CurrentTab();
-#if defined(SUMATRA_NG)
     if (!tab || !tab->selectionOnPage) {
         return;
     }
-#else
+#if !defined(SUMATRA_NG)
     ReportIf(len(*tab->selectionOnPage) == 0 && win->mouseAction != MouseAction::SelectingText);
 #endif
 
@@ -1098,15 +1126,20 @@ void OnSelectAll(MainWindow* win, bool textOnly) {
 
     DisplayModel* dm = win->AsFixed();
     if (textOnly) {
-        int pageNo;
-        for (pageNo = 1; !dm->PageShown(pageNo); pageNo++) {
-            ;
+        int pageCount = win->ctrl->PageCount();
+        int firstPage = 1;
+        while (firstPage <= pageCount && !dm->PageShown(firstPage)) {
+            firstPage++;
         }
-        dm->textSelection->StartAt(pageNo, 0);
-        for (pageNo = win->ctrl->PageCount(); !dm->PageShown(pageNo); pageNo--) {
-            ;
+        if (firstPage > pageCount) {
+            return;
         }
-        dm->textSelection->SelectUpTo(pageNo, -1);
+        int lastPage = pageCount;
+        while (lastPage >= firstPage && !dm->PageShown(lastPage)) {
+            lastPage--;
+        }
+        dm->textSelection->StartAt(firstPage, 0);
+        dm->textSelection->SelectUpTo(lastPage, -1);
         win->selectionRect = Rect::FromXY(INT_MIN / 2, INT_MIN / 2, INT_MAX, INT_MAX);
         UpdateTextSelection(win);
     } else {
@@ -1239,12 +1272,45 @@ void OnSelectionEdgeAutoscroll(MainWindow* win, int x, int y) {
     }
 }
 
+// Ctrl+double-click adds a word to the text selection. Its first click is
+// a Ctrl+click, which starts a rectangle selection and drops the text
+// selection, so that keeps the text selection's ranges here until the
+// double-click puts them back.
+static WindowTab* gAddToSelectionTab = nullptr;
+static Vec<TextRange> gAddToSelectionRanges;
+
+bool RestoreSelectionToAddTo(MainWindow* win) {
+    WindowTab* tab = win->CurrentTab();
+    DisplayModel* dm = win->AsFixed();
+    bool ok = tab && dm && tab == gAddToSelectionTab && len(gAddToSelectionRanges) > 0;
+    if (ok) {
+        dm->textSelection->added = gAddToSelectionRanges;
+    }
+    gAddToSelectionTab = nullptr;
+    VecReset(gAddToSelectionRanges);
+    return ok;
+}
+
 #if defined(SUMATRA_NG)
 void OnSelectionStart(MainWindow* win, int x, int y, bool forceRect) {
 #else
 void OnSelectionStart(MainWindow* win, int x, int y, WPARAM /*key*/, bool forceRect) {
 #endif
     ReportIf(!win->AsFixed());
+#if defined(SUMATRA_NG)
+    bool isShift = CanvasShiftPressed();
+    bool isCtrl = CanvasCtrlPressed();
+#else
+    bool isShift = IsShiftPressed();
+    bool isCtrl = IsCtrlPressed();
+#endif
+    VecReset(gAddToSelectionRanges);
+    gAddToSelectionTab = nullptr;
+    DisplayModel* dmSel = win->AsFixed();
+    if (isCtrl && !isShift && dmSel && win->showSelection && len(dmSel->textSelection->result) > 0) {
+        gAddToSelectionTab = win->CurrentTab();
+        gAddToSelectionRanges = dmSel->textSelection->Ranges();
+    }
     // selecting with the mouse takes over: leave keyboard selection mode so its
     // caret and help bar don't linger over a mouse selection
     StopSelectTextWithKeyboard(win);
@@ -1255,14 +1321,6 @@ void OnSelectionStart(MainWindow* win, int x, int y, WPARAM /*key*/, bool forceR
     win->showSelection = true;
     win->selectingByWord = false;
     win->mouseAction = MouseAction::Selecting;
-
-#if defined(SUMATRA_NG)
-    bool isShift = CanvasShiftPressed();
-    bool isCtrl = CanvasCtrlPressed();
-#else
-    bool isShift = IsShiftPressed();
-    bool isCtrl = IsCtrlPressed();
-#endif
 
     // Ctrl+drag or forceRect starts a rectangular selection.
     if (!forceRect && (!isCtrl || isShift)) {
@@ -1343,5 +1401,6 @@ void OnSelectionStop(MainWindow* win, int x, int y, bool aborted) {
     // (self-guards: needs a non-empty on-screen text selection)
     if (!aborted || editingRect) {
         ShowSelectionToolbar(win, SelToolbarShow::Now);
+        DdeNotifyTextSelected(win);
     }
 }

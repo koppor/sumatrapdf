@@ -95,6 +95,13 @@ const args = [
     "LogPerfFile", "log-perf-file",
     "ConfigureRestrictedUse", "configure-restricted-use",
     "WithThumbnails", "with-thumbnails",
+    "SendMeAFileUrl", "sendmeafile-url",
+    "SendMeAFileApiKey", "sendmeafile-api-key",
+    "InstallFromPortable", "install-from-portable",
+    "ApplyShellOptions", "apply-shell-options",
+    "CrashFiles", "crash-files",
+    "Mcp", "mcp",
+    "McpLong", "-mcp",
 ];
 
 function generateCode(): string {

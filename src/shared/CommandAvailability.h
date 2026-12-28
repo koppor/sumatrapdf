@@ -28,10 +28,14 @@ struct AppCommandCtx {
     int pageCount = 0;
     bool isPdf = false;
     bool isPdfEncrypted = false;
+    bool isPdfRestricted = false;
     bool isChm = false;
     bool isMarkdown = false;
     bool isCbx = false;
     bool isImageCollection = false;
+    bool canExportOffice = false;
+    bool canToggleReadMode = false;
+    bool hasRecognizedImageText = false;
     bool isEpub = false;
     bool isOfd = false;
     // reflowable document (epub, mobi, fb2, ...): the ebook settings apply
@@ -39,8 +43,10 @@ struct AppCommandCtx {
     bool isFixedPage = false;
     bool isSinglePage = false;
     bool hasToc = false;
+    bool hasSidebarToc = false;
 
     Point cursorPos;
+    bool isPageContextMenu = false;
     bool hasSelection = false;
     // selection is text (as opposed to rectangular block selection)
     bool hasTextSelection = false;
@@ -56,8 +62,9 @@ struct AppCommandCtx {
     bool supportsAnnots = false;
     bool hideAnnotations = false;
     bool hasUnsavedAnnotations = false;
-    // Trim Pages To Selection or Trim Empty Margins is on
+    // Trim Pages to Selection or Trim Empty Margins is on
     bool hasTrimmedPages = false;
+    bool hasManualCrop = false;
     // any redaction mark in the loaded pages, including marks that came with
     // the file
     bool hasRedactMarks = false;
@@ -65,7 +72,8 @@ struct AppCommandCtx {
     bool hasUserRedactMarks = false;
     bool canUndo = false;
     bool canRedo = false;
-    bool clipboardHasImage = false;
+    // A clipboard query can involve a round trip to another process.
+    bool (*clipboardHasImage)(MainWindow*) = nullptr;
     bool clipboardReadAsync = false;
     // checked and found signatures; only the Windows app checks
     bool hasSignatures = false;
@@ -89,6 +97,11 @@ struct AppCommandCtx {
     bool isSpeaking = false;
     bool canContinueReadAloud = false;
     bool ttsAvailable = false;
+    bool canRecognizePages = false;
+    bool ocrSearchEnabled = false;
+    bool pageOcrRunning = false;
+    bool hasOcrReport = false;
+    bool hasScannedRegionText = false;
     bool aiChatAvailable = false;
     bool aiChatSupported = false;
     bool grokInstalled = false;
@@ -105,6 +118,7 @@ using BuildMenuCtx = AppCommandCtx;
 
 AppCommandCtx NewAppCommandCtx(MainWindow* win, Point cursorPos = {});
 
+bool CommandChangesEnforcedSetting(int cmdId);
 CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, CommandSurface surface);
 
 bool CmdWorksWithoutDocument(int cmdId);

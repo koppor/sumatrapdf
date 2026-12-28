@@ -21,7 +21,6 @@ bool InstallSearchFilter(Str dllPath, bool allUsers) {
          "\\" kPdfFilterHandler "\\PersistentAddinsRegistered\\{89BCB740-6119-101A-BCB7-00DD010655AF}",
          nullptr, StrL(kPdfFilterClsid)},
         {R"(Software\Classes\.pdf\PersistentHandler)", nullptr, StrL(kPdfFilterHandler)},
-#ifdef BUILD_TEX_IFILTER
         {"Software\\Classes\\CLSID\\" kTexFilterClsid, nullptr, StrL("SumatraPDF IFilter")},
         {"Software\\Classes\\CLSID\\" kTexFilterClsid "\\InProcServer32", nullptr, dllPath},
         {"Software\\Classes\\CLSID\\" kTexFilterClsid "\\InProcServer32", "ThreadingModel", StrL("Both")},
@@ -31,8 +30,6 @@ bool InstallSearchFilter(Str dllPath, bool allUsers) {
          "\\" kTexFilterHandler "\\PersistentAddinsRegistered\\{89BCB740-6119-101A-BCB7-00DD010655AF}",
          nullptr, StrL(kTexFilterClsid)},
         {"Software\\Classes\\.tex\\PersistentHandler", nullptr, StrL(kTexFilterHandler)},
-#endif
-#ifdef BUILD_EPUB_IFILTER
         {"Software\\Classes\\CLSID\\" kEpubFilterClsid, nullptr, StrL("SumatraPDF IFilter")},
         {"Software\\Classes\\CLSID\\" kEpubFilterClsid "\\InProcServer32", nullptr, dllPath},
         {"Software\\Classes\\CLSID\\" kEpubFilterClsid "\\InProcServer32", "ThreadingModel", StrL("Both")},
@@ -42,7 +39,6 @@ bool InstallSearchFilter(Str dllPath, bool allUsers) {
          "\\" kEpubFilterHandler "\\PersistentAddinsRegistered\\{89BCB740-6119-101A-BCB7-00DD010655AF}",
          nullptr, StrL(kEpubFilterClsid)},
         {"Software\\Classes\\.epub\\PersistentHandler", nullptr, StrL(kEpubFilterHandler)},
-#endif
     };
     HKEY hkey = allUsers ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
     for (auto& regVal : regVals) {
@@ -57,28 +53,32 @@ bool InstallSearchFilter(Str dllPath, bool allUsers) {
     return true;
 }
 
-// Note: for compat with pre-3.4 removes HKLM and HKCU keys
-bool UninstallSearchFilter() {
-    const char* regKeys[] = {
-        "Software\\Classes\\CLSID\\" kPdfFilterClsid,  "Software\\Classes\\CLSID\\" kPdfFilterHandler,
-        R"(Software\Classes\.pdf\PersistentHandler)",
-#ifdef BUILD_TEX_IFILTER
-        "Software\\Classes\\CLSID\\" kTexFilterClsid,  "Software\\Classes\\CLSID\\" kTexFilterHandler,
-        "Software\\Classes\\.tex\\PersistentHandler",
-#endif
-#ifdef BUILD_EPUB_IFILTER
-        "Software\\Classes\\CLSID\\" kEpubFilterClsid, "Software\\Classes\\CLSID\\" kEpubFilterHandler,
-        "Software\\Classes\\.epub\\PersistentHandler",
-#endif
+bool UninstallSearchFilter(HKEY root) {
+    const struct {
+        Str ext;
+        Str clsid;
+        Str handler;
+    } filters[] = {
+        {StrL(".pdf"), StrL(kPdfFilterClsid), StrL(kPdfFilterHandler)},
+        {StrL(".tex"), StrL(kTexFilterClsid), StrL(kTexFilterHandler)},
+        {StrL(".epub"), StrL(kEpubFilterClsid), StrL(kEpubFilterHandler)},
     };
-
     bool ok = true;
-
-    for (auto regKey : regKeys) {
-        LoggedDeleteRegKey(HKEY_LOCAL_MACHINE, Str(regKey));
-        ok &= LoggedDeleteRegKey(HKEY_CURRENT_USER, Str(regKey));
+    for (const auto& filter : filters) {
+        TempStr key = fmt("Software\\Classes\\%s\\PersistentHandler", filter.ext);
+        if (str::EqI(ReadRegStrTemp(root, key, {}), filter.handler)) {
+            ok &= LoggedDeleteRegKey(root, key);
+        }
+        ok &= LoggedDeleteRegKey(root, fmt("Software\\Classes\\CLSID\\%s", filter.clsid));
+        ok &= LoggedDeleteRegKey(root, fmt("Software\\Classes\\CLSID\\%s", filter.handler));
     }
     return ok;
+}
+
+// Installations before 3.4 registered both scopes.
+bool UninstallSearchFilter() {
+    UninstallSearchFilter(HKEY_LOCAL_MACHINE);
+    return UninstallSearchFilter(HKEY_CURRENT_USER);
 }
 
 bool IsSearchFilterInstalled() {

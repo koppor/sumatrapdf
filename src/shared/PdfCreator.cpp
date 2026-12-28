@@ -48,6 +48,9 @@ static fz_image* FzImageFromRgbData(fz_context* ctx, u8* data, int width, int he
         fz_drop_pixmap(ctx, pixmap);
     }
     fz_catch(ctx) {
+        if (!pixmap) {
+            fz_free(ctx, data);
+        }
         fz_report_error(ctx);
         fz_rethrow(ctx);
     }
@@ -147,9 +150,36 @@ PdfCreator::PdfCreator() {
 }
 
 PdfCreator::~PdfCreator() {
+    if (!ctx) {
+        return;
+    }
     pdf_drop_document(ctx, doc);
     fz_flush_warnings(ctx);
     fz_drop_context_windows(ctx);
+}
+
+bool PdfCreator::AddBlankPage(float width, float height) const {
+    if (!ctx || !doc) {
+        return false;
+    }
+    pdf_obj* page = nullptr;
+    pdf_obj* resources = nullptr;
+    fz_var(page);
+    fz_var(resources);
+    fz_try(ctx) {
+        resources = pdf_new_dict(ctx, doc, 0);
+        page = pdf_add_page(ctx, doc, {0, 0, width, height}, 0, resources, nullptr);
+        pdf_insert_page(ctx, doc, -1, page);
+    }
+    fz_always(ctx) {
+        pdf_drop_obj(ctx, resources);
+        pdf_drop_obj(ctx, page);
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+        return false;
+    }
+    return true;
 }
 
 // based on create_page in pdfcreate.c
@@ -372,15 +402,15 @@ bool PdfCreator::SaveToFile(Str filePath) const {
 // 1) Embed original bytes when MuPDF can re-wrap them (JPEG, PNG, …).
 // 2) Else (WebP, JXL, HEIC, …) render the page at native resolution.
 // Pages that fail every path are skipped.
-bool PdfCreator::SaveImageCollectionAsPdf(Str pdfFileName, EngineBase* engine) {
+bool PdfCreator::SaveImageCollectionAsPdf(Str pdfFileName, EngineBase* engine, AtomicInt* cancelled) {
     if (!engine || !engine->isImageCollection || engine->PageCount() <= 0) {
         return false;
     }
     EnsureFullLayout(engine);
 
     PdfCreator* c = new PdfCreator();
+    AutoDelete cleanup(c);
     if (!c->ctx || !c->doc) {
-        delete c;
         return false;
     }
 
@@ -392,6 +422,9 @@ bool PdfCreator::SaveImageCollectionAsPdf(Str pdfFileName, EngineBase* engine) {
     int pagesAdded = 0;
     int nPages = engine->PageCount();
     for (int i = 1; i <= nPages; i++) {
+        if (cancelled && AtomicIntGet(cancelled)) {
+            return false;
+        }
         bool pageOk = false;
 
         Str data = EngineImagesGetImageData(engine, i);
@@ -428,15 +461,12 @@ bool PdfCreator::SaveImageCollectionAsPdf(Str pdfFileName, EngineBase* engine) {
         }
     }
 
-    if (pagesAdded == 0) {
-        delete c;
+    if (pagesAdded == 0 || (cancelled && AtomicIntGet(cancelled))) {
         return false;
     }
 
     c->CopyProperties(engine);
-    bool ok = c->SaveToFile(pdfFileName);
-    delete c;
-    return ok;
+    return c->SaveToFile(pdfFileName);
 }
 
 // A PDF with a page per image, in the order given; mupdf's decoders first
@@ -454,10 +484,66 @@ ImagesPdfResult PdfCreator::SaveImagesAsPdf(const StrVec& paths, Str dest, int* 
         }
         str::Free(data);
         if (!ok) {
-            *badIdxOut = i;
+            if (badIdxOut) {
+                *badIdxOut = i;
+            }
             return ImagesPdfResult::BadImage;
         }
     }
     dir::CreateForFile(dest);
     return c.SaveToFile(dest) ? ImagesPdfResult::Ok : ImagesPdfResult::WriteFailed;
+}
+
+// Let MuPDF lay out and embed the fonts, including fallbacks for non-Latin notes.
+// Finish the writer before replacing a report the user may have open.
+bool SaveHtmlReportPdf(Str html, Str dest) {
+    TempStr tmp = GetTempFilePathTemp(StrL("review"));
+    if (!len(tmp)) return false;
+    defer {
+        file::Delete(tmp);
+    };
+    PdfCreator creator;
+    auto* ctx = creator.ctx;
+    if (!ctx) return false;
+    fz_document_writer* writer = nullptr;
+    fz_story* story = nullptr;
+    fz_buffer* buf = nullptr;
+    bool ok = false;
+    fz_var(writer);
+    fz_var(story);
+    fz_var(buf);
+    fz_var(ok);
+    fz_try(ctx) {
+        buf = fz_new_buffer_from_copied_data(ctx, (const unsigned char*)html.s, len(html));
+        const char* css =
+            "body{font-family:sans-serif;color:#222;} h1{font-size:16pt;color:#164769;}"
+            "div{border-top:1pt solid #abc;padding:8pt 0;} b{color:#164769;} p{margin:4pt 0;}";
+        story = fz_new_story(ctx, buf, css, 10, nullptr);
+        writer = fz_new_pdf_writer(ctx, CStrTemp(tmp), nullptr);
+        int more = 1;
+        while (more) {
+            fz_rect used{};
+            more = fz_place_story(ctx, story, fz_make_rect(40, 40, 555, 802), &used);
+            if (more && fz_is_empty_rect(used)) fz_throw(ctx, FZ_ERROR_GENERIC, "could not fit report");
+            auto* dev = fz_begin_page(ctx, writer, fz_make_rect(0, 0, 595, 842));
+            fz_draw_story(ctx, story, dev, fz_identity);
+            fz_end_page(ctx, writer);
+        }
+        fz_close_document_writer(ctx, writer);
+        ok = true;
+    }
+    fz_always(ctx) {
+        fz_drop_document_writer(ctx, writer);
+        fz_drop_story(ctx, story);
+        fz_drop_buffer(ctx, buf);
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+    }
+    if (!ok) return false;
+    Str data = file::ReadFile(tmp);
+    defer {
+        str::Free(data);
+    };
+    return len(data) && file::WriteFileAtomic(dest, data);
 }

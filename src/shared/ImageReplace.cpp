@@ -35,26 +35,45 @@
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "Toolbar.h"
+#include "ContentEditCommon.h"
 #include "ImageReplace.h"
 
 #include "SumatraLog.h"
 
-bool ReplaceImageWithData(MainWindow* win, int pageNo, int imageIdx, Str data) {
-    DisplayModel* dm = win->AsFixed();
+static bool ReplaceImageInTab(MainWindow* win, WindowTab* tab, int pageNo, int imageIdx, Str data) {
+    DisplayModel* dm = tab ? tab->AsFixed() : nullptr;
     if (!dm || len(data) == 0) {
         return false;
     }
     if (gRenderCache) {
         gRenderCache->AbortRendering(dm);
     }
+    bool isCurrent = win->CurrentTab() == tab;
+    if (isCurrent) {
+        // the page content the edit mode found is about to change
+        ContentEditForgetPages(win);
+    }
     bool ok = EngineMupdfReplaceImage(dm->GetEngine(), pageNo, imageIdx, data);
-    ToolbarUpdateStateForWindow(win, true);
+    if (isCurrent) {
+        ToolbarUpdateStateForWindow(win, true);
+    }
     if (!ok) {
-        ShowWarningNotification(win, Tr("Couldn't replace the image"), kNotif5SecsTimeOut);
+        if (isCurrent) {
+            ShowWarningNotification(win, Tr("Couldn't replace the image"), kNotif5SecsTimeOut);
+        }
         return false;
     }
-    MainWindowRerender(win);
+    dm->RestartTrimScanIfNeeded(false);
+    if (isCurrent) {
+        MainWindowRerender(win);
+    } else if (gRenderCache) {
+        gRenderCache->FreeForDisplayModel(dm);
+    }
     return true;
+}
+
+bool ReplaceImageWithData(MainWindow* win, int pageNo, int imageIdx, Str data) {
+    return ReplaceImageInTab(win, win ? win->CurrentTab() : nullptr, pageNo, imageIdx, data);
 }
 
 bool ImageElementPos(IPageElement* el, int* pageNo, int* imageIdx) {
@@ -122,14 +141,12 @@ static void ApplyImageEdit(ImageEditWatch* w) {
         w->wf = nullptr;
         return;
     }
-    // only the current tab is re-rendered; edits to a background tab's image wait
-    if (win->CurrentTab() != w->tab) {
-        return;
-    }
     Str data = file::ReadFile(w->path);
     // the editor can still be writing it; the next change notification comes
-    if (ImageDataIsValid(data) && ReplaceImageWithData(win, w->pageNo, w->imageIdx, data)) {
-        ShowTemporaryNotification(win, Tr("Image updated. Save the PDF to keep it."), kNotif5SecsTimeOut);
+    if (ImageDataIsValid(data) && ReplaceImageInTab(win, w->tab, w->pageNo, w->imageIdx, data)) {
+        if (win->CurrentTab() == w->tab) {
+            ShowTemporaryNotification(win, Tr("Image updated. Save the PDF to keep it."), kNotif5SecsTimeOut);
+        }
     }
     str::Free(data);
 }
@@ -151,7 +168,7 @@ static ImageEditWatch* StartImageEditWatch(MainWindow* win, int pageNo, int imag
     if (len(png) == 0) {
         return nullptr;
     }
-    TempStr name = fmt("SumatraPDF-image-%d-%d.png", CurrentProcessId(), ++gImageEditCounter);
+    TempStr name = fmt("SumatraPDF-image-%llu-%d.png", GetCurrProcessId(), ++gImageEditCounter);
     TempStr path = path::JoinTemp(GetTempDirPathTemp(), name);
     bool written = file::WriteFile(path, png);
     str::Free(png);
