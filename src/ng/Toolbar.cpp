@@ -1455,6 +1455,12 @@ gp::El* ToolbarBuild(MainWindow* win, gp::Ctx* cx) {
     if (tb->rowDy == 0) {
         CreateToolbar(win);
     }
+    if (tb->wantPageBlur) {
+        tb->wantPageBlur = false;
+        gp::InputBlur(tb->pageEdit, cx->app, cx->win);
+        gp::InputBlur(tb->chapterEdit, cx->app, cx->win);
+        UpdateOverlayToolbarForMouse(win, Point{});
+    }
     bool floating = win->isToolbarOverlay;
     if (!win->isToolbarVisible && !floating) {
         return nullptr;
@@ -2054,9 +2060,8 @@ static void OnLocationInput(MainWindow* win, gp::Ctx* cx, const gp::InputEvent* 
         }
         ctrl->GoToPage(newPageNo, true);
     }
-    gp::InputBlur(tb->pageEdit, cx->app, cx->win);
-    gp::InputBlur(tb->chapterEdit, cx->app, cx->win);
-    UpdateOverlayToolbarForMouse(win, Point{});
+    // on the next frame: without the focus this Enter would also turn the page
+    tb->wantPageBlur = true;
     gp::Notify(cx);
 }
 
@@ -2175,6 +2180,19 @@ bool ToolbarFocusPageBox(MainWindow* win) {
     RevealOverlayToolbar(win);
     Tb(win)->wantPageFocus = true;
     AppShellInvalidate(win);
+    return true;
+}
+
+// TypePageNumber: the digit replaces the box's number and the next ones follow
+bool ToolbarTypeInPageBox(MainWindow* win, Str typed) {
+    Toolbar* tb = Tb(win);
+    if ((!win->isToolbarVisible && !win->isToolbarOverlay) || !tb->pageEdit) {
+        return false;
+    }
+    bool chapter = ToolbarHasChapterBox(win);
+    ToolbarFocusLocationBox(win, chapter);
+    SetEditText(chapter ? tb->chapterEdit : tb->pageEdit, typed);
+    tb->wantSelectAll = nullptr;
     return true;
 }
 

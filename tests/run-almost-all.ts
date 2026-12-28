@@ -514,6 +514,7 @@ import { testit as annotFilterSyntax } from "./annot-filter-syntax.ts";
 import { testit as annotListExpanded } from "./annot-list-expanded.ts";
 import { testit as annotNextPrev } from "./annot-next-prev.ts";
 import { testit as annotJumpCard } from "./annot-jump-card.ts";
+import { testit as typePageNumber } from "./type-page-number.ts";
 import { testit as fitWidthNoHScroll } from "./fit-width-no-hscroll.ts";
 import { testit as annotNoteSplitter } from "./annot-note-splitter.ts";
 import { testit as annotCutPaste } from "./annot-cut-paste.ts";
@@ -1369,6 +1370,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["annot-filter-syntax", annotFilterSyntax],
   ["annot-next-prev", annotNextPrev],
   ["annot-jump-card", annotJumpCard],
+  ["type-page-number", typePageNumber],
   ["fit-width-no-hscroll", fitWidthNoHScroll],
   ["annot-note-splitter", annotNoteSplitter],
   ["annot-filter-close-tab", annotFilterCloseTab],
